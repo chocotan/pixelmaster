@@ -191,17 +191,7 @@ impl SemanticWarpGuard {
 
     #[inline]
     fn sample_chan(buf: &[f32], w: usize, h: usize, fx: f32, fy: f32) -> f32 {
-        let cx = fx.clamp(0.0, (w - 1) as f32);
-        let cy = fy.clamp(0.0, (h - 1) as f32);
-        let x0 = cx.floor() as usize;
-        let y0 = cy.floor() as usize;
-        let x1 = (x0 + 1).min(w - 1);
-        let y1 = (y0 + 1).min(h - 1);
-        let tx = cx - x0 as f32;
-        let ty = cy - y0 as f32;
-        let top = buf[y0 * w + x0] + (buf[y0 * w + x1] - buf[y0 * w + x0]) * tx;
-        let bot = buf[y1 * w + x0] + (buf[y1 * w + x1] - buf[y1 * w + x0]) * tx;
-        top + (bot - top) * ty
+        crate::warp::kernel::sample_lattice::<1>(buf, w, h, fx, fy)[0]
     }
 
     #[inline]

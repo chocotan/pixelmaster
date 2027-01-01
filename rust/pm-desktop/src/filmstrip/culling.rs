@@ -17,12 +17,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{Action, Document, Filmstrip, Flag};
 use crate::{
-    i18n::{is_en, pick},
+    i18n::{is_en, tr, tr_fmt},
     icons::paint,
-    library::widgets::{truncate, Palette},
+    library::widgets::{truncated_label, Palette},
     models,
     style,
-    widgets::{at, button, Look},
+    widgets::{at, Btn, Look},
 };
 
 /// Active AI Culling filter applied on top of gallery/filmstrip view.
@@ -46,11 +46,11 @@ impl AiCullingFilter {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::All => pick("全部", "All"),
-            Self::BestPicks => pick("最佳精选", "Best Picks"),
-            Self::ClosedEyes => pick("闭眼", "Closed Eyes"),
-            Self::Blurry => pick("模糊", "Blurry"),
-            Self::Rejects => pick("瑕疵图", "Rejects"),
+            Self::All => tr("全部"),
+            Self::BestPicks => tr("最佳精选"),
+            Self::ClosedEyes => tr("闭眼"),
+            Self::Blurry => tr("模糊"),
+            Self::Rejects => tr("瑕疵图"),
         }
     }
 
@@ -269,7 +269,7 @@ impl CullingState {
         let cfg = models::config(pm_sdk::PipelineCacheSlotKind::Worker);
         let Some(models_dir) = cfg.models_dir else {
             self.last_error = Some(
-                pick("未找到本地 AI 模型目录", "Local AI models directory not found").into(),
+                tr("未找到本地 AI 模型目录").into(),
             );
             return;
         };
@@ -369,22 +369,17 @@ impl CullingState {
                 );
                 ctx.request_repaint();
                 let notice = if report.cancelled {
-                    pick("已取消 AI 选片", "AI Culling cancelled").to_owned()
-                } else if is_en() {
-                    format!(
-                        "AI Cull complete ({ok_count} photos · {} Best Picks · {} Closed Eyes · {} Blurry · {} Burst Groups)",
-                        report.pick_count,
-                        report.closed_eye_count,
-                        report.blurry_count,
-                        report.group_count,
-                    )
+                    tr("已取消 AI 选片").to_owned()
                 } else {
-                    format!(
-                        "AI 选片完成（共 {ok_count} 张 · 精选 {} · 闭眼 {} · 模糊 {} · 连拍组 {}）",
-                        report.pick_count,
-                        report.closed_eye_count,
-                        report.blurry_count,
-                        report.group_count,
+                    tr_fmt(
+                        "AI 选片完成（共 {total} 张 · 精选 {picks} · 闭眼 {closed} · 模糊 {blurry} · 连拍组 {groups}）",
+                        &[
+                            ("total", &ok_count),
+                            ("picks", &report.pick_count),
+                            ("closed", &report.closed_eye_count),
+                            ("blurry", &report.blurry_count),
+                            ("groups", &report.group_count),
+                        ],
                     )
                 };
                 Some(Action::ChangedNotice(notice))
@@ -517,37 +512,27 @@ impl Filmstrip {
                 .color(p.accent)
                 .paint_at(ui, at(bar, 12., (bar.height() - 14.) * 0.5, 14., 14.));
 
-            let status_text = if is_en() {
-                if let Some(f) = file {
-                    format!("AI Culling {done} / {total}  ·  {f}")
-                } else {
-                    format!("AI Culling {done} / {total}…")
-                }
-            } else if let Some(f) = file {
-                format!("正在 AI 选片 {done} / {total}  ·  {f}")
+            let status = tr_fmt("正在 AI 选片 {done} / {total}", &[("done", &done), ("total", &total)]);
+            let status_text = if let Some(file) = file {
+                format!("{status}  ·  {file}")
             } else {
-                format!("正在 AI 选片 {done} / {total}…")
+                format!("{status}…")
             };
             let cancel_w = if is_en() { 72. } else { 64. };
             let text_rect = Rect::from_min_max(
                 Pos2::new(bar.left() + 34., bar.top() + 4.),
                 Pos2::new(bar.right() - cancel_w - 14., bar.bottom() - 6.),
             );
-            truncate(ui, text_rect, &status_text, FontId::proportional(12.5), p.text);
+            truncated_label(ui, ui.id().with("选片进度"), text_rect, &status_text, FontId::proportional(12.5), p.text);
 
             let cancel_rect = Rect::from_min_size(
                 Pos2::new(bar.right() - cancel_w - 8., bar.top() + 6.),
                 vec2(cancel_w, 24.),
             );
-            if button(
-                ui,
-                cancel_rect,
-                "x",
-                pick("取消", "Cancel"),
-                pick("停止当前 AI 选片任务", "Stop AI Culling"),
-                Look::Box,
-            )
-            .clicked()
+            if Btn::new(tr("取消"))
+                .leading("x")
+                .show(ui, cancel_rect, Look::Box)
+                .clicked()
             {
                 self.culling.cancel();
             }
@@ -575,17 +560,17 @@ impl Filmstrip {
                 Pos2::new(bar.left() + 32., bar.top() + 4.),
                 Pos2::new(bar.right() - close_w - 12., bar.bottom() - 4.),
             );
-            let label = if is_en() {
-                format!("AI Cull error: {err}")
-            } else {
-                format!("AI 选片失败：{err}")
-            };
-            truncate(ui, msg_rect, &label, FontId::proportional(12.), p.danger);
+            let label = format!("{}{err}", tr("AI 选片失败："));
+            truncated_label(ui, ui.id().with("选片错误"), msg_rect, &label, FontId::proportional(12.), p.danger);
             let close_rect = Rect::from_min_size(
                 Pos2::new(bar.right() - close_w - 8., bar.top() + 6.),
                 vec2(close_w, 24.),
             );
-            if button(ui, close_rect, "x", pick("关闭", "Dismiss"), "", Look::Flat).clicked() {
+            if Btn::new("关闭")
+                .leading("x")
+                .show(ui, close_rect, Look::Flat)
+                .clicked()
+            {
                 self.culling.last_error = None;
             }
             return None;
@@ -642,13 +627,9 @@ impl Filmstrip {
 
         // Burst Grouping toggle pill.
         let burst_label = if counts.groups > 0 {
-            if is_en() {
-                format!("Group Bursts ({})", counts.groups)
-            } else {
-                format!("按连拍分组 ({})", counts.groups)
-            }
+            format!("{} ({})", tr("按连拍分组"), counts.groups)
         } else {
-            pick("按连拍分组", "Group Bursts").to_owned()
+            tr("按连拍分组").to_owned()
         };
         let burst_w = ui
             .painter()
@@ -658,29 +639,26 @@ impl Filmstrip {
             .ceil()
             + 30.;
         let burst_rect = Rect::from_min_size(Pos2::new(x, pill_y), vec2(burst_w, pill_h));
-        if button(
-            ui,
-            burst_rect,
-            "layers",
-            &burst_label,
-            pick(
-                "将相似连拍照片归组并按推荐排序",
-                "Cluster similar burst frames together ranked by quality",
-            ),
-            if self.culling.group_bursts {
-                Look::Active
-            } else {
-                Look::Box
-            },
-        )
-        .clicked()
+        if Btn::new(&burst_label)
+            .leading("layers")
+            .hint(tr("将相似连拍照片归组并按推荐排序"))
+            .show(
+                ui,
+                burst_rect,
+                if self.culling.group_bursts {
+                    Look::Active
+                } else {
+                    Look::Box
+                },
+            )
+            .clicked()
         {
             self.culling.toggle_group_bursts();
             self.reveal = true;
         }
 
         if counts.groups > 0 {
-            let collapse_label = pick("折叠连拍", "Collapse Bursts");
+            let collapse_label = tr("折叠连拍");
             let collapse_w = ui
                 .painter()
                 .layout_no_wrap(collapse_label.to_owned(), FontId::proportional(12.), p.text)
@@ -692,30 +670,19 @@ impl Filmstrip {
                 Pos2::new(burst_rect.right() + 6., pill_y),
                 vec2(collapse_w, pill_h),
             );
-            if button(
-                ui,
-                collapse_rect,
-                "combine",
-                collapse_label,
-                pick(
-                    "每组只显示当前筛选中排名最高的照片，点击连拍徽标展开",
-                    "Show the highest-ranked matching photo in each burst. Click its badge to expand.",
-                ),
-                if self.culling.collapse_bursts {
-                    Look::Active
-                } else {
-                    Look::Box
-                },
-            )
-            .clicked()
-            {
+            if Btn::new(collapse_label).leading("combine").hint(tr("每组只显示当前筛选中排名最高的照片，点击连拍徽标展开")).show(ui, collapse_rect, if self.culling.collapse_bursts {
+                                    Look::Active
+                                } else {
+                                    Look::Box
+                                })
+                    .clicked() {
                 self.culling.toggle_collapse_bursts();
                 self.reveal = true;
             }
         }
 
         // Right-aligned quick actions: [Flag Best Picks] & [Filter Rejects].
-        let reject_label = pick("一键筛选瑕疵图", "Filter Rejects");
+        let reject_label = tr("一键筛选瑕疵图");
         let reject_w = ui
             .painter()
             .layout_no_wrap(reject_label.to_owned(), FontId::proportional(12.), p.text)
@@ -728,22 +695,19 @@ impl Filmstrip {
             vec2(reject_w, pill_h),
         );
         let rejects_active = self.culling.filter == AiCullingFilter::Rejects;
-        if button(
-            ui,
-            reject_rect,
-            "eye-off",
-            reject_label,
-            pick(
-                "仅显示闭眼或模糊的瑕疵照片",
-                "Show only closed-eye and blurry photos",
-            ),
-            if rejects_active {
-                Look::Active
-            } else {
-                Look::Box
-            },
-        )
-        .clicked()
+        if Btn::new(reject_label)
+            .leading("eye-off")
+            .hint(tr("仅显示闭眼或模糊的瑕疵照片"))
+            .show(
+                ui,
+                reject_rect,
+                if rejects_active {
+                    Look::Active
+                } else {
+                    Look::Box
+                },
+            )
+            .clicked()
         {
             let next = if rejects_active {
                 AiCullingFilter::All
@@ -754,7 +718,7 @@ impl Filmstrip {
             self.reveal = true;
         }
 
-        let flag_label = pick("一键标记精选", "Flag Best Picks");
+        let flag_label = tr("一键标记精选");
         let flag_w = ui
             .painter()
             .layout_no_wrap(flag_label.to_owned(), FontId::proportional(12.), p.text)
@@ -766,18 +730,11 @@ impl Filmstrip {
             Pos2::new(reject_rect.left() - flag_w - 8., pill_y),
             vec2(flag_w, pill_h),
         );
-        if button(
-            ui,
-            flag_rect,
-            "star",
-            flag_label,
-            pick(
-                "将全部 AI 最佳精选照片一键标记为「入选」",
-                "Mark all AI Best Picks as Picked",
-            ),
-            Look::Box,
-        )
-        .clicked()
+        if Btn::new(flag_label)
+            .leading("star")
+            .hint(tr("将全部 AI 最佳精选照片一键标记为「入选」"))
+            .show(ui, flag_rect, Look::Box)
+            .clicked()
         {
             let picks = self.culling.best_pick_indices(doc);
             let total_picks = picks.len();
@@ -788,11 +745,12 @@ impl Filmstrip {
                 format!("picks={total_picks} changed={changed}"),
             );
             let msg = if total_picks == 0 {
-                pick("当前没有可标记的最佳精选照片", "No AI Best Picks to flag").to_owned()
-            } else if is_en() {
-                format!("Flagged {total_picks} Best Pick(s) as Picked ({changed} updated)")
+                tr("当前没有可标记的最佳精选照片").to_owned()
             } else {
-                format!("已将 {total_picks} 张最佳精选标记为「入选」（新增 {changed} 张）")
+                tr_fmt(
+                    "已将 {count} 张最佳精选标记为「入选」（新增 {changed} 张）",
+                    &[("count", &total_picks), ("changed", &changed)],
+                )
             };
             action = Some(Action::ChangedNotice(msg));
             ui.ctx().request_repaint();
@@ -842,13 +800,13 @@ pub(super) fn paint_grid_culling_badges(
     };
 
     if is_best_pick(res) {
-        draw_left_pill(pick("★ 精选", "★ Pick"), Color32::from_rgb(228, 196, 128));
+        draw_left_pill(tr("★ 精选"), Color32::from_rgb(228, 196, 128));
     }
     if res.eyes_closed {
-        draw_left_pill(pick("闭眼", "Closed Eye"), Color32::from_rgb(252, 165, 165));
+        draw_left_pill(tr("闭眼"), Color32::from_rgb(252, 165, 165));
     }
     if res.is_blurry {
-        draw_left_pill(pick("模糊", "Blurry"), Color32::from_rgb(252, 211, 77));
+        draw_left_pill(tr("模糊"), Color32::from_rgb(252, 211, 77));
     }
 
     // Bottom-right: Burst group tag (`G1 · 1/4`) + Focus sharpness score (`F88`).
@@ -920,43 +878,20 @@ pub(super) fn paint_grid_culling_badges(
 pub(super) fn culling_tooltip_summary(res: &PhotoCullingResult) -> String {
     let score = res.overall_score.round() as u32;
     let focus = res.focus_score.round() as u32;
-    let mut parts = Vec::new();
-    if is_en() {
-        parts.push(format!("AI Score {score}"));
-        parts.push(if res.used_eye_focus {
-            format!("Eye Focus {focus}")
-        } else {
-            format!("Focus {focus}")
-        });
-        if res.eyes_closed {
-            parts.push(format!("Closed Eye (EAR {:.2})", res.min_ear));
-        } else if res.face_count > 0 && res.min_ear > 0.0 {
-            parts.push(format!("Eyes Open (EAR {:.2})", res.min_ear));
-        }
-        if res.is_blurry {
-            parts.push("Blurry".into());
-        }
-        if let (Some(g), Some(r), Some(s)) = (res.group_id, res.group_rank, res.group_size) {
-            parts.push(format!("Burst G{g} ({r}/{s})"));
-        }
-    } else {
-        parts.push(format!("AI 综合 {score}"));
-        parts.push(if res.used_eye_focus {
-            format!("眼部对焦 {focus}")
-        } else {
-            format!("主体对焦 {focus}")
-        });
-        if res.eyes_closed {
-            parts.push(format!("检测到闭眼 (EAR {:.2})", res.min_ear));
-        } else if res.face_count > 0 && res.min_ear > 0.0 {
-            parts.push(format!("睁眼正常 (EAR {:.2})", res.min_ear));
-        }
-        if res.is_blurry {
-            parts.push("画面偏模糊".into());
-        }
-        if let (Some(g), Some(r), Some(s)) = (res.group_id, res.group_rank, res.group_size) {
-            parts.push(format!("连拍组 G{g} ({r}/{s})"));
-        }
+    let focus_label = tr(if res.used_eye_focus { "眼部对焦" } else { "主体对焦" });
+    let mut parts = vec![
+        format!("{} {score}", tr("AI 综合")),
+        format!("{focus_label} {focus}"),
+    ];
+    if res.eyes_closed || (res.face_count > 0 && res.min_ear > 0.0) {
+        let eyes = tr(if res.eyes_closed { "检测到闭眼" } else { "睁眼正常" });
+        parts.push(format!("{eyes} (EAR {:.2})", res.min_ear));
+    }
+    if res.is_blurry {
+        parts.push(tr("画面偏模糊").into());
+    }
+    if let (Some(g), Some(r), Some(s)) = (res.group_id, res.group_rank, res.group_size) {
+        parts.push(format!("{} G{g} ({r}/{s})", tr("连拍组")));
     }
     parts.join(" · ")
 }

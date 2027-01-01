@@ -69,10 +69,8 @@ pub(super) fn process_roi(
     let mut attempt = 0;
     let result = loop {
         let rt = &mut session.retouch;
-        let cache = match frame.request.view {
-            View::Region { .. } => rt.region_caches.last_mut().unwrap(),
-            view => rt.caches[view.slot()].as_mut().unwrap(),
-        };
+        let cache = CacheTarget { view: frame.request.view, containing: None }
+            .get_mut(&mut rt.caches[..], &mut rt.region_caches)?;
         let raw = raw_prefix.map(|prefix| (&mut rt.raw_wrinkles_512, prefix));
         // Resumed hair patches need one joint projection below, including the already completed tiles.
         let defer_projection = resumed && stage.spec.id == StageId::HairStrand;
@@ -127,7 +125,7 @@ pub(super) fn process_roi(
         }
     };
     if resumed && !gpu {
-        let cache = session.retouch.cache_mut(frame.request.view).unwrap();
+        let cache = session.retouch.cache_mut(frame.request.view).context("retouch cache missing on ROI resume")?;
         let patches =
             features::sparse_deltas_from_cached(cache, stage.index(), &deltas, &session.cancel)?;
         Ok((StageData::Sparse(patches), deltas))

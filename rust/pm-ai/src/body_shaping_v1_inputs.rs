@@ -5,11 +5,17 @@
 
 use std::fmt;
 
+#[path = "body_input/rgb.rs"]
+mod rgb;
+#[path = "body_input/roi.rs"]
+mod roi;
+use rgb::INV_255;
+use roi::valid_coordinate;
+
 pub const VERSION: &str = "pm_body_shaping_inputs_v1";
 pub const SIZE: usize = 256;
-const FEATURE_SIZE: usize = 512;
+const FEATURE_SIZE: usize = 2 * SIZE;
 const FEATURE_AREA: usize = FEATURE_SIZE * FEATURE_SIZE;
-const INV_255: f32 = 1.0f32 / 255.0f32;
 const BONES: [(usize, usize); 13] = [
     (6, 5),
     (5, 11),
@@ -51,30 +57,14 @@ impl fmt::Display for BodyShapingInputError {
 
 impl std::error::Error for BodyShapingInputError {}
 
-fn valid_coordinate(value: f32) -> bool {
-    let truncated = f64::from(value).trunc();
-    truncated.is_finite() && truncated >= f64::from(i32::MIN) && truncated <= f64::from(i32::MAX)
-}
-
 pub(crate) fn crop_for_bbox(
     width: usize,
     height: usize,
     bbox: [f32; 4],
 ) -> Result<(i32, i32, i32), BodyShapingInputError> {
-    if !bbox.iter().all(|&v| valid_coordinate(v)) {
-        return Err(BodyShapingInputError(
-            "bbox coordinates must be finite and fit i32 after truncation",
-        ));
-    }
-    let [x1, y1, x2, y2] = bbox.map(|v| i64::from(v as i32));
-    let (x1, x2) = (x1.clamp(0, width as i64), x2.clamp(0, width as i64));
-    let (y1, y2) = (y1.clamp(0, height as i64), y2.clamp(0, height as i64));
-    if x2 <= x1 || y2 <= y1 {
-        return Err(BodyShapingInputError(
-            "bbox must have positive width and height after clipping",
-        ));
-    }
-    let half = (1.25 * (x2 - x1).max(y2 - y1) as f64).trunc() as i64 / 2;
+    const CROP_EXPANSION: f64 = 1.25;
+    let [x1, y1, x2, y2] = roi::clipped_bbox(width, height, bbox).map_err(BodyShapingInputError)?;
+    let half = (CROP_EXPANSION * (x2 - x1).max(y2 - y1) as f64).trunc() as i64 / 2;
     let side = 2 * half;
     if side <= 0 || side > i64::from(i32::MAX) {
         return Err(BodyShapingInputError(
@@ -93,7 +83,7 @@ fn feature_points(
     crop: (i32, i32, i32),
 ) -> Result<[[f32; 3]; 19], BodyShapingInputError> {
     let (x0, y0, side) = crop;
-    let scale = 512.0 / f64::from(side);
+    let scale = FEATURE_SIZE as f64 / f64::from(side);
     let translation = [-f64::from(x0) * scale, -f64::from(y0) * scale];
     let mut points = [[0.0f32; 3]; 19];
     for (index, point) in keypoints.iter().enumerate() {
@@ -119,9 +109,13 @@ fn feature_points(
 }
 
 fn skeleton_planes(points: &[[f32; 3]; 19]) -> Vec<u8> {
-    let mut planes = vec![0u8; 14 * FEATURE_AREA];
+    const MIN_JOINT_CONFIDENCE: f32 = 0.3;
+    const OUTER_RADIUS_PX: f64 = 5.5;
+    const SEARCH_PAD_PX: i64 = 6;
+    const LAST: i64 = FEATURE_SIZE as i64 - 1;
+    let mut planes = vec![0u8; (BONES.len() + 1) * FEATURE_AREA];
     for (channel, &(a, b)) in BONES.iter().enumerate() {
-        if !(points[a][2] > 0.3f32 && points[b][2] > 0.3f32) {
+        if !(points[a][2] > MIN_JOINT_CONFIDENCE && points[b][2] > MIN_JOINT_CONFIDENCE) {
             continue;
         }
         let (ax, ay) = (
@@ -132,10 +126,10 @@ fn skeleton_planes(points: &[[f32; 3]; 19]) -> Vec<u8> {
             f64::from(points[b][0].trunc()),
             f64::from(points[b][1].trunc()),
         );
-        let left = (ax.min(bx) as i64 - 6).max(0);
-        let right = (ax.max(bx) as i64 + 6).min(511);
-        let top = (ay.min(by) as i64 - 6).max(0);
-        let bottom = (ay.max(by) as i64 + 6).min(511);
+        let left = (ax.min(bx) as i64 - SEARCH_PAD_PX).max(0);
+        let right = (ax.max(bx) as i64 + SEARCH_PAD_PX).min(LAST);
+        let top = (ay.min(by) as i64 - SEARCH_PAD_PX).max(0);
+        let bottom = (ay.max(by) as i64 + SEARCH_PAD_PX).min(LAST);
         let (vx, vy) = (bx - ax, by - ay);
         let length_squared = vx * vx + vy * vy;
         for y in top..=bottom {
@@ -151,15 +145,15 @@ fn skeleton_planes(points: &[[f32; 3]; 19]) -> Vec<u8> {
                     )
                 };
                 let distance = (dx * dx + dy * dy).sqrt();
-                let coverage = (5.5 - distance).clamp(0.0, 1.0);
+                let coverage = (OUTER_RADIUS_PX - distance).clamp(0.0, 1.0);
                 planes[channel * FEATURE_AREA + y as usize * FEATURE_SIZE + x as usize] =
                     (255.0 * coverage + 0.5).floor() as u8;
             }
         }
     }
     for index in 0..FEATURE_AREA {
-        if (0..13).any(|channel| planes[channel * FEATURE_AREA + index] == 255) {
-            planes[13 * FEATURE_AREA + index] = 255;
+        if (0..BONES.len()).any(|channel| planes[channel * FEATURE_AREA + index] == 255) {
+            planes[BONES.len() * FEATURE_AREA + index] = 255;
         }
     }
     planes
@@ -167,32 +161,21 @@ fn skeleton_planes(points: &[[f32; 3]; 19]) -> Vec<u8> {
 
 pub(crate) fn image_plane(rgb: &[u8], width: usize, height: usize, crop: (i32, i32, i32)) -> Vec<u8> {
     let (x0, y0, side) = crop;
-    let mut planes = vec![0u8; 3 * FEATURE_AREA];
-    let at = |x: i64, y: i64, channel: usize| -> f64 {
-        if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
-            0.0
-        } else {
-            f64::from(rgb[(y as usize * width + x as usize) * 3 + channel])
-        }
-    };
-    for y in 0..FEATURE_SIZE {
-        let sy = f64::from(y0) + y as f64 * f64::from(side) / 512.0;
-        let iy = sy.floor() as i64;
-        let fy = sy - iy as f64;
-        for x in 0..FEATURE_SIZE {
-            let sx = f64::from(x0) + x as f64 * f64::from(side) / 512.0;
-            let ix = sx.floor() as i64;
-            let fx = sx - ix as f64;
-            for channel in 0..3 {
-                let top = at(ix, iy, channel) * (1.0 - fx) + at(ix + 1, iy, channel) * fx;
-                let bottom =
-                    at(ix, iy + 1, channel) * (1.0 - fx) + at(ix + 1, iy + 1, channel) * fx;
-                let value = top * (1.0 - fy) + bottom * fy;
-                planes[channel * FEATURE_AREA + y * FEATURE_SIZE + x] = (value + 0.5).floor() as u8;
+    let pixels = rgb.as_chunks::<3>().0;
+    rgb::planes(
+        [FEATURE_SIZE; 2],
+        |x, y| [
+            f64::from(x0) + x as f64 * f64::from(side) / FEATURE_SIZE as f64,
+            f64::from(y0) + y as f64 * f64::from(side) / FEATURE_SIZE as f64,
+        ],
+        |x, y| {
+            if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
+                [0; 3]
+            } else {
+                pixels[y as usize * width + x as usize]
             }
-        }
-    }
-    planes
+        },
+    )
 }
 
 fn average_2x2(a: u8, b: u8, c: u8, d: u8) -> u8 {
@@ -234,18 +217,7 @@ pub fn prepare_inputs(
     bbox: [f32; 4],
     keypoints: &[[f32; 3]; 17],
 ) -> Result<PreparedBodyShapingInputs, BodyShapingInputError> {
-    if width == 0 || height == 0 || width > i32::MAX as usize || height > i32::MAX as usize {
-        return Err(BodyShapingInputError("rgb dimensions must be positive i32"));
-    }
-    let expected = width
-        .checked_mul(height)
-        .and_then(|area| area.checked_mul(3))
-        .ok_or(BodyShapingInputError("rgb dimensions overflow byte length"))?;
-    if rgb.len() != expected {
-        return Err(BodyShapingInputError(
-            "rgb byte length must equal width*height*3",
-        ));
-    }
+    roi::validate_rgb(rgb, width, height).map_err(BodyShapingInputError)?;
     if !keypoints
         .iter()
         .all(|p| valid_coordinate(p[0]) && valid_coordinate(p[1]) && p[2].is_finite())
@@ -257,28 +229,29 @@ pub fn prepare_inputs(
     let crop = crop_for_bbox(width, height, bbox)?;
     let points = feature_points(keypoints, crop)?;
     let image = downsample_planes(&image_plane(rgb, width, height, crop), 3);
-    let skeleton = downsample_planes(&skeleton_planes(&points), 14);
-    let (x0, y0, side) = crop;
-    let scale = 256.0 / f64::from(side);
+    let skeleton = downsample_planes(&skeleton_planes(&points), BONES.len() + 1);
+    let (flow_from_source, source_from_flow) = flow_geometry(crop);
     Ok(PreparedBodyShapingInputs {
         image,
         skeleton,
-        flow_from_source: [
-            scale as f32,
-            0.0,
-            (-f64::from(x0) * 256.0 / f64::from(side) - 0.25) as f32,
-            0.0,
-            scale as f32,
-            (-f64::from(y0) * 256.0 / f64::from(side) - 0.25) as f32,
-        ],
-        source_from_flow: [
-            (f64::from(side) / 256.0) as f32,
-            0.0,
-            0.0,
-            (f64::from(side) / 256.0) as f32,
-        ],
+        flow_from_source,
+        source_from_flow,
         crop,
     })
+}
+
+/// 2×2 averaging moves the first sample by a quarter of a flow-grid cell.
+/// Round the completed translation once, after f64 multiplication and division.
+pub(crate) fn flow_geometry((x, y, side): (i32, i32, i32)) -> ([f32; 6], [f32; 4]) {
+    const SAMPLE_OFFSET: f64 = 0.25;
+    let side = f64::from(side);
+    let scale = (SIZE as f64 / side) as f32;
+    let inverse = (side / SIZE as f64) as f32;
+    let origin = |v| (-f64::from(v) * SIZE as f64 / side - SAMPLE_OFFSET) as f32;
+    (
+        [scale, 0.0, origin(x), 0.0, scale, origin(y)],
+        [inverse, 0.0, 0.0, inverse],
+    )
 }
 
 #[cfg(test)]

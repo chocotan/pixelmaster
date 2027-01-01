@@ -9,12 +9,12 @@ mod encode;
 pub mod hdr;
 
 /// Auxiliary fields must already use the S1-warped output pixel coordinates.
-/// Their producers must use pre-S2 sampled luma and source-space guide sampling,
-/// not a blur of S4's beauty output (Halide tone_color.cpp, lines 394..498).
+/// Their producers use pre-S2 sampled luma and a source-space guide.
+/// Keep guide sampling independent of S4 beauty adjustments.
 /// Sampled luma = Rec.709 linear-sRGB luma after S1 lens effects/inpaint. Halo
 /// pixels reevaluate S1 at x/y +/-1; clamping the rendered output is not equivalent.
-/// The source guide uses source_cache.cpp's first mip with both extents <=512;
-/// channel 1 is nonnegative, unbounded linear luma, before WB/exposure/beauty.
+/// The source guide uses the first mip with both extents <=512.
+/// Channel 1 is nonnegative, unbounded linear luma, before WB/exposure/beauty.
 /// Sample it bilinearly with repeat-edge at (full_xy+.5)*guide_size/source_size-.5.
 #[derive(Default)]
 pub struct ToneAux<'a> {
@@ -25,13 +25,13 @@ pub struct ToneAux<'a> {
     /// RGBA32/16Float = abs(L(x+1)-L(x-1))+abs(L(y+1)-L(y-1)),
     /// full-coordinate inpaint alpha * repair_strength, unused, unused.
     pub support: Option<&'a wgpu::Texture>,
-    /// Three RGBA32/16Float array layers, in Halide's 12-control order:
+    /// Three RGBA32/16Float layers store these 12 controls in order.
     /// exposure/contrast/brightness/highlights, shadows/whites/blacks/texture,
     /// clarity/dehaze/vibrance/saturation. Dehaze belongs to S2, already consumed there.
     pub local_controls: Option<&'a wgpu::Texture>,
     /// When present, local_controls is a <=512 source grid; RG are S1 normalized
     /// source centers, core-sized RGBA32Float. All 12 channels are sampled nearest
-    /// using floor(control_xy+.5), as in tone_color.cpp; None retains core-sized controls.
+    /// using floor(control_xy+.5). None retains core-sized controls.
     pub local_coordinates: Option<&'a wgpu::Texture>,
 }
 

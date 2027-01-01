@@ -1,8 +1,8 @@
 //! Signed crown and apex adjustment on real portraits, with visible silhouette checks.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as changed};
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgba, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -14,13 +14,6 @@ fn recipe(crown: f32, top: f32) -> Recipe {
     r.params.hair_crown = crown;
     r.params.hair_crown_top = top;
     r
-}
-
-fn changed(base: &RgbaImage, frame: &RgbaImage, [l, t, r, b]: Rect) -> usize {
-    (t..b)
-        .flat_map(|y| (l..r).map(move |x| (x, y)))
-        .filter(|&p| (0..3).any(|c| base[p][c].abs_diff(frame[p][c]) >= 3))
-        .count()
 }
 
 fn board(
@@ -278,16 +271,7 @@ fn native_export(out: &Path) -> Result<()> {
     let im = qa::preview(&mut s, &r, 8192)?;
     orientation(out, &mut s, &base, &im, true)?;
     let path = out.join("mixed.png");
-    s.export(
-        &r,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(path)?.into_rgba8();
+    let exported = qa::export_png(&mut s, &r, &path)?;
     let active = changed(&base, &im, [0, 0, im.width(), im.height() / 3]);
     qa::record(
         out,

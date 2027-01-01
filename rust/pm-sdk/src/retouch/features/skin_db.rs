@@ -3,119 +3,12 @@
 use super::affine::Similarity;
 use super::*;
 use crate::masks::hlf::fill_polygon_u8;
-use crate::retouch::params::STEREO_SOLO;
+use pm_engine::STEREO_SOLO;
 use anyhow::ensure;
 use pm_ai::skin_db::{self, Role, SKIN_DB_PIXELS, SKIN_DB_SIDE};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
-use sha2::{Digest, Sha256};
 
 const TEMPLATE_SHA: &str = "c539587dc1aa28aae0441fa42db065b1a3885b1a41fae591242998e28bc339ce";
-type Points194 = [[f32; 2]; 194];
-
-fn digest(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
-}
-
-fn load_template(dir: &Path) -> Result<Points194> {
-    let path = skin_db::template_path(dir).context("missing SkinDB V2 template.bin")?;
-    let raw = fs::read(&path)?;
-    ensure!(
-        raw.len() == 194 * 8 && digest(&raw) == TEMPLATE_SHA,
-        "SkinDB V2 requires the pinned 194-pt 768 template ({})",
-        path.display()
-    );
-    let mut pts = [[0.0_f32; 2]; 194];
-    for (v, bytes) in pts.iter_mut().flatten().zip(raw.chunks_exact(4)) {
-        *v = f32::from_le_bytes(bytes.try_into().unwrap());
-    }
-    ensure!(
-        pts.iter().flatten().all(|v| v.is_finite()),
-        "SkinDB V2 non-finite template"
-    );
-    Ok(pts)
-}
-
-fn fit_landmarks(src: &Points194, dst: &Points194, y_sign: f64) -> Result<Similarity> {
-    let fit = Similarity::fit_non_collinear(src, dst, y_sign)
-        .context("SkinDB V2 degenerate 194 landmarks")?;
-    let det = fit.scale_squared();
-    ensure!(det.is_finite() && det > 1e-12, "SkinDB V2 singular similarity");
-    Ok(fit)
-}
-
-fn project_landmark(fit: Similarity, [x, y]: [f32; 2]) -> [f32; 2] {
-    [
-        (fit.a * f64::from(x) - fit.b * fit.y_sign * f64::from(y) + fit.tx) as f32,
-        (fit.b * f64::from(x) + fit.a * fit.y_sign * f64::from(y) + fit.ty) as f32,
-    ]
-}
-
-fn projected_roi(fit: Similarity, full: (u32, u32), reversed: [bool; 2]) -> Result<[u32; 4]> {
-    let inv = fit.inverse();
-    let s = SKIN_DB_SIDE as f64;
-    // Match the source-oriented half-open box under x' = width - 1 - x.
-    // floor on both axes shifts a reflected non-integer bound by one pixel,
-    // which also moves the resampling grid for the paint protection mask.
-    let integer = |v: f64, reverse| if reverse { v.ceil() as i64 } else { v.floor() as i64 };
-    let (mut x0, mut y0, mut x1, mut y1) = (full.0 as i64 - 1, full.1 as i64 - 1, 0_i64, 0_i64);
-    for (cx, cy) in [(0.0, 0.0), (s, 0.0), (0.0, s), (s, s)] {
-        let px = integer(inv.a * cx - inv.b * inv.y_sign * cy + inv.tx, reversed[0]);
-        let py = integer(inv.b * cx + inv.a * inv.y_sign * cy + inv.ty, reversed[1]);
-        x0 = x0.min(px);
-        y0 = y0.min(py);
-        x1 = x1.max(px + 1);
-        y1 = y1.max(py + 1);
-    }
-    let [dx, dy] = reversed.map(i64::from);
-    let l = x0.clamp(dx, full.0 as i64 - 1 + dx) as u32;
-    let t = y0.clamp(dy, full.1 as i64 - 1 + dy) as u32;
-    let r = x1.clamp(dx, full.0 as i64 - 1 + dx) as u32;
-    let b = y1.clamp(dy, full.1 as i64 - 1 + dy) as u32;
-    ensure!(r.saturating_sub(l) >= 10 && b.saturating_sub(t) >= 10, "SkinDB V2 tiny ROI");
-    Ok([l, t, r, b])
-}
-
-fn erode_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-    if radius == 0 || w == 0 || h == 0 {
-        return src.to_vec();
-    }
-    let r = radius as isize;
-    let mut tmp = vec![0u8; w * h];
-    tmp.par_chunks_exact_mut(w)
-        .enumerate()
-        .for_each(|(y, trow)| {
-            let row = &src[y * w..(y + 1) * w];
-            for (x, out) in trow.iter_mut().enumerate() {
-                let x0 = (x as isize - r).max(0) as usize;
-                let x1 = (x as isize + r).min(w as isize - 1) as usize;
-                let mut m = 255u8;
-                for &v in &row[x0..=x1] {
-                    if v < m {
-                        m = v;
-                    }
-                }
-                *out = m;
-            }
-        });
-    let mut out = vec![0u8; w * h];
-    out.par_chunks_exact_mut(w)
-        .enumerate()
-        .for_each(|(y, orow)| {
-            let y0 = (y as isize - r).max(0) as usize;
-            let y1 = (y as isize + r).min(h as isize - 1) as usize;
-            for (x, dst) in orow.iter_mut().enumerate() {
-                let mut m = 255u8;
-                for sy in y0..=y1 {
-                    let v = tmp[sy * w + x];
-                    if v < m {
-                        m = v;
-                    }
-                }
-                *dst = m;
-            }
-        });
-    out
-}
 
 fn box_blur_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
     if radius == 0 || w == 0 || h == 0 {
@@ -149,18 +42,12 @@ fn box_blur_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
         .par_chunks_exact_mut(h)
         .enumerate()
         .for_each(|(x, col)| {
-            let mut acc = 0.0_f32;
-            for d in -r..=r {
-                let sy = d.clamp(0, h as isize - 1) as usize;
-                acc += tmp[sy * w + x];
-            }
-            col[0] = (acc * inv_k).round().clamp(0.0, 255.0) as u8;
-            for y in 1..h {
-                let rem = (y as isize - r - 1).clamp(0, h as isize - 1) as usize;
-                let add = (y as isize + r).clamp(0, h as isize - 1) as usize;
-                acc += tmp[add * w + x] - tmp[rem * w + x];
-                col[y] = (acc * inv_k).round().clamp(0.0, 255.0) as u8;
-            }
+            pm_render_contract::raster::clamped_mean_line(
+                h,
+                radius,
+                |y| tmp[y * w + x],
+                |y, value| col[y] = value.round().clamp(0.0, 255.0) as u8,
+            );
         });
     for y in 0..h {
         let row = &mut out[y * w..(y + 1) * w];
@@ -384,7 +271,7 @@ fn build_skin_mask(
     } else {
         (0, 1)
     };
-    let eroded = erode_u8(&raw_mask, w, h, erode_r);
+    let eroded = crate::retouch::dsp::morphology::erode_box_u8(&raw_mask, w, h, erode_r);
     let blurred1 = box_blur_u8(&eroded, w, h, blur_r);
     let blurred2 = box_blur_u8(&blurred1, w, h, blur_r);
     let mut mask: Vec<u8> = blurred2
@@ -447,7 +334,8 @@ impl FaceControl {
             }
         });
         let [l, t, r, b] = self.rect;
-        let control = to_roi.warp_u8::<3>(
+        let control = affine::warp_u8::<3>(
+            to_roi,
             &aligned,
             [SKIN_DB_SIDE; 2],
             [(r - l) as usize, (b - t) as usize],
@@ -494,10 +382,6 @@ impl SkinDbStage {
                     + f.delta.len() * std::mem::size_of::<i16>()) as u64
             })
             .sum()
-    }
-
-    pub(in crate::retouch) fn full_extent(&self) -> [u32; 2] {
-        [self.full.0, self.full.1]
     }
 
     pub(in crate::retouch) fn trace_stats(&self) -> (usize, usize, u8) {
@@ -556,7 +440,12 @@ impl SkinDbStage {
     where
         F: FnMut([u32; 4]) -> Result<Vec<u8>>,
     {
-        let tpl = load_template(dir)?;
+        let tpl = affine::load_template(
+            skin_db::template_path(dir),
+            TEMPLATE_SHA,
+            "missing SkinDB V2 template.bin",
+            "SkinDB V2 requires the pinned 194-pt 768 template",
+        )?;
         let sx = full.0 as f32 / ctx.analysis.source_width.max(1) as f32;
         let sy = full.1 as f32 / ctx.analysis.source_height.max(1) as f32;
         // The source LM194 and the sampled RGB must be in the same canvas.
@@ -597,21 +486,14 @@ impl SkinDbStage {
             if !lm194.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
-            let mut pts: Points194 = [[0.0; 2]; 194];
-            for (p, &[x, y]) in pts.iter_mut().zip(lm194) {
-                *p = if project_landmarks {
-                    let (u, v) = ctx.geometry.source_to_output_norm(x + 0.5, y + 0.5)?;
-                    [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5]
-                } else {
-                    [x * sx, y * sy]
-                };
+            let pts = affine::projected_lm194(ctx, full, [sx, sy], lm194)?;
+            let Ok(fit_full) = affine::fit_template(&pts, &tpl, y_sign, "SkinDB V2") else {
+                continue;
+            };
+            let rect = affine::projected_roi(fit_full, [SKIN_DB_SIDE as f64; 2], full, reversed);
+            if rect[2].saturating_sub(rect[0]) < 10 || rect[3].saturating_sub(rect[1]) < 10 {
+                continue;
             }
-            let Ok(fit_full) = fit_landmarks(&pts, &tpl, y_sign) else {
-                continue;
-            };
-            let Ok(rect) = projected_roi(fit_full, full, reversed) else {
-                continue;
-            };
             let (rw, rh) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
             let src = fetch(rect)?;
             ensure!(src.len() == rw * rh * 3, "SkinDB V2 ROI RGB size mismatch");
@@ -619,10 +501,9 @@ impl SkinDbStage {
             if !mask.iter().any(|&v| v > 0) {
                 continue;
             }
-            let local_pts: Points194 =
-                std::array::from_fn(|i| [pts[i][0] - rect[0] as f32, pts[i][1] - rect[1] as f32]);
-            let fit_local = fit_landmarks(&local_pts, &tpl, y_sign)?;
-            let face_768 = fit_local.warp_u8::<3>(&src, [rw, rh], [SKIN_DB_SIDE; 2], 0);
+            let local_pts = pts.map(|[x, y]| [x - rect[0] as f32, y - rect[1] as f32]);
+            let fit_local = affine::fit_template(&local_pts, &tpl, y_sign, "SkinDB V2")?;
+            let face_768 = affine::warp_u8::<3>(fit_local, &src, [rw, rh], [SKIN_DB_SIDE; 2], 0);
             let out = skin_db::infer_in(dir, role, &face_768)?;
 
             let (control_768, control_b_768) = match role {
@@ -653,13 +534,13 @@ impl SkinDbStage {
                         !(0.1..=10.0).contains(&yaw)
                     };
                     let mut nose_raw = vec![0u8; SKIN_DB_PIXELS];
-                    let aligned = local_pts.map(|p| project_landmark(fit_local, p));
+                    let aligned = local_pts.map(|p| fit_local.project_landmark(p));
                     let nose_poly = [59, 60, 61, 62, 63, 64, 71, 70, 69, 68, 67, 66]
                         .map(|idx| aligned[idx].map(f32::trunc));
                     fill_polygon_u8(&mut nose_raw, SKIN_DB_SIDE, SKIN_DB_SIDE, &nose_poly, 255);
                     let nose_blur = box_blur_u8(&nose_raw, SKIN_DB_SIDE, SKIN_DB_SIDE, 7);
                     let g_768 =
-                        fit_local.warp_u8::<1>(&mask, [rw, rh], [SKIN_DB_SIDE; 2], 0);
+                        affine::warp_u8::<1>(fit_local, &mask, [rw, rh], [SKIN_DB_SIDE; 2], 0);
                     let weight_b = out
                         .weight_b
                         .as_deref()
@@ -754,10 +635,10 @@ impl SkinDbStage {
             let control = if flat_to_roi.is_some() {
                 control_768
             } else {
-                inv_fit.warp_u8::<3>(&control_768, [SKIN_DB_SIDE; 2], [rw, rh], 127)
+                affine::warp_u8::<3>(inv_fit, &control_768, [SKIN_DB_SIDE; 2], [rw, rh], 127)
             };
             let control_b = control_b_768.map(|cb| {
-                inv_fit.warp_u8::<3>(&cb, [SKIN_DB_SIDE; 2], [rw, rh], 127)
+                affine::warp_u8::<3>(inv_fit, &cb, [SKIN_DB_SIDE; 2], [rw, rh], 127)
             });
             faces.push(FaceControl {
                 rect,
@@ -840,53 +721,19 @@ impl SkinDbStage {
         self.applied = Some(gains);
         Ok(())
     }
+}
 
-    pub(in crate::retouch) fn project(
-        &self,
-        frame: &mut Frame,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        ensure!(
-            self.applied.is_some(),
-            "missing native SkinDB V2 {:?} material",
-            self.role
-        );
-        super::project_native(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            frame,
-            canvas,
-            origin,
-            cancel,
-        )
+impl NativePatches for SkinDbStage {
+    fn full_extent(&self) -> [u32; 2] {
+        [self.full.0, self.full.1]
     }
 
-    pub(in crate::retouch) fn project_rgb_f32(
-        &self,
-        rgb: &mut [f32],
-        width: usize,
-        y_offset: usize,
-        height: usize,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-    ) -> Result<()> {
+    fn patches(&self) -> Result<impl Iterator<Item = ([u32; 4], &[i16])>> {
         ensure!(
             self.applied.is_some(),
             "missing native SkinDB V2 {:?} material",
             self.role
         );
-        super::project_native_rgb_f32(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            rgb,
-            width,
-            y_offset,
-            height,
-            canvas,
-            origin,
-        );
-        Ok(())
+        Ok(self.faces.iter().map(|f| (f.rect, f.delta.as_slice())))
     }
 }

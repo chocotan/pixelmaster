@@ -36,14 +36,29 @@ fn active_dependencies<'a>(
     c: &'static Control,
     params: &'a AdjustParams,
 ) -> impl Iterator<Item = Effect> + 'a {
-    let val = (c.value)(params);
+    // The parent requests model assets using effective gains. A passive child
+    // can have a nonzero default even when the parent is switched off.
+    let val = if c.modifier_only {
+        0.
+    } else {
+        c.linked_active(params).map_or_else(|| (c.value)(params), |active| f32::from(active))
+    };
     let pos = if val > 0. { c.models } else { &[] };
     let neg = if val < 0. { c.neg_models } else { &[] };
-    pos.iter().chain(neg.iter()).map(move |key| Effect {
-        key,
-        label: c.label,
-        fallback_gpu: c.fallback_gpu,
-    })
+    pos.iter()
+        .chain(neg.iter())
+        .filter(move |key| match **key {
+            "beard_shadow" => params.beard_degrees()[0] > 0.,
+            "beard_stubble" => params.beard_degrees()[1] > 0.,
+            "hair_flyaway" => params.hair_remove_degrees()[0] > 0.,
+            "hair_strand" => params.hair_remove_degrees()[1] > 0.,
+            _ => true,
+        })
+        .map(move |key| Effect {
+            key,
+            label: c.label,
+            fallback_gpu: c.fallback_gpu,
+        })
 }
 
 pub fn effects() -> impl Iterator<Item = Effect> {

@@ -16,6 +16,15 @@ fn floats(path: &Path) -> Vec<[f32; 4]> {
         })
         .collect()
 }
+fn byte(v: f32) -> u8 {
+    let v = v.clamp(0., 1.);
+    let s = if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1. / 2.4) - 0.055
+    };
+    (s.clamp(0., 1.) * 255.).round() as u8
+}
 fn linear(v: f64) -> f64 {
     if v <= 0.04045 {
         v / 12.92
@@ -47,13 +56,13 @@ fn sheet(dir: &Path, i: usize, c: &Case, actual: &[[f32; 4]], expected: &[[f32; 
         let range = y * W as usize..(y + 1) * W as usize;
         for pixels in [&c.pixels, expected, actual] {
             for rgb in &pixels[range.clone()] {
-                out.extend(rgb[..3].iter().map(|v| gpu::byte(*v)));
+                out.extend(rgb[..3].iter().map(|v| byte(*v)));
             }
         }
         for (a, b) in actual[range.clone()].iter().zip(&expected[range]) {
             out.extend((0..3).map(|ch| {
-                gpu::byte(a[ch])
-                    .abs_diff(gpu::byte(b[ch]))
+                byte(a[ch])
+                    .abs_diff(byte(b[ch]))
                     .saturating_mul(6)
             }));
         }
@@ -69,7 +78,7 @@ fn assess(dir: &Path, i: usize, c: &Case, actual: &Rendered) -> (String, bool) {
         assert_eq!(a[3], b[3], "{} alpha", c.name);
         for ch in 0..3 {
             assert!(a[ch].is_finite());
-            let d = gpu::byte(a[ch]).abs_diff(gpu::byte(b[ch]));
+            let d = byte(a[ch]).abs_diff(byte(b[ch]));
             max_delta = max_delta.max(d);
             squares += f64::from(d).powi(2);
         }
@@ -112,7 +121,7 @@ fn assess(dir: &Path, i: usize, c: &Case, actual: &Rendered) -> (String, bool) {
     (format!("{{\"name\":\"{}\",\"max_delta\":{max_delta},\"psnr\":{},\"max_linear\":{final_linear},\"pre_red_gamma_max\":{pre_error},\"red_gamma_max\":{red_gamma},\"red_decoded_linear_max\":{red_linear},\"downstream_linear_max\":{downstream},\"quantized\":{quantized},\"passed\":{passed}}}",c.name,psnr.map_or("null".into(),|p|p.to_string())),passed)
 }
 #[test]
-#[ignore = "diagnostic replay; fresh full native run remains acceptance gate"]
+#[ignore = "selected GPU and saved S6 reference fixtures"]
 fn replay_existing_native_fixtures() {
     let dir = root().join("ml/qa/wgpu-phase2/makeup");
     let ctx = GpuContext::new().unwrap();
@@ -129,7 +138,14 @@ fn replay_existing_native_fixtures() {
             std::fs::read(path).unwrap(),
             "fixture changed; regenerate native reference"
         );
-        let actual = gpu::render(&ctx, &pass, &mut pool, &mut registry, c);
+        let actual = gpu::render_boundary(
+            &ctx,
+            &pass,
+            &mut pool,
+            &mut registry,
+            c,
+            MakeupBoundary::LegacyLinearF16,
+        );
         let (_, passed) = assess(&dir, i, c, &actual);
         if !passed {
             failures.push(c.name.clone());
@@ -140,79 +156,4 @@ fn replay_existing_native_fixtures() {
         failures.is_empty(),
         "diagnostic replay failures: {failures:?}"
     );
-}
-#[test]
-#[ignore = "native production Halide JIT + Vulkan"]
-fn actual_native_s6_reference_parity() {
-    let dir = root().join("ml/qa/wgpu-phase2/makeup");
-    std::fs::create_dir_all(&dir).unwrap();
-    let report = dir.join("report.json");
-    if report.exists() {
-        std::fs::remove_file(&report).unwrap();
-    }
-    let cases = cases();
-    for (i, c) in cases.iter().enumerate() {
-        c.write(&dir, i);
-        let red = dir.join(format!("case-{i}-gpu-red.f32"));
-        if red.exists() {
-            std::fs::remove_file(red).unwrap();
-        }
-    }
-    assert!(Command::new("python3")
-        .arg(root().join(&reference_fixture::name("local-provider/verify_wgpu_makeup_reference")))
-        .arg(&dir)
-        .arg(cases.len().to_string())
-        .arg("--gpu-test-binary")
-        .arg(std::env::current_exe().unwrap())
-        .status()
-        .unwrap()
-        .success());
-    let ctx = GpuContext::new().unwrap();
-    let pass = MakeupPass::new(&ctx).unwrap();
-    let mut pool = TexturePool::new(384 * 1024 * 1024);
-    let mut registry = LutRegistry::default();
-    let mut results = Vec::new();
-    for (i, c) in cases.iter().enumerate() {
-        let actual = gpu::render(&ctx, &pass, &mut pool, &mut registry, c);
-        std::fs::write(
-            dir.join(format!("case-{i}-wgpu.f32")),
-            bytemuck::cast_slice(&actual.pixels),
-        )
-        .unwrap();
-        if let Some(red) = &actual.red {
-            std::fs::write(
-                dir.join(format!("case-{i}-gpu-red.f32")),
-                bytemuck::cast_slice(red),
-            )
-            .unwrap();
-        }
-        if let Some(pre) = &actual.before {
-            std::fs::write(
-                dir.join(format!("case-{i}-gpu-pre.f32")),
-                bytemuck::cast_slice(pre),
-            )
-            .unwrap();
-        }
-        results.push(actual);
-    }
-    assert!(Command::new(dir.join("probe_makeup"))
-        .arg(&dir)
-        .arg(cases.len().to_string())
-        .arg("inject")
-        .status()
-        .unwrap()
-        .success());
-    let mut records = Vec::new();
-    let mut failed = Vec::new();
-    for (i, (c, actual)) in cases.iter().zip(&results).enumerate() {
-        let (record, passed) = assess(&dir, i, c, actual);
-        records.push(record);
-        if !passed {
-            failed.push(c.name.clone());
-        }
-    }
-    registry.clear(&mut pool).unwrap();
-    assert_eq!(pool.allocated_bytes(), 0);
-    std::fs::write(report,format!("{{\"adapter\":\"{}\",\"reference\":\"native production S6 with explicit quantization checkpoint injection\",\"gate\":\"MaxDelta<=1 AND PSNR>=52; pre-red gamma<=5e-5; red U8<=1 LSB; nonquant final/downstream/HDR linear<=2/1024\",\"byte_linear_bound\":{},\"registry_limit_bytes\":8388608,\"all_active_bank_bytes\":7864320,\"cases\":[{}]}}\n",ctx.identity.name.replace('"',"'"),linear(1.)-linear(254./255.),records.join(","))).unwrap();
-    assert!(failed.is_empty(), "S6 parity failures: {failed:?}");
 }

@@ -85,9 +85,7 @@ pub fn native_hdr_shader_source() -> String {
 }
 /// The registry must validate this exact variant, including the production resource hooks.
 pub fn native_hdr_shader_from_components(base: &str, boundary: &str) -> String {
-    let start = base.find("fn native_hdr()").unwrap();
-    let end = base.find("override STRUCTURE_ENABLED").unwrap();
-    let mut source = base.to_owned();
+    use crate::passes::shader_source::slot;
     let boundary = format!("{}\n{}", boundary, r#"
 @group(0) @binding(8) var headroom_image: texture_storage_2d<r32float, write>;
 @group(0) @binding(9) var<uniform> hdr: NativeHdrParams;
@@ -99,11 +97,11 @@ fn write_display(xy: vec2<i32>, display: vec3<f32>, detailed: vec3<f32>, alpha: 
     textureStore(headroom_image,xy,vec4(normalized.a,0.0,0.0,0.0));
 }
 "#);
-    source.replace_range(start..end, &boundary);
-    let from_start=source.find("fn wb_from_cone(").unwrap();
-    let from_end=source[from_start..].find("fn raw_wb(").unwrap()+from_start;
-    source.replace_range(from_start..from_end,"fn wb_from_cone(cone: vec3<f32>) -> vec3<f32> { return clean3(native_from_cat(cone)); }\n");
-    source.replace("texture_storage_2d<rgba16float, write>", "texture_storage_2d<rgba32float, write>")
+    let source = slot(base, "tone-boundary").expect("S5 tone boundary").bind(&boundary);
+    let source = slot(&source, "wb-from-cone").expect("S5 white balance").bind(
+        "fn wb_from_cone(cone: vec3<f32>) -> vec3<f32> { return clean3(native_from_cat(cone)); }",
+    );
+    crate::passes::precision::storage_format(&source, &["output_image"], wgpu::TextureFormat::Rgba32Float)
 }
 
 impl TonePass {

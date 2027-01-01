@@ -1,7 +1,10 @@
 //! Facial reshape section: preset grid, single-row 6-tab anatomical strip, symmetry switch, and section reset.
 use super::{
     availability::AvailabilityContext,
-    presets::{apply_facial_preset, infer_facial_preset, matches_facial_preset, FACIAL_PRESETS},
+    presets::{
+        apply_facial_preset, facial_preset_is_neutral, infer_facial_preset, matches_facial_preset,
+        DEFAULT_FACIAL_STRENGTH, FACIAL_PRESETS,
+    },
     schema::{face_reshape_fields, FACE_RESHAPE_TABS, SYMMETRY_CONTROL},
     widgets::{control_with_children, swatch_cell},
 };
@@ -31,7 +34,7 @@ impl FaceReshapeState {
         Self {
             sub_tab: 0,
             preset_id: 0,
-            preset_strength: 50.,
+            preset_strength: DEFAULT_FACIAL_STRENGTH,
             preset_modified: false,
             tracked_photo: None,
             per_photo: HashMap::new(),
@@ -40,7 +43,7 @@ impl FaceReshapeState {
 
     pub(super) fn reset_preset(&mut self) {
         self.preset_id = 0;
-        self.preset_strength = 50.;
+        self.preset_strength = DEFAULT_FACIAL_STRENGTH;
         self.preset_modified = false;
         self.save_tracked();
     }
@@ -75,29 +78,26 @@ impl FaceReshapeState {
             self.save_tracked();
         } else {
             self.preset_id = 0;
-            self.preset_strength = 50.;
+            self.preset_strength = DEFAULT_FACIAL_STRENGTH;
             self.preset_modified = false;
         }
     }
 
-    /// Keep the active preset selected as `· 已微调` when the user tweaks individual reshape
-    /// sliders underneath (zero layout shift!). Only return to `无` when every face-reshape
-    /// parameter has been reset to neutral outside an active pointer drag and not by dragging
-    /// `预设程度` to 0.
+    /// A low degree can quantize every synchronized control to zero. Keep
+    /// the selected card in that case, even after the user releases the slider.
     pub(super) fn sync_preset(&mut self, p: &AdjustParams, pointer_down: bool) {
         if self.preset_id == 0 {
             self.preset_modified = false;
             return;
         }
-        let all_neutral = face_reshape_fields().all(|c| !c.is_modified(p));
-        if all_neutral {
-            if pointer_down || (self.preset_strength <= 0.01 && !self.preset_modified) {
-                return;
+        let matches = matches_facial_preset(p, self.preset_id, self.preset_strength);
+        if !matches && facial_preset_is_neutral(p) {
+            if !pointer_down {
+                self.reset_preset();
             }
-            self.reset_preset();
             return;
         }
-        self.preset_modified = !matches_facial_preset(p, self.preset_id, self.preset_strength);
+        self.preset_modified = !matches;
         self.save_tracked();
     }
 
@@ -131,15 +131,6 @@ impl FaceReshapeState {
                 if let Some(label) = control_with_children(ui, avail, c, p, comparing, false) {
                     changed = Some(label);
                 }
-            }
-
-            if let Some(note) = related_section_note(active_tab.label) {
-                ui.add_space(2.);
-                ui.label(
-                    egui::RichText::new(tr(note))
-                        .size(11.)
-                        .color(palette.muted),
-                );
             }
 
             // Bottom symmetry switch
@@ -281,9 +272,7 @@ impl FaceReshapeState {
                             let next_id = if active && preset.id != 0 { 0 } else { preset.id };
                             self.preset_id = next_id;
                             self.preset_modified = false;
-                            if next_id == 0 {
-                                self.preset_strength = 50.;
-                            }
+                            self.preset_strength = DEFAULT_FACIAL_STRENGTH;
                             apply_facial_preset(p, next_id, self.preset_strength);
                             self.save_tracked();
                             changed = Some("脸型预设");
@@ -299,8 +288,8 @@ impl FaceReshapeState {
                     ui,
                     "预设程度",
                     &mut self.preset_strength,
-                    0.0..=100.,
-                    50.,
+                    0.0..=DEFAULT_FACIAL_STRENGTH,
+                    DEFAULT_FACIAL_STRENGTH,
                     comparing,
                     None,
                 ) {
@@ -433,14 +422,5 @@ impl FaceReshapeState {
                 ui.painter().rect_filled(bar, 1, palette.accent);
             }
         }
-    }
-}
-
-fn related_section_note(tab_label: &str) -> Option<&'static str> {
-    match tab_label {
-        "脸型" => Some("关联调整：小头与瘦脖子在「全身美型」，颅顶增高在「头发调整」"),
-        "眼睛" => Some("关联调整：眼睛对称与眼神光在「眼睛增强」"),
-        "嘴巴" => Some("关联调整：微笑嘴角在「表情管理」，露龈调整在「牙齿美化」"),
-        _ => None,
     }
 }

@@ -50,10 +50,13 @@ fn triangular(@builtin(global_invocation_id) id:vec3u) {
 }
 // Each invocation owns an exact 32-pixel row segment; integer histogram restart is lossless.
 @compute @workgroup_size(32,1)
-fn surface(@builtin(global_invocation_id) id:vec3u) {
+fn surface(@builtin(global_invocation_id) segment_id:vec3u) {
+    let id=segment_id;
+    /*@histogram-window*/
     let segments=(p.size.x+31u)/32u;
     let y=i32(id.x/segments);if u32(y)>=p.size.y {return;}
     let first=i32((id.x%segments)*32u);let last=min(first+32,i32(p.size.x));
+    /*@end*/
     let r=i32(p.region.z);let range=f32(p.region.w);let scale=255./mul(range,2.5);
     var histogram:array<vec3u,256>;
     for(var dy=-r;dy<=r;dy++) {for(var dx=-r;dx<=r;dx++) {
@@ -148,9 +151,11 @@ fn reconstruct_byte(@builtin(global_invocation_id) id:vec3u) {
     var permission=1.;
     var scale=bitcast<f32>(textureLoad(statistics,vec2i(2,0),0).r);
     if face {
-        let rm=textureLoad(masks,xy,0).rg;
-        if rm.r==0u {textureStore(byte_out,xy,textureLoad(source,xy,0));return;}
-        permission=mul(f32(rm.r),INV255);
+        // Statistics use the original face coverage. Exclude protected hair
+        // only at reconstruction, so the brightness LUT stays unchanged elsewhere.
+        let rm=textureLoad(masks,xy,0).rgb;
+        if rm.r<=rm.b {textureStore(byte_out,xy,textureLoad(source,xy,0));return;}
+        permission=mul(f32(rm.r-rm.b),INV255);
         // Apply the LUT's brightness correction without painting a different
         // per-channel DC offset onto a face when integer means straddle a bin.
         let lift=dot(vec3f(filtered)-vec3f(surface),vec3f(0.299,0.587,0.114));
@@ -201,18 +206,19 @@ fn plane_extent(plane:u32)->vec2i {
     return select(d,vec2i(d.x,d.y/2),plane!=0u);
 }
 fn plane_origin_y(plane:u32)->i32 {return select(0,plane_extent(plane).y,plane==2u);}
-fn sample_hlf_tap(pos:vec2i,dims:vec2i,y0:i32,face_id:u32,plane:u32)->vec2f {
+fn sample_hlf_tap(pos:vec2i,dims:vec2i,y0:i32,face_id:u32,plane:u32)->vec3f {
     let raw=textureLoad(hlf_mask,clamp(pos,vec2i(0),dims-1)+vec2i(0,y0),0);
     let owner=u32(round(raw.b*255.));
     let keep=face_id==0u || owner==0u || owner==face_id;
     let fallback_g=select(255.,0.,plane==2u);
-    return vec2f(select(0.,round(raw.r*255.),keep),select(fallback_g,round(raw.g*255.),keep));
+    let removed=select(0.,round(raw.a*255.),keep && plane==1u);
+    return vec3f(select(0.,round(raw.r*255.),keep)+removed,select(fallback_g,round(raw.g*255.),keep),removed);
 }
-fn sample_hlf_mask(global_xy:vec2i,face_id:u32,plane:u32)->vec2u {
+fn sample_hlf_mask(global_xy:vec2i,face_id:u32,plane:u32)->vec3u {
     let dims=plane_extent(plane);
     let y0=plane_origin_y(plane);
     let uv=textureLoad(source_fields,global_xy,0).rg;
-    if uv.x<0. || uv.x>1. || uv.y<0. || uv.y>1. {return vec2u(0u,select(255u,0u,plane==2u));}
+    if uv.x<0. || uv.x>1. || uv.y<0. || uv.y>1. {return vec3u(0u,select(255u,0u,plane==2u),0u);}
     let pos=uv*vec2f(dims)-0.5;
     let base=vec2i(floor(pos));
     let t=pos-floor(pos);
@@ -221,7 +227,7 @@ fn sample_hlf_mask(global_xy:vec2i,face_id:u32,plane:u32)->vec2u {
     let c=sample_hlf_tap(base+vec2i(0,1),dims,y0,face_id,plane);
     let d=sample_hlf_tap(base+vec2i(1,1),dims,y0,face_id,plane);
     let m=mix(mix(a,b,t.x),mix(c,d,t.x),t.y);
-    return vec2u(clamp(round(m),vec2f(0.),vec2f(255.)));
+    return vec3u(clamp(round(m),vec3f(0.),vec3f(255.)));
 }
 @compute @workgroup_size(8,8)
 fn extract_face_roi(@builtin(global_invocation_id) id:vec3u) {
@@ -231,7 +237,7 @@ fn extract_face_roi(@builtin(global_invocation_id) id:vec3u) {
     let rgba=textureLoad(source,global_xy,0);
     let rm=sample_hlf_mask(global_xy,p.region.x,p.region.w);
     textureStore(byte_out,xy,rgba);
-    textureStore(mask_out,xy,vec4u(rm.x,rm.y,0u,0u));
+    textureStore(mask_out,xy,vec4u(rm,0u));
 }
 // Keep the separable entry available to prepared-pass consumers. Per-person
 // Face and Body schedules both select the two-dimensional surface histogram.

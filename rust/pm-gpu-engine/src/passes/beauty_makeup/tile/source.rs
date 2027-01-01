@@ -1,4 +1,15 @@
 use super::super::{production_shader_from_components, shader_source, MakeupBoundary};
+
+// Match MakeupTilePlan::words. Clamp in global coordinates before subtracting
+// the gathered source origin; output stores always use the local dispatch ID.
+const TILE_ADDRESSING: &str = r#"struct TileWindow {
+    canvas:vec4i,source:vec4i,detect:vec4i,horizontal:vec4i,core:vec4i,render:vec4i,mip:vec4i
+}
+@group(0) @binding(22) var<uniform> tile:TileWindow;
+fn canvas_size()->vec2u {return vec2u(tile.canvas.xy);}
+fn canvas_xy(id:vec2u)->vec2i {return vec2i(id)+tile.core.xy;}
+fn source_xy(xy:vec2i)->vec2i {return clamp(xy,vec2i(0),tile.canvas.xy-1)-tile.source.xy;}"#;
+
 /// Actual complete source submitted by MakeupTileFactory (all three entry points).
 pub fn tile_shader_source(boundary: MakeupBoundary) -> String {
     tile_shader_from_components(boundary, shader_source())
@@ -6,50 +17,9 @@ pub fn tile_shader_source(boundary: MakeupBoundary) -> String {
 /// Disk-loaded components use the same production builder; only addressing and
 /// full-canvas dimensions change. No second copy of any image arithmetic exists.
 pub fn tile_shader_from_components(boundary: MakeupBoundary, components: &str) -> String {
-    let mut source = components.to_owned();
-    for (from, to) in [
-        ("textureDimensions(source)", "vec2u(tile.canvas.xy)"),
-        (
-            "textureLoad(source,clamp(xy,vec2i(0),vec2i(vec2u(tile.canvas.xy))-1),0)",
-            "textureLoad(source,tile_source_xy(xy),0)",
-        ),
-        (
-            "textureLoad(source,xy,0)",
-            "textureLoad(source,tile_source_xy(xy),0)",
-        ),
-        (
-            "textureLoad(geometry,clamp(xy,vec2i(0),vec2i(vec2u(tile.canvas.xy))-1),0)",
-            "textureLoad(geometry,tile_source_xy(xy),0)",
-        ),
-        (
-            "textureLoad(geometry,xy,0)",
-            "textureLoad(geometry,tile_source_xy(xy),0)",
-        ),
-        ("let xy=vec2i(id.xy)", "let xy=vec2i(id.xy)+tile.core.xy"),
-        (
-            "textureStore(output,xy,",
-            "textureStore(output,vec2i(id.xy),",
-        ),
-        (
-            "textureStore(checkpoint,xy,",
-            "textureStore(checkpoint,vec2i(id.xy),",
-        ),
-    ] {
-        assert!(
-            source.contains(from),
-            "S6 production addressing changed: {from}"
-        );
-        source = source.replace(from, to);
-    }
-    // Function-local variables avoid dynamic indexing of by-value array temporaries
-    // in NVIDIA's backend; values and iteration order remain production-exact.
-    for name in ["offsets"] {
-        source = source.replace(&format!("let {name}=array"), &format!("var {name}=array"));
-    }
-    source.push_str("\nstruct TileWindow {canvas:vec4i,source:vec4i,detect:vec4i,horizontal:vec4i,core:vec4i,render:vec4i,mip:vec4i}\n\
-        @group(0) @binding(22) var<uniform> tile:TileWindow;\n\
-        fn tile_global_xy(xy:vec2i)->vec2i {return clamp(xy,vec2i(0),tile.canvas.xy-1);}\n\
-        fn tile_source_xy(xy:vec2i)->vec2i {return tile_global_xy(xy)-tile.source.xy;}\n");
+    let source = crate::passes::shader_source::slot(components, "s6-addressing")
+        .expect("S6 tile addressing")
+        .bind(TILE_ADDRESSING);
     // Fit the generated window variant in the S6 source budget. Keep function
     // boundaries visible in driver diagnostics and leave the component files readable.
     let shader = production_shader_from_components(boundary, &source);

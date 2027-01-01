@@ -166,11 +166,11 @@ fn finish_analysis_digest(
 ) -> [u8; 32] {
     use sha2::Digest;
     feed_opt_bytes(&mut hasher, analysis.hat_mask.as_deref());
-    for slot in analysis.fine_masks.iter() {
-        for coord in slot.as_ref().map_or([0; 4], |m| m.rect) {
+    for (_, slot) in analysis.fine_masks.planes() {
+        for coord in slot.map_or([0; 4], |(rect, _)| rect) {
             hasher.update(coord.to_le_bytes());
         }
-        feed_opt_bytes(&mut hasher, slot.as_ref().map(|m| m.data.as_slice()));
+        feed_opt_bytes(&mut hasher, slot.map(|(_, data)| data));
     }
 
     hasher.update((analysis.retouch_patches.len() as u32).to_le_bytes());

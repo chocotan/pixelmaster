@@ -48,17 +48,3 @@ pub fn cases() -> Vec<Case> {
     }
     cases
 }
-/// Synthetic float source includes scene values >1, saturated channels, transfer
-/// thresholds, and straight alpha endpoints. Source transport is original f16.
-pub fn source() -> Vec<f32> {
-    (0..W*H).flat_map(|i| {
-        let x=(i%W) as f32/(W-1) as f32;let y=(i/W) as f32/(H-1) as f32;
-        let threshold=[0.,1e-6,0.0031308,0.04045,0.18,0.9995,1.,1.01,2.,5.,12.,32.];
-        let mut rgb=[x*x*4.,(1.-x)*1.25+0.01*y,y*y*3.];
-        if i%7==0 {rgb=[threshold[(i/7) as usize%threshold.len()];3];}
-        if i%11==0 {rgb=[12.,0.01,0.002];}
-        if i%13==0 {rgb=[0.002,0.01,32.];}
-        let a=[-0.25,0.,1e-6,0.2,0.5,0.9,1.,1.25][i as usize%8];
-        [rgb[0],rgb[1],rgb[2],a].map(|v| half::f16::from_f32(v).to_f32())
-    }).collect()
-}

@@ -307,7 +307,7 @@ impl TypedRenderCommand for ExportCommand {
                 #[cfg(feature = "wgpu-backend")]
                 if uses_wgpu_backend(session) {
                     pm_ai::portrait_trace::event("export_route", || serde_json::json!({"path":"export_bounded"}));
-                    let hp = masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), params);
+                    let hp = masks::without_fixed_stretch(params);
                     let result = session.export_bounded(recipe, &hp, self.options.take().unwrap(), self.started);
                     // SDR tiles bypass the product renderer's cleanup. Publication may already be committed.
                     if let Some(engine) = &session.engine {
@@ -324,7 +324,7 @@ impl TypedRenderCommand for ExportCommand {
                     session.render_retouch_models(recipe, params, retouch::View::Full)?
                 } else {
                     let native = session.retouch_native_params(params);
-                    let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
+                    let hp = backend_params(session, &native);
                     run_with_renderer_retry(session, &hp, |engine| retouch::render_full_base(engine, &hp))?
                 });
                 session.cancel.check()?;

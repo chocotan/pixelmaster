@@ -166,21 +166,6 @@ pub(super) fn process_once(
             )
             .map(|data| (data, None))
         }
-        (PreparePolicy::SkinMask(_), PostPolicy::TiledDelta) => {
-            match loaded
-                .as_deref_mut()
-                .and_then(|m| m.as_mut())
-                .context("retouch model missing after pool acquire")
-            {
-                Ok(model) => pm_render_contract::span_timing::measure(
-                    "retouch.tiledStage",
-                    "backend.total",
-                    || tiled::process_tiled(session, frame, stage, &input, model, runtime, target),
-                )
-                .map(|data| (data, None)),
-                Err(err) => Err(err),
-            }
-        }
         _ => Err(anyhow::anyhow!(
             "incompatible retouch prepare/post contract for {}",
             stage.spec.preset.key()

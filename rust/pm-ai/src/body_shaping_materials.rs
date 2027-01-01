@@ -168,49 +168,35 @@ pub fn validate_materials(
             source_bbox == material.source_bbox,
             "body shaping proxy/source bbox mismatch"
         );
-        let (x, y, side) = crate::body_shaping_v1_inputs::crop_for_bbox(
+        let crop = crate::body_shaping_v1_inputs::crop_for_bbox(
             proxy_width as usize,
             proxy_height as usize,
             material.proxy_bbox,
         )
         .with_context(|| format!("body shaping pose {index} crop"))?;
-        let scale = (256.0 / f64::from(side)) as f32;
-        let inverse = (f64::from(side) / 256.0) as f32;
-        let forward = [
-            scale / sx,
-            0.0,
-            (-f64::from(x) * 256.0 / f64::from(side) - 0.25) as f32,
-            0.0,
-            scale / sy,
-            (-f64::from(y) * 256.0 / f64::from(side) - 0.25) as f32,
-        ];
-        let inverse = [inverse * sx, 0.0, 0.0, inverse * sy];
         if let Some(fields) = &material.base_fields {
+            let (mut forward, mut inverse) = crate::body_shaping_v1_inputs::flow_geometry(crop);
+            forward[0] /= sx;
+            forward[4] /= sy;
+            inverse[0] *= sx;
+            inverse[3] *= sy;
             ensure!(
                 fields[0].flow_from_source == forward && fields[0].source_from_flow == inverse,
                 "body shaping pose {index} matrices do not match its source crop"
             );
         }
         if let Some(mask) = &material.local_mask {
-            let [x1, y1, x2, y2] = material.proxy_bbox.map(|v| v as i32);
-            let (x1, x2) = (
-                x1.clamp(0, proxy_width as i32),
-                x2.clamp(0, proxy_width as i32),
-            );
-            let (y1, y2) = (
-                y1.clamp(0, proxy_height as i32),
-                y2.clamp(0, proxy_height as i32),
-            );
-            let (width, height) = (x2 - x1, y2 - y1);
-            let (mw, mh) = crate::body_shaping_local_v1_inputs::mask_dimensions(width, height);
-            let origin = [
-                (f64::from(x1 as f32) * f64::from(sx)) as f32,
-                (f64::from(y1 as f32) * f64::from(sy)) as f32,
-            ];
-            let steps = [
-                (f64::from((f64::from(width) / mw as f64) as f32) * f64::from(sx)) as f32,
-                (f64::from((f64::from(height) / mh as f64) as f32) * f64::from(sy)) as f32,
-            ];
+            let (x, y, width, height) = crate::body_shaping_local_v1_inputs::crop_for_bbox(
+                proxy_width as usize,
+                proxy_height as usize,
+                material.proxy_bbox,
+            )
+            .with_context(|| format!("body shaping pose {index} local crop"))?;
+            let ((mw, mh), [step_x, step_y]) =
+                crate::body_shaping_local_v1_inputs::mask_geometry(width, height);
+            let scale = |value: f32, factor: f32| (f64::from(value) * f64::from(factor)) as f32;
+            let origin = [scale(x as f32, sx), scale(y as f32, sy)];
+            let steps = [scale(step_x, sx), scale(step_y, sy)];
             ensure!(
                 mask.width as usize == mw
                     && mask.height as usize == mh

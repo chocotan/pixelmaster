@@ -1,12 +1,10 @@
-//! Resolution-independent crop framing; metadata/math only, pixels remain in Halide.
+//! Resolution-independent crop framing; GPU sampling is performed in S1.
 //! Adapted geometry conventions from LightCraft geom/crop.rs and pipeline/geometry.rs,
 //! commit b70ae1741e8236757377ca85eecaafb8788a82ab (MIT).
 //! Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.
 //! See docs/technical/licenses/algorithm-MIT.txt.
 use serde::{Deserialize, Serialize};
 
-pub const CROP_ACTIVE: usize = 1770;
-pub const CROP_AFFINE: usize = 1771;
 const EPS: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -172,7 +170,7 @@ pub struct CropSettings {
 }
 
 /// Source pixel boundary coordinates = [a*u+b*v+c, d*u+e*v+f].
-/// Halide uses pixel indices, so subtract 0.5 AFTER this mapping.
+/// The sampler uses pixel indices, so subtract 0.5 AFTER this mapping.
 #[derive(Clone, Copy, Debug)]
 pub struct CropFrame {
     pub affine: [f64; 6],
@@ -220,9 +218,8 @@ impl CropFrame {
         }
         Ok(self.output_to_source([(x + 0.5) / width as f64, (y + 0.5) / height as f64]))
     }
-    /// Write these six values at CROP_AFFINE and 1 at CROP_ACTIVE in the
-    /// existing render parameter block; reserve slots and bump AOT/schema first.
-    pub fn halide_affine(self) -> [f32; 6] {
+    /// Sampling transform for the GPU, with pixel-center corrections for reflection.
+    pub fn sampling_affine(self) -> [f32; 6] {
         let mut packed = self.affine.map(|v| v as f32);
         let [a, b, _, d, e, _] = self.affine;
         if (b == 0.0 && d == 0.0) || (a == 0.0 && e == 0.0) {

@@ -1,4 +1,8 @@
 //! Accepted source-space repair document and transactional atlas candidate.
+use super::{
+    buffers,
+    publisher::{SidecarMaterial, VersionedPublisher},
+};
 use crate::{
     aux::repair::{AcceptedRepairs, PreparedComposition, RepairEpoch},
     texture_pool::TexturePool,
@@ -8,7 +12,7 @@ use anyhow::{ensure, Context, Result};
 use pm_render_contract::{
     build_inpaint_bundle_with_flags,
     inpaint_geometry::{inpaint_tiles, subtract_repair_rect},
-    BuiltInpaintBundle, InpaintBundlePatch, MAX_INPAINT_PATCH_EDGE,
+    BuiltInpaintBundle, InpaintBundlePatch, MAX_INPAINT_PATCHES, MAX_INPAINT_PATCH_EDGE,
 };
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -21,27 +25,40 @@ pub(crate) struct RepairFrame {
     pub atlas: wgpu::Buffer,
     pub metadata: wgpu::Buffer,
 }
+struct RepairAtlas {
+    source_id: u64,
+    bundle: Arc<BuiltInpaintBundle>,
+}
+
 #[derive(Default)]
 pub(super) struct RepairStore {
-    pub revision: u64,
+    atlas: VersionedPublisher<RepairAtlas>,
     pub strength: f32,
-    pub host: Option<Arc<BuiltInpaintBundle>>,
     pub automatic: Vec<Patch>,
-    pub gpu: Option<(wgpu::Buffer, wgpu::Buffer)>,
 }
+
 impl RepairStore {
     pub fn bytes(&self) -> u64 {
-        self.gpu.as_ref().map_or(0, |(a, m)| a.size() + m.size())
+        self.atlas.bytes()
+    }
+    pub fn revision(&self) -> u64 {
+        self.atlas.revision()
+    }
+    pub fn trim(&mut self) {
+        self.atlas.trim();
+    }
+    pub fn host(&self) -> Option<&Arc<BuiltInpaintBundle>> {
+        self.atlas.host().map(|a| &a.bundle)
     }
     pub fn epoch(&self, source: (u64, u64)) -> RepairEpoch {
         RepairEpoch {
             source_id: source.0,
             source_revision: source.1,
-            inpaint_revision: self.revision,
+            inpaint_revision: self.revision(),
         }
     }
     pub fn snapshot(&self) -> Vec<Patch> {
-        let Some(b) = &self.host else { return vec![] };
+        let Some(b) = self.host() else { return vec![] };
         b.header
             .patches
             .iter()
@@ -70,12 +87,14 @@ impl RepairStore {
             }
         }
         patches.push((rect, rgba, true));
-        ensure!(patches.len() <= 16, "repair exceeds 16 patch capacity");
+        ensure!(
+            patches.len() <= MAX_INPAINT_PATCHES,
+            "repair exceeds {MAX_INPAINT_PATCHES} patch capacity"
+        );
         Ok(patches)
     }
-    pub fn build(
-        &self,
-        source: (u64, u64),
+    fn build(
+        source_revision: u64,
         extent: [u32; 2],
         patches: &[Patch],
     ) -> Result<Arc<BuiltInpaintBundle>> {
@@ -101,20 +120,40 @@ impl RepairStore {
             })
             .collect();
         Ok(Arc::new(build_inpaint_bundle_with_flags(
-            extent[0], extent[1], source.1, &borrowed, flags,
+            extent[0],
+            extent[1],
+            source_revision,
+            &borrowed,
+            flags,
         )?))
     }
+}
+
+impl SidecarMaterial for RepairAtlas {
+    type Resident = (wgpu::Buffer, wgpu::Buffer);
+    const NAME: &'static str = "repair";
+
+    fn bytes(&self) -> u64 {
+        self.bundle.bytes.len() as u64
+    }
+
+    fn resident_bytes(&self, (atlas, metadata): &Self::Resident) -> u64 {
+        atlas.size() + metadata.size()
+    }
+
     fn upload(
+        &self,
         ctx: &GpuContext,
-        source: (u64, u64),
+        pool: &mut TexturePool,
+        old_bytes: u64,
         revision: u64,
-        host: &BuiltInpaintBundle,
-    ) -> Result<(wgpu::Buffer, wgpu::Buffer)> {
-        let descriptor = host.mapping_descriptor(source.0, revision)?;
+    ) -> Result<Self::Resident> {
+        let host = &self.bundle;
+        let descriptor = host.mapping_descriptor(self.source_id, revision)?;
         let accepted = AcceptedRepairs::new(
             RepairEpoch {
-                source_id: source.0,
-                source_revision: source.1,
+                source_id: self.source_id,
+                source_revision: host.header.source_revision,
                 inpaint_revision: revision,
             },
             descriptor,
@@ -134,15 +173,23 @@ impl RepairStore {
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 })
         };
-        let atlas = create("accepted repair atlas", &host.bytes);
-        let metadata = create(
-            "accepted repair metadata",
-            bytemuck::cast_slice(p.atlas_metadata()),
-        );
-        ctx.queue.submit([]);
-        ctx.device.poll(wgpu::Maintain::Wait);
-        ctx.check()?;
-        Ok((atlas, metadata))
+        let plan = p.resource_plan();
+        buffers::stage_upload(
+            ctx,
+            pool,
+            old_bytes,
+            plan.atlas_bytes + plan.metadata_bytes,
+            Self::NAME,
+            || {
+                Ok((
+                    create("accepted repair atlas", &host.bytes),
+                    create(
+                        "accepted repair metadata",
+                        bytemuck::cast_slice(p.atlas_metadata()),
+                    ),
+                ))
+            },
+        )
     }
 }
 impl super::SidecarStore {
@@ -157,7 +204,7 @@ impl super::SidecarStore {
             .epoch(self.source.context("repair requires original source")?))
     }
     pub(crate) fn repair_host(&self) -> Option<Arc<BuiltInpaintBundle>> {
-        self.repair.host.clone()
+        self.repair.host().cloned()
     }
     pub(crate) fn repair_snapshot(&self) -> Vec<Patch> {
         self.repair.snapshot()
@@ -177,30 +224,15 @@ impl super::SidecarStore {
         patches: &[Patch],
     ) -> Result<u64> {
         ensure!(self.repair_epoch()? == expected, "stale repair publication");
-        let revision = self
-            .repair
-            .revision
-            .checked_add(1)
-            .context("repair revision exhausted")?;
-        let source = self.source.unwrap();
-        let host = self.repair.build(source, extent, patches)?;
-        let bytes = host.bytes.len() as u64 + host.header.patches.len().max(1) as u64 * 32;
-        let old = self.gpu_bytes();
-        pool.reserve_sidecars(old + bytes)?;
-        let result = RepairStore::upload(ctx, source, revision, &host);
-        match result {
-            Ok(gpu) => {
-                self.repair.host = Some(host);
-                self.repair.gpu = Some(gpu);
-                self.repair.revision = revision;
-            }
-            Err(e) => {
-                pool.reserve_sidecars(old)?;
-                return Err(e);
-            }
-        }
-        pool.reserve_sidecars(self.gpu_bytes())?;
-        Ok(revision)
+        // The enclosing renderer lock covers the expected epoch through commit.
+        // Replaying an identical edit still consumes its expected revision.
+        let atlas = RepairAtlas {
+            source_id: expected.source_id,
+            bundle: RepairStore::build(expected.source_revision, extent, patches)?,
+        };
+        self.repair
+            .atlas
+            .replace(ctx, pool, self.gpu_bytes(), atlas)
     }
     pub(crate) fn replace_automatic(
         &mut self,
@@ -224,28 +256,18 @@ impl super::SidecarStore {
         ctx: &GpuContext,
         pool: &mut TexturePool,
     ) -> Result<Option<RepairFrame>> {
-        let Some(host) = self
-            .repair
-            .host
-            .clone()
-            .filter(|b| !b.header.patches.is_empty())
-        else {
+        let Some(host) = self.repair_host().filter(|b| !b.header.patches.is_empty()) else {
             return Ok(None);
         };
         let epoch = self.repair_epoch()?;
-        if self.repair.gpu.is_none() {
-            let old = self.gpu_bytes();
-            let bytes = host.bytes.len() as u64 + host.header.patches.len().max(1) as u64 * 32;
-            pool.reserve_sidecars(old + bytes)?;
-            match RepairStore::upload(ctx, self.source.unwrap(), epoch.inpaint_revision, &host) {
-                Ok(gpu) => self.repair.gpu = Some(gpu),
-                Err(e) => {
-                    pool.reserve_sidecars(old)?;
-                    return Err(e);
-                }
-            }
-        }
-        let (atlas, metadata) = self.repair.gpu.as_ref().unwrap();
+        self.repair
+            .atlas
+            .ensure_resident(ctx, pool, self.gpu_bytes())?;
+        let (atlas, metadata) = self
+            .repair
+            .atlas
+            .resident()
+            .context("missing accepted repair buffers")?;
         Ok(Some(RepairFrame {
             epoch,
             bundle: host,

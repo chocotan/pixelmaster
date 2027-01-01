@@ -119,7 +119,7 @@ pub(super) fn correction_params(p: &BeautyParams) -> super::correction::Correcti
         degrees: [p.repair[0], p.repair[1], 0., 0.],
     }
 }
-/// Exact tone_color.cpp outer gate. Passive high/low/keep-texture do not enable S3.
+/// Passive high, low and keep-texture settings alone do not enable S3.
 pub fn native_enabled(p: &BeautyParams) -> bool {
     [
         p.smooth[0],

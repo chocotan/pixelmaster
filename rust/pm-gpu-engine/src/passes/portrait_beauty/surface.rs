@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{arithmetic::{surface_shader_from_components,NativeArithmetic},surface_dispatch::{self,ENTRIES},surface_plan::{SurfacePlan,SurfaceResources,SurfaceReferenceResources},BeautyDispatch,BeautyInputs};
 use crate::uniforms::beauty::surface::SurfaceParams;
 use anyhow::{ensure,Result};
@@ -18,7 +19,7 @@ impl SurfacePass {
         let source=Self::shader_source(arithmetic)?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("S3 early skin surface"),source:wgpu::ShaderSource::Wgsl(source.into())});
-        let pipelines=ENTRIES.map(|entry|device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache}));
+        let pipelines = ENTRIES.map(|entry| compute::entry_pipeline(device, &module, entry, cache));
         if let Some(error)=pollster::block_on(device.pop_error_scope()) {anyhow::bail!("S3 surface pipeline validation failed: {error}");}Ok(Self {pipelines,arithmetic})
     }
     pub fn arithmetic(&self)->NativeArithmetic {self.arithmetic}

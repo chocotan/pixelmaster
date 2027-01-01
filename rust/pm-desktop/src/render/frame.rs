@@ -228,9 +228,6 @@ impl Renderer {
             restore,
             start,
         } = request;
-        if !target.original {
-            pm_sdk::validate_retouch_availability(&photo.params)?;
-        }
         let t_init = Instant::now();
         let mut init_ms = 0.0_f64;
         if self.session.is_none() {

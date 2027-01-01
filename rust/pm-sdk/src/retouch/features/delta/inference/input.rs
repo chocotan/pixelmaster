@@ -3,7 +3,8 @@
 use super::orientation::UprightRoi;
 use super::*;
 use crate::retouch::features::hair_gray;
-use crate::retouch::features::mask_cache::{resized_source_for_stage, roi_mask_cached_with_gate};
+use crate::retouch::features::mask_cache::roi_mask_cached_with_gate;
+use crate::retouch::features::source_crop::{resized_source_for_stage, OrderedInput};
 
 impl PreparedRoi {
     pub(super) fn masked_input(&self, stage: StageId) -> MaskedInput<'_> {
@@ -13,7 +14,7 @@ impl PreparedRoi {
             self.mask_ref
                 .preserved_512
                 .as_ref()
-                .filter(|_| stage != StageId::ClavicleEnhance),
+                .filter(|_| !stage.spec().uses_rgb_cutout()),
         )
     }
 
@@ -29,12 +30,18 @@ impl PreparedRoi {
 
 impl RoiRequest<'_> {
     fn source(&self, cache: &mut Cache, rect: [u32; 4], edge: usize) -> Result<Arc<SourceRgb>> {
+        let source = match self.running_rgb {
+            Some(rgb) => Some(OrderedInput::Resident(rgb)),
+            None if crate::retouch::registry::needs_ordered_input(self.stage.index(), self.strengths) =>
+                Some(OrderedInput::Rows(self.cancel)),
+            None => None,
+        };
         resized_source_for_stage(
             cache,
             self.stage.index(),
             self.strengths,
             self.sub,
-            self.running_rgb,
+            source,
             rect,
             edge,
         )
@@ -65,7 +72,7 @@ impl RoiRequest<'_> {
         let input = self.source(cache, rect, self.edge)?;
         // Only the chest model sees the cutout. Its residual is measured
         // against the same blacked-out input without mutating the shared crop.
-        let input = if self.stage == StageId::ClavicleEnhance {
+        let input = if self.stage.spec().uses_rgb_cutout() {
             let cutout = mask_ref
                 .preserved_512
                 .as_ref()

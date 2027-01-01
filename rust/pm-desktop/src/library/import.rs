@@ -249,11 +249,7 @@ pub(crate) fn scan_import(paths: Vec<PathBuf>) -> Result<ImportReport> {
             Ok(meta) => meta,
             Err(err) if single => {
                 return Err(err).with_context(|| {
-                    if is_en() {
-                        format!("Cannot access {}", raw_path.display())
-                    } else {
-                        format!("无法访问 {}", raw_path.display())
-                    }
+                    format!("{} {}", tr("无法访问"), raw_path.display())
                 });
             }
             Err(_) => {
@@ -345,11 +341,7 @@ pub(crate) fn scan_import(paths: Vec<PathBuf>) -> Result<ImportReport> {
             Ok(entries) => entries,
             Err(err) if single && is_root && report.photos.is_empty() && folders.is_empty() => {
                 return Err(err).with_context(|| {
-                    if is_en() {
-                        format!("Failed to read folder {}", dir.display())
-                    } else {
-                        format!("无法读取文件夹 {}", dir.display())
-                    }
+                    format!("{} {}", tr("无法读取文件夹"), dir.display())
                 });
             }
             Err(_) => {

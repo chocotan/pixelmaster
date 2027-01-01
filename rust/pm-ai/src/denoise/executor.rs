@@ -17,7 +17,7 @@ impl crate::tensor_boundary::PreparedModelExecutor for RawNindDenoise {
             input.len() == 1
                 && input[0].shape == [1, 4, 512, 512]
                 && input[0].element_type == pm_render_contract::ElementType::F32,
-            "RawNIND input must be AOT-prepared RGGB f32 [1,4,512,512]"
+            "RawNIND input must be planar RGGB f32 [1,4,512,512]"
         );
         self.stats.begin()?;
         let output = crate::tensor_boundary::execute_single_input_session(

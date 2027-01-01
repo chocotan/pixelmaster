@@ -1,5 +1,5 @@
 //! Mouth controls in production preview. Coordinates are measured on the original image.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as changed};
 
 use anyhow::{ensure, Context, Result};
 use image::{Rgba, RgbaImage};
@@ -32,20 +32,6 @@ fn forward(field: &DenseWarpField, src: Pt) -> Result<Pt> {
         q = sub(q, e.map(|v| v * 0.6));
     }
     anyhow::bail!("nonconvergent forward mouth mapping at {src:?}")
-}
-
-fn changed(base: &RgbaImage, on: &RgbaImage, [x0, y0, x1, y1]: Rect) -> usize {
-    (y0..y1)
-        .map(|y| {
-            (x0..x1)
-                .filter(|&x| {
-                    let a = base.get_pixel(x, y);
-                    let b = on.get_pixel(x, y);
-                    (0..3).any(|c| a[c].abs_diff(b[c]) >= 3)
-                })
-                .count()
-        })
-        .sum()
 }
 
 fn scene(out: &Path, name: &str, crop: Rect, protected: &[Rect]) -> Result<()> {

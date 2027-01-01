@@ -1,6 +1,10 @@
-use super::{Action, Document, Filmstrip, Flag};
+use crate::shortcuts::CommandId as Cmd;
+use super::{
+    controls::{flag_action, flag_notice, rating_notice},
+    Action, Document, Filmstrip, Flag,
+};
 use crate::{
-    i18n::{is_en, tr},
+    i18n::{is_en, tr, tr_fmt},
     icons::paint,
     library::widgets::{target, truncate, Palette},
     style,
@@ -538,15 +542,16 @@ impl Filmstrip {
                 super::culling::paint_strip_culling_indicator(ui, image, p, res);
             }
         }
+        let show_filename_hint = cull_res.is_none() && !matches!(thumb, Some(Err(_)));
         if let Some(Err(message)) = thumb {
-            body.clone().on_hover_text(message);
+            body.clone().on_hover_text(format!("{name}\n{message}"));
         } else if !grid {
             let mut tip = name.clone();
             if edited {
-                tip.push_str(if is_en() { " · Edited" } else { " · 已修" });
+                tip.push_str(tr(" · 已修"));
             }
             if is_exported {
-                tip.push_str(if is_en() { " · Exported" } else { " · 已导出" });
+                tip.push_str(tr(" · 已导出"));
             }
             if flag != Flag::Pending {
                 tip.push_str(&format!(" · {}", flag.label()));
@@ -570,7 +575,7 @@ impl Filmstrip {
             context_action = Some(Action::Select(index));
         }
         body.context_menu(|ui| {
-            ui.set_min_width(if is_en() { 210. } else { 176. });
+            ui.set_min_width(if is_en() { 270. } else { 238. });
             let total_photos = doc.project.photos.len();
             let in_selection = self.selected.binary_search(&index).is_ok();
             let multi_count = if in_selection && self.selected.len() > 1 {
@@ -579,49 +584,37 @@ impl Filmstrip {
                 1
             };
             let export_label = if multi_count > 1 {
-                if is_en() {
-                    format!("Export Selected ({multi_count})…")
-                } else {
-                    format!("导出已选 ({multi_count} 张)…")
-                }
+                tr_fmt("导出已选 ({count} 张)…", &[("count", &multi_count)])
             } else {
                 tr("导出此照片…").into()
             };
-            if ui.button(export_label).clicked() {
+            if ui.add(egui::Button::new(export_label).shortcut_text(Cmd::Export.label())).clicked() {
                 context_action = Some(Action::Export);
                 ui.close_menu();
             }
             let quick_label = if multi_count > 1 {
-                if is_en() {
-                    format!("Quick Export Selected ({multi_count})")
-                } else {
-                    format!("快速导出已选 ({multi_count} 张)")
-                }
+                tr_fmt("快速导出已选 ({count} 张)", &[("count", &multi_count)])
             } else {
                 tr("快速导出（沿用上次设置）").into()
             };
-            if ui.button(quick_label).clicked() {
+            if ui.add(egui::Button::new(quick_label).shortcut_text(Cmd::QuickExport.label())).clicked() {
                 context_action = Some(Action::QuickExport);
                 ui.close_menu();
             }
-            if ui.button(tr("复制参数    Ctrl + Shift + C")).clicked() {
+            if ui.add(egui::Button::new(tr("复制参数")).shortcut_text(Cmd::CopySettings.label())).clicked() {
                 context_action = Some(Action::CopySettings);
                 ui.close_menu();
             }
-            let paste_label = if multi_count > 1 {
-                if is_en() {
-                    format!("Paste Settings to {multi_count} Photos    Ctrl + Shift + V")
-                } else {
-                    format!("粘贴参数到已选 ({multi_count} 张)    Ctrl + Shift + V")
-                }
+            let paste_label: String = if multi_count > 1 {
+                tr_fmt("粘贴参数到已选 ({count} 张)", &[("count", &multi_count)])
             } else {
-                tr("粘贴参数    Ctrl + Shift + V").into()
+                tr("粘贴参数").into()
             };
-            if ui.button(paste_label).clicked() {
+            if ui.add(egui::Button::new(paste_label).shortcut_text(Cmd::PasteSettings.label())).clicked() {
                 context_action = Some(Action::PasteSettings);
                 ui.close_menu();
             }
-            if total_photos > 1 && ui.button(tr("同步设置…    Ctrl + Shift + S")).clicked() {
+            if total_photos > 1 && ui.add(egui::Button::new(tr("同步设置…")).shortcut_text(Cmd::SyncSettings.label())).clicked() {
                 context_action = Some(Action::Sync);
                 ui.close_menu();
             }
@@ -632,26 +625,12 @@ impl Filmstrip {
                 vec![index]
             };
             for f in Flag::ALL {
-                let label = if multi_count > 1 {
-                    if is_en() {
-                        format!("Mark as {} ({multi_count})", f.label())
-                    } else {
-                        format!("标记为「{}」({multi_count} 张)", f.label())
-                    }
-                } else if is_en() {
-                    format!("Mark as {}", f.label())
-                } else {
-                    format!("标记为「{}」", f.label())
-                };
+                let label = flag_action(f, multi_count);
                 if ui.button(label).clicked() {
                     let changed = self.set_flag_many(doc, &targets, f);
                     if changed > 0 {
                         context_action = Some(if multi_count > 1 {
-                            Action::ChangedNotice(if is_en() {
-                                format!("Marked {changed} photo(s) as {}", f.label())
-                            } else {
-                                format!("已将 {changed} 张照片标记为「{}」", f.label())
-                            })
+                            flag_notice(changed, f)
                         } else {
                             Action::Changed
                         });
@@ -670,17 +649,7 @@ impl Filmstrip {
                         let changed = self.set_rating_many(doc, &targets, star);
                         if changed > 0 {
                             context_action = Some(if multi_count > 1 {
-                                Action::ChangedNotice(if star == 0 {
-                                    if is_en() {
-                                        format!("Cleared ratings on {changed} photo(s)")
-                                    } else {
-                                        format!("已清除 {changed} 张照片的评分")
-                                    }
-                                } else if is_en() {
-                                    format!("Rated {changed} photo(s) {star} star(s)")
-                                } else {
-                                    format!("已将 {changed} 张照片评为 {star} 星")
-                                })
+                                rating_notice(changed, star)
                             } else {
                                 Action::Changed
                             });
@@ -695,11 +664,7 @@ impl Filmstrip {
                 ui.close_menu();
             }
             let rm_label = if multi_count > 1 {
-                if is_en() {
-                    format!("Remove {multi_count} Selected Photos…")
-                } else {
-                    format!("批量移除已选 ({multi_count} 张)…")
-                }
+                tr_fmt("批量移除已选 ({count} 张)…", &[("count", &multi_count)])
             } else {
                 tr("从项目移除此照片…").into()
             };
@@ -721,8 +686,8 @@ impl Filmstrip {
 
         if grid {
             let file = at(r, 10., image.height() + 10., r.width() - 20., 17.);
-            truncate(ui, file, &name, FontId::proportional(13.), p.text);
-            if ui.rect_contains_pointer(file) {
+            let elided = truncate(ui, file, &name, FontId::proportional(13.), p.text);
+            if show_filename_hint && elided && ui.rect_contains_pointer(file) {
                 body.clone().on_hover_text(name.as_str());
             }
             let rating_rect = at(r, 10., r.height() - 28., 98., 18.);
@@ -759,17 +724,8 @@ impl Filmstrip {
             }
         }
         if let Some((gid, gsize, expanded)) = burst_stack {
-            let label = if expanded {
-                if is_en() {
-                    format!("−Burst ×{gsize}")
-                } else {
-                    format!("收起 ×{gsize}")
-                }
-            } else if is_en() {
-                format!("Burst ×{gsize}")
-            } else {
-                format!("连拍 ×{gsize}")
-            };
+            let prefix = if expanded { tr("收起 ×") } else { tr("连拍 ×") };
+            let label = format!("{prefix}{gsize}");
             let bw = label.chars().count() as f32 * if grid { 7.5 } else { 6.5 } + 10.;
             let br = if grid {
                 Rect::from_min_size(pos2(image.right() - bw - 34., badge.top()), vec2(bw, 19.))

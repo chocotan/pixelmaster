@@ -8,7 +8,7 @@ use pm_gpu_engine::{
     GpuContext,
 };
 use pm_render_contract::SourceEncoding;
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 fn texture(ctx: &GpuContext, w: u32, h: u32, source: bool) -> wgpu::Texture {
     ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -157,10 +157,8 @@ fn fixture(prefix: &Path, c: &custom_mask_cases::Case) {
     .unwrap();
 }
 #[test]
-#[ignore = "requires GPU/native AOT reference; PM_GPU_INDEX=0 --ignored --test-threads=1"]
-fn gpu_bank_and_overlay_match_native_aot_for_ordered_components_and_original_source() {
-    let reference = std::env::var_os("PM_CUSTOM_MASK_REFERENCE")
-        .expect("run ml/tools/verify_wgpu_custom_mask.sh");
+#[ignore = "requires GPU and saved mask references in PM_CUSTOM_MASK_QA; PM_GPU_INDEX=0 --ignored --test-threads=1"]
+fn gpu_bank_and_overlay_match_saved_ordered_components_and_original_source() {
     let dir = std::env::var_os("PM_CUSTOM_MASK_QA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -176,11 +174,6 @@ fn gpu_bank_and_overlay_match_native_aot_for_ordered_components_and_original_sou
     for c in custom_mask_cases::cases() {
         let prefix = dir.join(&c.name);
         fixture(&prefix, &c);
-        assert!(Command::new(&reference)
-            .arg(&prefix)
-            .status()
-            .unwrap()
-            .success());
         let p = PreparedMask::new(&c.request, u64::from(c.semantics.is_some())).unwrap();
         let plan = p
             .resource_plan(c.semantics.as_ref().map(|(w, h, _)| {
@@ -407,5 +400,5 @@ fn gpu_bank_and_overlay_match_native_aot_for_ordered_components_and_original_sou
         let key = p.key();
         reports.push(format!("{{\"case\":\"{}\",\"bank_max\":{max_bank},\"bank_changed\":{changed},\"overlay_max\":{max_overlay},\"overlay_changed\":{overlay_changed},\"gather_max_abs\":{gather_error},\"live_bytes\":{},\"source_id\":{},\"source_revision\":{},\"mask_revision\":{},\"semantic_revision\":{},\"controls_hash\":\"{:016x}\"}}",c.name,plan.total_bytes,key.source_id,key.source_revision,key.mask_revision,key.semantic_revision,key.controls_hash));
     }
-    fs::write(dir.join("report.json"),format!("{{\"reference\":\"existing CPU AOT source/raster/overlay\",\"adapter\":\"{}\",\"max_u8_gate\":1,\"passed\":{},\"cases\":[{}]}}",ctx.identity.name,reports.len(),reports.join(",\n"))).unwrap();
+    fs::write(dir.join("report.json"),format!("{{\"reference\":\"saved source, raster and overlay reference fixtures\",\"adapter\":\"{}\",\"max_u8_gate\":1,\"passed\":{},\"cases\":[{}]}}",ctx.identity.name,reports.len(),reports.join(",\n"))).unwrap();
 }

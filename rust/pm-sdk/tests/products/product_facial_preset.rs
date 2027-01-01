@@ -1,6 +1,6 @@
 //! Facial presets are slider combinations. Use the desktop's actual half and
 //! full recipes and measure the settled image independently of the warp grid.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as changed};
 use anyhow::{ensure, Context, Result};
 use image::{Rgb, RgbImage, RgbaImage};
 use pm_sdk::{Recipe, Session};
@@ -49,13 +49,6 @@ fn catalog() -> Result<Vec<Preset>> {
         "review new or missing face presets"
     );
     Ok(rows)
-}
-
-fn changed(a: &RgbaImage, b: &RgbaImage, [l, t, r, end]: Rect) -> usize {
-    (t..end)
-        .flat_map(|y| (l..r).map(move |x| (x, y)))
-        .filter(|&(x, y)| (0..3).any(|c| a.get_pixel(x, y)[c].abs_diff(b.get_pixel(x, y)[c]) >= 3))
-        .count()
 }
 
 fn board(

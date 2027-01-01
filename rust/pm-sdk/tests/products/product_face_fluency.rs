@@ -1,5 +1,5 @@
 //! 90115. Check the actual preview and its source-coordinate backward field.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as changed};
 
 use anyhow::{ensure, Context, Result};
 use image::{Rgba, RgbaImage};
@@ -9,21 +9,9 @@ use serde_json::json;
 use std::path::Path;
 
 const EDGE: u32 = 1500;
-type Rect = [u32; 4];
 
 fn difference(a: &Rgba<u8>, b: &Rgba<u8>) -> [u8; 3] {
     [0, 1, 2].map(|c| a[c].abs_diff(b[c]))
-}
-
-fn changed(base: &RgbaImage, frame: &RgbaImage, [l, t, r, b]: Rect) -> usize {
-    (t..b)
-        .flat_map(|y| (l..r).map(move |x| (x, y)))
-        .filter(|&(x, y)| {
-            difference(base.get_pixel(x, y), frame.get_pixel(x, y))
-                .iter()
-                .any(|&d| d >= 3)
-        })
-        .count()
 }
 
 // The signed area at each corner tests a bilinear map over the entire cell.

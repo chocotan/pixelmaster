@@ -1,5 +1,5 @@
 use super::*;
-use crate::retouch::registry::{is_tiled_stage, stage_domains, DomainMask};
+use crate::retouch::registry::{stage_domains, DomainMask};
 use crate::retouch::sync_prebake::{compute_region_stage_closure, ClosureCompleteness};
 
 pub(super) fn compute_region_safe_stage_filter(
@@ -17,14 +17,8 @@ pub(super) fn compute_region_safe_stage_filter(
         return None;
     };
     let features = cache.features.as_ref()?;
-    let active_tiled_count = (0..COUNT)
-        .filter(|&i| is_tiled_stage(i) && strengths[i] != 0.0)
-        .count() as u32;
-    let pad = HALO * active_tiled_count;
-    let ix0 = ox.saturating_sub(pad);
-    let iy0 = oy.saturating_sub(pad);
-    let ix1 = ox.saturating_add(w).saturating_add(pad);
-    let iy1 = oy.saturating_add(h).saturating_add(pad);
+    let ix1 = ox.saturating_add(w);
+    let iy1 = oy.saturating_add(h);
 
     let mut active_dom = DomainMask::NONE;
     let mut needed_seeds = Vec::new();
@@ -32,18 +26,13 @@ pub(super) fn compute_region_safe_stage_filter(
         if strengths[i] == 0.0 {
             continue;
         }
-        if is_tiled_stage(i) {
+        let overlaps = features
+            .rois(i)
+            .iter()
+            .any(|r| r.rect[2] > ox && r.rect[0] < ix1 && r.rect[3] > oy && r.rect[1] < iy1);
+        if overlaps {
             active_dom = active_dom.union(stage_domains(i));
             needed_seeds.push(i);
-        } else {
-            let overlaps = features
-                .rois(i)
-                .iter()
-                .any(|r| r.rect[2] > ix0 && r.rect[0] < ix1 && r.rect[3] > iy0 && r.rect[1] < iy1);
-            if overlaps {
-                active_dom = active_dom.union(stage_domains(i));
-                needed_seeds.push(i);
-            }
         }
     }
     if needed_seeds.is_empty() {
@@ -53,65 +42,8 @@ pub(super) fn compute_region_safe_stage_filter(
     Some((closure.stages_to_run, closure.completeness))
 }
 
-/// Shared `need_rect` + `future_halo` computation for tiled full-frame endpoints and `RequestCache`.
-pub(in crate::retouch) fn compute_tiled_need_rect(
-    view: View,
-    exec_pos: usize,
-    stage: usize,
-    x: u32,
-    y: u32,
-    strengths: &[f32; COUNT],
-    cache: &Cache,
-    any_features: bool,
-) -> (Option<[u32; 4]>, u32) {
-    let future_halo = crate::retouch::future_tiled_halo(exec_pos, strengths);
-    let mut need_rect = match view {
-        View::Region {
-            x: ox,
-            y: oy,
-            width: w,
-            height: h,
-        } => {
-            let (cw, ch) = (cache.base.width, cache.base.height);
-            Some([
-                (ox - x).saturating_sub(future_halo),
-                (oy - y).saturating_sub(future_halo),
-                ((ox - x) + w + future_halo).min(cw),
-                ((oy - y) + h + future_halo).min(ch),
-            ])
-        }
-        _ => None,
-    };
-    if matches!(view, View::Preview | View::Comparison) {
-        let _ = any_features;
-        let mask_slot = match STAGE_SPECS[stage].exec {
-            ExecKind::TiledFullFrame { mask_slot } => mask_slot.index(),
-            _ => return (need_rect, future_halo),
-        };
-        // A tiled stage is strictly multiplied by `skin_masks[mask_slot]`; outside nonzero
-        // mask pixels its composed output is identical to `src`. Restricting `need_rect` to the
-        // mask's own support prevents disjoint-domain ROIs (e.g. `BodySkinUnify` torso boxes)
-        // from forcing `NeutralGray` (`FaceSkin`-only) to tile the entire canvas.
-        if let Some(Pixels::Memory(mask)) = &cache.skin_masks[mask_slot] {
-            let bounds = skin_support_bounds(mask, cache.base.width, cache.base.height);
-            need_rect = Some(
-                bounds
-                    .map(|b| {
-                        [
-                            b[0].saturating_sub(future_halo),
-                            b[1].saturating_sub(future_halo),
-                            (b[2] + future_halo).min(cache.base.width),
-                            (b[3] + future_halo).min(cache.base.height),
-                        ]
-                    })
-                    .unwrap_or([0; 4]),
-            );
-        }
-    }
-    (need_rect, future_halo)
-}
-
 /// Inclusive nonzero mask support, represented as an exclusive-right/bottom rectangle.
+#[cfg(test)]
 pub(super) fn skin_support_bounds(mask: &[f32], width: u32, height: u32) -> Option<[u32; 4]> {
     let mut bounds = [width, height, 0, 0];
     for (index, &value) in mask.iter().enumerate() {

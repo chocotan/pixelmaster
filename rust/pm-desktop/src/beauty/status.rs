@@ -6,7 +6,7 @@ use crate::{
     library::widgets::Palette,
     masks::Masks,
     render::Worker,
-    widgets::{at, button, Look},
+    widgets::{at, Btn, Look},
 };
 use egui::{vec2, Align2, FontId, Rect, Sense, Ui};
 
@@ -176,7 +176,10 @@ pub(super) fn render_status(
         } else {
             "重新检查美颜模型"
         };
-        if button(ui, action_rect, "refresh-cw", "", hint, Look::Flat).clicked() {
+        if Btn::icon("refresh-cw", hint)
+            .show(ui, action_rect, Look::Flat)
+            .clicked()
+        {
             if retry_analysis {
                 masks.retry_portrait();
             } else if checks.recheck(worker) {
@@ -185,7 +188,10 @@ pub(super) fn render_status(
             ui.ctx().request_repaint();
         }
     } else if ready && loaded {
-        if button(ui, action_rect, "refresh-cw", "", "重新识别人像", Look::Flat).clicked() {
+        if Btn::icon("refresh-cw", "重新识别人像")
+            .show(ui, action_rect, Look::Flat)
+            .clicked()
+        {
             masks.reanalyze_portrait();
             ui.ctx().request_repaint();
         }

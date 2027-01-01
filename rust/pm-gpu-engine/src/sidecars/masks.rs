@@ -8,6 +8,11 @@ pub(super) struct MaskSlot {
     pub host: Arc<[u8]>,
     pub gpu: Option<UploadedMask>,
 }
+impl Default for MaskSlot {
+    fn default() -> Self {
+        Self::fallback()
+    }
+}
 impl MaskSlot {
     pub fn candidate(metadata: MaskMetadata, bytes: &[u8], custom: bool) -> Result<Self> {
         metadata.validate_bytes(bytes)?;
@@ -100,28 +105,7 @@ pub(super) fn upload_candidates(
             .checked_add(bytes)
             .ok_or_else(|| anyhow::anyhow!("sidecar byte count overflow"))
     })?;
-    let peak = old_bytes
-        .checked_add(new_bytes)
-        .ok_or_else(|| anyhow::anyhow!("sidecar peak overflow"))?;
-    pool.reserve_sidecars(peak)?;
-    ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let result: Result<Vec<_>> = slots.iter().map(|slot| slot.upload(ctx)).collect();
-    ctx.queue.submit([]);
-    ctx.device.poll(wgpu::Maintain::Wait);
-    pool.confirm_allocations();
-    let validation = pollster::block_on(ctx.device.pop_error_scope());
-    let memory = pollster::block_on(ctx.device.pop_error_scope());
-    let result = result.and_then(|buffers| {
-        ensure!(
-            validation.is_none() && memory.is_none(),
-            "mask upload failed: {validation:?} {memory:?}"
-        );
-        ctx.check()?;
-        Ok(buffers)
-    });
-    if result.is_err() {
-        pool.reserve_sidecars(old_bytes)?;
-    }
-    result
+    super::buffers::stage_upload(ctx, pool, old_bytes, new_bytes, "mask upload", || {
+        slots.iter().map(|slot| slot.upload(ctx)).collect()
+    })
 }

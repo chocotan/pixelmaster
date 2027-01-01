@@ -341,39 +341,6 @@ impl CorePipeline {
             Self::roi(params),
         )
     }
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn render_with_local_roi(
-        &mut self,
-        ctx: &GpuContext,
-        pool: &mut TexturePool,
-        graph: &mut RenderGraph,
-        staging: &mut StagingRing,
-        source: &SourcePyramid,
-        params: &RenderParams,
-        curves: &ColorSidecars,
-        store: &mut SidecarStore,
-        records: &[LocalControlRecord],
-        local_color: &crate::uniforms::local_color::LocalColorSidecars,
-        portrait: &crate::uniforms::portrait::PortraitParams,
-        roi: NodeRoi,
-        target: Option<&wgpu::Texture>,
-    ) -> Result<CoreOutput> {
-        self.render_with_local_roi_mode(
-            ctx,
-            pool,
-            graph,
-            staging,
-            source,
-            params,
-            curves,
-            store,
-            records,
-            local_color,
-            portrait,
-            roi,
-            target.map(|t| (t, false)),
-        )
-    }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_with_local_roi_mode(

@@ -38,8 +38,9 @@ fn record_artifact_digest(record: &ModelRecord) -> [u8; 32] {
     hash.update([0]);
     hash.update(record.artifact.sha256.as_bytes());
     hash.update(record.artifact.bytes.to_le_bytes());
-    for (name, ext) in &record.artifact.external_data {
-        hash.update([1]);
+    for (name, ext) in record.sibling_artifacts() {
+        // The same file in a different role changes the adapter contract.
+        hash.update([if record.companions.contains_key(name) { 2 } else { 1 }]);
         hash.update(name.as_bytes());
         hash.update([0]);
         hash.update(ext.sha256.as_bytes());
@@ -73,6 +74,18 @@ pub(crate) struct AnalysisBinding {
 }
 
 impl AnalysisBinding {
+    /// A requested revision is a content pin. Keep ordinary discovery cheap
+    /// for adapters without a selected version. Successful checks are cached
+    /// by file identity and the expected digest.
+    pub(crate) fn verify_installation(&self, path: &Path) -> Result<()> {
+        let record = self.record.as_ref().context("missing analysis model record")?;
+        if self.entry.version.is_some() {
+            model_manifest::verify_file_integrity(record, path)
+        } else {
+            model_manifest::verify_file(record, path)
+        }
+    }
+
     /// Return absence only for an actually missing file, not an invalid link or directory.
     pub(crate) fn installed_path(&self, directory: &Path) -> Result<Option<PathBuf>> {
         self.entry.installed_path(directory, self.record.as_ref())
@@ -115,7 +128,7 @@ impl RuntimeModelEntry {
         };
         check(&path)?;
         if let Some(record) = record {
-            for name in record.artifact.external_data.keys() {
+            for (name, _) in record.sibling_artifacts() {
                 check(&path.with_file_name(name))?;
             }
         }
@@ -424,6 +437,9 @@ impl ModelCatalogSnapshot {
                         .as_ref()
                         .map(|m| (&m.source.revision, &m.artifact, &m.compliance.approval));
                     hash.update(serde_json::to_vec(&(id, &binding.entry, pin))?);
+                    if let Some(record) = binding.record.as_ref().filter(|m| !m.companions.is_empty()) {
+                        hash.update(serde_json::to_vec(&record.companions)?);
+                    }
                 }
             }
             Ok(hash.finalize().into())
@@ -498,6 +514,7 @@ impl ModelCatalogSnapshot {
                 || current.filename != old.filename
                 || current.source.revision != old.source.revision
                 || current.artifact != old.artifact
+                || current.companions != old.companions
         })
     }
 
@@ -548,7 +565,7 @@ impl ModelCatalogSnapshot {
         Ok((path, record))
     }
 
-    /// Pinned artifact identity (manifest ID + revision + weight/external-data digest) without I/O.
+    /// Pinned identity of the graph and all declared sibling artifacts, without file I/O.
     pub fn binding_digest(&self, key: &str) -> Option<[u8; 32]> {
         let (_, record) = self.runtime_entry(key)?;
         Some(record_artifact_digest(record))
@@ -674,10 +691,8 @@ impl ModelCatalogSnapshot {
         }
         let template = std::fs::canonicalize(root.join("retouch/eye_bag.template.bin"))?;
         ensure!(template.starts_with(&root), "EyeBag template escapes model root");
-        let data = std::fs::read(template)?;
-        ensure!(data.len() == 1552
-            && format!("{:x}", Sha256::digest(&data)) == "1e1bca8e8b7c760e81ed76da4dec51173e0d43b3b264c4e79d21ddb02587919f",
-            "EyeBag alignment template mismatch");
+        super::load_pinned_lm194(&template, super::EYE_BAG_TEMPLATE_SHA256)
+            .context("EyeBag alignment template mismatch")?;
         Ok(())
     }
 
@@ -824,19 +839,20 @@ impl ModelCatalogSnapshot {
 fn runtime_file_stamp_digest(path: &Path, record: &ModelRecord) -> Result<[u8; 32]> {
     let stamp = pm_cache::FileStamp::from_path(path)
         .with_context(|| format!("读取模型文件状态失败: {}", path.display()))?;
-    if record.artifact.external_data.is_empty() {
+    let mut siblings = record.sibling_artifacts().peekable();
+    if siblings.peek().is_none() {
         return Ok(stamp.digest());
     }
     let mut hash = Sha256::new();
     hash.update(b"pm-model-stamp-binding-v1\0");
     hash.update(stamp.digest());
-    for name in record.artifact.external_data.keys() {
-        let ext_path = path.with_file_name(name);
-        let ext_stamp = pm_cache::FileStamp::from_path(&ext_path)
-            .with_context(|| format!("读取外部权重状态失败: {}", ext_path.display()))?;
+    for (name, _) in siblings {
+        let sibling = path.with_file_name(name);
+        let sibling_stamp = pm_cache::FileStamp::from_path(&sibling)
+            .with_context(|| format!("读取模型配套文件状态失败: {}", sibling.display()))?;
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        hash.update(ext_stamp.digest());
+        hash.update(sibling_stamp.digest());
     }
     Ok(hash.finalize().into())
 }

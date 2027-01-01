@@ -92,13 +92,7 @@ pub(super) fn populate_native_hd_roi_inputs(
     let empty_local = HashMap::new();
     apply_curves_if_changed(session, &neutral_curves, &empty_local)?;
     let l1_p = l1_params(frame.request.params);
-    let l1_hp = backend_params(
-        session,
-        &crate::masks::strip_halide_vertical_stretch_if_pose(
-            session.doc.analysis.as_deref(),
-            &l1_p,
-        ),
-    );
+    let l1_hp = backend_params(session, &l1_p);
     // Cluster spatially adjacent native HD crops (e.g. tiled BodyBlemish) into <= 2200px source
     // regions so GPU L1 readbacks run in 2-3 batches instead of one round-trip per tile.
     let clusters = cluster_native_hd_pending(&pending, 2200);

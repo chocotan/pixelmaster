@@ -26,10 +26,6 @@ fn default_session_never_discovers_a_checkout_or_starts_a_worker() {
     assert_eq!(caps.hdr_export.alpha_mode, "straight");
     assert_eq!(caps.hdr_export.source_decode_pixel_format, "rgba-f16");
     assert!(!caps.hdr_export.preview);
-    let halide = caps.render_backends.iter().find(|b| b.backend == "halide").unwrap();
-    assert!(!halide.compiled);
-    assert!(halide.supported_scopes.is_empty());
-    assert!(halide.limitations.iter().any(|limit| limit.contains("Retired")));
     let wgpu = caps.render_backends.iter().find(|b| b.backend == "wgpu").unwrap();
     assert_eq!(wgpu.compiled, cfg!(feature = "wgpu-backend"));
     assert_eq!(wgpu.supported_scopes.is_empty(), !wgpu.compiled);
@@ -173,10 +169,4 @@ fn retired_runtime_fields_are_rejected_at_every_json_boundary() {
     assert!(json.get("runtimeDir").is_none());
     assert!(json.get("workerPath").is_none());
     std::fs::remove_dir_all(dir).unwrap();
-}
-#[test]
-fn explicit_halide_configuration_reports_retirement_before_startup() {
-    let config: SdkConfig = serde_json::from_str(r#"{"renderBackend":"halide"}"#).unwrap();
-    let error = Session::new(config).err().expect("Halide must fail explicitly");
-    assert!(error.to_string().contains("halide is retired"));
 }

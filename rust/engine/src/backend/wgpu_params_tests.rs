@@ -1,5 +1,7 @@
 use super::*;
+use crate::render_params::RecipeValidator;
 use fields::Disposition;
+use pm_gpu_engine::export::ExportFormat;
 use serde_json::{json, Value};
 use std::hash::{Hash, Hasher};
 fn source() -> GpuSourceInfo {
@@ -13,9 +15,12 @@ fn source() -> GpuSourceInfo {
 }
 fn fingerprint(params: &AdjustParams) -> Result<u64> {
     let packed = pack(params, source(), 300, 200)?;
-    let snapshot = crate::HalideParameterSnapshot::new(1, *params, [])?;
-    let snapshot = if params.hdr_enabled { snapshot.with_hdr_export()? } else { snapshot };
-    let output = pm_gpu_engine::export::OutputContract::from_parameters(&snapshot.render_parameters())?;
+    let format = if params.hdr_enabled {
+        ExportFormat::HdrRgba32Float
+    } else {
+        ExportFormat::SdrRgba8
+    };
+    let output = RecipeValidator::output(1, params, format)?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     format!(
         "{packed:?}{output:?}{:?}{:?}{:?}{:?}{:?}",
@@ -32,7 +37,7 @@ fn fingerprint(params: &AdjustParams) -> Result<u64> {
     Ok(hash.finish())
 }
 #[test]
-fn typed_packing_matches_the_existing_halide_host_conversions() {
+fn typed_packing_matches_profile_adjusted_controls_and_sdr_rendition() {
     let p = AdjustParams {
         exposure: 1.25,
         contrast: 23.0,
@@ -96,105 +101,89 @@ fn typed_packing_matches_the_existing_halide_host_conversions() {
         parametric_splits: [20.0, 45.0, 80.0],
         ..Default::default()
     };
-    let block = crate::HalideParameterSnapshot::new(1, p, [])
-        .unwrap()
-        .render_parameters();
+    let output = RecipeValidator::output(1, &p, ExportFormat::SdrRgba8).unwrap();
     let gpu = pack(&p, source(), 300, 200).unwrap();
+    let p = crate::profiles::effective(&p);
+    let [brightness, contrast, highlights, shadows, whites, clarity] = output.sdr_rendition();
     assert_eq!(
         gpu.tone.basic,
         [
-            (block.get(0) + block.get(1735) / 100.0).clamp(-5.0, 5.0),
-            (block.get(1) + block.get(1736)).clamp(-100.0, 100.0),
-            (block.get(2) + block.get(1737)).clamp(-100.0, 100.0),
-            (block.get(3) + block.get(1738)).clamp(-100.0, 100.0)
+            (p.exposure + brightness / 100.0).clamp(-5.0, 5.0),
+            (p.contrast + contrast).clamp(-100.0, 100.0),
+            (p.highlights + highlights).clamp(-100.0, 100.0),
+            (p.shadows + shadows).clamp(-100.0, 100.0),
         ]
     );
     assert_eq!(
         gpu.tone.endpoints[..3],
         [
-            (block.get(4) + block.get(1739)).clamp(-100.0, 100.0),
-            block.get(5),
-            block.get(14)
+            (p.whites + whites).clamp(-100.0, 100.0),
+            p.blacks,
+            p.brightness
         ]
     );
-    assert_eq!(
-        gpu.tone.white_balance,
-        [block.get(6), block.get(7), block.get(8), block.get(1768)]
-    );
+    assert_eq!(gpu.tone.white_balance, [p.kelvin, 0.0, 0.0, 1.0]);
+    let wb = crate::native_wb_tables::native_wb_matrix(p.temperature, p.tint);
+    let (calibration, enabled) = crate::calibration_matrix(&p);
     for row in 0..3 {
-        for col in 0..3 {
-            assert_eq!(
-                gpu.tone.wb_matrix[row][col],
-                block.get(1759 + row * 3 + col)
-            );
-            assert_eq!(
-                gpu.tone.calibration[row][col],
-                block.get(133 + row * 3 + col)
-            );
-        }
+        assert_eq!(gpu.tone.wb_matrix[row][..3], wb[row * 3..row * 3 + 3]);
+        assert_eq!(gpu.tone.calibration[row][..3], calibration[row]);
     }
-    assert_eq!(gpu.tone.calibration[0][3], block.get(142));
+    assert_eq!(gpu.tone.calibration[0][3], enabled);
     assert_eq!(
         gpu.tone.detail,
-        [
-            block.get(143),
-            (block.get(144) + block.get(1740)).clamp(-100.0, 100.0),
-            block.get(146),
-            block.get(147)
-        ]
+        [p.texture, p.clarity + clarity, p.sharpen, p.noise_reduction]
     );
-    assert_eq!(gpu.geometry.long_legs, block.get(1749));
-    for (actual, index) in [
-        (gpu.denoise.luminance_amount, 147),
-        (gpu.denoise.chroma_amount, 150),
-        (gpu.denoise.luminance_detail, 1727),
-        (gpu.denoise.luminance_contrast, 1728),
-        (gpu.denoise.color_detail, 1729),
-        (gpu.denoise.color_smoothness, 1730),
-        (gpu.denoise.dehaze, 145),
-    ] {
-        assert_eq!(actual, block.get(index));
-    }
-    for row in 0..4 {
-        for col in 0..3 {
-            assert_eq!(gpu.color.grading[row][col], block.get(1619 + row * 3 + col));
-        }
+    assert_eq!(
+        gpu.geometry.long_legs,
+        (p.long_legs + p.body_height * 0.65).clamp(-100.0, 100.0)
+    );
+    assert_eq!(gpu.denoise.luminance_amount, p.noise_reduction);
+    assert_eq!(gpu.denoise.chroma_amount, p.color_noise);
+    assert_eq!(gpu.denoise.luminance_detail, p.noise_reduction_detail);
+    assert_eq!(gpu.denoise.luminance_contrast, p.noise_reduction_contrast);
+    assert_eq!(gpu.denoise.color_detail, p.color_noise_detail);
+    assert_eq!(gpu.denoise.color_smoothness, p.color_noise_smoothness);
+    assert_eq!(gpu.denoise.dehaze, p.dehaze);
+    for (row, wheel) in p.color_grading.into_iter().enumerate() {
+        assert_eq!(
+            gpu.color.grading[row][..3],
+            crate::render_params::grading_wheel(wheel)
+        );
     }
     for i in 0..8 {
-        assert_eq!(gpu.color.bw_mix[i / 4][i % 4], block.get(1611 + i));
-        for c in 0..3 {
-            assert_eq!(gpu.color.hsl[i][c], block.get(45 + i * 3 + c));
-        }
+        assert_eq!(gpu.color.bw_mix[i / 4][i % 4], p.bw_mix[i] / 100.0);
+        assert_eq!(gpu.color.hsl[i][..3], p.hsl[i]);
     }
     assert_eq!(
         gpu.color.grade_control,
         [
-            block.get(1631),
-            block.get(1632),
-            block.get(1633),
-            block.get(1610)
+            1.0,
+            p.grading_blending / 100.0,
+            p.grading_balance / 100.0,
+            p.bw_enabled
         ]
     );
     assert_eq!(
         gpu.color.calibration_sat[..3],
-        [block.get(40), block.get(42), block.get(44)]
+        [p.calib_rs, p.calib_gs, p.calib_bs]
     );
     assert_eq!(
         gpu.color.parametric_splits[..3],
-        [block.get(1724), block.get(1725), block.get(1726)]
+        p.parametric_splits.map(|v| v / 100.0)
     );
     assert_eq!(
         gpu.color.vignette,
         [
-            block.get(166),
-            block.get(167),
-            block.get(1716),
-            block.get(1717)
+            p.vignette,
+            p.vignette_mid,
+            p.vignette_feather / 100.0,
+            p.vignette_roundness / 100.0
         ]
     );
     assert_eq!(
         gpu.color.finish[..3],
-        [block.get(164), block.get(165), block.get(1719)]
+        [p.grain_amount, p.grain_size, p.grain_roughness / 100.0]
     );
 }
 
@@ -292,7 +281,7 @@ fn raw_source_defaults_point_colors_and_crop_use_existing_math() {
                     height: 400
                 })
                 .unwrap()
-                .halide_affine()
+                .sampling_affine()
         )
     );
     assert_eq!(
@@ -321,21 +310,13 @@ fn local_bank_precedence_and_all_canonical_slots_match_reference() {
     }
     let records = local_records(&p).unwrap();
     assert_eq!(records.len(), crate::LOCAL_ADJUSTMENT_RECORDS);
-    let block = crate::HalideParameterSnapshot::new(1, p, [])
-        .unwrap()
-        .render_parameters();
-    for (i, record) in records
-        .iter()
-        .take(pm_render_contract::render_parameter_index::LOCAL_ADJUSTMENT_MAX_RECORDS)
-        .enumerate()
-    {
+    RecipeValidator::validate(1, &p).unwrap();
+    for (i, record) in records.iter().enumerate() {
         assert_eq!(
-            block.get(175 + i * 13),
-            f32::from(record.mask) * 32.0 + f32::from(record.semantic)
+            (record.mask, record.semantic),
+            pm_render_contract::local_adjustment_address(i).unwrap()
         );
-        for control in 0..12 {
-            assert_eq!(block.get(176 + i * 13 + control), record.values[control]);
-        }
+        assert_eq!(record.values[..], p.lt_adjustment_bank[i * N..(i + 1) * N]);
     }
 }
 fn leaves(value: &Value, path: String, out: &mut Vec<String>) {

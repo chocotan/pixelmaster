@@ -159,7 +159,6 @@ impl GpuContext {
                 compute_capability_minor: 0,
                 cuda_driver_api_version: 0,
                 nvidia_kernel_driver: String::new(),
-                halide_target: String::new(),
                 ptx_target: String::new(),
                 platform_name: format!("{:?}", info.backend),
                 platform_vendor: info.driver,

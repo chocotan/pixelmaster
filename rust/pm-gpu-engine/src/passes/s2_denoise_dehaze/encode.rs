@@ -3,7 +3,7 @@ use super::*;
 impl DenoiseDehazePass {
     /// Source is the original scene-linear RGBA32Float source mip (not the S1
     /// crop/warp preview). Output RG = guided dark channel / unclipped luma.
-    /// Use the same ceil-halved <=512 mip chosen by the Halide source cache.
+    /// Use the first ceil-halved source mip whose longest edge is at most 512.
     pub fn encode_guide(
         &self,
         device: &wgpu::Device,
@@ -58,7 +58,7 @@ impl DenoiseDehazePass {
     ///
     /// `source_fields` is output-sized RGBA32Float: RG are normalized full-source
     /// pixel centers (after geometry), B is local_controls channel 9, sampled with
-    /// Halide's nearest-neighbor rule. S1/the local-control graph must supply it.
+    /// nearest-neighbor sampling. S1 and the local controls supply these fields.
     /// Guide and `tone_high_ev` must come from the same source revision.
     pub fn encode(
         &self,

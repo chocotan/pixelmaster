@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 pub use pm_engine::project::CurveBank;
 pub use pm_engine::{AdjustParams, Frame};
 pub use pm_render_contract::makeup_presets::{
@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf};
 
 pub const SDK_ABI_VERSION: u32 = 1;
-pub const RECIPE_VERSION: u32 = 2;
+/// Recipe container revision. Every reader uses the same portrait controls.
+pub const RECIPE_VERSION: u32 = 3;
 /// Backend-atomic accepted state plus fields actually owned by this exclusive Session.
 /// Payload keys are process-local content identities, not cross-domain revision numbers.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -143,28 +144,11 @@ impl Recipe {
             }
         }
         let mut recipe: Self = serde_json::from_value(document)?;
-        if let Some(profile) = &mut recipe.dcp_profile_path {
-            if profile.is_relative() {
-                *profile = path
-                    .parent()
-                    .expect("canonical file has parent")
-                    .join(&profile);
-            }
-        }
-        if let Some(lut_path) = &mut recipe.global_lut_path {
-            if lut_path.is_relative() {
-                *lut_path = path
-                    .parent()
-                    .expect("canonical file has parent")
-                    .join(&lut_path);
-            }
-        }
-        if let Some(cm_path) = &mut recipe.color_match_ref_path {
-            if cm_path.is_relative() {
-                *cm_path = path
-                    .parent()
-                    .expect("canonical file has parent")
-                    .join(&cm_path);
+        let directory = path.parent().context("recipe has no parent directory")?;
+        for entry in [&mut recipe.dcp_profile_path, &mut recipe.global_lut_path,
+                      &mut recipe.color_match_ref_path].into_iter().flatten() {
+            if entry.is_relative() {
+                *entry = directory.join(&*entry);
             }
         }
         recipe.validate()?;
@@ -183,14 +167,15 @@ impl Recipe {
                 || !self.makeup_face_overrides.is_empty() => {
                 bail!("reshape sides and typed makeup require recipe version 2");
             }
-            1 | RECIPE_VERSION => {}
-            version => bail!("unsupported recipe version {version}; supported: 1, {RECIPE_VERSION}"),
+            1..=RECIPE_VERSION => {}
+            version => bail!("unsupported recipe version {version}; supported: 1..={RECIPE_VERSION}"),
         }
         if !crate::overlays::valid_hair_color(&self.params) {
             bail!("hairColorCatalog must be 1, 2 or 3, hairColorPreset an integer in 0..=13 and hairColorAmount in [0,100]");
         }
         let mut params = self.params;
         params.canonicalize_reshape_sides()?;
+        params.validate_body_controls()?;
         crate::overlays::resolve_makeup(&params)?;
         let mut ids = std::collections::HashSet::new();
         for entry in &self.makeup_face_overrides {
@@ -200,6 +185,9 @@ impl Recipe {
             params.makeup_presets = Some(entry.makeup_presets);
             crate::overlays::resolve_makeup(&params)?;
         }
+        // A persisted editor may still contain legacy selection metadata.
+        // A render request must have an unambiguous target before scheduling.
+        self.params.face_selection()?;
         self.params.validate_skin_texture()?;
         self.params.eyelight_params()?;
         crate::retouch::validate_strengths(&self.params)?;
@@ -606,7 +594,6 @@ pub struct Capabilities {
     pub sdk_abi_version: u32,
     pub recipe_version: u32,
     pub render_schema_revision: u64,
-    pub aot_pipeline_revision: u64,
     pub analysis_revision: String,
     pub pixel_format: String,
     pub color_space: String,

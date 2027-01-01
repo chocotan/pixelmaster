@@ -1,29 +1,10 @@
 use crate::{ElementType, ProtocolError, ProtocolResult, MAX_MAPPING_BYTES};
-#[cfg(target_os = "linux")]
-use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-#[cfg(target_os = "linux")]
-use rustix::fs::{fcntl_add_seals, fcntl_get_seals, fstat, memfd_create, MemfdFlags, SealFlags};
-#[cfg(target_os = "linux")]
-use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-#[cfg(target_os = "linux")]
-use std::ffi::c_void;
-#[cfg(target_os = "linux")]
-use std::fs::File;
-#[cfg(target_os = "linux")]
-use std::io::Write;
-#[cfg(target_os = "linux")]
-use std::ptr::NonNull;
 
 pub const TENSOR_ALIGNMENT: u64 = 64;
 pub const MAX_TENSOR_SLOTS: usize = 32;
 const MAX_TENSOR_RANK: usize = 8;
-#[cfg(target_os = "linux")]
-const REQUIRED_SEALS: SealFlags = SealFlags::GROW
-    .union(SealFlags::SHRINK)
-    .union(SealFlags::WRITE)
-    .union(SealFlags::SEAL);
 
 mod model;
 pub use model::TensorModel;
@@ -60,7 +41,6 @@ pub enum AiDiscardReason {
     Cancelled,
     Superseded,
     SourceReplaced,
-    WorkerRestarted,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -366,128 +346,9 @@ impl TensorBundleDescriptor {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Debug)]
-pub struct SealedTensorBundle {
-    descriptor: TensorBundleDescriptor,
-    fd: OwnedFd,
-}
-
+mod linux;
 #[cfg(target_os = "linux")]
-impl SealedTensorBundle {
-    pub fn create(
-        name: &str,
-        descriptor: TensorBundleDescriptor,
-        data: &[u8],
-    ) -> ProtocolResult<Self> {
-        descriptor.validate()?;
-        if data.len() != descriptor.byte_len_usize()? {
-            return Err(ProtocolError::InvalidMapping(
-                "tensor payload length does not match its descriptor".into(),
-            ));
-        }
-        let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
-        let mut file = File::from(fd);
-        file.write_all(data)?;
-        file.flush()?;
-        fcntl_add_seals(file.as_fd(), REQUIRED_SEALS)?;
-        let fd = OwnedFd::from(file);
-        validate_tensor_fd(&fd, &descriptor)?;
-        Ok(Self { descriptor, fd })
-    }
-
-    pub fn descriptor(&self) -> &TensorBundleDescriptor {
-        &self.descriptor
-    }
-
-    pub fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-
-    pub fn into_fd(self) -> OwnedFd {
-        self.fd
-    }
-
-    pub fn map_read_only(&self) -> ProtocolResult<ReadOnlyTensorBundle> {
-        let dup = self.fd.try_clone()?;
-        ReadOnlyTensorBundle::from_received(dup, self.descriptor.clone())
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
-pub struct ReadOnlyTensorBundle {
-    descriptor: TensorBundleDescriptor,
-    fd: OwnedFd,
-    ptr: NonNull<u8>,
-    len: usize,
-}
-
-#[cfg(target_os = "linux")]
-impl ReadOnlyTensorBundle {
-    pub fn from_received(fd: OwnedFd, descriptor: TensorBundleDescriptor) -> ProtocolResult<Self> {
-        descriptor.validate()?;
-        validate_tensor_fd(&fd, &descriptor)?;
-        let len = descriptor.byte_len_usize()?;
-        let raw = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                len,
-                ProtFlags::READ,
-                MapFlags::SHARED,
-                &fd,
-                0,
-            )?
-        };
-        let ptr = NonNull::new(raw.cast::<u8>())
-            .ok_or_else(|| ProtocolError::InvalidMapping("mmap returned null".into()))?;
-        Ok(Self {
-            descriptor,
-            fd,
-            ptr,
-            len,
-        })
-    }
-
-    pub fn descriptor(&self) -> &TensorBundleDescriptor {
-        &self.descriptor
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-
-    pub fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for ReadOnlyTensorBundle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = munmap(self.ptr.as_ptr().cast::<c_void>(), self.len);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn validate_tensor_fd(fd: &OwnedFd, descriptor: &TensorBundleDescriptor) -> ProtocolResult<()> {
-    let seals = fcntl_get_seals(fd)?;
-    if !seals.contains(REQUIRED_SEALS) {
-        return Err(ProtocolError::InvalidMapping(
-            "tensor memfd lacks required immutable seals".into(),
-        ));
-    }
-    let actual_len = u64::try_from(fstat(fd)?.st_size)
-        .map_err(|_| ProtocolError::InvalidMapping("negative tensor memfd size".into()))?;
-    if actual_len != descriptor.byte_len {
-        return Err(ProtocolError::InvalidMapping(format!(
-            "tensor memfd size mismatch: expected {}, received {actual_len}",
-            descriptor.byte_len
-        )));
-    }
-    Ok(())
-}
+pub use linux::{ReadOnlyTensorBundle, SealedTensorBundle};
 
 #[cfg(not(target_os = "linux"))]
 mod non_linux;

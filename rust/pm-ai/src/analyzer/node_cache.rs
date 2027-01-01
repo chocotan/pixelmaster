@@ -125,7 +125,7 @@ impl NodePayload {
             } => {
                 pixels.as_ref().map_or(0, |p| p.len() as u64)
                     + hat_mask.as_ref().map_or(0, |h| h.len() as u64)
-                    + fine_masks.iter().flatten().map(|m| m.data.len() as u64).sum::<u64>()
+                    + fine_masks.allocated_bytes() as u64
                     + 64
             }
             Self::Conditions(conds) => (conds.len() * 16).max(64) as u64,
@@ -250,14 +250,12 @@ impl AnalysisNodeCache {
                         let stamp = pm_cache::FileStamp::from_path(&path).ok()?;
                         h.update([1u8]);
                         h.update(stamp.digest());
-                        h.update((record.artifact.external_data.len() as u32).to_le_bytes());
-                        for ext_name in record.artifact.external_data.keys() {
-                            let ext_stamp =
-                                pm_cache::FileStamp::from_path(&path.with_file_name(ext_name))
-                                    .ok()?;
-                            h.update((ext_name.len() as u64).to_le_bytes());
-                            h.update(ext_name.as_bytes());
-                            h.update(ext_stamp.digest());
+                        h.update((record.sibling_artifacts().count() as u32).to_le_bytes());
+                        for (name, _) in record.sibling_artifacts() {
+                            let sibling = pm_cache::FileStamp::from_path(&path.with_file_name(name)).ok()?;
+                            h.update((name.len() as u64).to_le_bytes());
+                            h.update(name.as_bytes());
+                            h.update(sibling.digest());
                         }
                         h.update(catalog.analysis_binding_digest(kind)?);
                         let policy = kind.cuda_policy();

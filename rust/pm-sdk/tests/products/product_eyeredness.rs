@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{Backend, ExportOptions, Recipe, SdkConfig, Session};
+use pm_sdk::{Backend, Recipe, SdkConfig, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -329,16 +329,7 @@ fn check_portrait(out: &Path, p: &Portrait) -> Result<()> {
         let (x, rw, rh) = (w - right, right - left, bottom - y);
         let preview = session.render_region(&r, x, y, rw, rh, false)?;
         let file = out.join("mirror.png");
-        session.export(
-            &r,
-            ExportOptions {
-                path: file.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let export = image::open(file)?.into_rgba8();
+        let export = qa::export_png(&mut session, &r, &file)?;
         ensure!(
             export.dimensions() == (w, h),
             "native mirror export size mismatch"

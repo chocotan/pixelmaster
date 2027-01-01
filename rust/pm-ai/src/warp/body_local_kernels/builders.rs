@@ -3,17 +3,19 @@
 //! Each feature builds its own controls. `PreparedAnalyticBody::prepare`
 //! determines the order in which they affect the image.
 
+mod arms;
 mod chest;
 mod legs;
 mod neck;
-mod shoulders_arms;
+mod shoulders;
 mod torso;
 mod waist;
 
+pub(crate) use arms::build_slim_arm;
 pub(crate) use chest::{build_chest_enlarge, build_chest_lift};
 pub(crate) use legs::build_slim_legs;
 pub(crate) use neck::build_swan_neck;
-pub(crate) use shoulders_arms::{build_right_shoulder, build_shoulder_width, build_slim_arm};
+pub(crate) use shoulders::build_shoulders;
 pub(crate) use torso::{build_body_fluency, build_hips, build_vertical_torso};
 pub(crate) use waist::build_slim_waist;
 
@@ -21,10 +23,13 @@ use anyhow::Result;
 
 use super::kernels::{normalize_cosine_overlaps, AnalyticOp, CosineControl, ProtectFlags};
 use super::masks::{BodyProtectMasks, ForegroundBand, LimbProtection};
+use crate::anatomy::lm194;
 use crate::analyzer::PhotoAnalysis;
 use crate::body_parser::LocalToneSemantic;
 use crate::body_shaping_local_v1::LocalBodyShapingMask;
 use crate::geometry::lerp2 as mix;
+use crate::warp::kernel::{add2 as add, dot, len, mul, normal, sub};
+use crate::warp::neck_anchors::estimate_neck_anchors_for_face;
 use pm_render_contract::semantics::Bank;
 
 type P = [f32; 2];
@@ -52,33 +57,9 @@ const KP_L_ANK: usize = 15;
 const KP_R_ANK: usize = 16;
 
 #[inline]
-fn add(a: P, b: P) -> P {
-    [a[0] + b[0], a[1] + b[1]]
-}
-#[inline]
-fn sub(a: P, b: P) -> P {
-    [a[0] - b[0], a[1] - b[1]]
-}
-#[inline]
-fn mul(a: P, k: f32) -> P {
-    [a[0] * k, a[1] * k]
-}
-#[inline]
-fn dot(a: P, b: P) -> f32 {
-    a[0] * b[0] + a[1] * b[1]
-}
-#[inline]
-fn len(a: P) -> f32 {
-    a[0].hypot(a[1])
-}
-#[inline]
 fn unit(a: P) -> Option<P> {
     let l = len(a);
     (l.is_finite() && l >= 1.5).then(|| [a[0] / l, a[1] / l])
-}
-#[inline]
-fn normal(a: P) -> P {
-    [-a[1], a[0]]
 }
 #[inline]
 fn in_canvas(p: P, sw: f32, sh: f32) -> bool {
@@ -169,6 +150,25 @@ impl<'a> SceneContext<'a> {
             step,
             poses,
         })
+    }
+
+    /// Derived (upper-neck midpoint, crown) in the same source pixels as the
+    /// limb mask. The 106-point fallback has no measured crown.
+    fn head_axis(&self, pose: &ScenePose<'_>) -> Option<(P, P)> {
+        let face_index = pose.face_index?;
+        let face = self.analysis.context.faces.get(face_index)?;
+        let points = face.landmarks_194.as_deref()?;
+        if points.len() != lm194::TOTAL || !points.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        let arch = &points[lm194::CROWN_ARCH];
+        if arch.first() == arch.last() {
+            return None;
+        }
+        let crown = arch[arch.len() / 2];
+        let neck = estimate_neck_anchors_for_face(self.analysis, face_index).ok()?;
+        let base = mix(neck.kp0, neck.kp21, 0.5);
+        (dot(sub(base, crown), neck.u_neck) > 0.0).then_some((base, crown))
     }
 
     fn is_person(&self, pose: &ScenePose<'_>, p: P) -> bool {

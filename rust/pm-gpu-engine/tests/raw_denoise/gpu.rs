@@ -8,7 +8,6 @@ use pm_gpu_engine::{
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 fn read(ctx: &GpuContext, buffer: &wgpu::Buffer) -> Vec<f32> {
     let b = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -119,10 +118,8 @@ fn compare(p: &Path, label: &str, gpu: &[f32], reference: &[f32], abs: f64, rel:
     format!("{{\"stage\":\"{label}\",\"samples\":{},\"max_abs\":{max},\"rms\":{},\"max_relative\":{max_relative},\"abs_gate\":{abs},\"relative_gate\":{rel}}}",gpu.len(),(sq/gpu.len() as f64).sqrt())
 }
 #[test]
-#[ignore = "requires GPU + actual AOT archives; PM_GPU_INDEX=0 --ignored --test-threads=1"]
-fn real_aot_parity_cases_and_transaction_failure_guards() {
-    let reference =
-        std::env::var_os("PM_RAW_DENOISE_REFERENCE").expect("run ml/tools/verify_raw_denoise.sh");
+#[ignore = "requires GPU and saved RAW stage references in PM_RAW_DENOISE_QA; PM_GPU_INDEX=0 --ignored --test-threads=1"]
+fn saved_stage_parity_and_transaction_failure_guards() {
     let dir = PathBuf::from(std::env::var_os("PM_RAW_DENOISE_QA").expect("QA directory required"));
     fs::create_dir_all(&dir).unwrap();
     let _ = fs::remove_file(dir.join("report.json"));
@@ -135,12 +132,6 @@ fn real_aot_parity_cases_and_transaction_failure_guards() {
         let p = dir.join(&c.name);
         let prepared = PreparedRaw::new(c.descriptor, &c.metadata, c.roi).unwrap();
         fixture(&p, &c, &prepared);
-        assert!(Command::new(&reference)
-            .arg(&p)
-            .arg("prepare")
-            .status()
-            .unwrap()
-            .success());
         let plan = prepared.resource_plan().clone();
         let indices = prepared.tile_indices().to_vec();
         let mut pool = TexturePool::new(DEFAULT_TEXTURE_BUDGET);
@@ -289,12 +280,6 @@ fn real_aot_parity_cases_and_transaction_failure_guards() {
                 "amount zero must preserve all finite original components"
             );
         }
-        assert!(Command::new(&reference)
-            .arg(&p)
-            .arg("full")
-            .status()
-            .unwrap()
-            .success());
         for &index in &indices {
             let tile = suffix(&p, &format!(".tile-{index}"));
             stages.push(compare(
@@ -350,5 +335,5 @@ fn real_aot_parity_cases_and_transaction_failure_guards() {
         pool.reserve_staging(0).unwrap();
         assert_eq!(pool.allocated_bytes(), 0);
     }
-    fs::write(dir.join("report.json"),format!("{{\"reference\":\"prebuilt Halide CPU AOT six native generators\",\"prediction_source\":\"deterministic millionfold camera RGB fixtures; no model inference\",\"adapter\":\"{}\",\"cases\":[{}],\"passed\":true}}",ctx.identity.name,reports.join(","))).unwrap();
+    fs::write(dir.join("report.json"),format!("{{\"reference\":\"saved RAW stage reference fixtures\",\"prediction_source\":\"deterministic millionfold camera RGB fixtures; no model inference\",\"adapter\":\"{}\",\"cases\":[{}],\"passed\":true}}",ctx.identity.name,reports.join(","))).unwrap();
 }

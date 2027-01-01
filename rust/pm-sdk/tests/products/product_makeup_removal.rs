@@ -4,7 +4,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -104,16 +104,7 @@ fn orientations(
 
 fn delivery(out: &Path, session: &mut Session, full: &RgbaImage, [x, y, r, b]: Rect) -> Result<()> {
     let path = out.join("full.png");
-    session.export(
-        &edit(100.),
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let file = image::open(path)?.into_rgba8();
+    let file = qa::export_png(session, &edit(100.), &path)?;
     ensure!(
         file.dimensions() == full.dimensions(),
         "妆容减淡导出尺寸变化"

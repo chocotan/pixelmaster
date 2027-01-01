@@ -5,7 +5,19 @@ use pm_render_contract::makeup_presets::{
     LayerChoice, LipChoice, LipFinish, LipShade, MakeupPresetsV2, OverrideState, ThemeChoice,
 };
 
-pub(crate) const DEFAULT_SKIN_PICKER_RGB: [f32; 3] = [226., 184., 162.];
+pub(super) fn skin_picker_rgb_modified(p: &AdjustParams) -> bool {
+    let defaults = AdjustParams::defaults();
+    (p.skin_picker_r - defaults.skin_picker_r).abs() > 0.5
+        || (p.skin_picker_g - defaults.skin_picker_g).abs() > 0.5
+        || (p.skin_picker_b - defaults.skin_picker_b).abs() > 0.5
+}
+
+pub(super) fn reset_skin_picker_rgb(p: &mut AdjustParams) {
+    let defaults = AdjustParams::defaults();
+    p.skin_picker_r = defaults.skin_picker_r;
+    p.skin_picker_g = defaults.skin_picker_g;
+    p.skin_picker_b = defaults.skin_picker_b;
+}
 
 /// Reference v2 catalog key maps matching `pm_sdk::overlays::makeup`.
 pub(crate) const MAKEUP_V2_THEME_IDS: [u8; 7] = [1, 2, 4, 13, 6, 12, 24];
@@ -182,12 +194,28 @@ pub(crate) enum Kind {
     MakeupV2(MakeupLayerKind),
 }
 
+mod bilateral;
+pub(crate) use bilateral::{BilateralPair, PairRole};
+
+/// A linked parent is active only when it produces a nonzero effective gain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Linkage {
+    Independent,
+    Chin,
+    Beard,
+    Stereo,
+    HairRemove,
+    HairSmooth,
+}
+
 pub(crate) struct Control {
     /// Stable binding ID, distinct from translated or repeated display labels.
     pub key: &'static str,
     pub label: &'static str,
     pub texture_channel: Option<u8>,
     pub absolute: Option<AbsolutePair>,
+    pub pair_role: PairRole,
+    pub linkage: Linkage,
     pub value: fn(&AdjustParams) -> f32,
     pub field: fn(&mut AdjustParams) -> &mut f32,
     pub kind: Kind,
@@ -198,7 +226,6 @@ pub(crate) struct Control {
     pub modifier_only: bool,
     pub requirement: Requirement,
     pub children: &'static [Control],
-    pub default: f32,
     pub min: f32,
     pub max: f32,
     pub colors: &'static [u32],
@@ -215,24 +242,37 @@ pub(crate) struct AbsolutePair {
 }
 
 impl Control {
+    pub(crate) fn default_value(&self) -> f32 {
+        (self.value)(AdjustParams::defaults())
+    }
+
+    pub(super) fn linked_active(&self, p: &AdjustParams) -> Option<bool> {
+        Some(match self.linkage {
+            Linkage::Independent => return None,
+            Linkage::Chin => p.chin_degrees() != [0.; 2],
+            Linkage::Beard => p.beard_degrees() != [0.; 2],
+            Linkage::Stereo => p.stereo_degrees() != [0.; 2],
+            Linkage::HairRemove => p.hair_remove_degrees() != [0.; 2],
+            Linkage::HairSmooth => p.hair_smooth_degree() > 0.0,
+        })
+    }
+
     pub(crate) fn is_modified(&self, p: &AdjustParams) -> bool {
-        if let Some(pair) = self.absolute {
-            return (pair.present)(p) || (self.value)(p) != 0.;
+        if let Some(modified) = self.pair_modified(p) {
+            return modified;
         }
         if let Some(bit) = self.texture_channel {
             if p.active_face >= 0. {
                 return p.skin_texture_edit().is_some_and(|e| e.mask & bit != 0);
             }
-            return (self.value)(p) != self.default;
+            return (self.value)(p) != self.default_value();
         }
         if matches!(self.kind, Kind::HairColor) {
             return p.hair_color_catalog != 1 || p.hair_color_preset != 0.;
         }
         if matches!(self.kind, Kind::SkinPicker) {
-            return p.skin_picker_amount > 0.01
-                || (p.skin_picker_r - DEFAULT_SKIN_PICKER_RGB[0]).abs() > 0.5
-                || (p.skin_picker_g - DEFAULT_SKIN_PICKER_RGB[1]).abs() > 0.5
-                || (p.skin_picker_b - DEFAULT_SKIN_PICKER_RGB[2]).abs() > 0.5;
+            return (p.skin_picker_amount - self.default_value()).abs() > 0.01
+                || skin_picker_rgb_modified(p);
         }
         if let Kind::MakeupV2(layer) = self.kind {
             return if let Some(v2) = p.makeup_presets {
@@ -260,21 +300,24 @@ impl Control {
                 }
             };
         }
-        if ((self.value)(p) - self.default).abs() > 0.01 {
-            return true;
-        }
-        false
+        ((self.value)(p) - self.default_value()).abs() > 0.01
     }
 
     /// True iff this control actually affects output pixels and requires portrait analysis.
     pub(crate) fn is_effectively_active(&self, p: &AdjustParams) -> bool {
-        if let Some(pair) = self.absolute {
-            return (pair.values)(p).iter().any(|v| v.abs() > 0.01);
+        if let Some(pair) = self.bilateral_pair(p) {
+            return !self.modifier_only && pair.sides().iter().any(|v| v.abs() > 0.01);
+        }
+        if self.pair_role == PairRole::Member {
+            return false;
         }
         if self.texture_channel.is_some() {
             let global = p.skin_texture_values();
             return global != Default::default() || p.skin_texture_overrides.iter().flatten()
                 .any(|edit| edit.resolve(global) != Default::default());
+        }
+        if let Some(active) = self.linked_active(p) {
+            return active;
         }
         if self.modifier_only {
             return false;
@@ -335,13 +378,12 @@ impl Control {
                 }
             }
             Kind::Switch => (self.value)(p) > 0.5,
-            Kind::Choice(_) | Kind::Slider => ((self.value)(p) - self.default).abs() > 0.01,
+            Kind::Choice(_) | Kind::Slider => ((self.value)(p) - self.default_value()).abs() > 0.01,
         }
     }
 
     pub(crate) fn reset(&self, p: &mut AdjustParams) {
-        if let Some(pair) = self.absolute {
-            (pair.write)(p, None);
+        if self.reset_pair(p) {
             return;
         }
         if let Some(bit) = self.texture_channel {
@@ -353,17 +395,15 @@ impl Control {
             return;
         }
         if matches!(self.kind, Kind::SkinPicker) {
-            p.skin_picker_amount = 0.;
-            p.skin_picker_r = DEFAULT_SKIN_PICKER_RGB[0];
-            p.skin_picker_g = DEFAULT_SKIN_PICKER_RGB[1];
-            p.skin_picker_b = DEFAULT_SKIN_PICKER_RGB[2];
+            p.skin_picker_amount = self.default_value();
+            reset_skin_picker_rgb(p);
             return;
         }
         if let Kind::MakeupV2(layer) = self.kind {
             reset_makeup_layer(p, layer);
             return;
         }
-        *(self.field)(p) = self.default;
+        *(self.field)(p) = self.default_value();
     }
 }
 
@@ -398,6 +438,8 @@ macro_rules! control {
                 label: $label,
                 texture_channel: None,
                 absolute: None,
+                pair_role: crate::beauty::schema::PairRole::Single,
+                linkage: crate::beauty::schema::Linkage::Independent,
                 value: |p| p.$field,
                 field: |p| &mut p.$field,
                 kind: crate::beauty::schema::Kind::Slider,
@@ -408,7 +450,6 @@ macro_rules! control {
                 modifier_only: false,
                 requirement: crate::beauty::schema::Requirement::None,
                 children: &[],
-                default: 0.,
                 min: 0.,
                 max: 100.,
                 colors: &[],
@@ -457,17 +498,17 @@ macro_rules! face_split {
             [],
             requirement: crate::beauty::schema::Requirement::Face,
             min: -100.,
+            pair_role: crate::beauty::schema::PairRole::SignedOffset,
             children: &[
-                face_slider!($left, $left_label),
-                face_slider!($right, $right_label),
+                face_slider!($left, $left_label, pair_role: crate::beauty::schema::PairRole::Member),
+                face_slider!($right, $right_label, pair_role: crate::beauty::schema::PairRole::Member),
             ]
             $(, $attr: $value)*
         )
     };
 }
 
-/// Unipolar `0..100` split slider (main drives both sides, left/right add per side), matching the
-/// original `LeftFaceLift 8025` / `RightFaceLift 8026` contract.
+/// Face slimming offers 0..100 while retaining signed legacy recipe values.
 macro_rules! face_split_unipolar {
     ($field:ident, $label:literal, $left:ident, $left_label:literal, $right:ident, $right_label:literal $(, $attr:ident: $value:expr)* $(,)?) => {
         control!(
@@ -475,9 +516,12 @@ macro_rules! face_split_unipolar {
             $label,
             [],
             requirement: crate::beauty::schema::Requirement::Face,
+            pair_role: crate::beauty::schema::PairRole::SignedOffset,
             children: &[
-                control!($left, $left_label, [], requirement: crate::beauty::schema::Requirement::Face),
-                control!($right, $right_label, [], requirement: crate::beauty::schema::Requirement::Face),
+                control!($left, $left_label, [], requirement: crate::beauty::schema::Requirement::Face,
+                    pair_role: crate::beauty::schema::PairRole::Member),
+                control!($right, $right_label, [], requirement: crate::beauty::schema::Requirement::Face,
+                    pair_role: crate::beauty::schema::PairRole::Member),
             ]
             $(, $attr: $value)*
         )

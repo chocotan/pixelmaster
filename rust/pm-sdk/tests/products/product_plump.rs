@@ -4,7 +4,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -228,16 +228,7 @@ fn scene(out: &Path, p: Portrait) -> Result<()> {
             json!({"regions":regions,"brighter_ge3":lifted,"chin":chin,"chin_peak":chin_peak}),
         )?;
         let path = out.join("plump_01_export.png");
-        s.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let exported = image::open(path)?.to_rgba8();
+        let exported = qa::export_png(&mut s, &recipe(100.), &path)?;
         let tile = s.render_region(&recipe(100.), l, t, w, b - t, false)?;
         let crop = imageops::crop_imm(&full, l, t, w, b - t).to_image();
         let tile_exact = tile.width == w && tile.height == b - t && tile.rgba == *crop.as_raw();

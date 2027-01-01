@@ -1,4 +1,5 @@
 //! Original-density S0 windows reuse the exact SourceMip WGSL without a full F32 source.
+use crate::passes::compute;
 use super::*;
 use crate::{export::{product_renderer::{source_mip_shader_source, OriginalLinearReader},
     SliceSource, SourceDescriptor, SourceReader, SourceWindow}, staging_ring::StagingRing, GpuContext};
@@ -201,14 +202,7 @@ impl SourceGpuMips {
                 label: Some("S0 bounded SourceMip"),
                 source: wgpu::ShaderSource::Wgsl(source_mip_shader_source().into()),
             });
-            Ok(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("S0 SourceMip"),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: ctx.pipeline_cache(),
-            }))
+            Ok(compute::pipeline(device, &module, None, "S0 SourceMip", "main", ctx.pipeline_cache()))
         })?;
         ctx.mark_pipeline_cache_dirty();
         Ok(Self { pipeline })
@@ -259,16 +253,17 @@ impl SourceGpuMips {
                             label: Some("S0 SourceMip global domain"), contents: bytemuck::cast_slice(&words), usage: wgpu::BufferUsages::UNIFORM,
                         });
                         let views = [input, target].map(|t| t.create_view(&Default::default()));
-                        let bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("S0 SourceMip window"), layout: &self.pipeline.get_bind_group_layout(0), entries: &[
+                        let bindings = compute::bind_group(
+                            &ctx.device, &self.pipeline, Some("S0 SourceMip window"), &[
                                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[0]) },
                                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
                                 wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
                             ],
-                        });
-                        let mut pass = encoder.begin_compute_pass(&Default::default());
-                        pass.set_pipeline(&self.pipeline); pass.set_bind_group(0, &bindings, &[]);
-                        pass.dispatch_workgroups(target.width().div_ceil(8), target.height().div_ceil(8), 1);
+                        );
+                        compute::dispatch(
+                            &mut encoder, &self.pipeline, &bindings, None,
+                            compute::groups_8x8([target.width(), target.height()]),
+                        );
                     }
                     let target = &textures.last().unwrap().texture;
                     let mut staging = StagingRing::default();

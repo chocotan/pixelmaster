@@ -1,9 +1,6 @@
 use pm_gpu_engine::export;
 pub use pm_gpu_engine::texture_pool;
 
-#[path = "../../test-support/reference_fixture.rs"]
-mod reference_fixture;
-
 #[path = "export/gpu.rs"]
 mod gpu;
 #[path = "export/planning.rs"]

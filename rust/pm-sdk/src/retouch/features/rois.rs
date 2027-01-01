@@ -1,7 +1,9 @@
 mod body_hair;
 mod face_eye;
+mod plump;
 mod projection;
 mod semantic_sample;
+#[cfg(test)]
 mod skin_masks;
 
 use std::sync::OnceLock;
@@ -9,20 +11,12 @@ use std::sync::OnceLock;
 use pm_ai::body_parser::LocalToneSemantic;
 
 use crate::retouch::features::{Context, MaskMode, Roi};
-use crate::retouch::registry::{is_tiled_stage, StageId, COUNT};
+use crate::retouch::registry::StageId;
 
 pub(super) use face_eye::{convex_hull_2d, eye_sclera_and_iris_core, point_in_convex_polygon};
 pub(super) use semantic_sample::SemanticPoint;
 
 impl Context {
-    #[allow(dead_code)]
-    pub(in crate::retouch) fn rects_for_strengths(&self, strengths: &[f32; COUNT]) -> Vec<[u32; 4]> {
-        (0..COUNT)
-            .filter(|&i| strengths[i] != 0.0 && !is_tiled_stage(i))
-            .flat_map(|i| self.rois(i).iter().map(|roi| roi.rect))
-            .collect()
-    }
-
     pub(in crate::retouch) fn rois(&self, stage: usize) -> &[Roi] {
         use LocalToneSemantic as Sem;
         use StageId as S;
@@ -42,12 +36,8 @@ impl Context {
                 | S::FaceContourLighting
                 | S::FaceDeoil,
             ) => &self.heads,
-            Some(S::FaceSkinUnify | S::Plump) => Self::derive_from_slice(
-                &self.plump_heads,
-                &self.heads,
-                Sem::FaceSkin,
-                MaskMode::FaceSkinNoMakeupProtect,
-            ),
+            Some(S::FaceSkinUnify) => self.protected_skin_rois(),
+            Some(S::Plump) => self.plump_rois(),
             Some(S::MakeupRemoval) => Self::derive_from_slice(
                 &self.makeup_removal_heads,
                 &self.heads,
@@ -125,6 +115,15 @@ impl Context {
             Some(S::ClothesWrinkle) => self.clothes_rois(),
             _ => &[],
         }
+    }
+
+    fn protected_skin_rois(&self) -> &[Roi] {
+        Self::derive_from_slice(
+            &self.protected_skin_heads,
+            &self.heads,
+            LocalToneSemantic::FaceSkin,
+            MaskMode::FaceSkinNoMakeupProtect,
+        )
     }
 
     fn derive_from_slice<'a>(

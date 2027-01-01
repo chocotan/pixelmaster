@@ -1,12 +1,16 @@
-//! Prepare each selected face in detection order. Expression and eye
-//! symmetry see the same post-TPS landmarks.
+//! Pass the expression and AI reshape landmarks into the local surgery kernels.
+use super::{
+    compose::Sampler,
+    ordered::{take_eye_refinement, FacePrefix, LocalWarp},
+};
 use super::{
     face, BrowField, CanonicalContourField, ChinWidth, CranialArchField, CrownMeshField, Face,
     FaceFrame, FaceGrid, FaceProtection, Fluency, ForeheadField, HairVolumeMeshField,
     LiquifyParams, MouthField, NoseField, OrganFields, PhotoAnalysis, PreparedFace, SlimRoute,
-    SmallFaceField, SmileField, TpsSymmetryField, UvMeshField,
+    SmallFaceField, UvMeshField,
 };
 use crate::warp::uv_mesh::neighbor_face_points;
+use std::borrow::Cow;
 
 pub(super) fn faces(
     analysis: &PhotoAnalysis,
@@ -23,6 +27,10 @@ pub(super) fn faces(
         grid,
         protection,
     };
+    let sampler = Sampler {
+        grid,
+        guard: protection.map(|v| v.semantic),
+    };
     let mut faces = Vec::new();
     for (idx, f) in analysis.context.faces.iter().enumerate() {
         if active_face.is_some_and(|sel| sel != idx) {
@@ -30,14 +38,12 @@ pub(super) fn faces(
         }
         let has_smooth_flow = fluency.owns(idx);
         let raw_frame = FaceFrame::from_face(f);
-        let warped_for_fluency = has_smooth_flow.then(|| fluency.forward(f));
-        let f_active: &Face = warped_for_fluency.as_ref().unwrap_or(f);
-        let frame = if warped_for_fluency.is_some() {
-            FaceFrame::from_face(f_active).or(raw_frame)
-        } else {
-            raw_frame
+        let (face, prefix) = FacePrefix::prepare(analysis, idx, liquify, &sampler, fluency);
+        let frame = match &face {
+            Cow::Borrowed(_) => raw_frame,
+            Cow::Owned(moved) => FaceFrame::from_face(moved).or(raw_frame),
         };
-        let entry = setup.prepare_face(idx, f_active, frame.as_ref(), has_smooth_flow);
+        let entry = setup.prepare_face(idx, &face, frame.as_ref(), has_smooth_flow, prefix);
         if has_smooth_flow || entry.layer_bounds().next().is_some() {
             faces.push(entry);
         }
@@ -60,6 +66,7 @@ impl Setup<'_> {
         f_active: &Face,
         frame: Option<&FaceFrame>,
         has_smooth_flow: bool,
+        prefix: FacePrefix,
     ) -> PreparedFace {
         let Self {
             analysis,
@@ -123,9 +130,7 @@ impl Setup<'_> {
                 fscale_y,
             )
         });
-        let tps_sym =
-            frame.and_then(|fr| TpsSymmetryField::build(f_active, fr, liquify, &neighbors));
-        let organs = self.prepare_organs(idx, f_active, frame, tps_sym.as_ref());
+        let organs = self.prepare_organs(idx, f_active, frame);
         PreparedFace {
             small_face,
             cranial,
@@ -135,7 +140,7 @@ impl Setup<'_> {
             contour,
             chin_width,
             forehead,
-            tps_sym,
+            prefix,
             organs,
         }
     }
@@ -145,27 +150,38 @@ impl Setup<'_> {
         idx: usize,
         f_active: &Face,
         frame: Option<&FaceFrame>,
-        tps_sym: Option<&TpsSymmetryField>,
     ) -> OrganFields {
-        let Self {
-            analysis,
-            liquify,
-            grid,
-            protection,
-            ..
-        } = *self;
-        let guard = protection.map(|view| view.semantic);
+        let grid = self.grid;
+        let analysis = self.analysis;
         let [sw, sh] = grid.source;
         let [sw_f, sh_f] = grid.source_px();
         let [fscale_x, fscale_y] = grid.scale;
-        let eye_sym_stats = if liquify.eye_sym > 0.01 {
-            guard.and_then(|g| g.eye_symmetry_stats(f_active, sw_f, sh_f))
+        // Already consumed by the earlier expression and symmetry stages.
+        let mut remaining = LiquifyParams {
+            smile: 0.,
+            smile_3d: 0.,
+            upper_lip: 0.,
+            eye_sym: 0.,
+            ..*self.liquify
+        };
+        // Negative M is after the contour. Positive M is a UV atlas control.
+        let negative_m = if remaining.mouth_m < 0. {
+            let p = LiquifyParams {
+                mouth_m: std::mem::take(&mut remaining.mouth_m),
+                ..Default::default()
+            };
+            LocalWarp::mouth(f_active, p, analysis, idx, grid)
         } else {
             None
         };
-        // Each local mesh consumes its own controls once. The remaining controls
-        // still use Mode B, including the 106-point compatibility path.
-        let mut remaining = *liquify;
+        let mut late = take_eye_refinement(&mut remaining);
+        let eye_refine =
+            frame.and_then(|fr| face::EyeField::take(f_active, fr, &mut late, grid.source_px()));
+        let centers = eye_refine.as_ref().map(|field| field.centers);
+        let liquid_warp = face::prepare_organ_warp(f_active, &late, sw, sh, centers);
+
+        // Only controls left after a successful mesh are sent to the
+        // analytic fallback, including faces with just 106 landmarks.
         let eye_mesh =
             frame.and_then(|fr| face::EyeField::take(f_active, fr, &mut remaining, [sw_f, sh_f]));
         let eye_centers = eye_mesh.as_ref().map(|field| field.centers);
@@ -178,61 +194,17 @@ impl Setup<'_> {
         );
         let mouth_mesh = MouthField::take(f_active, &mut remaining, analysis, idx);
         let brow_mesh = frame.and_then(|fr| BrowField::take(f_active, fr, &mut remaining));
-        // Fit expression and eye symmetry to the same post-TPS landmarks.
-        let warped_face = tps_sym
-            .filter(|_| liquify.eye_sym > 0.01 || liquify.smile > 0. || liquify.smile_3d > 0.)
-            .map(|sym| sym.forward_warp_face(f_active, guard, fscale_x, fscale_y));
-        let smile = SmileField::take(
-            warped_face.as_ref().unwrap_or(f_active),
-            &mut remaining,
-            analysis,
-            idx,
-        );
-        let eye_after_symmetry = warped_face.as_ref().filter(|_| liquify.eye_sym > 0.01);
-        let (eye_sym_tables, remaining_eye_stats) = if let Some(warped_face) = eye_after_symmetry {
-            let tables = face::build_eye_symmetry_geometry_tables(
-                warped_face,
-                liquify,
-                sw,
-                sh,
-                eye_sym_stats,
-            );
-            remaining.eye_sym = 0.0;
-            (tables, None)
-        } else {
-            (Vec::new(), eye_sym_stats)
-        };
-        let organ_tables = if remaining.organ_active() {
-            face::build_organ_geometry_tables_with_eye_sym(
-                f_active,
-                &remaining,
-                sw,
-                sh,
-                remaining_eye_stats,
-                eye_centers,
-            )
-        } else {
-            Vec::new()
-        };
-        let organ_bounds = if let Some(fr) = frame {
-            let r = fr.bw.max(fr.fh) * 1.15;
-            [
-                fr.face_center[0] - r,
-                fr.face_center[1] - r,
-                fr.face_center[0] + r,
-                fr.face_center[1] + r,
-            ]
-        } else {
-            [0.0, 0.0, sw_f, sh_f]
-        };
+        let organ_warp = face::prepare_organ_warp(f_active, &remaining, sw, sh, eye_centers);
+        let organ_bounds = grid.organ_bounds(frame);
         OrganFields {
-            smile,
+            negative_m,
+            eye_refine,
+            liquid_warp,
             brow_mesh,
             mouth_mesh,
             nose_mesh,
             eye_mesh,
-            eye_sym_tables,
-            organ_tables,
+            organ_warp,
             organ_bounds,
         }
     }

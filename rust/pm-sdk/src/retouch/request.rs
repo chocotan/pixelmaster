@@ -142,25 +142,24 @@ impl StageRoute {
     pub const DARK_CIRCLES_CONTRACT: &'static str = "hyq_eye_194";
 
     /// The session key is shared by foreground acquisition and background warmup.
-    pub fn pool_contract(self, id: StageId) -> Option<&'static str> {
+    pub fn pool_contract(self) -> Option<&'static str> {
         if self.model_source() != ModelSource::Pool {
             return None;
         }
         Some(match self {
             Self::EyeBag => "qyd_1024_dual_head_wocan_v1",
             Self::DarkCircles => Self::DARK_CIRCLES_CONTRACT,
-            _ if id.is_tiled() => "tiled",
             _ => "single_pass",
         })
     }
 
-    pub fn prewarm_contract(self, id: StageId) -> Option<&'static str> {
+    pub fn prewarm_contract(self) -> Option<&'static str> {
         // The generic warmup uses a masked 4-channel tensor. Only the native
         // eye adapter can bind the dual-head RGB graph's t57 input.
         if self == Self::DarkCircles {
             return None;
         }
-        self.pool_contract(id)
+        self.pool_contract()
     }
 
     pub fn verify_pool_inputs(self, dir: &Path) -> anyhow::Result<()> {

@@ -140,22 +140,21 @@ pub(super) fn runtime_device(backend: Backend, hub: &cache_hub::SessionCacheHub)
 pub(super) fn runtime_contract(
     path: &Path,
     device: &str,
-    hub: &cache_hub::SessionCacheHub,
+    _hub: &cache_hub::SessionCacheHub,
     library: Option<&Path>,
 ) -> Result<[u8; 32]> {
     let decoder = decoder_identity(path);
     let cpu = device == "cpu";
     let runtime = pm_ai::session::probe_ort_fingerprint(library)?;
-    let mut cpu_only = cpu;
     #[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
-    if !cpu {
-        let renderer = hub
+    let cpu_only = cpu || {
+        let renderer = _hub
             .renderer_identity()
             .context("missing analysis renderer")?;
-        cpu_only = pm_ai::session::probe_render_device(&renderer)?.is_none();
-    }
+        pm_ai::session::probe_render_device(&renderer)?.is_none()
+    };
     #[cfg(not(all(target_os = "linux", feature = "wgpu-backend")))]
-    let _ = hub;
+    let cpu_only = cpu;
     let policy = format!(
         "{:?}:{:?}:{}",
         AnalysisModelKind::Scrfd.providers(cpu_only),

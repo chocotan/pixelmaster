@@ -13,7 +13,6 @@ pub(in crate::retouch) fn sparse_deltas(
     raw_wrinkles: Option<(&mut HashMap<u64, Vec<f32>>, u64)>,
     cancel: &CancellationToken,
 ) -> Result<(Vec<SparseDeltaPatch>, Vec<CachedFeatureDelta512>)> {
-    let w = cache.base.width;
     let rois = cache
         .features
         .as_ref()
@@ -21,19 +20,12 @@ pub(in crate::retouch) fn sparse_deltas(
         .rois(stage)
         .to_vec();
     let stage_id = StageId::from_index(stage).context("invalid retouch stage id")?;
-    let (edge, normalize_multi_roi) = match stage_id.spec().exec {
-        ExecKind::RoiPatch { .. } if stage_id.spec().square_edge().is_none() =>
-            anyhow::bail!("Aligned142 requires native Textured composition"),
-        ExecKind::RoiPatch {
-            edge,
-            normalize_multi_roi,
-        } => (edge, normalize_multi_roi),
-        ExecKind::TiledFullFrame { .. } => (512, false),
-    };
+    let spec = stage_id.spec();
+    let edge = spec.square_edge().context("Aligned142 requires native Textured composition")?;
     let rois_len = rois.len();
-    let is_qsf_multi = matches!(stage_id, StageId::HairFlyaway | StageId::HairStrand) && rois_len > 1;
-    let do_feather = stage_id == StageId::ArmpitFold
-        || ((normalize_multi_roi || matches!(stage_id, StageId::HairFlyaway | StageId::HairStrand)) && rois_len > 1);
+    let alpha_policy = spec.sparse_alpha();
+    let is_qsf_multi = spec.is_strand_repair() && rois_len > 1;
+    let do_feather = spec.feather_patch(rois_len);
     let mut patches = Vec::with_capacity(rois_len);
     let mut patch_meta = Vec::with_capacity(rois_len);
     let mut qsf_weights: Vec<Vec<f32>> = if is_qsf_multi {
@@ -219,7 +211,7 @@ pub(in crate::retouch) fn sparse_deltas(
                             let m11 = mask_px[row1 + ix1];
                             let mask_val =
                                 (m00 * itx + m10 * tx) * ity + (m01 * itx + m11 * tx) * ty;
-                            let alpha = endpoint_alpha(stage_id, mask_val);
+                            let alpha = endpoint_alpha(alpha_policy, mask_val);
                             if alpha <= 0.0 {
                                 continue;
                             }
@@ -253,76 +245,29 @@ pub(in crate::retouch) fn sparse_deltas(
                         }
                     });
             } else {
-                upsample_standard_patch(
-                    &UpsampleStdParams {
-                        stage_id,
-                        edge,
-                        full_rw: rw,
-                        full_rh: rh,
-                        cw: rw,
-                        ch: rh,
-                        off_x: 0,
-                        off_y: 0,
-                        bw_f,
-                        bh_f,
-                        do_feather,
-                        is_qsf_multi,
-                        mask_px,
-                        delta_512: delta_512_ref,
-                        gate_roi: Some(gate_roi.as_slice()),
-                        x0s: &x0s,
-                        x1s: &x1s,
-                        xts: &xts,
-                    },
-                    &mut delta_roi,
-                    &mut qsf_weights,
-                );
-                if matches!(stage_id, StageId::FaceDeoil | StageId::FaceMole) && rw.max(rh) > edge {
-                    let src = if let Some(full_rgb) = running_rgb {
-                        qyg_hd_glint::HdSourceCanvas::RgbF32 {
-                            rgb: full_rgb,
-                            canvas_w: w as usize,
-                        }
-                    } else if let Some(base_rgb) = cache.base_rgb_f32.as_deref() {
-                        qyg_hd_glint::HdSourceCanvas::RgbF32 {
-                            rgb: base_rgb,
-                            canvas_w: w as usize,
-                        }
-                    } else {
-                        qyg_hd_glint::HdSourceCanvas::RgbaU8 {
-                            rgba: &cache.base.rgba,
-                            canvas_w: w as usize,
-                        }
-                    };
-                    if stage_id == StageId::FaceDeoil {
-                        qyg_hd_glint::apply_qyg_hd_glint_to_patch(
-                            &mut delta_roi,
-                            src,
-                            rect,
-                            0,
-                            0,
-                            rw,
-                            rh,
-                            edge,
-                            &x0s,
-                            &x1s,
-                            &xts,
-                        );
-                    } else {
-                        qyg_hd_glint::apply_quzhi_hd_dark_core_to_patch(
-                            &mut delta_roi,
-                            src,
-                            rect,
-                            0,
-                            0,
-                            rw,
-                            rh,
-                            edge,
-                            &x0s,
-                            &x1s,
-                            &xts,
-                        );
-                    }
+                let projection = UpsampleStdParams {
+                    stage_id,
+                    edge,
+                    full_rw: rw,
+                    full_rh: rh,
+                    cw: rw,
+                    ch: rh,
+                    off_x: 0,
+                    off_y: 0,
+                    bw_f,
+                    bh_f,
+                    do_feather,
+                    is_qsf_multi,
+                    mask_px,
+                    delta_512: delta_512_ref,
+                    gate_roi: Some(gate_roi.as_slice()),
+                    x0s: &x0s,
+                    x1s: &x1s,
+                    xts: &xts,
+                };
+                upsample_standard_patch(&projection, &mut delta_roi, &mut qsf_weights);
+                if let Some(correction) = spec.detail_correction().filter(|_| rw.max(rh) > edge) {
+                    projection.correct_detail(correction, &mut delta_roi, detail_source(cache, running_rgb), rect);
                 }
             }
         }

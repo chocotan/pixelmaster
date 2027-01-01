@@ -27,14 +27,18 @@ pub(super) struct BackendState {
     pub private_file_cache: Option<super::private_file_cache::ScopedPrivateFileCurves>,
 }
 impl BackendState {
-    pub fn source_params(&self,params:&crate::AdjustParams)->Result<crate::AdjustParams> {
-        let mut packed=*params;
-        if let Some(amount)=self.raw_amount {
-            anyhow::ensure!(params.ai_denoise_amount==amount*100.,"RAW amount differs from accepted source; prepare/publish the requested amount first");
-            packed.ai_denoise_amount=0.;
+    pub fn source_params(&self, params: &crate::AdjustParams) -> Result<crate::AdjustParams> {
+        let mut packed = *params;
+        if let Some(amount) = self.raw_amount {
+            anyhow::ensure!(
+                params.ai_denoise_amount == amount * 100.0,
+                "RAW amount differs from accepted source; prepare/publish the requested amount first"
+            );
+            packed.reset_raw_denoise();
         }
         Ok(packed)
     }
+
     pub fn replace_curve(&mut self, channel: u8, points: &[(f32, f32)]) -> Result<()> {
         let mut candidate = self.curves.clone();
         candidate.replace(channel, points)?;

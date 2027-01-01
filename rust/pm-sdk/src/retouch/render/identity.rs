@@ -18,12 +18,23 @@ impl MaterialScope {
         for byte in digest {
             write!(&mut origin, "{byte:02x}")?;
         }
+        // The published G1 draw changes the actual L1 source. Its install
+        // revision is local, but this key is shared across renderer workers.
+        if let Some(draw) = session.sync.gingiva_key {
+            origin.push_str(":g");
+            for byte in draw.digest {
+                write!(&mut origin, "{byte:02x}")?;
+            }
+        }
         origin.push(':');
         origin.push(if params.makeup_protect > 0.5 {
             '1'
         } else {
             '0'
         });
+        if crate::retouch::makeup_protect::beard_enabled(params) {
+            origin.push('b');
+        }
         let mut revision = [0; 8];
         revision.copy_from_slice(&digest[..8]);
         Ok(Self {

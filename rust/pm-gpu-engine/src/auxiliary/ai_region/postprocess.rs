@@ -21,17 +21,6 @@ pub struct PostprocessPlan {
 }
 impl PostprocessPlan {
     pub fn new(transaction: AiTransaction, output: &OwnedTensorBundle) -> Result<Self> {
-        Self::build(transaction, output, false)
-    }
-    /// Development-only hard morphology; separate from current Body29 semantics.
-    pub fn native_aot(transaction: AiTransaction, output: &OwnedTensorBundle) -> Result<Self> {
-        Self::build(transaction, output, true)
-    }
-    fn build(
-        transaction: AiTransaction,
-        output: &OwnedTensorBundle,
-        native_aot: bool,
-    ) -> Result<Self> {
         transaction.validate()?;
         transaction.validate_bundle(output.descriptor(), TensorDirection::Output)?;
         ensure!(
@@ -39,18 +28,6 @@ impl PostprocessPlan {
             "RawNIND finish belongs to raw_denoise"
         );
         let mut u = Uniform::default();
-        let body_native = transaction.model == TensorModel::BodyParser && !native_aot;
-        u.params[0] = u32::from(body_native);
-        if body_native {
-            ensure!(
-                output.nchw(0)?.0 == [1, 29, 512, 384],
-                "BodyParser logits must be [1,29,512,384]"
-            );
-            ensure!(
-                output.values().iter().all(|v| v.is_finite()),
-                "BodyParser logits contain non-finite values"
-            );
-        }
         let pixels = match transaction.model {
             TensorModel::FaceParser | TensorModel::BodyParser | TensorModel::Lama => {
                 ensure!(
@@ -68,12 +45,22 @@ impl PostprocessPlan {
                         "LaMa prediction must be [1,3,512,512]"
                     );
                 } else if transaction.model == TensorModel::FaceParser {
-                    ensure!(batch == 1 && matches!(c, 22 | 26), "FaceParser requires 22 or 26 channels");
-                    ensure!(output.values().iter().all(|v| v.is_finite()), "non-finite FaceParser logits");
+                    ensure!(
+                        batch == 1 && matches!(c, 22 | 26),
+                        "FaceParser requires 22 or 26 channels"
+                    );
+                    ensure!(
+                        output.values().iter().all(|v| v.is_finite()),
+                        "non-finite FaceParser logits"
+                    );
                 } else {
                     ensure!(
-                        (2..=256).contains(&c),
-                        "parser class count exceeds native bounds"
+                        [batch, c, h, w] == [1, 29, 512, 384],
+                        "BodyParser logits must be [1,29,512,384]"
+                    );
+                    ensure!(
+                        output.values().iter().all(|v| v.is_finite()),
+                        "BodyParser logits contain non-finite values"
                     );
                 }
                 let (ow, oh, channels) = if transaction.model == TensorModel::FaceParser {
@@ -90,7 +77,11 @@ impl PostprocessPlan {
                     )
                 };
                 // The shader reads source.z classes. The resource plan still covers the entire tensor.
-                let classes = if transaction.model == TensorModel::FaceParser { 22 } else { c };
+                let classes = if transaction.model == TensorModel::FaceParser {
+                    22
+                } else {
+                    c
+                };
                 u.source = [w, h, classes, 0];
                 u.output = [ow, oh, channels, 0];
                 Some(MappingDescriptor::tight(
@@ -109,13 +100,13 @@ impl PostprocessPlan {
         let plan = if let Some(d) = pixels {
             let small = u64::from(u.source[0]) * u64::from(u.source[1]) * 4;
             let dst = u64::from(d.width) * u64::from(d.height) * 4;
-            // Upload + classes + small mask + chroma + final; readback and both host copies.
-            let scratch = if body_native { dst } else { small };
-            ResourcePlan::new(
-                bytes + small + scratch + 16 + dst,
-                dst,
-                2 * dst + 2 * d.byte_len,
-            )?
+            // Only Body needs a full-resolution skin mask and chroma reference.
+            let scratch = match transaction.model {
+                TensorModel::BodyParser => small + dst + 16,
+                TensorModel::FaceParser => small,
+                _ => 0,
+            };
+            ResourcePlan::new(bytes + scratch + dst, dst, 2 * dst + 2 * d.byte_len)?
         } else {
             ensure!(
                 bytes <= 100_000_000,
@@ -141,8 +132,7 @@ impl PostprocessPlan {
     }
 }
 impl AiRegionPass {
-    /// `original` is the selected crop at output extent for current Body29, at logits
-    /// extent for the AOT prototype, or the repaired ROI at output extent for LaMa.
+    /// `original` is the Body29 crop or repaired LaMa ROI at output extent.
     /// `mask` stores one validated U8 mask sample per u32 and carries auxiliary_revision.
     pub fn postprocess(
         &self,
@@ -167,12 +157,7 @@ impl AiRegionPass {
         if model == TensorModel::BodyParser || model == TensorModel::Lama {
             let (buffer, d) =
                 original.ok_or_else(|| anyhow::anyhow!("postprocess original required"))?;
-            let extent = if model == TensorModel::Lama || u.params[0] == 1 {
-                [u.output[0], u.output[1]]
-            } else {
-                [u.source[0], u.source[1]]
-            };
-            check_image(d, t, extent, 4, t.source_revision)?;
+            check_image(d, t, [u.output[0], u.output[1]], 4, t.source_revision)?;
             check_buffer(buffer, d.byte_len)?;
         }
         if model == TensorModel::Lama {
@@ -183,7 +168,13 @@ impl AiRegionPass {
         }
         let mut sizes = vec![plan.input.byte_len];
         if plan.output.is_some() {
-            sizes.extend([small, dst, 16]);
+            sizes.push(dst);
+            if model != TensorModel::Lama {
+                sizes.push(small);
+            }
+            if model == TensorModel::BodyParser {
+                sizes.push(16);
+            }
         }
         if let Some((buffer, _)) = original {
             sizes.push(buffer.size());
@@ -200,13 +191,6 @@ impl AiRegionPass {
         let uniform = upload_uniform(device, u);
         let mut encoder = device.create_command_encoder(&Default::default());
         let payload = if let Some(d) = plan.output {
-            let classes = storage(device, small, "AI argmax classes");
-            let small_mask = storage(
-                device,
-                if u.params[0] == 1 { dst } else { small },
-                "AI morphology mask",
-            );
-            let reference = storage(device, 16, "AI chroma metadata");
             let result = storage(device, dst, "AI processed pixels");
             if model == TensorModel::Lama {
                 self.lama.encode(
@@ -222,6 +206,7 @@ impl AiRegionPass {
                     groups(d.width, d.height),
                 );
             } else {
+                let classes = storage(device, small, "AI argmax classes");
                 self.argmax.encode(
                     device,
                     &mut encoder,
@@ -235,8 +220,10 @@ impl AiRegionPass {
                         &[(0, &uniform), (2, &classes), (3, &result)],
                         groups(d.width, d.height),
                     );
-                } else if u.params[0] == 1 {
+                } else {
                     let rgba = original.unwrap().0;
+                    let skin = storage(device, dst, "Body skin mask");
+                    let reference = storage(device, 16, "Body chroma metadata");
                     self.body_chroma.encode(
                         device,
                         &mut encoder,
@@ -246,7 +233,7 @@ impl AiRegionPass {
                     self.body_semantic.encode(
                         device,
                         &mut encoder,
-                        &[(0, &uniform), (6, &input), (4, &small_mask)],
+                        &[(0, &uniform), (6, &input), (4, &skin)],
                         groups(d.width, d.height),
                     );
                     self.body_finish.encode(
@@ -256,35 +243,9 @@ impl AiRegionPass {
                             (0, &uniform),
                             (2, rgba),
                             (3, &reference),
-                            (4, &small_mask),
+                            (4, &skin),
                             (5, &result),
                         ],
-                        groups(d.width, d.height),
-                    );
-                } else {
-                    let rgba = original.unwrap().0;
-                    self.chroma.encode(
-                        device,
-                        &mut encoder,
-                        &[(0, &uniform), (1, &classes), (2, rgba), (3, &reference)],
-                        [1, 1, 1],
-                    );
-                    self.morphology.encode(
-                        device,
-                        &mut encoder,
-                        &[
-                            (0, &uniform),
-                            (1, &classes),
-                            (2, rgba),
-                            (3, &reference),
-                            (4, &small_mask),
-                        ],
-                        groups(u.source[0], u.source[1]),
-                    );
-                    self.resample.encode(
-                        device,
-                        &mut encoder,
-                        &[(0, &uniform), (4, &small_mask), (5, &result)],
                         groups(d.width, d.height),
                     );
                 }

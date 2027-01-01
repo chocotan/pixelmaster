@@ -3,7 +3,7 @@ use crate::retouch::features::Roi;
 use crate::retouch::keys::StageQuality;
 use crate::retouch::params::{l1_params_for_zones, non_face_l1_params};
 use crate::retouch::registry::{
-    is_non_face_feature_stage, material_warp_footprint, uses_blemish_input, uses_body_unify_input, ExecKind, StageId,
+    is_non_face_feature_stage, material_warp_footprint, uses_blemish_input, uses_body_unify_input, StageId,
 };
 use crate::retouch::{View, CORE, HALO};
 use crate::{AdjustParams, Session};
@@ -36,7 +36,9 @@ impl RetouchQualityClass {
 #[repr(u8)]
 pub(super) enum PayloadKind {
     FeatureDelta512 = 1,
+    #[cfg(test)]
     EndpointRgb = 2,
+    #[cfg(test)]
     TiledBlockRgb = 3,
 }
 
@@ -126,49 +128,6 @@ pub(super) fn compute_sparse_roi_manifest_identity(
         let (mode_tag, mode_arg) = roi.mode.encode_parts();
         buf.push(mode_tag);
         buf.extend_from_slice(&mode_arg.to_le_bytes());
-    }
-    sha256_bytes(&buf)
-}
-
-pub(super) fn compute_preview_endpoint_manifest_identity(
-    canvas: (u32, u32),
-    need_rect: Option<[u32; 4]>,
-    mask_slot: usize,
-    coord_space: &str,
-) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(64);
-    buf.extend_from_slice(&canvas.0.to_le_bytes());
-    buf.extend_from_slice(&canvas.1.to_le_bytes());
-    buf.extend_from_slice(&(mask_slot as u32).to_le_bytes());
-    match need_rect {
-        Some(r) => {
-            buf.push(1);
-            for coord in r {
-                buf.extend_from_slice(&coord.to_le_bytes());
-            }
-        }
-        None => buf.push(0),
-    }
-    buf.extend_from_slice(coord_space.as_bytes());
-    sha256_bytes(&buf)
-}
-
-pub(super) fn compute_tiled_block_manifest_identity(
-    full_w: u32,
-    full_h: u32,
-    gx: u32,
-    gy: u32,
-    blk_w: u32,
-    blk_h: u32,
-    core: u32,
-    halo: u32,
-) -> [u8; 32] {
-    let mut buf = [0u8; 32];
-    for (slot, val) in [full_w, full_h, gx, gy, blk_w, blk_h, core, halo]
-        .into_iter()
-        .enumerate()
-    {
-        buf[slot * 4..slot * 4 + 4].copy_from_slice(&val.to_le_bytes());
     }
     sha256_bytes(&buf)
 }
@@ -318,7 +277,8 @@ impl Session {
     fn effective_mask_digest(&self, params: &AdjustParams) -> [u8; 32] {
         let mut buf = Vec::with_capacity(72);
         // Protected upstream model inputs now restore the acne and face groups separately.
-        buf.push(if params.makeup_protect > 0.5 { 2 } else { 0 });
+        buf.push((u8::from(params.makeup_protect > 0.5) << 1)
+            | u8::from(crate::retouch::makeup_protect::beard_enabled(params)));
         buf.extend_from_slice(&params.active_face.to_bits().to_le_bytes());
         buf.extend_from_slice(&crate::retouch::role_routing::role_policy_key(params).to_le_bytes());
         let cm = *self
@@ -357,19 +317,7 @@ impl Session {
             return None;
         }
 
-        let (edge, multihead_6ch, normalize_multi_roi, tiling_mode) = match stage_id.spec().exec {
-            ExecKind::RoiPatch { .. } if stage_id.spec().square_edge().is_none() => return None,
-            ExecKind::RoiPatch {
-                edge,
-                normalize_multi_roi,
-            } => (
-                edge,
-                stage_id == StageId::FaceBlemish,
-                normalize_multi_roi,
-                "single_pass",
-            ),
-            ExecKind::TiledFullFrame { .. } => (CORE as usize, false, false, "tiled"),
-        };
+        let edge = stage_id.spec().square_edge()?;
         let gpu_coord = self.cache_hub.gpu_coordinator();
         let provider_id = gpu_coord.device_key().canonical_uuid_or_key();
         let ep_id = if self.config.backend == crate::config::Backend::Cpu
@@ -395,22 +343,32 @@ impl Session {
             edge,
             CORE,
             HALO,
-            multihead_6ch,
-            normalize_multi_roi,
+            stage_id == StageId::FaceBlemish,
+            stage_id.spec().roi.normalize_multi_roi,
             coord_space,
             ep_id,
             &provider_id,
-            tiling_mode,
+            "single_pass",
             REQUEST_CACHE_PRODUCER_REV,
         );
         let mut upstream_identity =
             PersistentRetouchKey::canonical_upstream_digest(expected_up).ok()?;
         // Strengths alone cannot detect an upstream model replacement across processes.
+        let reads_mouth = |id: StageId| {
+            id.spec().material_warp_footprint().intersects(crate::retouch::WarpZoneMask::MOUTH)
+        };
+        let mut uses_mouth = reads_mouth(stage_id);
         for id in crate::retouch::registry::model_producers(stage_id, ctx.strengths) {
+            uses_mouth |= reads_mouth(id);
             let digests = self.retouch.last_model_digests[id.index()]?;
             upstream_identity = sha256_bytes(
                 &serde_json::to_vec(&(upstream_identity, id.index(), digests)).ok()?,
             );
+        }
+        // Include a G1 source replacement even when a downstream stage only
+        // consumes it through the ordered output of a mouth-sensitive producer.
+        if let Some(draw) = self.sync.gingiva_key.filter(|_| uses_mouth) {
+            upstream_identity = sha256_bytes(&[upstream_identity, draw.digest].concat());
         }
 
         // A strength signature alone cannot identify a face-conditioned body

@@ -1,4 +1,4 @@
-use super::{Desktop, Leave};
+use super::{Desktop, ExportEntry, Leave};
 use crate::{
     i18n::{self, is_en, tr, tr_str, Lang},
     icons,
@@ -6,7 +6,8 @@ use crate::{
         self,
         widgets::{truncate, Palette},
     },
-    style::{self, COMMAND_KEY},
+    shortcuts::CommandId as Cmd,
+    style,
     widgets::at,
 };
 use egui::{vec2, Align2, FontId, Rect, Sense, Ui};
@@ -53,9 +54,9 @@ impl Desktop {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if dirty {
                 if is_en() {
-                    format!("Project Menu · {title} (Unsaved changes · {COMMAND_KEY}+S to save)")
+                    format!("Project Menu · {title} (Unsaved changes · {} to save)", Cmd::Save.label())
                 } else {
-                    format!("项目菜单 · {title}（有未保存更改 · {COMMAND_KEY}+S 保存）")
+                    format!("项目菜单 · {title}（有未保存更改 · {} 保存）", Cmd::Save.label())
                 }
             } else {
                 format!("{} · {title}", tr("项目菜单"))
@@ -120,21 +121,9 @@ impl Desktop {
             .size
             .map(|s| (s.width, s.height))
             .or_else(|| self.editor.info.as_ref().map(|i| (i.width, i.height)));
-        let latency = self.editor.info.as_ref().map(|_| {
-            let ms = self.editor.sdk_ms.max(0.0);
-            if ms >= 1000.0 {
-                format!("{:.2} s", ms / 1000.0)
-            } else {
-                format!("{ms:.1} ms")
-            }
-        });
-
         let mut summary = name.to_string();
         if let Some((w, h)) = dims {
             summary.push_str(&format!(" · {w}×{h}"));
-        }
-        if let Some(lat) = &latency {
-            summary.push_str(&format!(" · {lat}"));
         }
 
         ui.painter().text(
@@ -150,26 +139,6 @@ impl Desktop {
         let mut tip = photo.path.display().to_string();
         if let Some((w, h)) = dims {
             tip.push_str(&format!("\n{w} × {h} px"));
-        }
-        if self.editor.info.is_some() {
-            let shown_ms = self.editor.sdk_ms.max(0.0);
-            if self.editor.last_e2e_ms > 0.0 {
-                if is_en() {
-                    tip.push_str(&format!(
-                        "\nSDK render: {shown_ms:.1} ms · E2E display: {:.1} ms",
-                        self.editor.last_e2e_ms
-                    ));
-                } else {
-                    tip.push_str(&format!(
-                        "\nSDK 推理/渲染：{shown_ms:.1} ms · 端到端到屏：{:.1} ms",
-                        self.editor.last_e2e_ms
-                    ));
-                }
-            } else if is_en() {
-                tip.push_str(&format!("\nSDK render: {shown_ms:.1} ms"));
-            } else {
-                tip.push_str(&format!("\nSDK 渲染耗时：{shown_ms:.1} ms"));
-            }
         }
         ui.interact(file, ui.id().with("current-file"), Sense::hover())
             .on_hover_text(tip);
@@ -196,10 +165,10 @@ impl Desktop {
         );
         menu_divider(ui, p);
 
-        if menu_row(ui, p, true, "保存项目", Some("Ctrl + S")) {
+        if menu_row(ui, p, true, "保存项目", Some(Cmd::Save)) {
             self.save(ui.ctx());
         }
-        if menu_row(ui, p, true, "导入图片…", Some("Ctrl + O")) {
+        if menu_row(ui, p, true, "导入图片…", Some(Cmd::Import)) {
             self.command(ui.ctx(), library::Command::PickFiles);
         }
         if menu_row(ui, p, true, "导入文件夹…", None) {
@@ -225,30 +194,18 @@ impl Desktop {
         menu_divider(ui, p);
 
         let has_photo = self.photo().is_some();
-        if menu_row(ui, p, has_photo, "导出照片…", Some("Ctrl + E")) {
-            if self.export.busy() || self.finish_exclusive_activity(true) {
-                self.export.open = true;
-            } else {
-                self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再导出"));
-            }
+        if menu_row(ui, p, has_photo, "导出照片…", Some(Cmd::Export)) {
+            self.request_export(ExportEntry::Menu);
         }
-        if menu_row(ui, p, has_photo, "快速导出", Some("Ctrl + Shift + E")) {
-            if self.finish_exclusive_activity(true) {
-                self.quick_export(ui.ctx());
-            } else {
-                self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再导出"));
-            }
+        if menu_row(ui, p, has_photo, "快速导出", Some(Cmd::QuickExport)) {
+            self.quick_export(ui.ctx());
         }
-        if menu_row(ui, p, has_photo, "复制参数", Some("Ctrl + Shift + C")) {
+        if menu_row(ui, p, has_photo, "复制参数", Some(Cmd::CopySettings)) {
             self.copy_settings();
         }
         let has_copied = self.workspace.copied.is_some();
-        if menu_row(ui, p, has_photo && has_copied, "粘贴参数", Some("Ctrl + Shift + V")) {
-            if self.finish_exclusive_activity(true) {
-                self.paste_settings();
-            } else {
-                self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再粘贴参数"));
-            }
+        if menu_row(ui, p, has_photo && has_copied, "粘贴参数", Some(Cmd::PasteSettings)) {
+            self.paste_from_menu();
         }
         let can_sync = self
             .doc
@@ -256,10 +213,8 @@ impl Desktop {
             .is_some_and(|d| d.project.photos.len() > 1)
             && self.editor.info.is_some()
             && !self.editor.activity.is_composing();
-        if menu_row(ui, p, can_sync, "同步设置", Some("Ctrl + Shift + S"))
-            && self.finish_exclusive_activity(true)
-        {
-            self.workspace.open_sync();
+        if menu_row(ui, p, can_sync, "同步设置", Some(Cmd::SyncSettings)) {
+            self.request_sync(None);
         }
         menu_divider(ui, p);
 
@@ -376,7 +331,7 @@ impl Desktop {
         if submit {
             let trimmed = next_name.trim().to_owned();
             if self.dirty() {
-                self.notify(tr("请先按 Ctrl+S 保存当前更改后再重命名项目"));
+                self.notify(Cmd::Save.hint(tr("请先保存当前更改后再重命名项目")));
             } else if let Ok(meta) = std::fs::symlink_metadata(&path) {
                 if let Ok(stamp) = library::FileStamp::new(&meta) {
                     self.command(ctx, library::Command::Rename(path, trimmed, stamp));
@@ -408,7 +363,7 @@ impl Desktop {
             &mut active,
         ) {
             let gallery = active == 0;
-            if self.finish_exclusive_activity(true) {
+            if self.settle_activity() {
                 if !gallery {
                     let doc = self.doc.as_ref().unwrap();
                     if let Some(index) = self.strip.edit_target(doc, self.editor.index) {
@@ -443,7 +398,7 @@ fn menu_row(
     p: Palette,
     enabled: bool,
     label: &str,
-    shortcut: Option<&str>,
+    shortcut: Option<Cmd>,
 ) -> bool {
     menu_row_raw(ui, p, enabled, tr_str(label).as_ref(), shortcut)
 }
@@ -453,7 +408,7 @@ fn menu_row_raw(
     p: Palette,
     enabled: bool,
     label: &str,
-    shortcut: Option<&str>,
+    shortcut: Option<Cmd>,
 ) -> bool {
     let width = ui.available_width().max(220.);
     let (rect, resp) = ui.allocate_exact_size(
@@ -475,8 +430,8 @@ fn menu_row_raw(
         FontId::proportional(12.5),
         fg,
     );
-    if let Some(sc) = shortcut {
-        let sc = sc.replace("Ctrl", COMMAND_KEY);
+    if let Some(command) = shortcut.filter(|_| enabled) {
+        let sc = command.label();
         ui.painter().text(
             rect.right_center() - vec2(12., 0.),
             Align2::RIGHT_CENTER,

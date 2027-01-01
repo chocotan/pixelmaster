@@ -1,148 +1,30 @@
 //! Native SXB v2 decoupled 384x576 double-chin stages (`Role::Fold` before `JawlineEnhance`,
 //! `Role::Shadow` after `JawlineEnhance`). Opted in when `double_chin_{fold,shadow}.onnx`
 //! and the pinned 1536 LM194 template are installed.
+use super::affine::{Points194, Similarity};
 use super::*;
 use crate::masks::hlf::fill_polygon_u8;
 use anyhow::ensure;
 use pm_ai::sxb_v2::{self, Role, SXB_V2_H, SXB_V2_PIXELS, SXB_V2_W};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
-use sha2::{Digest, Sha256};
 
-const TEMPLATE_SHA: &str = "47dac2f50869a85a6ecea8431af81a3fe616bd4b32249f699b3a089d828ec2cc";
 const CANON_SIDE: f64 = 1536.0;
-type Points194 = [[f32; 2]; 194];
 
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn load_template(dir: &Path) -> Result<Points194> {
-    let path = sxb_v2::template_path(dir).context("missing SXB v2 1536 LM194 template")?;
-    let raw = fs::read(&path)?;
-    ensure!(
-        raw.len() == 194 * 8 && digest(&raw) == TEMPLATE_SHA,
-        "SXB v2 requires the pinned 1536 LM194 template ({})",
-        path.display()
-    );
-    let mut pts = [[0.0_f32; 2]; 194];
-    for (v, bytes) in pts.iter_mut().flatten().zip(raw.chunks_exact(4)) {
-        *v = f32::from_le_bytes(bytes.try_into().unwrap());
-    }
-    ensure!(
-        pts.iter().flatten().all(|v| v.is_finite()),
-        "SXB v2 non-finite template"
-    );
-    Ok(pts)
-}
-
-#[derive(Clone, Copy)]
-struct Sim2D {
-    a: f64,
-    b: f64,
-    // The crop can reverse the canvas while LM194 indices stay anatomical.
-    // Matrix rows are [a, -b * sign, tx] and [b, a * sign, ty].
-    sign: f64,
-    tx: f64,
-    ty: f64,
-}
-
-impl Sim2D {
-    fn fit(src: &Points194, dst: &Points194, sign: f64) -> Result<Self> {
-        let mean = |p: &Points194, c: usize| {
-            p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.0
-        };
-        let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
-        let (mut xx, mut yy, mut xy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (f64::from(s[0]) - sx, sign * (f64::from(s[1]) - sy));
-            let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
-            xx += x * x;
-            yy += y * y;
-            xy += x * y;
-            dot += x * u + y * v;
-            cross += x * v - y * u;
-        }
-        ensure!(xx * yy - xy * xy > 1e-8, "SXB v2 degenerate 194 landmarks");
-        let (a, b) = (dot / (xx + yy), cross / (xx + yy));
-        let det = a * a + b * b;
-        ensure!(det.is_finite() && det > 1e-12, "SXB v2 singular similarity");
-        Ok(Self {
-            a,
-            b,
-            sign,
-            tx: dx - a * sx + b * sign * sy,
-            ty: dy - b * sx - a * sign * sy,
-        })
-    }
-
-    #[inline]
-    fn inverse(self) -> Self {
-        let det = self.a * self.a + self.b * self.b;
-        let (a, b) = (self.a / det, -self.sign * self.b / det);
-        Self {
-            a,
-            b,
-            sign: self.sign,
-            tx: -a * self.tx + b * self.sign * self.ty,
-            ty: -b * self.tx - a * self.sign * self.ty,
-        }
-    }
-
-    #[inline]
-    fn project(self, [x, y]: [f32; 2]) -> [f32; 2] {
-        [
-            (self.a * f64::from(x) - self.b * self.sign * f64::from(y) + self.tx) as f32,
-            (self.b * f64::from(x) + self.a * self.sign * f64::from(y) + self.ty) as f32,
-        ]
-    }
-
-    #[inline]
-    fn as_rows(self) -> [[f64; 3]; 2] {
-        [[self.a, -self.b * self.sign, self.tx], [self.b, self.a * self.sign, self.ty]]
-    }
-
-    /// Exact match to `chinkd_align.matrices(meta, shape, hw=(384, 576))`.
-    fn to_sxb_grid(self, ear_l: usize, ear_r: usize) -> ([[f64; 3]; 2], [[f64; 3]; 2]) {
-        let gh = SXB_V2_H as f64;
-        let gw = SXB_V2_W as f64;
-        let scale = (gw / ((ear_r - ear_l + 16) as f64)).min(gh / 784.0);
-        let tx1 = self.tx - 0.5 * (ear_l + ear_r) as f64;
-        let ty1 = self.ty - 1152.0;
-        let grid = Self {
-            a: self.a * scale,
-            b: self.b * scale,
-            sign: self.sign,
-            tx: tx1 * scale + gw * 0.5 + (scale - 1.0) * 0.5,
-            ty: ty1 * scale + gh * 0.5 + (scale - 1.0) * 0.5,
-        };
-        (grid.as_rows(), grid.inverse().as_rows())
-    }
-
-    fn roi(self, full: (u32, u32)) -> Result<Option<[u32; 4]>> {
-        let inv = self.inverse();
-        let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
-        for (cx, cy) in [
-            (0.0, 0.0),
-            (CANON_SIDE, 0.0),
-            (0.0, CANON_SIDE),
-            (CANON_SIDE, CANON_SIDE),
-        ] {
-            let px = (inv.a * cx - inv.b * inv.sign * cy + inv.tx).floor() as i64;
-            let py = (inv.b * cx + inv.a * inv.sign * cy + inv.ty).floor() as i64;
-            x0 = x0.min(px);
-            y0 = y0.min(py);
-            x1 = x1.max(px + 1);
-            y1 = y1.max(py + 1);
-        }
-        let l = x0.clamp(0, full.0 as i64 - 1) as u32;
-        let t = y0.clamp(0, full.1 as i64 - 1) as u32;
-        let r = x1.clamp(0, full.0 as i64 - 1) as u32;
-        let b = y1.clamp(0, full.1 as i64 - 1) as u32;
-        if r.saturating_sub(l) < 16 || b.saturating_sub(t) < 16 {
-            return Ok(None);
-        }
-        Ok(Some([l, t, r, b]))
-    }
+/// Exact match to `chinkd_align.matrices(meta, shape, hw=(384, 576))`.
+fn to_sxb_grid(fit: Similarity, ear_l: usize, ear_r: usize) -> ([[f64; 3]; 2], [[f64; 3]; 2]) {
+    let gh = SXB_V2_H as f64;
+    let gw = SXB_V2_W as f64;
+    let scale = (gw / ((ear_r - ear_l + 16) as f64)).min(gh / 784.0);
+    let tx1 = fit.tx - 0.5 * (ear_l + ear_r) as f64;
+    let ty1 = fit.ty - 1152.0;
+    let grid = Similarity {
+        a: fit.a * scale,
+        b: fit.b * scale,
+        y_sign: fit.y_sign,
+        tx: tx1 * scale + gw * 0.5 + (scale - 1.0) * 0.5,
+        ty: ty1 * scale + gh * 0.5 + (scale - 1.0) * 0.5,
+    };
+    (grid.as_affine().m, grid.inverse().as_affine().m)
 }
 
 /// OpenCV 5 INTER_LINEAR and the online teacher keep the affine in f64.
@@ -175,46 +57,6 @@ fn sample_cv(
     let left = (get(i, j + 1) - get(i, j)).mul_add(b, get(i, j));
     let right = (get(i + 1, j + 1) - get(i + 1, j)).mul_add(b, get(i + 1, j));
     (right - left).mul_add(a, left)
-}
-
-/// O(W*H) separable square box-max dilation matching `cv2.dilate(mask, ones((2r+1, 2r+1))) != 0`.
-fn dilate_binary_box(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-    if radius == 0 || w == 0 || h == 0 {
-        return src.to_vec();
-    }
-    let mut tmp = vec![0u8; w * h];
-    tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let srow = &src[y * w..(y + 1) * w];
-        let mut count = 0usize;
-        let init_hi = radius.min(w - 1);
-        for &v in &srow[..=init_hi] {
-            count += usize::from(v != 0);
-        }
-        for x in 0..w {
-            row[x] = u8::from(count > 0);
-            if x >= radius {
-                count -= usize::from(srow[x - radius] != 0);
-            }
-            let next_hi = x + radius + 1;
-            if next_hi < w {
-                count += usize::from(srow[next_hi] != 0);
-            }
-        }
-    });
-    let mut out = vec![0u8; w * h];
-    out.par_chunks_exact_mut(w)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let lo = y.saturating_sub(radius);
-            let hi = (y + radius).min(h - 1);
-            for py in lo..=hi {
-                let trow = &tmp[py * w..(py + 1) * w];
-                for x in 0..w {
-                    row[x] |= trow[x];
-                }
-            }
-        });
-    out
 }
 
 /// Match chinkd_align.forward's DIST_L2, maskSize=5 distance plane. The model
@@ -267,7 +109,7 @@ fn build_chin_and_deny(
     rect: [u32; 4],
     full: (u32, u32),
     local_pts: &Points194,
-    fit_local: Sim2D,
+    fit_local: Similarity,
     aligned_pts: &Points194,
     face_box_side: f32,
     cancel: &CancellationToken,
@@ -335,7 +177,7 @@ fn build_chin_and_deny(
             let row_off = y * rw;
             for x in 0..rw {
                 let idx = row_off + x;
-                let [ux, uy] = fit_local.project([x as f32, y as f32]);
+                let [ux, uy] = fit_local.project_landmark([x as f32, y as f32]);
                 let is_chin = ux >= jaw_min_x
                     && ux <= jaw_max_x
                     && uy > mouth_max_y
@@ -410,7 +252,7 @@ fn build_chin_and_deny(
         })?;
 
     let radius = ((face_box_side * 1.6 / 384.0).round() as usize).clamp(1, 6);
-    let deny = dilate_binary_box(&block, rw, rh, radius);
+    let deny = crate::retouch::dsp::morphology::dilate_binary_box(&block, rw, rh, radius);
     Ok((chin, deny))
 }
 
@@ -446,10 +288,6 @@ impl SxbV2 {
                     + f.delta.len() * std::mem::size_of::<i16>()) as u64
             })
             .sum()
-    }
-
-    pub(in crate::retouch) fn full_extent(&self) -> [u32; 2] {
-        [self.full.0, self.full.1]
     }
 
     pub(in crate::retouch) fn trace_stats(&self) -> (usize, usize, u8) {
@@ -496,7 +334,12 @@ impl SxbV2 {
             full.0 > 0 && full.1 > 0 && ctx.canvas.0 > 0 && ctx.canvas.1 > 0,
             "SXB v2 requires nonempty native and semantic canvases"
         );
-        let tpl = load_template(dir)?;
+        let tpl = affine::load_template(
+            sxb_v2::template_path(dir),
+            affine::JAWLINE_TEMPLATE_SHA256,
+            "missing SXB v2 1536 LM194 template",
+            "SXB v2 requires the pinned 1536 LM194 template",
+        )?;
         let orientation = ctx.orientation();
         let sign = if orientation.mirrored() { -1.0 } else { 1.0 };
         // The face box and the yaw estimate are in source coordinates. Its
@@ -526,27 +369,9 @@ impl SxbV2 {
             else {
                 continue;
             };
-            let mut pts: Points194 = [[0.0_f32; 2]; 194];
-            if ctx.geometry.is_identity() {
-                for i in 0..194 {
-                    pts[i] = [lm194[i][0] * sx, lm194[i][1] * sy];
-                }
-            } else {
-                let mut ok = true;
-                for i in 0..194 {
-                    if let Ok((u, v)) =
-                        ctx.geometry.source_to_output_norm(lm194[i][0] + 0.5, lm194[i][1] + 0.5)
-                    {
-                        pts[i] = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-            }
+            let Ok(pts) = affine::projected_lm194(ctx, full, [sx, sy], lm194) else {
+                continue;
+            };
             if !pts.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
@@ -573,19 +398,19 @@ impl SxbV2 {
                     role_scale *= 0.6;
                 }
             }
-            let Ok(fit_full) = Sim2D::fit(&pts, &tpl, sign) else {
+            let Ok(fit_full) = affine::fit_template(&pts, &tpl, sign, "SXB v2") else {
                 continue;
             };
-            let Some(rect) = fit_full.roi(full)? else {
+            let rect = affine::projected_roi(fit_full, [CANON_SIDE; 2], full, [false; 2]);
+            if rect[2].saturating_sub(rect[0]) < 16 || rect[3].saturating_sub(rect[1]) < 16 {
                 continue;
-            };
+            }
             let (rw, rh) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
-            let local_pts: Points194 =
-                std::array::from_fn(|i| [pts[i][0] - rect[0] as f32, pts[i][1] - rect[1] as f32]);
-            let Ok(fit_local) = Sim2D::fit(&local_pts, &tpl, sign) else {
+            let local_pts = pts.map(|[x, y]| [x - rect[0] as f32, y - rect[1] as f32]);
+            let Ok(fit_local) = affine::fit_template(&local_pts, &tpl, sign, "SXB v2") else {
                 continue;
             };
-            let aligned_pts: Points194 = std::array::from_fn(|i| fit_local.project(local_pts[i]));
+            let aligned_pts: Points194 = std::array::from_fn(|i| fit_local.project_landmark(local_pts[i]));
             if !aligned_pts.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
@@ -612,7 +437,7 @@ impl SxbV2 {
                 continue;
             }
 
-            let (to_grid, from_grid) = fit_local.to_sxb_grid(ear_l, ear_r);
+            let (to_grid, from_grid) = to_sxb_grid(fit_local, ear_l, ear_r);
             let mut core_grid = vec![0u8; SXB_V2_PIXELS];
             let mut valid_grid = vec![0.0_f32; SXB_V2_PIXELS];
             for y in 0..SXB_V2_H {
@@ -700,7 +525,7 @@ impl SxbV2 {
                         }
                         // The model grid includes interpolation padding. It is
                         // context only, outside the lower-face write rectangle.
-                        let [u, v] = fit_local.project([x as f32, y as f32]);
+                        let [u, v] = fit_local.project_landmark([x as f32, y as f32]);
                         if !(ear_l as f32..ear_r as f32).contains(&u)
                             || !(768.0..CANON_SIDE as f32).contains(&v)
                         {
@@ -767,53 +592,19 @@ impl SxbV2 {
         self.applied = Some(weight);
         Ok(())
     }
+}
 
-    pub(in crate::retouch) fn project(
-        &self,
-        frame: &mut Frame,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        ensure!(
-            self.applied.is_some(),
-            "missing native SXB v2 {:?} material",
-            self.role
-        );
-        super::project_native(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            frame,
-            canvas,
-            origin,
-            cancel,
-        )
+impl NativePatches for SxbV2 {
+    fn full_extent(&self) -> [u32; 2] {
+        [self.full.0, self.full.1]
     }
 
-    pub(in crate::retouch) fn project_rgb_f32(
-        &self,
-        rgb: &mut [f32],
-        width: usize,
-        y_offset: usize,
-        height: usize,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-    ) -> Result<()> {
+    fn patches(&self) -> Result<impl Iterator<Item = ([u32; 4], &[i16])>> {
         ensure!(
             self.applied.is_some(),
             "missing native SXB v2 {:?} material",
             self.role
         );
-        super::project_native_rgb_f32(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            rgb,
-            width,
-            y_offset,
-            height,
-            canvas,
-            origin,
-        );
-        Ok(())
+        Ok(self.faces.iter().map(|f| (f.rect, f.delta.as_slice())))
     }
 }

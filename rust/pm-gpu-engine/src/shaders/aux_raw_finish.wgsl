@@ -11,7 +11,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
         let q=y*512u+x;
         maximum=max(maximum,max(max(prepared[q],prepared[262144u+q]),max(prepared[524288u+q],prepared[786432u+q])));
     }}
-    // Archived AOT folds the affine clamp before the cubic; preserve its f32 SSA.
+    // Clamp the affine result before evaluating the cubic to preserve f32 rounding.
     let scaled=clamp(maximum*0x1.0aaaacp+5f,32.0,33.0);
     let t=scaled-32.0;let square=t*t;let factor=67.0-(scaled+scaled);
     let q=iy*512u+ix;

@@ -32,7 +32,7 @@ pub(in crate::retouch) fn project_display_residual_with_hd_rois(
     garment: Option<GarmentGuard<'_>>,
 ) -> Result<Frame> {
     let full_extent = [source.width, source.height];
-    project_region_residual_with_hd_rois(
+    project_region_residual_with_prepared_hd_rois(
         reference_rgba,
         l1_base_rgba,
         canonical,
@@ -40,6 +40,7 @@ pub(in crate::retouch) fn project_display_residual_with_hd_rois(
         full_extent,
         [0, 0],
         hd_details,
+        None,
         flyaway,
         garment,
     )
@@ -53,7 +54,7 @@ pub(in crate::retouch) fn project_region_residual(
     full_extent: [u32; 2],
     origin: [u32; 2],
 ) -> Result<Frame> {
-    project_region_residual_with_hd_rois(
+    project_region_residual_with_prepared_hd_rois(
         reference_rgba,
         None,
         canonical,
@@ -63,32 +64,7 @@ pub(in crate::retouch) fn project_region_residual(
         &[],
         None,
         None,
-    )
-}
-
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(in crate::retouch) fn project_region_residual_with_hd_rois(
-    reference_rgba: &[u8],
-    l1_base_rgba: Option<&[u8]>,
-    canonical: &Frame,
-    source: Frame,
-    full_extent: [u32; 2],
-    origin: [u32; 2],
-    hd_details: &[HighResRoiDetail<'_>],
-    flyaway: Option<FlyawayGuide<'_>>,
-    garment: Option<GarmentGuard<'_>>,
-) -> Result<Frame> {
-    project_region_residual_with_prepared_hd_rois(
-        reference_rgba,
-        l1_base_rgba,
-        canonical,
-        source,
-        full_extent,
-        origin,
-        hd_details,
         None,
-        flyaway,
-        garment,
     )
 }
 

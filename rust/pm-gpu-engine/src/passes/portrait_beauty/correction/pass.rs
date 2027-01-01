@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::super::{arithmetic::{correction_shader_from_components, NativeArithmetic},resource_plan::MaskCoverage, BeautyDispatch};
 use super::{
     CorrectionByteState, CorrectionImage as I, CorrectionInputs, CorrectionKey, CorrectionParams,
@@ -55,16 +56,7 @@ impl CorrectionPass {
             label: Some("S3 native correction"),
             source: wgpu::ShaderSource::Wgsl(code.into()),
         });
-        let pipelines = ENTRIES.map(|entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            })
-        });
+        let pipelines = ENTRIES.map(|entry| compute::entry_pipeline(device, &module, entry, cache));
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("S3 correction pipeline validation failed: {e}");
         }
@@ -298,34 +290,18 @@ impl CorrectionPass {
             contents: bytemuck::bytes_of(&uniform),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let views: Vec<_> = textures
-            .iter()
-            .map(|(binding, t)| (*binding, t.create_view(&Default::default())))
-            .collect();
-        let mut entries: Vec<_> = views
-            .iter()
-            .map(|(binding, view)| wgpu::BindGroupEntry {
-                binding: *binding,
-                resource: wgpu::BindingResource::TextureView(view),
-            })
-            .collect();
+        let views = compute::texture_views(textures);
+        let mut entries: Vec<_> = compute::texture_entries(&views).collect();
         entries.push(wgpu::BindGroupEntry {
             binding: 15,
             resource: buffer.as_entire_binding(),
         });
         let pipeline = &self.pipelines[index];
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(ENTRIES[index]),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(ENTRIES[index]),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(plan.width.div_ceil(8), plan.height.div_ceil(8), 1);
+        let bind = compute::bind_group(device, pipeline, Some(ENTRIES[index]), &entries);
+        compute::dispatch(
+            encoder, pipeline, &bind, Some(ENTRIES[index]),
+            compute::groups_8x8([plan.width, plan.height]),
+        );
     }
 }
 #[cfg(test)]

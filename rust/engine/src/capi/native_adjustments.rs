@@ -75,10 +75,9 @@ pub unsafe extern "C" fn pm_engine_set_adjustments_v2(
     input: *const PmAdjustments,
     bytes: usize,
 ) -> i32 {
-    if handle.is_null() {
+    let Some(boxed) = engine_mut(handle) else {
         return -1;
-    }
-    let boxed = engine_mut!(handle);
+    };
     let result = (|| {
         anyhow::ensure!(
             !input.is_null() && input.is_aligned(),
@@ -90,14 +89,5 @@ pub unsafe extern "C" fn pm_engine_set_adjustments_v2(
         );
         effective_params(&mut boxed.parameters, input)
     })();
-    match result {
-        Ok(_) => {
-            boxed.last_error = None;
-            0
-        }
-        Err(error) => {
-            store_error(boxed, error);
-            -1
-        }
-    }
+    boxed.document_status(result)
 }

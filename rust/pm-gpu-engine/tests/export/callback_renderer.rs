@@ -91,7 +91,7 @@ impl<'a> CallbackRenderer<'a> {
 }
 
 impl TileRenderer for CallbackRenderer<'_> {
-    fn resources(&self, r: &TileRequest<'_>) -> Result<ResourceRequirements> {
+    fn resources(&self, r: &TileRequest) -> Result<ResourceRequirements> {
         let bpp = r.output.format().bytes_per_pixel();
         Ok(ResourceRequirements {
             working_gpu_bytes: r.tile.render_extent.pixels() * bpp + 80,
@@ -107,7 +107,7 @@ impl TileRenderer for CallbackRenderer<'_> {
 
     fn render(
         &mut self,
-        r: &TileRequest<'_>,
+        r: &TileRequest,
         source: SourceWindowData<'_>,
     ) -> Result<RenderedTile> {
         let ctx = self.ctx;

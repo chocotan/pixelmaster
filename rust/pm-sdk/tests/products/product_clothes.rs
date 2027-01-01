@@ -4,7 +4,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, RgbaImage};
 use pm_render_contract::semantics::{FineSemantic as Fine, LocalToneSemantic as Sem};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -367,16 +367,7 @@ fn clothes() -> Result<()> {
             json!({"legacy":[100,15,28,72],"v2":[100,100,15,80,35,90]}),
         )?;
         let path = out.join("export.png");
-        s.export(
-            &mixed,
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let png = image::open(path)?.to_rgba8();
+        let png = qa::export_png(&mut s, &mixed, &path)?;
         let region = s.render_region(&mixed, 247, 511, 521, 763, false)?;
         let zoom = RgbaImage::from_raw(region.pixel_width, region.pixel_height, region.rgba)
             .context("局部预览缺少像素")?;

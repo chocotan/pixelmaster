@@ -1,6 +1,15 @@
 use super::*;
 use crate::{crop, point_color};
 
+impl AdjustParams {
+    /// Read the same immutable values for reset, slider labels and renderer checks.
+    pub fn defaults() -> &'static Self {
+        use std::sync::LazyLock;
+        static DEFAULTS: LazyLock<AdjustParams> = LazyLock::new(AdjustParams::default);
+        &DEFAULTS
+    }
+}
+
 impl Default for AdjustParams {
     fn default() -> Self {
         Self {
@@ -114,16 +123,16 @@ impl Default for AdjustParams {
             retouch_lip_wrinkles: 0.0,
             retouch_neck_wrinkles: 0.0,
             retouch_double_chin: 0.0,
-            retouch_double_chin_fold: 100.0,
-            retouch_double_chin_shadow: 0.0,
+            retouch_double_chin_fold: 90.0,
+            retouch_double_chin_shadow: 80.0,
             retouch_beard: 0.0,
-            retouch_beard_shadow: 0.0,
-            retouch_beard_stubble: 0.0,
+            retouch_beard_shadow: 100.0,
+            retouch_beard_stubble: 100.0,
             retouch_marionette_lines: 0.0,
             retouch_frown_wrinkles: 0.0,
             retouch_armpit_fold: 0.0,
-            retouch_feature_lighting: 0.0,
-            retouch_contour_lighting: 0.0,
+            retouch_feature_lighting: 80.0,
+            retouch_contour_lighting: 80.0,
             retouch_teeth_blemish: 0.0,
             retouch_teeth_edge: 0.0,
             retouch_hair_remove: 0.0,
@@ -131,6 +140,7 @@ impl Default for AdjustParams {
             retouch_hair_remove_person: 100.0,
             retouch_hair_flyaway: 0.0,
             retouch_hair_smooth: 0.0,
+            retouch_hair_remove_frizzy: 100.0,
             retouch_hair_gloss: 0.0,
             retouch_hair_gray: 0.0,
             retouch_hair_part: 0.0,
@@ -206,6 +216,8 @@ impl Default for AdjustParams {
             slim_neck: 0.0,
             swan_neck: 0.0,
             right_shoulder: 0.0,
+            right_shoulder_left: 0.0,
+            right_shoulder_right: 0.0,
             slim_arm: 0.0,
             slim_waist: 0.0,
             hips: 0.0,
@@ -296,6 +308,8 @@ impl Default for AdjustParams {
             chest_enlarge: 0.0,
             chest_lift: 0.0,
             shoulder_width: 0.0,
+            shoulder_width_left: 0.0,
+            shoulder_width_right: 0.0,
             waist_len: 0.0,
             upper_body_len: 0.0,
             long_legs_thigh: 0.0,
@@ -368,6 +382,10 @@ impl Default for AdjustParams {
             eyelight_offset_x: 0.0,
             eyelight_offset_y: 0.0,
             eyelight_flip: 0.0,
+            eyelight_rotation_sides: [0.; 2],
+            eyelight_offset_x_sides: [0.; 2],
+            eyelight_offset_y_sides: [0.; 2],
+            eyelight_flip_sides: [false; 2],
             skin_picker_amount: 0.0,
             skin_picker_r: 226.0,
             skin_picker_g: 184.0,

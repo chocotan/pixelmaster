@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 
-/// Halide S5 controls; all slots match WGSL vec4 alignment. RGB matrices are row-major.
+/// S5 controls; all slots match WGSL vec4 alignment. RGB matrices are row-major.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ToneParams {

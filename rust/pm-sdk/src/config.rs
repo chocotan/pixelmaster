@@ -16,9 +16,6 @@ pub enum PipelineCacheSlotKind {
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     Auto,
-    Cuda,
-    Metal,
-    Opencl,
     #[default]
     Cpu,
 }
@@ -89,13 +86,11 @@ impl SdkConfig {
         path("HOME").map(|p| p.join(".cache"))
     }
 
-    /// Explicit environment configuration; retired worker variables are errors.
+    /// Explicit environment configuration. Reject obsolete launch settings by name.
     /// The core does not discover resources in the caller's working directory.
     pub fn from_environment() -> Result<Self> {
-        for name in ["PM_RUNTIME_DIR", "PM_HALIDE_WORKER"] {
-            if std::env::var_os(name).is_some() {
-                bail!("{name} is retired; remove it (wgpu rendering uses no runtime directory or worker)");
-            }
+        if std::env::var_os("PM_RUNTIME_DIR").is_some() {
+            bail!("PM_RUNTIME_DIR is retired. Remove it from the environment to use wgpu");
         }
         let env_path = |name| {
             std::env::var_os(name)

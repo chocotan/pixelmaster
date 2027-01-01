@@ -8,7 +8,6 @@ mod pipeline;
 mod raster;
 mod resources;
 mod source;
-mod transfer;
 use crate::uniforms::custom_mask as uniforms;
 
 pub use overlay::overlay_affine;

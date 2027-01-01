@@ -61,7 +61,7 @@ pub(super) fn shared_hair(
     let stage_id = params.stage;
     let cancel = params.cancel;
     let Some(services) = outputs.filter(|services| {
-        matches!(stage_id, StageId::HairFlyaway | StageId::HairStrand)
+        stage_id.spec().is_strand_repair()
             && services.model.preset_key == stage_id.spec().preset.key()
             && services.model.actual_model_sha256 != [0; 32]
     }) else {

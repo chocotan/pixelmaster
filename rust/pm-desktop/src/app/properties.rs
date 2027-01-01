@@ -4,7 +4,7 @@ use crate::{
     layout::{INSET, INSPECTOR_CONTENT},
     library::widgets::Palette,
     style,
-    widgets::{at, button, line, Look},
+    widgets::{at, line, Btn, Look},
 };
 use egui::{vec2, Align2, FontId, Ui};
 
@@ -18,7 +18,7 @@ impl Desktop {
             let e = &mut self.editor;
             let head_h = 40.;
             let head = at(r, INSET, 0., INSPECTOR_CONTENT, head_h);
-            let title = if is_en() { "Manual Retouch" } else { "手动修饰" };
+            let title = tr("手动修饰");
             ui.painter().text(
                 head.left_center(),
                 Align2::LEFT_CENTER,
@@ -59,15 +59,13 @@ impl Desktop {
                     },
                 );
             }
-            let close = button(
-                ui,
-                at(head, head.width() - 28., (head_h - 28.) * 0.5, 28., 28.),
-                "x",
-                "",
-                "取消并关闭工具 (Esc)，有改动时 Ctrl+Z 可恢复",
-                Look::Flat,
-            )
-            .clicked();
+            let close = Btn::icon("x", "放弃本次修改并关闭工具")
+                .show(
+                    ui,
+                    at(head, head.width() - 28., (head_h - 28.) * 0.5, 28., 28.),
+                    Look::Flat,
+                )
+                .clicked();
             let mut active_idx = Tool::ALL.iter().position(|&t| t == tool).unwrap_or(0);
             let labels = Tool::ALL.map(Tool::label);
             let seg_rect = at(r, INSET, head_h + 2., INSPECTOR_CONTENT, 30.);
@@ -131,7 +129,7 @@ impl Desktop {
             return;
         }
         if close {
-            self.close_tool(false);
+            self.close_tool(ToolDecision::Discard);
             ui.ctx().request_repaint();
         }
         if self.editor.activity.manual().is_some() {

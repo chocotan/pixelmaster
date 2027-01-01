@@ -24,12 +24,12 @@ impl Session {
         let params = self.prepare_materialized_recipe(recipe, false)?;
         self.cancel.check()?;
         self.notify("export", "render", 0.3);
-        let params =
-            masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &params);
+        let params = masks::without_fixed_stretch(&params);
         #[cfg(feature = "wgpu-backend")]
         if uses_wgpu_backend(self) {
             return self.export_bounded(recipe, &params, options, started);
         }
+        let params = self.retouch_native_params(&params);
         let frame =
             run_with_renderer_retry(self, &params, |engine| engine.export_hdr_f32(&params))?;
         self.cancel.check()?;

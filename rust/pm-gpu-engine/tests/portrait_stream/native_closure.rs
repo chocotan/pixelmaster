@@ -2,16 +2,8 @@ use super::{exact, support::*};
 use crate::{texture_pool::{TexturePool,DEFAULT_TEXTURE_BUDGET},GpuContext};
 use std::fs;
 #[test]
-#[ignore = "GPU: readonly original Native AOT stage comparison evidence"]
-fn canonical_native_closure_checkpoints() {
-    checkpoints(true);
-}
-#[test]
 #[ignore = "GPU: post-fix canonical stages must reproduce the actual two-grid matrix"]
 fn canonical_native_product_checkpoints() {
-    checkpoints(false);
-}
-fn checkpoints(preserved_original: bool) {
     let ctx=GpuContext::new().unwrap();
     let names=std::env::var("PM_PORTRAIT_STREAM_CASES").expect("explicit diagnostic case list");
     for name in names.split(',') {
@@ -31,12 +23,10 @@ fn checkpoints(preserved_original: bool) {
         }
         let final_id=plan.composition().images.len();
         let final_bytes=bytes.get(&final_id).unwrap();
-        let expected=if preserved_original {
-            super::support::root().join("ml/qa/wgpu-phase3/portrait-stream").join(format!("{name}-grid31.f32"))
-        } else {qa().join(format!("{name}-grid31.f32"))};
+        let expected=qa().join(format!("{name}-grid31.f32"));
         assert_eq!(*final_bytes,fs::read(expected).unwrap(),"stage capture must reproduce its complete production candidate");
         fs::write(dir.join("final.f32"),final_bytes).unwrap();
         fs::write(dir.join("stages.tsv"),index).unwrap();
-        eprintln!("NATIVE-CLOSURE {name}: {} stages; preserved_original={preserved_original}",plan.composition().dispatch_count());
+        eprintln!("GPU checkpoints {name}: {} stages",plan.composition().dispatch_count());
     }
 }

@@ -47,7 +47,7 @@ REGRESSIONS = {
 FAST = {
     "contract": "pm-render-contract --lib",
     "shaders": "pm-gpu-engine --test shaders",
-    "visual": "pm-engine --lib -- visual_regression::",
+    "visual": "pm-engine --bin visualcheck -- visual_regression::",
     "desktop": "pm-desktop --features local-retouch --bin pm-desktop",
     "sdk": "pm-sdk --features local-retouch --test contracts --test config_environment --test renderer_selection",
     "warp-regression": "pm-ai --features local-retouch --lib",
@@ -114,14 +114,14 @@ def inventory():
     for manifest in sorted(ROOT.glob("rust/*/Cargo.toml")):
         crate = manifest.parent
         files = {}
-        for tree in ("src", "tests", "examples"):
+        for tree in ("src", "tests", "examples", "qa"):
             for file in sorted((crate / tree).rglob("*.rs")):
                 src = file.read_text()
-                n = len(re.findall(r"(?m)^\s*#\[test\]", src))
+                n = len(re.findall(r"(?m)^[ \t]*(?:#\[[^\]\n]*\][ \t]*)*#\[test\]", src))
                 if n:
                     files[str(file.relative_to(ROOT))] = {
                         "tests": n,
-                        "ignored": len(re.findall(r"(?m)^\s*#\[ignore\b", src)),
+                        "ignored": len(re.findall(r"(?m)^[ \t]*(?:#\[[^\]\n]*\][ \t]*)*#\[ignore\b", src)),
                     }
         crates[crate.name] = files
     # Only the versioned, portable Python suites belong to the workspace run.

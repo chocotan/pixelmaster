@@ -1,10 +1,55 @@
-//! Combine the model’s nine response planes into a single confidence envelope.
+//! Raw soft selectors for the overlapping wrinkle regions.
 use super::filters::{
     box_blur_reflect101_f32, box_blur_zero_f32, dilate_binary_u8, morph_box_f32, smoothstep_f32,
 };
-use super::Points194;
+use super::{Points194, Wrinkle323Zone};
 use crate::masks::hlf::fill_polygon_u8;
-use pm_ai::wrinkles_323::WRINKLES_323_SIDE;
+use pm_ai::wrinkles_323::{WRINKLES_323_PIXELS, WRINKLES_323_SIDE};
+
+/// Each field already includes t33. Keep the nine network channels separate
+/// from the eight controls and the two sides of the nasolabial control.
+pub(super) struct Selectors<'a> {
+    pub points: &'a Points194,
+    pub pixels: [[i32; 2]; 194],
+    pub gate: &'a [f32],
+    planes: &'a [f32],
+    scale: f32,
+}
+
+impl<'a> Selectors<'a> {
+    pub fn new(points: &'a Points194, gate: &'a [f32], planes: &'a [f32], scale: f32) -> Self {
+        let pixels = points.map(|[x, y]| [(x / 1.5).trunc() as i32, (y / 1.5).trunc() as i32]);
+        Self {
+            points,
+            pixels,
+            gate,
+            planes,
+            scale,
+        }
+    }
+
+    pub fn plane(&self, channel: usize) -> &[f32] {
+        let start = channel * WRINKLES_323_PIXELS;
+        &self.planes[start..start + WRINKLES_323_PIXELS]
+    }
+
+    pub fn select(&self, zone: Wrinkle323Zone) -> Vec<f32> {
+        use Wrinkle323Zone::*;
+        let p = &self.pixels;
+        let g = self.gate;
+        let c = |channel| self.plane(channel);
+        match zone {
+            Ttw => select_ttw(p, g, c(1), c(2)),
+            Czw => select_czw(p, g, c(1)),
+            Yzw => select_yzw(p, g, c(4), c(5), c(7)),
+            Bbw => select_bbw(p, g, c(1), c(4), c(8)),
+            Ljw => select_ljw(self.points, p, g, c(4), c(6), self.scale),
+            Mow => select_mow(p, g, c(0), c(3), c(6)),
+            Zzw => select_zzw(self.points, p, g, c(0)),
+            Flw => select_flw_combined(g, c(4), c(6)),
+        }
+    }
+}
 
 pub(super) fn select_ttw(
     p_raw: &[[i32; 2]; 194],
@@ -451,9 +496,8 @@ pub(super) fn select_zzw(
     out
 }
 
-/// Continuous un-split `select_flw` envelope used inside the unified neural wrinkle envelope
-/// `E_wrinkle`. Smoothstep + soft max filter + box blur avoids bistable lobe drops on 1-px
-/// shifts while `build_anatomical_pou_1024` already isolates `POU_IDX_FLW_L` / `POU_IDX_FLW_R`.
+/// Keep the fold response continuous before splitting sides, retaining
+/// all lobes when the input shifts by a pixel.
 pub(super) fn select_flw_combined(gate: &[f32], c4: &[f32], c6: &[f32]) -> Vec<f32> {
     let n = WRINKLES_323_SIDE;
     let raw: Vec<f32> = (0..n * n)

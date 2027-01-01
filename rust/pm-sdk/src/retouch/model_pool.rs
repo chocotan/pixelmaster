@@ -166,7 +166,7 @@ impl Session {
         let jobs: Vec<_> = self.retouch.model_lru.iter().rev().filter_map(|&i| {
             let spec = STAGE_SPECS[i];
             let route = routes.get(spec.id);
-            let tiling = route.prewarm_contract(spec.id)?;
+            let tiling = route.prewarm_contract()?;
             let digests = self.retouch.last_model_digests[i]?;
             Some((spec.preset, digests, route, tiling))
         }).collect();

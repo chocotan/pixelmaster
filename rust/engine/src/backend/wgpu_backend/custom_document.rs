@@ -22,7 +22,7 @@ impl WgpuBackend {
                 })
                 .map_err(anyhow::Error::msg)?;
             let (width, height) = frame.fit(1024, 1024).map_err(anyhow::Error::msg)?;
-            let [a, b, c, d, e, f] = frame.halide_affine();
+            let [a, b, c, d, e, f] = frame.sampling_affine();
             Some(AiTransform {
                 identity: self
                     .engine

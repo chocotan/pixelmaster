@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::atlas::create_sampled_2d;
 use super::{
     format_shader, RetouchAtlasHostSlices, RetouchColorSpace, RetouchDeltaAtlas,
@@ -57,6 +58,18 @@ pub struct RetouchPatchDesc {
 }
 
 impl RetouchPatchDesc {
+    /// Protection opcodes share the existing two scalar atlas planes. The
+    /// original slot remains zero for all existing callers.
+    pub fn select_secondary_protection(&mut self) {
+        debug_assert!(matches!(self.mode, RetouchBlendMode::MakeupSnapshot | RetouchBlendMode::MakeupRestore));
+        self.sub_params[3] = 1.;
+    }
+
+    pub(crate) fn secondary_protection(&self) -> bool {
+        matches!(self.mode, RetouchBlendMode::MakeupSnapshot | RetouchBlendMode::MakeupRestore)
+            && self.sub_params[3] == 1.
+    }
+
     pub fn standard(roi_rect: [i32; 4], patch_extent: [u32; 2], degree_0_100: f32) -> Self {
         Self {
             roi_rect,
@@ -109,14 +122,7 @@ impl RetouchCompositePass {
             label: Some("RetouchCompositePass"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("composite_patch"),
-            layout: None,
-            module: &module,
-            entry_point: Some("composite_patch"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::entry_pipeline(device, &module, "composite_patch", cache);
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("RetouchCompositePass validation failed: {err}");
         }
@@ -303,11 +309,9 @@ impl RetouchCompositePass {
                 resource: uniform.as_entire_binding(),
             },
         ];
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RetouchCompositePass::bind"),
-            layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
+        let bind = compute::bind_group(
+            device, &self.pipeline, Some("RetouchCompositePass::bind"), &entries,
+        );
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("RetouchCompositePass"),
             timestamp_writes: None,
@@ -340,7 +344,7 @@ impl RetouchCompositePass {
         ops: &[RetouchCompositeOp<'_>],
         color_space: RetouchColorSpace,
     ) -> Result<bool> {
-        self.encode_sequence_inner(device, encoder, None, ping, pong, None, ops, color_space, None)
+        self.encode_sequence_inner(device, encoder, None, ping, pong, None, None, ops, color_space, None)
     }
 
     /// Encode a dependent sequence of patches and optional in-place GPU `NeutralGray`
@@ -366,6 +370,7 @@ impl RetouchCompositePass {
             ping,
             pong,
             pre_ng_snapshot,
+            None,
             ops,
             color_space,
             keep_texture,
@@ -373,7 +378,7 @@ impl RetouchCompositePass {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_sequence_inner(
+    pub(crate) fn encode_sequence_inner(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -381,6 +386,7 @@ impl RetouchCompositePass {
         ping: &wgpu::Texture,
         pong: &wgpu::Texture,
         pre_ng_snapshot: Option<&wgpu::Texture>,
+        secondary_snapshot: Option<&wgpu::Texture>,
         ops: &[RetouchCompositeOp<'_>],
         color_space: RetouchColorSpace,
         keep_texture: Option<&RetouchKeepTextureStage<'_>>,
@@ -431,19 +437,19 @@ impl RetouchCompositePass {
             && pong.sample_count() == 1
             && ping.usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST)
             && pong.usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
-        let mut makeup_entry = if active_kt.is_none() {
-            pre_ng_snapshot.cloned()
-        } else {
-            None
-        };
-        let mut makeup_pending = false;
+        let mut entries = [
+            pre_ng_snapshot.filter(|_| active_kt.is_none()).cloned(),
+            secondary_snapshot.cloned(),
+        ];
+        let mut pending = [false; 2];
         for (idx, op) in ops.iter().enumerate() {
             let (src, dst) = if in_ping { (ping, pong) } else { (pong, ping) };
             let kt_here = active_kt.filter(|k| k.after_op_index == idx);
+            let slot = usize::from(op.desc.secondary_protection());
             if op.desc.mode == RetouchBlendMode::MakeupSnapshot {
-                ensure!(!makeup_pending && kt_here.is_none(), "invalid nested makeup snapshot");
+                ensure!(!pending[slot] && kt_here.is_none(), "invalid nested protection snapshot");
                 ensure!(src.usage().contains(wgpu::TextureUsages::COPY_SRC), "makeup source is not copyable");
-                let entry = makeup_entry.get_or_insert_with(|| device.create_texture(&wgpu::TextureDescriptor {
+                let entry = entries[slot].get_or_insert_with(|| device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("RetouchCompositePass::makeup_entry"),
                     size: src.size(),
                     mip_level_count: 1,
@@ -458,15 +464,20 @@ impl RetouchCompositePass {
                     && entry.usage().contains(wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING),
                     "invalid makeup snapshot texture");
                 encoder.copy_texture_to_texture(src.as_image_copy(), entry.as_image_copy(), src.size());
-                makeup_pending = true;
+                pending[slot] = true;
                 continue;
             }
-            if op.desc.mode == RetouchBlendMode::MakeupRestore && makeup_pending {
+            if op.desc.mode == RetouchBlendMode::MakeupRestore && (pending[slot] || slot != 0) {
                 ensure!(kt_here.is_none(), "makeup restore and texture stages must be separate");
+                let delta = if pending[slot] {
+                    entries[slot].as_ref().unwrap()
+                } else {
+                    &op.atlas.delta
+                };
                 let entry = RetouchDeltaAtlas {
                     extent: op.atlas.extent,
-                    delta: makeup_entry.as_ref().unwrap().clone(),
-                    mask: op.atlas.mask.clone(),
+                    delta: delta.clone(),
+                    mask: if slot == 0 { op.atlas.mask.clone() } else { op.atlas.body_mask.clone() },
                     body_mask: None,
                     wocan_mask: None,
                     multihead_masks: None,
@@ -474,7 +485,7 @@ impl RetouchCompositePass {
                 };
                 self.encode_patch(device, encoder, src, dst, &op.desc, &entry, color_space)?;
                 in_ping = !in_ping;
-                makeup_pending = false;
+                pending[slot] = false;
                 continue;
             }
             if can_copy_roi && kt_here.is_none() {
@@ -582,7 +593,7 @@ impl RetouchCompositePass {
                 in_ping = !in_ping;
             }
         }
-        ensure!(!makeup_pending, "unmatched makeup snapshot");
+        ensure!(!pending.contains(&true), "unmatched protection snapshot");
         Ok(in_ping)
     }
 }

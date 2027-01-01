@@ -1,145 +1,112 @@
-# Independent native Remove / repair GPU component
+# Remove and repair on the GPU
 
-This component does not publish source pixels, accept patches, mutate revisions,
-or change the render graph. Product wiring remains with the integration owner;
-this component alone is not complete Phase 3 or a backend-default gate.
+The [repair module](mod.rs) prepares operations, gathers source pixels and
+encodes GPU work. The [engine](../../repair_engine.rs) reserves resources,
+submits commands and publishes accepted patches through the sidecar store.
 
 ## Public API
 
-Import `pm_gpu_engine::aux::repair` (public registration is provided by the parent).
-There is no copied production module in the tests.
+Import `pm_gpu_engine::aux::repair`.
 
-- `LinearSource::new(epoch, width, height, rgba)` borrows the authoritative original
-  scene-linear RGBA32 source, before denoise, geometry, tone or beauty. Caller must
-  use native source-build sanitation/decoding; an edited preview or averaged mip
-  is not an original source. No extra fp16 quantization is introduced here.
-- `LinearSource::from_reader(epoch, width, height, &reader)` borrows a Send+Sync
-  pixel reader instead of requiring a full RGBA32 host array. Gather requests only
-  in-bounds original pixels and checks their finiteness. Product code can borrow
-  S0's existing `SourcePyramid::pixel` conversion; no full-source f32 copy or second
-  gamma implementation is needed. The caller keeps the source immutable for the job.
-- `AcceptedRepairs::new(epoch, descriptor, bytes)` borrows the accepted raw atlas.
-  Existing `pm_render_contract::validate_inpaint_bundle` validates its schema,
-  bounds, source revision, manual flags and exact payload. Later rectangles win,
-  including transparent pixels. Original source alpha is not repair coverage.
-- `PreparedRepair::new(epoch, source_extent, RepairTask)` validates the existing
-  `RemoveOperation` / `RemoveDiagnostic`, computes native sampling geometry and
-  returns an exact `resource_plan()` without allocating large GPU resources.
-  Tasks are `Patch`, `Scores`, `Preview`, `Dust`, `Visualize`.
-- `gather` performs exact bounded original-source/atlas reads. Native bilinear
-  sampling, alpha and sRGB decoding are retained. `Visualize` requires separate
-  post-tone encoded RGBA8 display input; `Dust` reads the repaired original source.
-- `RepairBuffers` are six caller-owned storage buffers, in
-  `ResourcePlan::buffers()` order: gather, points, scratch A/B/C, output. Inputs
-  also need COPY_DST. Output needs COPY_SRC only if the caller reads it back.
-  Buffer sizes must match the plan exactly and bindings must not alias.
-- `upload_inputs` uploads gathered samples and validated points; `RepairPass::encode`
-  records the actual Gaussian heal, clone, 40x40 pupil detection, red/pet-eye,
-  48-candidate source scores, dust or visualization kernels. No submission,
-  acceptance or state change is performed. Patch output is tightly packed
-  source-coordinate RGBA8; scores are exactly 48 little-endian f32 values.
+- `LinearSource::new` borrows original scene-linear RGBA32F pixels before
+  geometry, denoise, tone or beauty. `LinearSource::from_reader` accepts a
+  shared pixel reader, so S0 can supply its existing conversion without a
+  full-source copy. Keep the source immutable for the job.
+- `AcceptedRepairs::new` validates the atlas schema, bounds, source revision,
+  manual flags and payload. Later rectangles win, including transparent
+  pixels. Source alpha and repair coverage have separate meanings.
+- `PreparedRepair::new` validates the operation and computes its resource
+  plan. Tasks include `Patch`, `Scores`, `Preview`, `Dust` and `Visualize`.
+- `gather` reads bounded source and atlas regions with bilinear sampling and
+  sRGB decoding. `Visualize` requires post-tone encoded RGBA8 display input.
+  `Dust` reads the repaired original source.
+- Supply six distinct `RepairBuffers` in `ResourcePlan::buffers()` order.
+  These hold gathered samples, points, scratch A/B/C and output. Inputs need
+  COPY_DST. Readback needs COPY_SRC on the output. Match each planned size.
+- `upload_inputs` uploads samples and points. `RepairPass::encode` records
+  Gaussian healing, cloning, 40 × 40 pupil detection, red/pet-eye correction,
+  candidate scoring, dust detection or visualization. Patches use packed
+  source-coordinate RGBA8. Scores use 48 little-endian F32 values.
 
-### Native S1 composition
+### S1 composition
 
-Generate and accept patches in original source coordinates. Compose accepted
-patches **after native S1 geometry/lens/source sampling and before S2**; do not bake
-repairs into the original mip before lens effects, or into a post-tone image.
-This is `tone_color.cpp::u6_source_sampled -> u6_sampled -> denoised`.
+Generate and accept patches in original source coordinates. The
+[composition pass](composition.rs) runs after S1 geometry, lens and source
+sampling and before S2. [Export preparation](../../export/product_renderer/prepare.rs)
+uses the same ordering.
 
-`PreparedComposition::new(accepted, output_extent, blemish_0_to_100)` plus
-`RepairCompositionPass` provides the independent composition boundary:
-
-- `CompositionResources.scene` is authoritative S1 `source_sampled`, RGBA32Float.
-- `SourceGeometry { epoch, texture }` is RGBA32Float, normalized source pixel
-  centers in `.xy`, matching S1 `source_fields`: `source_index = xy * full_extent - .5`.
-  Geometry must stay FLOAT32; no fp16 coordinate images or half conversion.
-- Raw atlas/metadata buffers and output/coverage textures are caller-owned.
-  `upload_composition` uploads the validated raw atlas and its metadata.
-- Native lookup uses the nearest source pixel to select the last rectangle,
-  then checks the continuous source coordinate against that rectangle. Encoded
-  patch bytes are bilinearly interpolated **before** sRGB decoding.
-- Manual patches use strength 1; automatic/AI patches use `blemish/100`. Tool
-  sampling intentionally reads accepted repairs at full strength, as native does.
-- Output is RGBA32Float, preserving scene alpha; coverage is R32Float. Core patch
-  alpha is binary publication coverage, whereas interpolated S1 coverage may be
-  fractional. Keep coverage available for downstream portrait protection.
-- This plugin introduces no fp16 image writes. If the integration stores the
-  composed image in RGBA16Float, use the existing shared explicit-RNE storage
-  boundary. Do not round geometry or feed a previously half-rounded S1 scene to
-  an acceptance test that claims the native unrounded composition boundary.
+- `CompositionResources.scene` is RGBA32Float. `SourceGeometry` carries the
+  epoch and RGBA32Float source fields. Convert normalized pixel centers with
+  `source_index = xy * full_extent - 0.5`. Keep geometry at full precision.
+- The caller supplies atlas, metadata, output and coverage resources.
+  `upload_composition` uploads the validated atlas and metadata. The shader
+  uses the nearest source pixel to select the last rectangle and checks its
+  continuous bounds. It interpolates encoded patch bytes before sRGB decoding.
+- Manual patches use strength 1. Automatic patches use `blemish/100`.
+  Tool sampling reads accepted repairs at full strength.
+- The RGBA32Float output preserves scene alpha. Patch alpha uses binary
+  coverage while interpolated S1 coverage can be fractional. Keep coverage
+  available for downstream portrait protection. A later RGBA16Float store
+  uses the shared nearest-even policy.
 
 ## Allocation and resource plan
 
-All large allocations are caller-owned and must be reserved against the shared
-384MiB `TexturePool` envelope **before** allocation/upload. Passing 384MiB as a
-local grant without reserving it globally does not authorize that allocation.
-Retained graph images/sidecars, concurrent jobs and readback must share the same
-budget. Driver allocations are outside tracked resource accounting.
+[ResourcePlan::validate_allowance](resources.rs) caps an individual repair
+grant at 384 MiB. The engine charges planned work alongside existing sidecars
+in the shared pool before allocation. If that reservation fails, it trims
+cached resources and retries. The interactive pool's idle cache watermark
+is a separate limit. Driver allocations fall outside this accounting.
 
-`ResourcePlan` includes exact gather, points, three scratch buffers, output,
-uniform and tightly packed buffer readback bytes. Its `total_bytes` is the sum of
-all six buffers, readback and the 128B uniform. Source/atlas remain borrowed host
-memory, not hidden full-source GPU images. Native diagnostic intermediate fields
-include the complete second-Gaussian detail halo. Maximum 2048x2048 visualization
-plan is 369,098,888B and is rejected if the caller cannot grant that whole amount.
-A large native source-preview rectangle can also be refused before allocation;
-the product owner should split it into native-valid bounded ROIs.
+`ResourcePlan::total_bytes` sums all six buffers, the tightly packed readback
+and a 128-byte uniform. Source and atlas stay in borrowed host memory. The
+diagnostic plan includes the second Gaussian detail halo. A 2048 × 2048
+visualization requires a grant of 369,098,888 bytes. Split oversized previews
+into valid bounded source rectangles before allocating.
 
-`CompositionPlan` is exact:
+`PreparedComposition::new` uses R32Float coverage at four bytes per pixel.
+`with_rgba_coverage` uses RGBA32Float at sixteen bytes per pixel. The plan
+includes three full-precision images for scene, geometry and output.
 
-```
+```text
 atlas_bytes    = validated atlas byte length
 metadata_bytes = max(patch_count, 1) * 32
-image_bytes    = output_width * output_height * (16 + 16 + 16 + 4)
+image_bytes    = output_width * output_height * (16 + 16 + 16 + coverage_bytes_per_pixel)
 total_bytes    = atlas_bytes + metadata_bytes + image_bytes + 48
 ```
 
-Images are scene, FLOAT32 geometry, linear output and scalar coverage. Readback is
-not included for composition because production passes the image directly to S2;
-reserve any padded test readback separately. When inputs are already counted by
-the shared owner, reserve only missing allocations without counting them twice,
-but provide a grant covering the complete referenced live set. Unsupported
-adapter binding sizes are rejected before recording compute commands.
+Production passes the composed image directly to S2. Reserve any additional
+padded readback separately. Account for the entire live set once, including
+resources the caller already reserved. Adapter limits apply before dispatch.
 
 ## Epoch, GPU errors and acceptance responsibility
 
 `RepairEpoch` includes source_id, source_revision and inpaint_revision. Undo and
 clear must advance inpaint_revision, even for an empty atlas. Source replacement
 must advance source_revision or source_id. A prepared job is valid only for that
-exact epoch. `encode` rejects a changed epoch; composition also checks geometry's
-epoch. Diagnostics never alter any epoch or accepted atlas.
+exact epoch. Both `encode` and composition reject stale inputs. Composition also
+checks the geometry epoch. Diagnostics never alter any epoch or accepted atlas.
 
-The caller must submit, check GPU/device errors using the shared context/error
-scope, then compare the epoch again under the source/repair transaction before
-publishing output. Failed upload, budget refusal, GPU failure or stale completion
-must leave the accepted cache unchanged. The caller owns undo snapshots, disjoint
-ROI splitting, the existing 16-patch capacity and manual/AI flags. Reuse the native
-bridge's rectangle subtraction/publication geometry rather than adding another
-schema or acceptance mechanism here.
+The caller checks submission errors and the current epoch before publishing
+an accepted result. If a reservation fails, the device reports an error or
+the epoch changes, the accepted atlas must remain unchanged. The engine owns
+rectangle subtraction, the 16-patch capacity and the manual/automatic flags.
 
-## Verification
+## Checks
 
-Run from the project root:
+From the workspace root, run the existing [repair checks](../../../tests/repair.rs)
+with
 
 ```sh
-PM_GPU_INDEX=0 bash ml/tools/verify_wgpu_repair.sh
+cargo test --locked -p pm-gpu-engine --test repair
 ```
 
-GPU tests are explicitly ignored during default tests and run single-threaded by
-this script. It links the six existing CPU Remove AOT libraries; it compiles only
-a small JIT probe of the real production `composition.h` helpers. No full AOT
-rebuild, model training or download is involved. Fixtures retain original sources,
-raw atlas, points, original controls, exact GPU uniform bytes, FLOAT32 geometry,
-native/GPU bytes, reports and source/shader/binary hashes under
-`ml/qa/wgpu-phase3/repair`.
+The default cases cover source reads, overlap ordering, stale geometry and
+budget refusal. The [GPU](../../../tests/repair/gpu.rs) and
+[composition](../../../tests/repair/composition.rs) comparisons are ignored
+by default and require a selected GPU and saved fixtures in `PM_REPAIR_QA`.
 
-Acceptance retains Max <= 1 LSB / PSNR >= 54dB, neutral >= 65dB, exact core alpha
-and diagnostic classification, native-invalid score sentinels, stable selected
-source candidates and bounded score error. Composition additionally checks scene
-alpha, unclipped linear error <= 2e-6 and coverage error <= 1e-6; these do not
-replace or weaken the SDR image gates. `999` in JSON denotes zero measured MSE
-(infinite PSNR), not a finite measured 999dB.
-
-The tested fixtures are deterministic analytical images and exact native CPU
-references. Product SDK integration, real-photo corpus coverage, physical driver
-VRAM and other GPU vendors remain integration-level acceptance work.
+The saved comparisons require at most 1 LSB error and at least 54 dB PSNR
+for SDR or 65 dB for neutral cases. They check coverage, diagnostic classes,
+invalid score sentinels and candidate selection. Composition bounds the
+absolute linear and coverage errors at `2e-6` and `1e-6` respectively. A
+PSNR field of 999 represents zero measured MSE.

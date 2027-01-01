@@ -1,10 +1,15 @@
-use super::{identity::PayloadKind, CachedFeatureDelta512};
+use super::CachedFeatureDelta512;
+#[cfg(test)]
+use super::identity::PayloadKind;
 use anyhow::{bail, ensure, Context, Result};
 use std::io::Write;
 
 const SPARSE_MAGIC: [u8; 8] = *b"PMRREQ1\0";
+#[cfg(test)]
 const TILED_MAGIC: [u8; 8] = *b"PMRTIL1\0";
+#[cfg(test)]
 const BLOCK_MAGIC: [u8; 8] = *b"PMRBLK1\0";
+#[cfg(test)]
 pub(super) fn tiled_payload_bytes(width: u32, height: u32, len: usize) -> Result<usize> {
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -255,6 +260,7 @@ thread_local! {
     pub(super) static TILED_ENCODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 fn tiled_magic(kind: PayloadKind) -> Result<[u8; 8]> {
     match kind {
         PayloadKind::EndpointRgb => Ok(TILED_MAGIC),
@@ -263,6 +269,7 @@ fn tiled_magic(kind: PayloadKind) -> Result<[u8; 8]> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn encode_tiled(
     kind: PayloadKind,
     width: u32,
@@ -281,6 +288,7 @@ pub(super) fn encode_tiled(
     Ok(out)
 }
 
+#[cfg(test)]
 pub(super) fn decode_tiled(
     kind: PayloadKind,
     bytes: &[u8],

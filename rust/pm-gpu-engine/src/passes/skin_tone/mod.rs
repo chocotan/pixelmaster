@@ -25,8 +25,8 @@ pub struct SkinMasks<'a> {
     /// Original-source RGBA U8 = skin, feature protection, body, under-eye.
     /// This must already reflect the SDK's requested active-face selection.
     pub face: PackedMask<'a>,
-    /// Original-source 4-person x17 semantic U8 bank. None explicitly means no
-    /// semantic bank, matching the legacy zero fallback (including teeth exclusion).
+    /// Original-source dense 4 x 17 or sparse ROI1 semantic U8 bank.
+    /// Absent semantic coverage is zero, including the teeth exclusion.
     pub semantics: Option<PackedMask<'a>>,
     pub active_face: ActiveFace,
     /// A producer-verified all-zero face/body bank is a zero-dispatch identity.

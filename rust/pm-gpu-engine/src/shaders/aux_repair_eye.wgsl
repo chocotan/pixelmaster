@@ -1,4 +1,4 @@
-// Native graph/remove.h::pupil/eye. Failed detection publishes no new coverage.
+// Pupil detection and eye repair. Failed detection publishes no new coverage.
 struct Params {
     extent: vec4<u32>, roi: vec4<u32>, gather: vec4<i32>, operation: vec4<u32>,
     brush: vec4<f32>, offset_eye: vec4<f32>, eye: vec4<f32>, flags: vec4<u32>,
@@ -12,7 +12,7 @@ struct Pixel { base: vec4<f32>, sampled: vec4<f32> }
 @group(0) @binding(5) var<storage,read_write> output: array<u32>;
 @group(0) @binding(6) var<uniform> p: Params;
 fn ramp(lo:f32,hi:f32,x:f32)->f32 {
-    // Halide distributes constant edges before clamping. Preserve its endpoint
+    // Scale both constant edges before clamping. Preserve the endpoint
     // rounding: tiny positive coverage is observable after binary alpha packing.
     let inv=1.0/max(hi-lo,0.000001);
     let scaled=clamp(x*inv,lo*inv,hi*inv);

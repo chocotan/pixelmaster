@@ -146,7 +146,6 @@ impl<'a> SyncPlan<'a> {
         } = *self;
         let src_params = &src.params;
         let orig_kelvin = photo.params.kelvin;
-        let orig_color_noise = photo.params.color_noise;
         if let Some(preset) = preset {
             let (params, curves) = preset
                 .apply_for_transfer(photo.params, dst_is_raw)
@@ -165,14 +164,6 @@ impl<'a> SyncPlan<'a> {
                 photo.set_global_lut_path(src.global_lut_path());
                 photo.set_color_match_ref_path(src.color_match_ref_path());
                 photo.params.color_match_stats = src_params.color_match_stats;
-            }
-            if groups[SyncGroup::Details]
-                && src_is_raw != dst_is_raw
-                && src_params.color_noise == project::default_color_noise(src_is_raw)
-            {
-                // Each format owns its baseline. A RAW-only adjustment must
-                // not also apply the RAW chroma default to a raster photo.
-                photo.params.color_noise = orig_color_noise;
             }
             if groups[SyncGroup::Curves] {
                 photo.curves = curves;

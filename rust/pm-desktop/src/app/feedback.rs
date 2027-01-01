@@ -1,6 +1,6 @@
 use super::{Desktop, Instant};
 use crate::{
-    export::ExportFinished,
+    export::{ExportEnd, ExportFinished},
     i18n::{is_en, tr},
     icons,
     library::widgets::{truncate, Palette},
@@ -117,56 +117,45 @@ impl TaskCenter {
     }
 
     pub fn push_export(&mut self, finished: ExportFinished) {
+        // Each task family can retry only its latest result. Earlier rows
+        // retain their messages but no longer own the current queue's inputs.
+        for row in &mut self.entries {
+            if matches!(row.action, TaskAction::RetryExport) {
+                row.action = TaskAction::None;
+            }
+        }
         let id = self.alloc_id();
-        let total = finished.succeeded + finished.failed;
-        let (title, status, action) = if finished.failed > 0 {
-            (
+        let (title, status) = match finished.end {
+            ExportEnd::Interrupted => (tr("导出线程意外退出").into(), TaskStatus::Error),
+            ExportEnd::Cancelled => (tr("导出已取消").into(), TaskStatus::Warning),
+            ExportEnd::Completed if finished.failed > 0 => (
                 if is_en() {
                     format!("Export · {} failed", finished.failed)
                 } else {
                     format!("导出照片 · 失败 {} 张", finished.failed)
                 },
                 TaskStatus::Error,
-                TaskAction::RetryExport,
-            )
-        } else if finished.cancelled {
-            (
-                tr("导出已取消").into(),
-                TaskStatus::Warning,
-                if finished.output_dirs.is_empty() {
-                    TaskAction::None
-                } else {
-                    TaskAction::OpenDirs(finished.output_dirs)
-                },
-            )
-        } else {
-            (
+            ),
+            ExportEnd::Completed => (
                 if is_en() {
-                    format!("Exported {} photo(s)", total.max(1))
+                    format!("Exported {} photo(s)", finished.succeeded)
                 } else {
-                    format!("导出 {} 张照片", total.max(1))
+                    format!("导出 {} 张照片", finished.succeeded)
                 },
                 TaskStatus::Done,
-                if finished.output_dirs.is_empty() {
-                    TaskAction::None
-                } else {
-                    TaskAction::OpenDirs(finished.output_dirs)
-                },
-            )
+            ),
         };
-        let detail = if finished.message.is_empty() {
-            if is_en() {
-                format!("Completed {} photo(s)", finished.succeeded)
-            } else {
-                format!("完成 {} 张", finished.succeeded)
-            }
+        let action = if finished.failed > 0 {
+            TaskAction::RetryExport
+        } else if finished.output_dirs.is_empty() {
+            TaskAction::None
         } else {
-            finished.message
+            TaskAction::OpenDirs(finished.output_dirs)
         };
         self.push(TaskEntry {
             id,
             title,
-            detail,
+            detail: finished.message,
             status,
             action,
             finished_at: Instant::now(),
@@ -174,6 +163,11 @@ impl TaskCenter {
     }
 
     pub fn push_prepare(&mut self, message: String, can_retry: bool) {
+        for row in &mut self.entries {
+            if matches!(row.action, TaskAction::RetryPrepare) {
+                row.action = TaskAction::None;
+            }
+        }
         let id = self.alloc_id();
         self.push(TaskEntry {
             id,
@@ -210,22 +204,13 @@ fn format_age(at: Instant) -> String {
     let secs = at.elapsed().as_secs();
     if secs < 15 {
         tr("刚刚").into()
-    } else if secs < 60 {
-        if is_en() {
-            format!("{secs}s ago")
-        } else {
-            format!("{secs} 秒前")
-        }
-    } else if secs < 3600 {
-        if is_en() {
-            format!("{}m ago", secs / 60)
-        } else {
-            format!("{} 分钟前", secs / 60)
-        }
-    } else if is_en() {
-        format!("{}h ago", secs / 3600)
     } else {
-        format!("{} 小时前", secs / 3600)
+        let (amount, suffix) = match secs {
+            0..60 => (secs, tr(" 秒前")),
+            60..3600 => (secs / 60, tr(" 分钟前")),
+            _ => (secs / 3600, tr(" 小时前")),
+        };
+        format!("{amount}{suffix}")
     }
 }
 
@@ -270,11 +255,20 @@ impl Desktop {
         let running_export = self.export.active_export();
         let running_prep = self.workspace.preparation.active_status();
         let running_file = self.file_op.is_some() && !self.file_op_quiet;
-        let running_count = usize::from(running_export.is_some())
-            + usize::from(running_prep.is_some())
-            + usize::from(running_file);
+        let running_count = self.running_task_count();
         let active_undo_id = self.workspace.last_batch_undo.as_ref().map(|u| u.id);
-        let entries = self.workspace.tasks.entries.clone();
+        let mut entries = self.workspace.tasks.entries.clone();
+        for row in &mut entries {
+            // A stale RetryPrepare must never call the menu's cancel toggle on a new run.
+            let retryable = match row.action {
+                TaskAction::RetryPrepare => self.workspace.preparation.can_retry(),
+                TaskAction::RetryExport => !self.export.busy() && self.export.last_failed_count() > 0,
+                _ => true,
+            };
+            if !retryable {
+                row.action = TaskAction::None;
+            }
+        }
 
         let mut command: Option<PopoverCommand> = None;
         let mut close = false;
@@ -352,11 +346,7 @@ impl Desktop {
                                 ui.set_width(POPOVER_W - 24.);
                                 if let Some(exp) = &running_export {
                                     let subtitle = if exp.name.is_empty() {
-                                        if is_en() {
-                                            format!("Preparing · {}/{}", exp.finished, exp.total)
-                                        } else {
-                                            format!("准备中 · {}/{}", exp.finished, exp.total)
-                                        }
+                                        format!("{} · {}/{}", tr("准备中"), exp.finished, exp.total)
                                     } else {
                                         format!(
                                             "{}/{} · {} · {}",
@@ -371,16 +361,18 @@ impl Desktop {
                                     } else {
                                         format!("导出 {} 张照片", exp.total)
                                     };
-                                    let (cancel_hit, detail_hit) = render_running_row(
-                                        ui,
-                                        p,
-                                        &exp_title,
-                                        &subtitle,
-                                        Some(exp.overall),
-                                        if exp.cancelling { "取消中" } else { "取消" },
-                                        !exp.cancelling,
-                                        Some("详情"),
-                                    );
+                                    let (cancel_hit, detail_hit) = ui.push_id("running-export", |ui| {
+                                        render_running_row(
+                                            ui,
+                                            p,
+                                            &exp_title,
+                                            &subtitle,
+                                            Some(exp.overall),
+                                            if exp.cancelling { "取消中" } else { "取消" },
+                                            !exp.cancelling,
+                                            Some("详情"),
+                                        )
+                                    }).inner;
                                     if cancel_hit {
                                         command = Some(PopoverCommand::CancelExport);
                                     } else if detail_hit {
@@ -399,16 +391,18 @@ impl Desktop {
                                     } else {
                                         format!("{done}/{total} 张")
                                     };
-                                    let (cancel_hit, _) = render_running_row(
-                                        ui,
-                                        p,
-                                        tr("项目预处理"),
-                                        &prep_sub,
-                                        Some(frac),
-                                        if cancelling { "取消中" } else { "取消" },
-                                        !cancelling,
-                                        None,
-                                    );
+                                    let (cancel_hit, _) = ui.push_id("running-prepare", |ui| {
+                                        render_running_row(
+                                            ui,
+                                            p,
+                                            tr("项目预处理"),
+                                            &prep_sub,
+                                            Some(frac),
+                                            if cancelling { "取消中" } else { "取消" },
+                                            !cancelling,
+                                            None,
+                                        )
+                                    }).inner;
                                     if cancel_hit {
                                         command = Some(PopoverCommand::CancelPrepare);
                                     }
@@ -428,9 +422,10 @@ impl Desktop {
                                     ui.add_space(6.);
                                 }
                                 for entry in &entries {
-                                    if let Some(cmd) =
+                                    let row = ui.push_id(("task-history", entry.id), |ui| {
                                         render_history_row(ui, p, entry, active_undo_id)
-                                    {
+                                    });
+                                    if let Some(cmd) = row.inner {
                                         command = Some(cmd);
                                     }
                                     ui.add_space(6.);
@@ -491,11 +486,7 @@ impl Desktop {
                 }
                 PopoverCommand::RetryExport => {
                     if let Err(e) = self.export.retry_failed_now(ctx) {
-                        self.error = Some(if is_en() {
-                            format!("Retry export failed · {e:#}")
-                        } else {
-                            format!("重试导出失败 · {e:#}")
-                        });
+                        self.error = Some(format!("{} · {e:#}", tr("重试导出失败")));
                     }
                 }
                 PopoverCommand::CancelPrepare => self.workspace.preparation.cancel(),
@@ -503,11 +494,7 @@ impl Desktop {
                 PopoverCommand::UndoSync => self.undo_last_batch_sync(),
                 PopoverCommand::OpenDir(dir) => {
                     if let Err(e) = crate::export::open_folder_path(&dir) {
-                        self.error = Some(if is_en() {
-                            format!("Failed to open output folder · {e}")
-                        } else {
-                            format!("无法打开输出目录 · {e}")
-                        });
+                        self.error = Some(format!("{} · {e}", tr("无法打开输出目录")));
                     }
                 }
                 PopoverCommand::ClearFinished => self.workspace.tasks.clear_finished(),

@@ -1,12 +1,14 @@
 //! One strength application per native material, followed by read-only projection.
 //! Running model inputs and parallel final strips share the same pixel coordinates.
 use super::*;
+use crate::retouch::features::NativePatches;
 
 impl StageData {
     pub(in crate::retouch) fn apply_native(
         &mut self,
         context: Option<&features::Context>,
         degree: f32,
+        strengths: &[f32; COUNT],
         sub: SparseSubParams,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -22,18 +24,19 @@ impl StageData {
                 data.apply(degree, cancel)?
             }
             StageData::JwV6(data) => data.apply(degree, cancel)?,
-            StageData::Wrinkles323(data) => data.apply(degree, sub, cancel)?,
+            StageData::Wrinkles323(data) => data.apply(strengths, sub, cancel)?,
             StageData::CwV6(data) => data.apply(degree, cancel)?,
             StageData::Textured(data) => data.apply(degree, cancel)?,
             StageData::ClothesWrinkle(data) => {
                 let ctx = context.context("missing context for ClothesWrinkle")?;
                 data.apply(ctx, sub, cancel)?;
             }
-            StageData::HairSmooth(data) => data.apply(degree, cancel)?,
+            StageData::HairSmooth(data) => data.apply(degree, sub.hair_replacement, cancel)?,
             StageData::Jawline(data) => data.apply(degree, cancel)?,
+            #[cfg(test)]
+            StageData::Full(_) => {}
             StageData::Glasses(_)
             | StageData::Teeth(_)
-            | StageData::Full(_)
             | StageData::Sparse(_)
             | StageData::Gpu512(_) => {}
         }
@@ -75,12 +78,18 @@ impl StageData {
             Self::SkinDbFlat(data) | Self::SkinDbStereo(data) => project!(data),
             Self::SxbV2Fold(data) | Self::SxbV2Shadow(data) => project!(data),
             Self::JwV6(data) => project!(data),
-            Self::Wrinkles323(data) => project!(data),
+            Self::Wrinkles323(data) => data.project_with(|projection| project!(projection)),
             Self::CwV6(data) => project!(data),
-            Self::ClothesWrinkle(data) => data.project_rgb_f32_slice(rgb, y * width, degree),
+            Self::ClothesWrinkle(data) => {
+                // A clipped model row is still addressed in the full garment canvas.
+                let stride = canvas.map_or(width, |size| size[0] as usize);
+                let offset = (origin[1] as usize + y) * stride + origin[0] as usize;
+                data.project_rgb_f32_slice(rgb, offset, degree)
+            }
+            #[cfg(test)]
+            Self::Full(_) => bail!("expected native RGB stage"),
             Self::Glasses(_)
             | Self::Teeth(_)
-            | Self::Full(_)
             | Self::Sparse(_)
             | Self::Gpu512(_) => bail!("expected native RGB stage"),
         }

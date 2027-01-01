@@ -201,16 +201,7 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
             .apply_skin_texture_preset(SkinTexturePreset::Satin);
         let preview = qa::preview(&mut s, &recipe, w.max(h))?;
         let path = out.join(format!("{name}-satin-export.png"));
-        s.export(
-            &recipe,
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let export = image::open(path)?.into_rgba8();
+        let export = qa::export_png(&mut s, &recipe, &path)?;
         let full_face = [
             l * w / 1000,
             t * h / 1500,

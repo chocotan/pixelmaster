@@ -121,12 +121,7 @@ pub(super) fn sample(
             let pixel = &accepted.bytes[i..i + 4];
             let a = pixel[3] as f32 / 255.0;
             for c in 0..3 {
-                let s = pixel[c] as f32 / 255.0;
-                let linear = if s <= 0.04045 {
-                    s / 12.92
-                } else {
-                    ((s + 0.055) / 1.055).powf(2.4)
-                };
+                let linear = pm_render_contract::color::srgb8_to_linear(pixel[c]);
                 result[c] = result[c] * (1.0 - a) + linear * a;
             }
             result[3] = a;

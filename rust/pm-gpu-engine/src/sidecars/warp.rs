@@ -3,6 +3,7 @@ use crate::{texture_pool::{PoolTexture, TextureKey, TexturePool}, GpuContext};
 use anyhow::{ensure, Result};
 use crate::passes::face_surgery::{encode_face_surgery, Field};
 use pm_render_contract::geometry::{SubjectRegions, WarpFieldView, WarpSampling};
+use pm_render_contract::gpu_abi::warp_mode_b::{AnchorTable, ROWS_PER_FACE, SENTINEL_THRESHOLD};
 use pm_render_contract::{geometry::FaceSurgeryPlan, semantics::PERSON_SLOTS};
 use std::{hash::{Hash, Hasher}, sync::Arc};
 
@@ -54,15 +55,15 @@ pub struct GeometryAnchors {
 }
 
 impl GeometryAnchors {
-    pub(super) const MAX_ROWS: usize = PERSON_SLOTS * 64;
+    pub(super) const MAX_ROWS: usize = PERSON_SLOTS * ROWS_PER_FACE;
 
     pub(super) fn buffer_bytes(rows: usize) -> u64 {
-        (rows.max(1) * 16 + rows.div_ceil(64).max(1) * 32) as u64
+        (rows.max(1) * 16 + rows.div_ceil(ROWS_PER_FACE).max(1) * 32) as u64
     }
 
-    pub fn new(faces: &[[[f32; 4]; 64]]) -> Self {
-        let rows: Vec<_> = faces.iter().take(PERSON_SLOTS).flat_map(|face| face.iter().copied()).collect();
-        Self::from_rows(&rows).expect("bounded face table")
+    pub fn new(faces: &[AnchorTable]) -> Self {
+        let rows = faces[..faces.len().min(PERSON_SLOTS)].as_flattened();
+        Self::from_rows(rows).expect("bounded face table")
     }
 
     /// Supports partial tables for C API/reference probes.
@@ -71,11 +72,11 @@ impl GeometryAnchors {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         rows.len().hash(&mut hash);
         for value in rows.iter().flatten() { value.to_bits().hash(&mut hash); }
-        let mut stats = vec![[0.; 8]; rows.len().div_ceil(64).max(1)];
-        for (face, chunk) in rows.chunks(64).enumerate() {
+        let mut stats = vec![[0.; 8]; rows.len().div_ceil(ROWS_PER_FACE).max(1)];
+        for (face, chunk) in rows.chunks(ROWS_PER_FACE).enumerate() {
             let mut bbox = [1e20_f32, 1e20, -1e20, -1e20];
             let mut count = 0_u32;
-            if finite(chunk[0][0]) >= -5.0 {
+            if finite(chunk[0][0]) >= SENTINEL_THRESHOLD {
                 for row in chunk {
                     if row.iter().any(|&v| v != 0.) {
                         let [x, y] = [finite(row[0]), finite(row[1])];

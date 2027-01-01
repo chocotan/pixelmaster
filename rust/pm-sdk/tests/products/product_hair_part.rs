@@ -4,7 +4,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -206,16 +206,7 @@ fn variants(out: &Path, session: &mut Session, base: &RgbaImage, on: &RgbaImage)
         )?;
     }
     let path = out.join("export.png");
-    session.export(
-        &recipe(100.),
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(path)?.to_rgba8();
+    let exported = qa::export_png(session, &recipe(100.), &path)?;
     let reset = qa::preview(session, &recipe(0.), EDGE)?;
     let again = qa::preview(session, &recipe(100.), EDGE)?;
     qa::record(

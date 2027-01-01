@@ -1,11 +1,9 @@
 //! Independent native Remove plugin. Caller owns allocation, epochs and publication.
 //! Outputs are source-coordinate cumulative RGBA8 patches, never display edits.
 mod composition;
-mod diagnostics;
 mod gather;
 mod patch;
 mod pipeline;
-mod red_eye;
 mod resources;
 mod source;
 #[path = "../../uniforms/repair.rs"]

@@ -45,7 +45,7 @@ impl CorrectionParams {
         self.degrees[1] > 0.
     }
     pub(crate) fn enabled(&self) -> bool {
-        // tone_color.cpp's production outer gate, unlike the inner byte graph.
+        // Check stage activation before evaluating the byte-domain operators.
         self.degrees[..2].iter().any(|v| v.abs() > 0.00001)
     }
 }

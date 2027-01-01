@@ -6,11 +6,13 @@ use pm_engine::backend::{RetouchAtlasHostSlices, RetouchBlendMode, RetouchPatchD
 #[cfg(feature = "wgpu-backend")]
 use crate::retouch::params::SparseSubParams;
 #[cfg(feature = "wgpu-backend")]
-use crate::retouch::registry::{ExecKind, StageId};
+use crate::retouch::registry::{LeftRightChannel, RoiBlendStrategy, StageId};
 use crate::retouch::registry::COUNT;
 use crate::retouch::Cache;
 #[cfg(feature = "wgpu-backend")]
-use crate::retouch::{Pixels, StageData};
+use crate::retouch::StageData;
+#[cfg(all(test, feature = "wgpu-backend"))]
+use crate::retouch::Pixels;
 
 #[cfg(feature = "wgpu-backend")]
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +27,14 @@ pub(super) struct ResolvedRoiBlend {
 
 #[cfg(feature = "wgpu-backend")]
 impl ResolvedRoiBlend {
+    /// Old blemish caches may still contain a pore-detail image. With zero
+    /// texture weight the shader never samples it, so omit its atlas upload.
+    pub(super) fn detail_for_upload(self, plane: Option<&[f32]>) -> Option<&[f32]> {
+        plane.filter(|_| {
+            !matches!(self.mode, RetouchBlendMode::BlemishMultiHead) || self.sub_params[2] > 0.0
+        })
+    }
+
     pub(super) fn into_patch_desc(
         self,
         roi_rect: [i32; 4],
@@ -114,60 +124,6 @@ struct RoiBlendContext {
 }
 
 #[cfg(feature = "wgpu-backend")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LeftRightChannel {
-    Flw,
-    Sypt,
-}
-
-/// Declarative ROI GPU blend strategy dispatched purely by `StageId`.
-#[cfg(feature = "wgpu-backend")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RoiBlendStrategy {
-    StandardLinear,
-    BlemishMultiHead,
-    DoubleChin,
-    LeftRightSplit(LeftRightChannel),
-    BeardProtect,
-    EyebagWocan,
-    MaskSupportOnly,
-    BodyNeutralGraySat,
-}
-
-/// Pure declarative mapping from a registered retouch stage to its GPU ROI blend strategy.
-#[cfg(feature = "wgpu-backend")]
-#[inline]
-pub(super) const fn strategy_for(stage_id: StageId) -> RoiBlendStrategy {
-    match stage_id {
-        StageId::FaceBlemish => RoiBlendStrategy::BlemishMultiHead,
-        StageId::DoubleChin => RoiBlendStrategy::DoubleChin,
-        StageId::NasolabialFolds => RoiBlendStrategy::LeftRightSplit(LeftRightChannel::Flw),
-        StageId::EyelidTape => RoiBlendStrategy::LeftRightSplit(LeftRightChannel::Sypt),
-        StageId::BeardShadow | StageId::BeardStubble => RoiBlendStrategy::BeardProtect,
-        StageId::EyeDarkCircles | StageId::EyeBag => RoiBlendStrategy::EyebagWocan,
-        StageId::TattooRemove
-        | StageId::EyelidEnhance
-        | StageId::HairFlyaway
-        | StageId::HairStrand
-        | StageId::HairGloss
-        | StageId::HairGray
-        | StageId::HairColPos
-        | StageId::HairColNeg
-        | StageId::TeethRepair
-        | StageId::JawlineEnhance
-        | StageId::FaceDeoil
-        | StageId::FaceMole
-        | StageId::LipWrinkles
-        | StageId::NeckWrinkles
-        | StageId::ArmpitFold
-        | StageId::ClavicleEnhance
-        | StageId::BodyBlemish => RoiBlendStrategy::MaskSupportOnly,
-        StageId::BodyNeutralGray => RoiBlendStrategy::BodyNeutralGraySat,
-        _ => RoiBlendStrategy::StandardLinear,
-    }
-}
-
-#[cfg(feature = "wgpu-backend")]
 impl RoiBlendStrategy {
     #[inline]
     fn resolve(self, ctx: RoiBlendContext, base: ResolvedRoiBlend) -> ResolvedRoiBlend {
@@ -176,7 +132,6 @@ impl RoiBlendStrategy {
             Self::BlemishMultiHead => resolve_blemish_multihead(ctx, base),
             Self::DoubleChin => resolve_double_chin(ctx, base),
             Self::LeftRightSplit(channel) => resolve_left_right_split(channel, ctx, base),
-            Self::BeardProtect => resolve_beard_protect(ctx, base),
             Self::EyebagWocan => resolve_eyebag_wocan(ctx, base),
             Self::MaskSupportOnly => resolve_mask_support_only(base),
             Self::BodyNeutralGraySat => resolve_body_neutral_gray_sat(base),
@@ -193,25 +148,11 @@ fn base_roi_blend(
     pre_upsampled_sparse: bool,
 ) -> ResolvedRoiBlend {
     let deg = (degree / 100.0).clamp(0.0, 1.0);
-    let normalize_multi_roi = matches!(
-        stage_id.spec().exec,
-        ExecKind::RoiPatch {
-            normalize_multi_roi: true,
-            ..
-        }
-    );
-    let do_feather = if pre_upsampled_sparse {
-        false
-    } else {
-        stage_id == StageId::ArmpitFold || (normalize_multi_roi && rois_len > 1)
-    };
-    let mask_div_080 = if pre_upsampled_sparse {
-        false
-    } else {
-        stage_id != StageId::FaceBlemish
-            && stage_id != StageId::BodyNeutralGray
-            && !matches!(stage_id, StageId::HairFlyaway | StageId::HairStrand)
-    };
+    let spec = stage_id.spec();
+    let do_feather = !pre_upsampled_sparse && spec.feather_patch(rois_len);
+    let mask_div_080 = !pre_upsampled_sparse
+        && !spec.is_strand_repair()
+        && !matches!(spec.roi_blend(), RoiBlendStrategy::BlemishMultiHead | RoiBlendStrategy::BodyNeutralGraySat);
     ResolvedRoiBlend {
         mode: RetouchBlendMode::Standard,
         degree: deg,
@@ -299,17 +240,6 @@ fn resolve_left_right_split(
 
 #[cfg(feature = "wgpu-backend")]
 #[inline]
-fn resolve_beard_protect(ctx: RoiBlendContext, base: ResolvedRoiBlend) -> ResolvedRoiBlend {
-    ResolvedRoiBlend {
-        mode: RetouchBlendMode::QhqProtect,
-        sub_params: [0.0, ctx.sub.huxu_protect, 0.0, 0.0],
-        mask_div_080: false,
-        ..base
-    }
-}
-
-#[cfg(feature = "wgpu-backend")]
-#[inline]
 fn resolve_eyebag_wocan(ctx: RoiBlendContext, base: ResolvedRoiBlend) -> ResolvedRoiBlend {
     ResolvedRoiBlend {
         mode: RetouchBlendMode::MaskSupportOnly,
@@ -357,6 +287,14 @@ pub(super) fn resolve_roi_blend(
     pre_upsampled_sparse: bool,
 ) -> ResolvedRoiBlend {
     let base = base_roi_blend(stage_id, degree, rois_len, pre_upsampled_sparse);
+    if let Some(weight) = sub.qhq_weight(stage_id).filter(|_| has_wocan) {
+        return ResolvedRoiBlend {
+            mode: RetouchBlendMode::QhqProtect,
+            sub_params: [0.0, weight, 0.0, 0.0],
+            mask_div_080: false,
+            ..base
+        };
+    }
     let ctx = RoiBlendContext {
         wocan_keep,
         sub,
@@ -364,7 +302,7 @@ pub(super) fn resolve_roi_blend(
         has_wocan,
         has_multihead,
     };
-    strategy_for(stage_id).resolve(ctx, base)
+    stage_id.spec().roi_blend().resolve(ctx, base)
 }
 
 /// True when GPU delta sequence compositing supports all active stages in `cache` natively.
@@ -379,6 +317,11 @@ pub(in crate::retouch) fn can_use_gpu_composite(
         return false;
     };
     if !engine.supports_gpu_retouch_composite() {
+        return false;
+    }
+    if cache.base_rgb_f32_len().is_none()
+        && crate::retouch::makeup_protect::Layer::active(cache.features.as_ref(), strengths).next().is_some()
+    {
         return false;
     }
     use crate::retouch::request::StageRoute;
@@ -400,17 +343,14 @@ pub(in crate::retouch) fn can_use_gpu_composite(
         // Preserve the legacy texture threshold before materialization. Once
         // an endpoint exists, its actual format decides whether it can upload.
         let cutoff = if route == StageRoute::Texture { 1.0 } else { 0.0 };
-        if (route.exact_material_only() && deg > cutoff)
-            || cache.stages[i].as_ref().is_some_and(|s| !matches!(
-                &s.data, StageData::Full(Pixels::Memory(_)) | StageData::Sparse(_) | StageData::Gpu512(_)
-            ))
-        {
+        if route.exact_material_only() && deg > cutoff {
             return false;
         }
-        if let ExecKind::TiledFullFrame { mask_slot } = id.spec().exec {
-            if matches!(cache.skin_masks[mask_slot.index()], Some(Pixels::Disk { .. })) {
-                return false;
-            }
+        match cache.stages[i].as_ref().map(|stage| &stage.data) {
+            None | Some(StageData::Sparse(_) | StageData::Gpu512(_)) => {}
+            #[cfg(test)]
+            Some(StageData::Full(Pixels::Memory(_))) => {}
+            _ => return false,
         }
     }
     true

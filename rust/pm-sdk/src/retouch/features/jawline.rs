@@ -1,34 +1,20 @@
 //! Native three-role Jawline material. Auxiliary preclean/child graphs are unavailable.
-use super::{resize::resize_u8, *};
+use super::affine::digest;
+use super::resize::{crop_rgb, resize_f32, resize_u8};
+use super::*;
 use anyhow::ensure;
-use geometry::{crop, resize_f32, Geometry, Points, N};
+use geometry::{Geometry, Points, N};
 use pm_ai::jawline::{infer_in, infer_with_input, Heads};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
-use sha2::{Digest, Sha256};
 
 mod geometry;
 
-const TEMPLATE_SHA: &str = "47dac2f50869a85a6ecea8431af81a3fe616bd4b32249f699b3a089d828ec2cc";
-
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 fn template(dir: &Path) -> Result<Points> {
-    let raw = fs::read(dir.join("retouch/jawline_enhance.template.bin"))?;
-    ensure!(
-        raw.len() == 194 * 8 && digest(&raw) == TEMPLATE_SHA,
-        "Jawline requires the pinned 1536 LM194 template"
-    );
-    let mut points = [[0.; 2]; 194];
-    for (v, bytes) in points.iter_mut().flatten().zip(raw.chunks_exact(4)) {
-        *v = f32::from_le_bytes(bytes.try_into().unwrap());
-    }
-    ensure!(
-        points.iter().flatten().all(|v| v.is_finite()),
-        "Jawline nonfinite template"
-    );
-    Ok(points)
+    pm_ai::model_paths::load_pinned_lm194(
+        &dir.join("retouch/jawline_enhance.template.bin"),
+        affine::JAWLINE_TEMPLATE_SHA256,
+    )
+    .context("Jawline requires the pinned 1536 LM194 template")
 }
 
 fn protection(
@@ -165,13 +151,13 @@ fn stages(
 ) -> Result<Vec<Vec<f32>>> {
     cancel.check()?;
     if !geo.profile {
-        let src = resize_u8::<3>(&crop(canonical, N, [0, 512, N, 1024]), N, 1024, 768, 512);
+        let src = resize_u8::<3>(&crop_rgb(canonical, N, [0, 512, N, 1024]), N, 1024, 768, 512);
         let out = infer_in(dir, 0, &src)?;
         cancel.check()?;
         return Ok(vec![front_canvas(&residual(out, &src, 768, 512, None)?)]);
     }
     let half = resize_u8::<3>(canonical, N, N, 768, 768);
-    let src = crop(&half, 768, [256, 0, 512, 768]);
+    let src = crop_rgb(&half, 768, [256, 0, 512, 768]);
     let raw = infer_with_input(dir, 1, |w, h| {
         if (w, h) == (512, 768) {
             std::borrow::Cow::Borrowed(&src)
@@ -256,12 +242,7 @@ impl Jawline {
                 points.iter().flatten().all(|v| v.is_finite()),
                 "Jawline invalid landmarks for face {id}"
             );
-            if !ctx.geometry.is_identity() {
-                for p in &mut points {
-                    let (u, v) = ctx.geometry.source_to_output_norm(p[0] + 0.5, p[1] + 0.5)?;
-                    *p = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
-                }
-            }
+            affine::map_native_points(ctx, full, &mut points)?;
             ensure!(
                 points.iter().flatten().all(|v| v.is_finite()),
                 "Jawline invalid output landmarks for face {id}"
@@ -296,7 +277,7 @@ impl Jawline {
                     "roles":if geo.profile {vec![1,2]} else {vec![0]},
                     "role_ids":if geo.profile {vec!["jawline_side","jawline_side_hd"]} else {vec!["jawline_front"]},
                     "preclean":false,"child":false,"subset":"three_role_no_age_routing",
-                    "template_sha256":TEMPLATE_SHA,"support_shape":[r-l,b-t],
+                    "template_sha256":affine::JAWLINE_TEMPLATE_SHA256,"support_shape":[r-l,b-t],
                     "support_encoding":"row_major_length_value_u8","support_rle":rle,
                     "support_sha256":digest(&support)
                 })
@@ -382,49 +363,15 @@ impl Jawline {
         self.applied = Some(degree);
         Ok(())
     }
+}
 
-    pub(in crate::retouch) fn project(
-        &self,
-        frame: &mut Frame,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        ensure!(self.applied.is_some(), "missing native Jawline material");
-        super::project_native(
-            self.full,
-            self.faces.iter().map(|f| (f.geo.rect, f.delta.as_slice())),
-            frame,
-            canvas,
-            origin,
-            cancel,
-        )
-    }
-
-    pub(in crate::retouch) fn full_extent(&self) -> [u32; 2] {
+impl NativePatches for Jawline {
+    fn full_extent(&self) -> [u32; 2] {
         [self.full.0, self.full.1]
     }
 
-    pub(in crate::retouch) fn project_rgb_f32(
-        &self,
-        rgb: &mut [f32],
-        width: usize,
-        y_offset: usize,
-        height: usize,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-    ) -> Result<()> {
+    fn patches(&self) -> Result<impl Iterator<Item = ([u32; 4], &[i16])>> {
         ensure!(self.applied.is_some(), "missing native Jawline material");
-        super::project_native_rgb_f32(
-            self.full,
-            self.faces.iter().map(|f| (f.geo.rect, f.delta.as_slice())),
-            rgb,
-            width,
-            y_offset,
-            height,
-            canvas,
-            origin,
-        );
-        Ok(())
+        Ok(self.faces.iter().map(|f| (f.geo.rect, f.delta.as_slice())))
     }
 }

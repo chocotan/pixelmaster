@@ -182,7 +182,7 @@ fn read(ctx: &GpuContext, texture: &wgpu::Texture) -> Vec<[f32; 4]> {
 
 #[test]
 #[ignore = "requires selected GPU; PM_GPU_INDEX=0 --ignored --test-threads=1"]
-fn gpu_controls_match_cpu_and_original_cpp_for_people_custom_edges_and_normalization() {
+fn gpu_controls_match_cpu_for_people_custom_edges_and_normalization() {
     let ctx = GpuContext::new().unwrap();
     eprintln!("Local control adapter: {:?}", ctx.identity);
     let pass = LocalControlsPass::new(&ctx.device);
@@ -192,7 +192,7 @@ fn gpu_controls_match_cpu_and_original_cpp_for_people_custom_edges_and_normaliza
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ml/qa/wgpu-phase1/local-controls")
         });
     std::fs::create_dir_all(&dir).unwrap();
-    let mut report = String::from("case,width,height,max_cpu_abs,max_native_abs,native_reference\n");
+    let mut report = String::from("case,width,height,max_cpu_abs\n");
     for case in reference::cases() {
         let (extent, expected) = reference::reference(&case);
         let (w, h) = extent;
@@ -236,22 +236,15 @@ fn gpu_controls_match_cpu_and_original_cpp_for_people_custom_edges_and_normaliza
             assert_eq!(&pixel[1..], &[0.0; 3]);
         }
         let max_cpu = compare(case.name, &actual, &expected);
-        let (max_native, native) = if let Ok(probe) = std::env::var("PM_LOCAL_CONTROLS_PROBE") {
-            let reference = reference::native(&case, &dir, &probe);
-            compare(case.name, &expected, &reference);
-            (compare(case.name, &actual, &reference), true)
-        } else {
-            (0.0, false)
-        };
         std::fs::write(
             dir.join(format!("{}-wgpu.f32", case.name)),
             bytemuck::cast_slice(&actual),
         )
         .unwrap();
-        report.push_str(&format!("{},{w},{h},{max_cpu},{max_native},{native}\n", case.name));
+        report.push_str(&format!("{},{w},{h},{max_cpu}\n", case.name));
         std::fs::write(dir.join("report.csv"), &report).unwrap();
         eprintln!(
-            "{} {w}x{h}: max CPU={max_cpu}, native={max_native}, native_used={native}",
+            "{} {w}x{h}: max CPU={max_cpu}",
             case.name
         );
     }

@@ -1,11 +1,3 @@
-#[path="unification/support.rs"]
-mod support;
-#[path="composition/native.rs"]
-mod native;
-#[path="composition/diagnostics.rs"]
-mod diagnostics;
-#[path="composition/contracts.rs"]
-mod contracts;
 use pm_gpu_engine::{passes::portrait_beauty::{self,composition::*,moisture::byte_shader_sources,resource_plan::MaskCoverage},uniforms::beauty::BeautyParams,GpuContext};
 #[test]
 fn all_composed_variants_and_physical_lifetimes() {

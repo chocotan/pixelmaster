@@ -1,4 +1,4 @@
-//! Pure mapper checks: no GPU, worker, LUT loading, or Native pixel claims.
+//! Check the typed portrait mapping without creating a device or loading LUTs.
 use super::*;
 use crate::backend::wgpu_params::{self, GpuSourceInfo};
 use pm_gpu_engine::passes::portrait_beauty::{
@@ -8,38 +8,32 @@ use pm_gpu_engine::passes::portrait_beauty::{
 use pm_gpu_engine::uniforms::beauty::BeautyParams;
 use std::hash::{Hash, Hasher};
 
-// JSON field, Native slot, typed lane, raw recipe accessor.
-type Control = (
-    &'static str,
-    usize,
-    usize,
-    fn(&mut AdjustParams) -> &mut f32,
-);
+// JSON field, typed lane, raw recipe accessor.
+type Control = (&'static str, usize, fn(&mut AdjustParams) -> &mut f32);
 const CONTROLS: &[Control] = &[
-    ("faceHlSmooth", 1796, 0, |p| &mut p.face_hl_smooth),
-    ("faceHlHigh", 1797, 1, |p| &mut p.face_hl_high),
-    ("faceHlLow", 1798, 2, |p| &mut p.face_hl_low),
-    ("retouchBodyHLSmooth", 1815, 4, |p| {
-        &mut p.retouch_body_hlsmooth
-    }),
-    ("bodyHlHigh", 1816, 5, |p| &mut p.body_hl_high),
-    ("bodyHlLow", 1817, 6, |p| &mut p.body_hl_low),
-    ("skinSmooth", 154, 8, |p| &mut p.skin_smooth),
-    ("keepTexture", 156, 9, |p| &mut p.keep_texture),
-    ("neutralGrayStereoscopic", 1742, 10, |p| {
+    ("faceHlSmooth", 0, |p| &mut p.face_hl_smooth),
+    ("faceHlHigh", 1, |p| &mut p.face_hl_high),
+    ("faceHlLow", 2, |p| &mut p.face_hl_low),
+    ("retouchBodyHLSmooth", 4, |p| &mut p.retouch_body_hlsmooth),
+    ("bodyHlHigh", 5, |p| &mut p.body_hl_high),
+    ("bodyHlLow", 6, |p| &mut p.body_hl_low),
+    ("skinSmooth", 8, |p| &mut p.skin_smooth),
+    ("keepTexture", 9, |p| &mut p.keep_texture),
+    ("neutralGrayStereoscopic", 10, |p| {
         &mut p.neutral_gray_stereoscopic
     }),
-    ("skinGlow", 159, 11, |p| &mut p.skin_glow),
-    ("blemish", 155, 12, |p| &mut p.blemish),
-    ("darkCircle", 1606, 13, |p| &mut p.dark_circle),
-    ("deoil", 157, 14, |p| &mut p.deoil),
-    ("skinTexture", 158, 15, |p| &mut p.skin_texture),
-    ("faceSkinUniform", 163, 16, |p| &mut p.face_skin_uniform),
-    ("bodySkinUniform", 1605, 17, |p| &mut p.body_skin_uniform),
-    ("skinClarity", 1792, 18, |p| &mut p.skin_clarity),
-    ("faceMoisturize", 1799, 20, |p| &mut p.face_moisturize),
-    ("bodyMoisturize", 1800, 21, |p| &mut p.body_moisturize),
+    ("skinGlow", 11, |p| &mut p.skin_glow),
+    ("blemish", 12, |p| &mut p.blemish),
+    ("darkCircle", 13, |p| &mut p.dark_circle),
+    ("deoil", 14, |p| &mut p.deoil),
+    ("skinTexture", 15, |p| &mut p.skin_texture),
+    ("faceSkinUniform", 16, |p| &mut p.face_skin_uniform),
+    ("bodySkinUniform", 17, |p| &mut p.body_skin_uniform),
+    ("skinClarity", 18, |p| &mut p.skin_clarity),
+    ("faceMoisturize", 20, |p| &mut p.face_moisturize),
+    ("bodyMoisturize", 21, |p| &mut p.body_moisturize),
 ];
+
 fn words(p: &BeautyParams) -> [u32; 24] {
     let groups = [
         p.face_hl,
@@ -70,9 +64,9 @@ fn check_pack(p: &AdjustParams) -> Result<pm_gpu_engine::uniforms::RenderParams>
 }
 
 #[test]
-fn every_s3_field_matches_native_slot_and_changes_exactly_its_typed_signature_lane() {
+fn every_s3_field_changes_exactly_its_typed_signature_lane() {
     let default = words(&BeautyParams::default());
-    for &(name, slot, lane, field) in CONTROLS {
+    for &(name, lane, field) in CONTROLS {
         assert_eq!(
             wgpu_params::fields::disposition(name),
             Some(wgpu_params::fields::Disposition::Supported)
@@ -84,14 +78,7 @@ fn every_s3_field_matches_native_slot_and_changes_exactly_its_typed_signature_la
             let mut expected = default;
             expected[lane] = value.to_bits();
             assert_eq!(words(&packed.beauty), expected, "{name}={value}");
-            let native = crate::HalideParameterSnapshot::new(1, p, [])
-                .unwrap()
-                .render_parameters();
-            assert_eq!(
-                native.get(slot).to_bits(),
-                expected[lane],
-                "Native slot {slot}: {name}"
-            );
+            crate::render_params::RecipeValidator::validate(1, &p).unwrap();
             check_pack(&p).unwrap();
             assert_eq!(
                 signature(&packed.beauty) == signature(&BeautyParams::default()),
@@ -173,7 +160,7 @@ fn modifiers_are_preserved_but_never_enable_s3_without_main_controls() {
 
 #[test]
 fn signed_values_and_native_outer_threshold_are_not_normalized_or_clamped() {
-    for &(_, _, lane, field) in CONTROLS {
+    for &(_, lane, field) in CONTROLS {
         // Native HLF and skin clarity are nonnegative.
         if lane < 8 || lane == 18 {
             continue;
@@ -184,7 +171,7 @@ fn signed_values_and_native_outer_threshold_are_not_normalized_or_clamped() {
         assert_eq!(words(&packed.beauty)[lane], (-37.5f32).to_bits());
         check_pack(&p).unwrap();
     }
-    for &(_, _, lane, field) in CONTROLS {
+    for &(_, lane, field) in CONTROLS {
         if [1, 2, 5, 6, 9].contains(&lane) {
             continue;
         }
@@ -222,10 +209,7 @@ fn signed_blemish_keeps_native_raw_bits_while_legacy_atlas_clamps_only_strength(
         let mut expected = default;
         expected[12] = value.to_bits();
         assert_eq!(words(&packed.beauty), expected, "blemish={value}");
-        let native = crate::HalideParameterSnapshot::new(1, p, [])
-            .unwrap()
-            .render_parameters();
-        assert_eq!(native.get(155).to_bits(), value.to_bits());
+        crate::render_params::RecipeValidator::validate(1, &p).unwrap();
         check_pack(&p).unwrap();
         assert_eq!(
             signature(&packed.beauty) == signature(&BeautyParams::default()),
@@ -263,10 +247,7 @@ fn face_bright_is_only_s4_and_never_changes_s3_payload_or_outer_gate() {
         assert_eq!(words(&packed.beauty), words(&BeautyParams::default()));
         assert!(!native_enabled(&packed.beauty));
         check_pack(&p).unwrap();
-        let native = crate::HalideParameterSnapshot::new(1, p, [])
-            .unwrap()
-            .render_parameters();
-        assert_eq!(native.get(162), value);
+        crate::render_params::RecipeValidator::validate(1, &p).unwrap();
     }
 }
 
@@ -306,7 +287,7 @@ fn portrait_defaults_do_not_depend_on_raster_or_raw_source_defaults() {
 
 #[test]
 fn every_raw_s3_input_is_validated_before_profiles_or_abs_gates_can_hide_errors() {
-    for &(name, _, lane, field) in CONTROLS {
+    for &(name, lane, field) in CONTROLS {
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -100.01, 100.01] {
             let mut p = AdjustParams {
                 profile_id: 4.,

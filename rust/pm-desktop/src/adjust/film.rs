@@ -1,6 +1,6 @@
 use crate::{
     i18n::{is_en, tr},
-    widgets::{button, button_with_id, Look},
+    widgets::{Btn, Look},
 };
 use egui::{vec2, Align2, FontId, Id, Rect, Ui, UiBuilder};
 use pm_engine::{
@@ -100,15 +100,9 @@ pub(super) fn simulation(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
                 vec2(chip_w, chip_row.height()),
             );
             let selected = active_cat == slug;
-            let resp = button_with_id(
-                ui,
-                ui.id().with(("film-cat", slug)),
-                rect,
-                "",
-                zh_label,
-                "",
-                if selected { Look::Active } else { Look::Box },
-            );
+            let resp = Btn::new(zh_label)
+                .id(ui.id().with(("film-cat", slug)))
+                .show(ui, rect, if selected { Look::Active } else { Look::Box });
             if resp.clicked() && !selected {
                 active_cat = slug.to_owned();
                 ui.ctx().data_mut(|d| d.insert_temp(cat_id, active_cat.clone()));
@@ -213,24 +207,12 @@ pub(super) fn simulation(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         });
 
     let can_cycle = !filtered.is_empty();
-    let prev_resp = button_with_id(
-        ui,
-        ui.id().with("film-prev"),
-        prev_rect,
-        "chevron-left",
-        "",
-        "上一个胶片模拟",
-        Look::Box,
-    );
-    let next_resp = button_with_id(
-        ui,
-        ui.id().with("film-next"),
-        next_rect,
-        "chevron-right",
-        "",
-        "下一个胶片模拟",
-        Look::Box,
-    );
+    let prev_resp = Btn::icon("chevron-left", "上一个胶片模拟")
+        .id(ui.id().with("film-prev"))
+        .show(ui, prev_rect, Look::Box);
+    let next_resp = Btn::icon("chevron-right", "下一个胶片模拟")
+        .id(ui.id().with("film-next"))
+        .show(ui, next_rect, Look::Box);
     if can_cycle && (prev_resp.clicked() || next_resp.clicked()) {
         let cur_pos = filtered.iter().position(|m| m.id == current_id);
         let next_idx = if next_resp.clicked() {
@@ -370,14 +352,9 @@ pub(super) fn simulation(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         }
     }
 
-    if button(
-        ui,
-        import_rect,
-        "folder-open",
-        "导入 LUT",
-        "载入外部 3D LUT (.cube) 或 HaldCLUT (.png) 文件用于全局调色",
-        Look::Box,
-    )
+    if Btn::new("导入 LUT")
+            .leading("folder-open")
+            .show(ui, import_rect, Look::Box)
     .clicked()
         && ui.ctx().data(|d| d.get_temp::<SyncRx<Result<(String, String), String>>>(Id::new(FILM_IMPORT_RX))).is_none()
     {
@@ -418,14 +395,10 @@ pub(super) fn simulation(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
     let has_active_lut = photo.params.global_lut_id > 0.5;
     let export_clicked = ui
         .add_enabled_ui(has_active_lut, |ui| {
-            button(
-                ui,
-                export_rect,
-                "download",
-                "导出 .cube",
-                "按当前模拟强度烘焙并导出为标准 33³ .cube 3D LUT 文件",
-                Look::Box,
-            )
+            Btn::new("导出 .cube")
+                .leading("download")
+                .hint("按当前模拟强度烘焙并导出为标准 33³ .cube 3D LUT 文件")
+                .show(ui, export_rect, Look::Box)
             .clicked()
         })
         .inner;
@@ -546,12 +519,9 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         }
     }
 
-    if button(
+    if Btn::new("选择参考图…").leading("pipette").show(
         ui,
         pick_rect,
-        "pipette",
-        "选择参考图…",
-        "从任意参考照片提取空间 AI 追色 LUT 与 200B Lab 分布",
         if active { Look::Active } else { Look::Box },
     )
     .clicked()
@@ -594,16 +564,10 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
             egui::pos2(pick_rect.right() + 6.0, btn_row.top()),
             vec2((btn_row.right() - pick_rect.right() - 6.0).max(60.0), 28.0),
         );
-        if button_with_id(
-            ui,
-            ui.id().with("cm-clear"),
-            clear_rect,
-            "",
-            "清除",
-            "清除参考图追色统计",
-            Look::Box,
-        )
-        .clicked()
+        if Btn::new("清除")
+            .id(ui.id().with("cm-clear"))
+            .show(ui, clear_rect, Look::Box)
+            .clicked()
         {
             photo.params.color_match_stats = ColorMatchStats::default();
             photo.set_color_match_ref_path(None);

@@ -1,17 +1,18 @@
 //! Pre-rasterized canonical UV-mesh backward displacement field (`UvMeshField`).
 
 use super::atlas::{
-    sample_canvas_bilinear, AtlasSlot, FaceUvAtlas, PartMode, CANVAS_N, NUM_VERTS,
+    sample_canvas_bilinear, AtlasSlot, FaceUvAtlas, PartMode, CANVAS_N, NUM_VERTS, REFERENCE_SIZE,
 };
 use super::proximity::{multi_face_proximity_factor, Points194};
 use super::spline::{dist2, sub2};
 use super::topology_526::{
-    expand_194_to_526, preprocess_194, resolve_194_points, LM194_NOSE_ROOT, LM194_TEMPLE_L,
+    expand_194_to_526, preprocess_194, resolve_194_points, MeshExpansion, LM194_NOSE_ROOT, LM194_TEMPLE_L,
     LM194_TEMPLE_R,
 };
 use crate::anatomy::lm194;
 use crate::warp::dense::{FaceProtection, SemanticWarpGuard};
 use crate::warp::{split_strength_pair, FaceFrame, LiquifyParams};
+use crate::warp::kernel::{CroppedDisplacement, RasterTriangle};
 use crate::Face;
 use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 
@@ -19,10 +20,6 @@ mod lift;
 
 type Slot = (AtlasSlot, f32, PartMode);
 type SlotList = Vec<Slot>;
-
-// Displacement conversion used by the PMUV vertex scales, independent of
-// the 280 × 280 texture size. Preserve the rotation's FP32 product order.
-const UV_DISPLACEMENT_SCALE_XY: [f32; 2] = [1000., 1500.];
 
 #[derive(Clone, Copy)]
 enum GuardMode {
@@ -50,10 +47,9 @@ struct UvRaster<'a> {
 }
 
 struct UvTri {
-    p: [[f32; 2]; 3],
+    raster: RasterTriangle,
     uv: [[f32; 2]; 3],
     s: [[f32; 2]; 3],
-    inv_det: f32,
     min_x: usize,
     max_x: usize,
     min_y: usize,
@@ -63,14 +59,8 @@ struct UvTri {
 impl UvTri {
     #[inline]
     fn weights(&self, px: f32, py: f32) -> Option<[f32; 3]> {
-        let [p0, p1, p2] = self.p;
-        let w0 = ((p1[0] - px) * (p2[1] - py) - (p2[0] - px) * (p1[1] - py)) * self.inv_det;
-        if w0 < -1e-5 {
-            return None;
-        }
-        let w1 = ((p2[0] - px) * (p0[1] - py) - (p0[0] - px) * (p2[1] - py)) * self.inv_det;
-        let w2 = 1.0 - w0 - w1;
-        (w1 >= -1e-5 && w2 >= -1e-5).then_some([w0, w1, w2])
+        let [w0, w1, w2] = self.raster.weights(px, py);
+        (w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5).then_some([w0, w1, w2])
     }
 
     #[inline]
@@ -87,7 +77,7 @@ impl UvTri {
             return None;
         }
         let (x, y) = (q[0] * interp(&self.s, 0), q[1] * interp(&self.s, 1));
-        let [sx, sy] = UV_DISPLACEMENT_SCALE_XY;
+        let [sx, sy] = REFERENCE_SIZE;
         Some([cos * sx * x - sin * sy * y, sin * sx * x + cos * sy * y])
     }
 }
@@ -132,10 +122,8 @@ fn push_signed_slot(slots: &mut SlotList, val: f32, pos: AtlasSlot, neg: AtlasSl
     }
 }
 
-/// Combined `face_slim` strength per cheek in `[-1, 1]`. The main slider drives both sides and
-/// the per-side left/right sliders add to it, saturating at full unipolar strength `1.0`.
-/// Negative sums stay honoured as the legacy widening direction so saved recipes keep their
-/// meaning, while the unipolar UI slider spans `0..100`.
+/// The runtime combines the master and each cheek's offset in `[-1, 1]`.
+/// Negative values widen the face. The UI slider spans `0..100`.
 pub(crate) fn face_slim_strengths(p: &LiquifyParams) -> (f32, f32) {
     (
         ((p.face_slim + p.face_slim_left) / 100.0).clamp(-1.0, 1.0),
@@ -210,10 +198,9 @@ fn collect_active_tris(
             continue;
         }
         let (p0, p1, p2) = (live_field[i0], live_field[i1], live_field[i2]);
-        let det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
-        if det.abs() < 1e-6 {
+        let Some(raster) = RasterTriangle::new([p0, p1, p2], 1e-6) else {
             continue;
-        }
+        };
         let min_x = p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as usize;
         let max_x = (p0[0].max(p1[0]).max(p2[0]).ceil() as usize).min(fw.saturating_sub(1));
         let min_y = p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as usize;
@@ -222,9 +209,9 @@ fn collect_active_tris(
             continue;
         }
         active_tris.push(UvTri {
-            p: [p0, p1, p2], uv: [uv0, uv1, uv2],
+            raster, uv: [uv0, uv1, uv2],
             s: [v_scales[i0], v_scales[i1], v_scales[i2]],
-            inv_det: 1.0 / det, min_x, max_x, min_y, max_y,
+            min_x, max_x, min_y, max_y,
         });
     }
     active_tris
@@ -346,8 +333,8 @@ impl UvMeshField {
             }
         }
 
-        let live_526 = expand_194_to_526(&pts194_pp, false, 0.1, yaw_deg, &atlas.ring_consts);
-        let scale_526 = expand_194_to_526(&pts194_raw, true, 0.1, yaw_deg, &atlas.ring_consts);
+        let live_526 = expand_194_to_526(&pts194_pp, yaw_deg, MeshExpansion::Position);
+        let scale_526 = expand_194_to_526(&pts194_raw, yaw_deg, MeshExpansion::Scale);
         let v_scales = atlas.compute_vertex_scales(&scale_526);
 
         let mut live_field = [[0.0f32; 2]; NUM_VERTS];
@@ -637,36 +624,16 @@ impl UvMeshField {
     }
 
     #[inline]
-    fn sample_grid(&self, x: usize, y: usize) -> (f32, f32) {
-        if x < self.ox || y < self.oy {
-            return (0.0, 0.0);
-        }
-        let (lx, ly) = (x - self.ox, y - self.oy);
-        if lx >= self.rw || ly >= self.rh {
-            return (0.0, 0.0);
-        }
-        let i = (ly * self.rw + lx) * 2;
-        (self.xy[i], self.xy[i + 1])
-    }
-
-    #[inline]
     pub(crate) fn eval(&self, sx: f32, sy: f32, fscale_x: f32, fscale_y: f32) -> (f32, f32) {
         if sx < self.bounds[0] || sx > self.bounds[2] || sy < self.bounds[1] || sy > self.bounds[3] {
             return (0.0, 0.0);
         }
-        let fx = ((sx + 0.5) * fscale_x - 0.5).clamp(0.0, (self.fw - 1) as f32);
-        let fy = ((sy + 0.5) * fscale_y - 0.5).clamp(0.0, (self.fh - 1) as f32);
-        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
-        let (x1, y1) = ((x0 + 1).min(self.fw - 1), (y0 + 1).min(self.fh - 1));
-        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-        let (dx00, dy00) = self.sample_grid(x0, y0);
-        let (dx10, dy10) = self.sample_grid(x1, y0);
-        let (dx01, dy01) = self.sample_grid(x0, y1);
-        let (dx11, dy11) = self.sample_grid(x1, y1);
-        let dx_t = dx00 + (dx10 - dx00) * tx;
-        let dx_b = dx01 + (dx11 - dx01) * tx;
-        let dy_t = dy00 + (dy10 - dy00) * tx;
-        let dy_b = dy01 + (dy11 - dy01) * tx;
-        (dx_t + (dx_b - dx_t) * ty, dy_t + (dy_b - dy_t) * ty)
+        CroppedDisplacement {
+            grid: [self.fw, self.fh],
+            origin: [self.ox, self.oy],
+            size: [self.rw, self.rh],
+            xy: &self.xy,
+        }
+        .sample([sx, sy], [fscale_x, fscale_y])
     }
 }

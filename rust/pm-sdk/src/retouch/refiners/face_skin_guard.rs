@@ -9,96 +9,37 @@ use super::{DeltaRefiner, RefineCtx};
 use crate::retouch::dsp::bilinear;
 use crate::retouch::registry::StageId;
 use rayon::prelude::*;
-use std::sync::LazyLock;
 
-static SRGB_TO_LIN: LazyLock<[f32; 256]> = LazyLock::new(|| {
-    std::array::from_fn(|i| {
-        let v = i as f32 / 255.0;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    })
-});
-
-#[inline]
-fn srgb_f32_to_lin(v: f32) -> f32 {
-    let idx = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
-    SRGB_TO_LIN[idx.min(255)]
-}
-
-#[inline]
-fn lab_f(t: f32) -> f32 {
-    if t > 0.008856452 {
-        t.cbrt()
-    } else {
-        7.787037 * t + (16.0 / 116.0)
-    }
-}
-
-/// Convert sRGB `[0..1]` to D65 CIELAB `(L in [0..100], a in [-128..127], b in [-128..127])`.
+/// The face-paint thresholds were calibrated with byte-rounded inputs.
 #[inline]
 fn srgb_to_lab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let lr = srgb_f32_to_lin(r);
-    let lg = srgb_f32_to_lin(g);
-    let lb = srgb_f32_to_lin(b);
-    let x = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047;
-    let y = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb;
-    let z = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) / 1.08883;
-    let fx = lab_f(x);
-    let fy = lab_f(y);
-    let fz = lab_f(z);
-    (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+    let codes = [r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+    pm_render_contract::color::srgb8_to_lab_d65(codes).into()
 }
 
 #[inline]
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    // Near a collapsed paint range, compare with the end even for descending edges.
+    const MIN_PAINT_SPAN: f32 = 1e-6;
     let denom = e1 - e0;
-    if denom.abs() < 1e-6 {
+    if denom.abs() < MIN_PAINT_SPAN {
         return if x >= e1 { 1.0 } else { 0.0 };
     }
-    let t = ((x - e0) / denom).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    pm_render_contract::math::smoothstep01((x - e0) / denom)
 }
 
 fn box_blur_sep(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    use pm_render_contract::raster::clamped_mean_line;
     if radius == 0 || w == 0 || h == 0 {
         return src.to_vec();
     }
-    let mut tmp = vec![0.0f32; w * h];
-    let r = radius as isize;
-    let win = (2 * radius + 1) as f32;
-    let inv = 1.0 / win;
-    for y in 0..h {
-        let row = y * w;
-        let mut sum = 0.0f32;
-        for dx in -r..=r {
-            let sx = dx.clamp(0, w as isize - 1) as usize;
-            sum += src[row + sx];
-        }
-        tmp[row] = sum * inv;
-        for x in 1..w {
-            let remove = (x as isize - r - 1).clamp(0, w as isize - 1) as usize;
-            let add = (x as isize + r).clamp(0, w as isize - 1) as usize;
-            sum += src[row + add] - src[row + remove];
-            tmp[row + x] = sum * inv;
-        }
+    let mut tmp = vec![0.0; w * h];
+    for (row, dst) in src.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
+        clamped_mean_line(w, radius, |x| row[x], |x, v| dst[x] = v);
     }
-    let mut out = vec![0.0f32; w * h];
+    let mut out = vec![0.0; w * h];
     for x in 0..w {
-        let mut sum = 0.0f32;
-        for dy in -r..=r {
-            let sy = dy.clamp(0, h as isize - 1) as usize;
-            sum += tmp[sy * w + x];
-        }
-        out[x] = sum * inv;
-        for y in 1..h {
-            let remove = (y as isize - r - 1).clamp(0, h as isize - 1) as usize;
-            let add = (y as isize + r).clamp(0, h as isize - 1) as usize;
-            sum += tmp[add * w + x] - tmp[remove * w + x];
-            out[y * w + x] = sum * inv;
-        }
+        clamped_mean_line(h, radius, |y| tmp[y * w + x], |y, v| out[y * w + x] = v);
     }
     out
 }
@@ -790,72 +731,6 @@ fn attenuate_roi_delta_with_guard(
                 }
             }
         });
-}
-
-/// Attenuate a full-frame `FaceSkin` mask (`NeutralGray` / `Textured`) over detected non-skin
-/// painted cheek art / blush within each detected face ROI bbox so smoothing never smears artwork.
-pub(crate) fn attenuate_face_skin_mask_for_paint(
-    base_rgba: &[u8],
-    width: usize,
-    height: usize,
-    face_rois: &[[u32; 4]],
-    origin: [u32; 2],
-    face_mask: &mut [f32],
-) {
-    if width == 0
-        || height == 0
-        || base_rgba.len() != width * height * 4
-        || face_mask.len() != width * height
-    {
-        return;
-    }
-    let inv255 = 1.0f32 / 255.0;
-    for &full_rect in face_rois {
-        let l = full_rect[0].saturating_sub(origin[0]) as usize;
-        let t = full_rect[1].saturating_sub(origin[1]) as usize;
-        let r = full_rect[2].saturating_sub(origin[0]).min(width as u32) as usize;
-        let b = full_rect[3].saturating_sub(origin[1]).min(height as u32) as usize;
-        if r <= l || b <= t {
-            continue;
-        }
-        let rw = r - l;
-        let rh = b - t;
-        if rw < 32 || rh < 32 {
-            continue;
-        }
-        let mut roi_rgb = vec![0.0f32; rw * rh * 3];
-        let mut roi_mask = vec![0.0f32; rw * rh];
-        for y in 0..rh {
-            let src_row = (t + y) * width + l;
-            let dst_row = y * rw;
-            for x in 0..rw {
-                let si = src_row + x;
-                let di = dst_row + x;
-                roi_rgb[di * 3] = base_rgba[si * 4] as f32 * inv255;
-                roi_rgb[di * 3 + 1] = base_rgba[si * 4 + 1] as f32 * inv255;
-                roi_rgb[di * 3 + 2] = base_rgba[si * 4 + 2] as f32 * inv255;
-                roi_mask[di] = face_mask[si];
-            }
-        }
-        let Some((gw, gh, guard)) =
-            compute_paint_guard_grid(&roi_rgb, &roi_mask, rw, rh, PaintGuardMode::PaintOnly)
-        else {
-            continue;
-        };
-        let sx = gw as f64 / rw as f64;
-        let sy = gh as f64 / rh as f64;
-        for y in 0..rh {
-            let fy = ((y as f64 + 0.5) * sy - 0.5).clamp(0.0, (gh - 1) as f64);
-            let dst_row = (t + y) * width + l;
-            for x in 0..rw {
-                let fx = ((x as f64 + 0.5) * sx - 0.5).clamp(0.0, (gw - 1) as f64);
-                let g = bilinear(fx, fy, gw, gh, |px, py| guard[py * gw + px]).clamp(0.0, 1.0);
-                if g > 1e-4 {
-                    face_mask[dst_row + x] *= 1.0 - g;
-                }
-            }
-        }
-    }
 }
 
 /// Refiner for `StageId::FaceSkinUnify` and `StageId::Plump`: preserves non-skin cheek paint /

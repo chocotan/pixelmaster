@@ -45,7 +45,6 @@ enum Prediction {
     Blemish {
         delta: Vec<f32>,
         masks: Vec<f32>,
-        high_freq: Vec<f32>,
     },
 }
 
@@ -222,7 +221,7 @@ impl RoiBatch<'_> {
             .as_ref()
             .and_then(|ctx| ctx.prepare_access.as_ref().map(|access| (ctx, access)))
             .filter(|_| {
-                self.request.stage == StageId::HairStrand
+                self.request.stage.spec().prefetches_next_roi_masks()
                     && !next.is_empty()
                     && self
                         .outputs

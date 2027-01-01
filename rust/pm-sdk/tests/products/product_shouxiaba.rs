@@ -1,5 +1,5 @@
 //! Chin width, distinct from chin length, chin sharpness and whole-face slimming.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as changed};
 use anyhow::{ensure, Context, Result};
 use image::{Rgb, RgbImage, RgbaImage};
 use pm_ai::warp::{build_dense_warp_field, DenseWarpField, LiquifyParams};
@@ -109,13 +109,6 @@ const SCENES: &[Scene] = &[
         ],
     },
 ];
-
-fn changed(a: &RgbaImage, b: &RgbaImage, [l, t, r, bottom]: Rect) -> usize {
-    (t..bottom)
-        .flat_map(|y| (l..r).map(move |x| (x, y)))
-        .filter(|&(x, y)| (0..3).any(|i| a.get_pixel(x, y)[i].abs_diff(b.get_pixel(x, y)[i]) >= 3))
-        .count()
-}
 
 // Template match the visible edge directly in the rendered photograph, without
 // using the production field as an oracle. Consider both directions equally.

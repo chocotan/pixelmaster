@@ -2,9 +2,6 @@
 use super::*;
 use std::{fs,path::Path};
 use serde_json::{json,Value};
-const W:u32=64;const H:u32=32;
-fn hash(b:&[u8])->String{digest(b).iter().map(|v|format!("{v:02x}")).collect()}
-fn fbytes(v:&[f32])->Vec<u8>{v.iter().flat_map(|v|v.to_le_bytes()).collect()}
 #[path="hdr_native_cases.rs"]mod native35;
 #[path="hdr_product_matrix_cases.rs"]mod product;
 fn source_at(path:&Path)->Result<DecodedImage>{

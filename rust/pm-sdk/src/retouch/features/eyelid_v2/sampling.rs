@@ -1,100 +1,27 @@
 //! Similarity alignment, quantized bicubic sampling and model RGB packing.
+use super::super::affine::{fit_variance, fixed, SAMPLE_ROUND, SAMPLE_SCALE, SAMPLE_SHIFT};
 use anyhow::{ensure, Result};
+pub(super) use pm_render_contract::geometry::Affine2x3;
 
-#[derive(Clone, Copy)]
-pub(super) struct Affine2x3 {
-    pub(super) m: [[f64; 3]; 2],
+pub(super) fn fit_similarity(src: &[[f32; 2]], dst: &[[f32; 2]]) -> Result<Affine2x3> {
+    let n = src.len().min(dst.len());
+    ensure!(n >= 142, "eyelid_v2 requires >= 142 landmarks");
+    let fit = fit_variance(src, dst, 1., 1e-10)
+        .ok_or_else(|| anyhow::anyhow!("eyelid_v2 degenerate 194 landmarks"))?;
+    let det = fit.scale_squared();
+    ensure!(
+        det.is_finite() && det > 1e-12,
+        "eyelid_v2 singular similarity"
+    );
+    Ok(fit.as_affine())
 }
 
-impl Affine2x3 {
-    pub(super) fn fit_similarity(src: &[[f32; 2]], dst: &[[f32; 2]]) -> Result<Self> {
-        let n = src.len().min(dst.len());
-        ensure!(n >= 142, "eyelid_v2 requires >= 142 landmarks");
-        let nf = n as f64;
-        let (mut sx, mut sy, mut dx, mut dy) = (0.0, 0.0, 0.0, 0.0);
-        for i in 0..n {
-            sx += f64::from(src[i][0]);
-            sy += f64::from(src[i][1]);
-            dx += f64::from(dst[i][0]);
-            dy += f64::from(dst[i][1]);
-        }
-        sx /= nf;
-        sy /= nf;
-        dx /= nf;
-        dy /= nf;
-        let (mut var, mut dot, mut cross) = (0.0, 0.0, 0.0);
-        for i in 0..n {
-            let x = f64::from(src[i][0]) - sx;
-            let y = f64::from(src[i][1]) - sy;
-            let u = f64::from(dst[i][0]) - dx;
-            let v = f64::from(dst[i][1]) - dy;
-            var += x * x + y * y;
-            dot += x * u + y * v;
-            cross += x * v - y * u;
-        }
-        ensure!(var > 1e-10, "eyelid_v2 degenerate 194 landmarks");
-        let a = dot / var;
-        let b = cross / var;
-        let det = a * a + b * b;
-        ensure!(
-            det.is_finite() && det > 1e-12,
-            "eyelid_v2 singular similarity"
-        );
-        let tx = dx - a * sx + b * sy;
-        let ty = dy - b * sx - a * sy;
-        Ok(Self {
-            m: [[a, -b, tx], [b, a, ty]],
-        })
-    }
-
-    pub(super) fn compose(lhs: Self, rhs: Self) -> Self {
-        let a = lhs.m;
-        let b = rhs.m;
-        Self {
-            m: [
-                [
-                    a[0][0] * b[0][0] + a[0][1] * b[1][0],
-                    a[0][0] * b[0][1] + a[0][1] * b[1][1],
-                    a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2],
-                ],
-                [
-                    a[1][0] * b[0][0] + a[1][1] * b[1][0],
-                    a[1][0] * b[0][1] + a[1][1] * b[1][1],
-                    a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2],
-                ],
-            ],
-        }
-    }
-
-    pub(super) fn inverse(self) -> Result<Self> {
-        let [[a, b, tx], [c, d, ty]] = self.m;
-        let det = a * d - b * c;
-        ensure!(
-            det.is_finite() && det.abs() > 1e-12,
-            "eyelid_v2 singular affine"
-        );
-        let inv = 1.0 / det;
-        let ia = d * inv;
-        let ib = -b * inv;
-        let ic = -c * inv;
-        let id = a * inv;
-        Ok(Self {
-            m: [
-                [ia, ib, -(ia * tx + ib * ty)],
-                [ic, id, -(ic * tx + id * ty)],
-            ],
-        })
-    }
-
-    #[inline]
-    pub(super) fn apply_f32(self, p: [f32; 2]) -> [f32; 2] {
-        let x = f64::from(p[0]);
-        let y = f64::from(p[1]);
-        [
-            (self.m[0][0] * x + self.m[0][1] * y + self.m[0][2]) as f32,
-            (self.m[1][0] * x + self.m[1][1] * y + self.m[1][2]) as f32,
-        ]
-    }
+/// The eyelid fit rejects equality at this cutoff before bicubic resampling.
+pub(super) fn inverse(matrix: Affine2x3) -> Result<Affine2x3> {
+    const MIN_ABS_DET: f64 = 1e-12;
+    matrix
+        .inverse_if(|magnitude| magnitude > MIN_ABS_DET)
+        .ok_or_else(|| anyhow::anyhow!("eyelid_v2 singular affine"))
 }
 
 #[inline]
@@ -207,17 +134,16 @@ pub(super) fn warp_affine_bicubic_u8_rgb(
     let mut dst = vec![0u8; dw * dh * 3];
     // OpenCV affine tables round each part of the map at 1/1024 px
     // before quantizing to the 1/32 px interpolation grid.
-    let fixed = |v: f64| (1024.0 * v).round_ties_even() as i64;
     let m = inv.m;
     for y in 0..dh {
         let yf = (top + y) as f64;
-        let ox = fixed(m[0][1] * yf + m[0][2]) + 16;
-        let oy = fixed(m[1][1] * yf + m[1][2]) + 16;
+        let ox = fixed(m[0][1] * yf + m[0][2]) + SAMPLE_ROUND;
+        let oy = fixed(m[1][1] * yf + m[1][2]) + SAMPLE_ROUND;
         let row = y * dw * 3;
         for x in 0..dw {
             let xf = (left + x) as f64;
-            let u = ((ox + fixed(m[0][0] * xf)) >> 5) as f32 / 32.0;
-            let v = ((oy + fixed(m[1][0] * xf)) >> 5) as f32 / 32.0;
+            let u = ((ox + fixed(m[0][0] * xf)) >> SAMPLE_SHIFT) as f32 / SAMPLE_SCALE as f32;
+            let v = ((oy + fixed(m[1][0] * xf)) >> SAMPLE_SHIFT) as f32 / SAMPLE_SCALE as f32;
             let c = sample_bicubic_border(src, sw, sh, u, v, false);
             let k = row + x * 3;
             dst[k] = sat8_round_even(c[0]);

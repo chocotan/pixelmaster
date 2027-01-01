@@ -6,6 +6,8 @@ use ort::session::Session;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[path = "session/native.rs"]
+pub(crate) mod native;
 #[path = "session/slots.rs"]
 pub(crate) mod slots;
 #[path = "session/standalone.rs"]

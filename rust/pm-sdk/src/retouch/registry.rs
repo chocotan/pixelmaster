@@ -1,8 +1,12 @@
 //! Stable stage identifiers and contracts shared by execution, preparation and caching.
 mod catalog;
 mod dependencies;
+mod roi;
 
 pub(crate) use catalog::STAGE_SPECS;
+pub(super) use roi::{DetailCorrection, DetailMask, SparseAlpha, HD_DETAIL_ORDER};
+#[cfg(feature = "wgpu-backend")]
+pub(super) use roi::{LeftRightChannel, RoiBlendStrategy};
 #[cfg(test)]
 pub(crate) use dependencies::consolidate_disjoint_domain_batches;
 pub(super) use dependencies::{
@@ -73,30 +77,12 @@ impl WarpZoneMask {
     }
 }
 
-/// Which skin mask buffer a full-frame tiled stage gates its output with.
+/// Patch dimensions and overlap policy for the registered endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SkinMaskSlot {
-    AllSkin = 0,
-    FaceSkin = 1,
-}
-
-impl SkinMaskSlot {
-    #[inline]
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// Execution strategy of a retouch stage: either full-frame tiled U-Net or local ROI patch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecKind {
-    #[allow(dead_code)]
-    TiledFullFrame { mask_slot: SkinMaskSlot },
-    /// Model row width. Only Square geometry has an equal height.
-    RoiPatch {
-        edge: usize,
-        normalize_multi_roi: bool,
-    },
+pub(super) struct RoiPatch {
+    /// Model row width. Only square geometry has an equal height.
+    edge: usize,
+    pub(super) normalize_multi_roi: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,11 +190,6 @@ impl StageId {
         &STAGE_SPECS[self.index()]
     }
 
-    #[inline]
-    pub const fn is_tiled(self) -> bool {
-        matches!(self.spec().exec, ExecKind::TiledFullFrame { .. })
-    }
-
     /// Only these models consume native L1 crops on a downscaled preview.
     #[inline]
     pub const fn supports_native_hd_roi(self) -> bool {
@@ -234,14 +215,12 @@ impl StageId {
 /// Algorithm phases run forwards in `EXEC_ORDER`; middleware unwind order is independent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreparePolicy {
-    SkinMask(SkinMaskSlot),
     RoiMask { edge: usize },
     Aligned142,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PostPolicy {
-    TiledDelta,
     RoiDelta { normalize_multi_roi: bool },
     TexturedApply127,
 }
@@ -291,7 +270,7 @@ pub(crate) struct StageSpec {
     pub id: StageId,
     pub preset: RetouchPreset,
     pub domains: DomainMask,
-    pub exec: ExecKind,
+    pub(super) roi: RoiPatch,
     pub gain: f32,
     /// True if stage output does NOT depend on face-local sculpting warps (faceSlim, eyeSize, etc.).
     pub non_face_geom: bool,
@@ -315,24 +294,22 @@ pub(crate) struct StageSpec {
 }
 
 impl StageSpec {
-    pub const fn roi_geometry(self) -> Option<RoiGeometry> {
-        let ExecKind::RoiPatch { edge, .. } = self.exec else {
-            return None;
-        };
-        Some(match self.id {
+    pub const fn roi_geometry(self) -> RoiGeometry {
+        let edge = self.roi.edge;
+        match self.id {
             StageId::FaceTexturedSmooth => RoiGeometry::Aligned142 {
                 width: edge,
                 height: self.preset.canonical_shape().0,
                 valid_width: 288,
             },
             _ => RoiGeometry::Square(edge),
-        })
+        }
     }
 
     pub const fn square_edge(self) -> Option<usize> {
         match self.roi_geometry() {
-            Some(RoiGeometry::Square(edge)) => Some(edge),
-            _ => None,
+            RoiGeometry::Square(edge) => Some(edge),
+            RoiGeometry::Aligned142 { .. } => None,
         }
     }
 
@@ -348,12 +325,9 @@ impl StageSpec {
                 "upstream",
                 "quality",
             ],
-            consumes: match self.exec {
-                ExecKind::TiledFullFrame { .. } => &["orderedRgb", "skinMask", "model"],
-                ExecKind::RoiPatch { .. } if self.square_edge().is_none() => {
-                    &["orderedRgb", "faceLandmarks142", "parserMask", "model"]
-                }
-                ExecKind::RoiPatch { .. } => &["orderedRgb", "roiMask", "model"],
+            consumes: match self.roi_geometry() {
+                RoiGeometry::Aligned142 { .. } => &["orderedRgb", "faceLandmarks142", "parserMask", "model"],
+                RoiGeometry::Square(_) => &["orderedRgb", "roiMask", "model"],
             },
             // Own strength is consumed by downstream composition, not this endpoint cache.
             produces: &["protectedRetouchDelta"],
@@ -361,26 +335,17 @@ impl StageSpec {
     }
 
     pub const fn prepare(self) -> PreparePolicy {
-        match self.exec {
-            ExecKind::TiledFullFrame { mask_slot } => PreparePolicy::SkinMask(mask_slot),
-            ExecKind::RoiPatch { .. } => match self.square_edge() {
-                Some(edge) => PreparePolicy::RoiMask { edge },
-                None => PreparePolicy::Aligned142,
-            },
+        match self.roi_geometry() {
+            RoiGeometry::Square(edge) => PreparePolicy::RoiMask { edge },
+            RoiGeometry::Aligned142 { .. } => PreparePolicy::Aligned142,
         }
     }
 
     pub const fn post(self) -> PostPolicy {
-        match self.exec {
-            ExecKind::TiledFullFrame { .. } => PostPolicy::TiledDelta,
-            ExecKind::RoiPatch { .. } if self.square_edge().is_none() => {
-                PostPolicy::TexturedApply127
-            }
-            ExecKind::RoiPatch {
-                normalize_multi_roi,
-                ..
-            } => PostPolicy::RoiDelta {
-                normalize_multi_roi,
+        match self.roi_geometry() {
+            RoiGeometry::Aligned142 { .. } => PostPolicy::TexturedApply127,
+            RoiGeometry::Square(_) => PostPolicy::RoiDelta {
+                normalize_multi_roi: self.roi.normalize_multi_roi,
             },
         }
     }
@@ -422,11 +387,6 @@ pub(super) fn square_roi_degree(stage: usize, degree: f32) -> f32 {
     } else {
         degree
     }
-}
-
-#[inline]
-pub(crate) fn is_tiled_stage(stage: usize) -> bool {
-    StageId::from_index(stage).is_some_and(StageId::is_tiled)
 }
 
 #[inline]
@@ -477,27 +437,13 @@ mod registration_tests {
                 spec.process_cache_boundary(),
                 StageCacheBoundary::OrderedUpstreamPixels
             );
-            match spec.exec {
-                ExecKind::TiledFullFrame { mask_slot } => {
-                    assert_eq!(spec.prepare(), PreparePolicy::SkinMask(mask_slot));
-                    assert_eq!(spec.post(), PostPolicy::TiledDelta);
-                }
-                ExecKind::RoiPatch { .. } if spec.id == StageId::FaceTexturedSmooth => {
-                    assert_eq!(spec.prepare(), PreparePolicy::Aligned142);
-                    assert_eq!(spec.post(), PostPolicy::TexturedApply127);
-                }
-                ExecKind::RoiPatch {
-                    edge,
-                    normalize_multi_roi,
-                } => {
-                    assert_eq!(spec.prepare(), PreparePolicy::RoiMask { edge });
-                    assert_eq!(
-                        spec.post(),
-                        PostPolicy::RoiDelta {
-                            normalize_multi_roi
-                        }
-                    );
-                }
+            if spec.id == StageId::FaceTexturedSmooth {
+                assert_eq!(spec.prepare(), PreparePolicy::Aligned142);
+                assert_eq!(spec.post(), PostPolicy::TexturedApply127);
+            } else {
+                let RoiPatch { edge, normalize_multi_roi } = spec.roi;
+                assert_eq!(spec.prepare(), PreparePolicy::RoiMask { edge });
+                assert_eq!(spec.post(), PostPolicy::RoiDelta { normalize_multi_roi });
             }
             for earlier in spec.earlier_dependencies() {
                 assert!(stage_exec_pos(earlier.index()) < stage_exec_pos(spec.id.index()));

@@ -45,7 +45,7 @@ fn snapshot_for_source(gpu:&WgpuBackend,p:&AdjustParams,source_hash:[u8;32])->Re
         executable:digest(&std::fs::read(std::env::current_exe()?)?),shaders:files[1].1,assets:material("native-lut-assets"),device:digest(format!("{:?}",gpu.backend_identity()).as_bytes())};
     let mut revisions=pm_render_contract::RevisionSnapshot {source_id:native.source_content.0,source_revision:native.source_content.1,
         source_analysis_revision:native.source_content.2.max(native.source_content.1),params_revision:pm_gpu_engine::graph::node::fingerprint(&encoded),
-        generation:native.source_content.1,schema_revision:pm_render_contract::RENDER_SCHEMA_REVISION,aot_revision:pm_render_contract::AOT_PIPELINE_REVISION,..Default::default()};
+        generation:native.source_content.1,schema_revision:pm_render_contract::RENDER_SCHEMA_REVISION,..Default::default()};
     revisions.sidecars.face_mask=n.portrait_mask;revisions.sidecars.ai_mask=n.ai_mask;revisions.sidecars.geometry=n.geometry;revisions.sidecars.inpaint=n.repair;
     revisions.geometry_revision=n.geometry;revisions.curve_revision=pm_gpu_engine::graph::node::fingerprint(&format!("{:?}",gpu.state()?.curves.channels));revisions.sidecars.curve=revisions.curve_revision;
     Ok((JobSnapshot {revisions,pins,cancellation_generation:0},files))
@@ -138,7 +138,7 @@ fn public_resource_accounting_is_same_ledger_not_double_charged_and_commit_stays
         for (path,hash) in &files {ensure!(digest(&std::fs::read(path)?)==*hash,"material changed");}
         let destroy=||r.context.device.destroy();
         let current=LateDeviceLoss {expected:&snap,device:&destroy,cancel:AtomicBool::new(false)};
-        let output=OutputContract::from_parameters(&crate::HalideParameterSnapshot::new(snap.revisions.params_revision,p,[])?.with_hdr_export()?.render_parameters())?;
+        let output=crate::render_params::RecipeValidator::output(snap.revisions.params_revision,&p,ExportFormat::HdrRgba32Float)?;
         let mut file=PrivateOutput::create(&target,64,r.ledger.clone())?;use std::io::Write;file.write_all(b"committed-before-device-loss")?;
         file.commit(&snap,&current,ExportReport::default(),r.original_reader().descriptor(),output)
     })?;

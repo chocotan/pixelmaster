@@ -1,12 +1,12 @@
-# S3 correction leaf
+# S3 blemish and under-eye correction
 
-This module ports the `enable_portraiture=true` CPU production chain in
-`graph/portrait.h`: 7×7 Hessian → `retouch_hessian_process` → byte rounding →
-`spotless_process_with_skin_mask` → byte rounding → pouch box reference →
-`facial_smooth_process_v2` → byte rounding. It does not use the legacy
-`tone_color.cpp` HSV `skin_value` branch.
+The [composition plan](../composition/stages.rs) schedules the active
+corrections before surface processing. Blemish correction uses a 7 × 7 Hessian
+followed by a masked byte write. Under-eye correction reads the coarse box
+reference and the latest working bytes. Preserve the byte boundaries between
+operations.
 
-Import the registered public module:
+The public module exports the following types.
 
 ```rust
 use pm_gpu_engine::passes::portrait_beauty::correction::{
@@ -18,29 +18,29 @@ use pm_gpu_engine::passes::portrait_beauty::correction::{
 ## Factory boundary
 
 `CorrectionPass::encode_byte` is the factory entry. Its `CorrectionByteState`
-contains **original**, pre-correction full-canvas `Rgba8Uint` attachments:
+contains the original full-canvas `Rgba8Uint` attachments.
 
 | Attachment | Contract |
 | --- | --- |
 | `source` | Native integer sRGB RGB, alpha unused |
-| `fine` | Production radius-3 triangular lowpass, integer division on each axis; resolution-adaptive additional pass when stride > 1 |
+| `fine` | Production radius-3 triangular lowpass, integer division on each axis, resolution-adaptive additional pass when stride > 1 |
 | `coarse` | Production radius-9 lowpass of `fine`, with the native additional scaled pass |
 | `masks` | `[face*(1-feature), body*(1-feature), pouch*face, unpatched_face]`, native byte rounding |
 
-The last channel is zero where the real inpaint lookup is covered, otherwise
-it equals the protected face coverage. It is required data, not a generic face
-mask. The pouch operator still uses channels 0 and 2 and is not blanket-disabled
-by repair coverage.
+The last channel is zero where repair occupancy is positive. Elsewhere it
+equals protected face coverage. The under-eye operator uses channels 0 and 2
+and can still run on repaired areas.
 
-The output is a **post-pouch `Rgba8Uint` RGB attachment**. This entry neither
-reads nor writes alpha, decodes to linear, converts through F16, nor restores an
-HDR residual. The parent factory should feed it to the following native-order
-S3 stages and restore the original HDR residual once at the very end.
+The output carries post-correction RGB bytes in RGBA8Uint. The
+[S3 pass](../composition/pass.rs) retains byte state through the remaining
+stages and restores the original HDR residual once at the exit.
 
-`CorrectionKey` binds source id/revision, mask revision, geometry revision,
-repair revision and canvas. All keys are checked for equality; revisions for
-source/mask/repair must be positive. Geometry revision zero represents identity
-geometry. `CorrectionResources` must carry the current key as well.
+[CorrectionKey](mod.rs) binds source identity, source and mask revisions,
+geometry and repair revisions, and canvas dimensions. Source identity, source
+revision, mask revision and dimensions must be positive. Geometry and repair
+revisions can be zero. The empty repair state at revision zero uses a
+source-owned 1 × 1 zero lookup. The caller supplies the matching key in
+`CorrectionResources`.
 
 ## Diagnostic linear wrapper
 
@@ -48,7 +48,7 @@ geometry. `CorrectionResources` must carry the current key as well.
 existing `SourcePrecision` type and writes the caller's `Rgba16Float` or
 `Rgba32Float` output. Use F32 output when retaining full linear precision.
 
-It reuses the unchanged `BeautyInputs`: full-source `Rgba8Unorm`
+`BeautyInputs` supplies full-source `Rgba8Unorm`
 `[face, feature protection, body, pouch]`, normalized `Rg32Float` or
 `Rgba32Float` source coordinates, mask/geometry revisions, full canvas and
 coverage. Coordinates are loaded at full precision and never packed into
@@ -62,7 +62,7 @@ prepared byte-state never invents its fourth mask channel.
 
 Only this standalone wrapper performs `decode(corrected_byte) +
 max(original_linear - 1, 0)`. Uncovered pixels retain their original RGB.
-F32 output preserves F32 alpha bit-for-bit; F16 output uses explicit nearest-even
+F32 output preserves F32 alpha bit-for-bit. F16 output uses explicit nearest-even
 storage conversion. Byte 255 decodes to exactly one before HDR restoration.
 
 The wrapper preserves the production outer `abs(control) > 1e-5` enable gate.
@@ -77,7 +77,7 @@ Build `CorrectionPlan::byte` or `CorrectionPlan::linear`, account for
 `temporary_bytes()` and reserve `uniform_bytes()` against the same caller pool
 budget before leasing `allocation_keys()` in `plan.images` order. Pass those leases in
 `CorrectionResources.images`. The uniform payload is 48 bytes per actual
-compute dispatch; `CorrectionParams` is 16 bytes. There is no extra LUT or
+compute dispatch. `CorrectionParams` is 16 bytes. There is no extra LUT or
 persistent data buffer. External source/output/mask/coordinate/lookup textures
 and the maximum live staging buffer must also be reserved. Existing pipeline
 asset reservations must be retained when adding the uniform reservation.
@@ -92,73 +92,30 @@ All live scratch images must be disjoint from each other and all external
 textures. Extents, formats, usages, D2/single-layer/single-mip/single-sample,
 adapter dimension and dispatch bounds are checked before encoding. Missing
 resources and stale keys return errors. The pool checks budget before each
-GPU image allocation; tests exercise real exhaustion and cleanup of partial
+GPU image allocation. GPU cases exercise real exhaustion and cleanup of partial
 leases.
 
 `MaskCoverage::Empty` returns `BeautyDispatch::Bypassed` with an empty plan,
-zero image/uniform allocation and no GPU work. A bypass aliases the input;
-the requested output texture is not populated or format-converted.
+zero image/uniform allocation and no GPU work. A bypass aliases the input and
+leaves the requested output texture untouched.
 
-## Native verification
+## Hessian arithmetic
 
-Run the saved, complete verification script from the project:
+The [correction shader](../../../shaders/s3_correction.wgsl) computes green
+extrema using raw `R + 2G + B` values before normalization. The red `yy`
+term groups 49 taps into 16 symmetry sums. The coefficient order, intermediate
+rounding and final `fma(yy, 71.4, select(0., vessel, l1*l2 > 1.))` affect byte quantization. Preserve
+those operations when sharing helpers or changing compiler settings.
 
-```sh
-bash ml/tools/verify_portrait_correction.sh
-```
+## Checks
 
-The reference directly JIT-compiles actual `portrait::build_native_beauty`,
-with the real production mask preparation and original fine/coarse/Hessian/
-blemish/pouch diagnostics. Two existing photographs, including a RAW-derived
-TIFF, are tested at 127×67 and 83×113. Per material, 33 native cases cover
-production enable boundaries, small/intermediate/full degrees, empty/feature/
-body/pouch masks, fully and partially inpaint-covered faces, source-coordinate
-flip/fractional sampling, negative channels, original HDR residuals and alpha.
-Each runs through four F16/F32 linear combinations plus the factory byte entry.
-Masks, occupancy and coordinates are directed deterministic test fixtures; the
-runtime API requires real producer data and performs no inference or fallback.
-Production files, provider binary, fixture inputs/outputs and material sources
-are hashed and rechecked. Tests formally import the public crate module.
-
-Results and two long comparison sheets live only in
-`ml/qa/wgpu-phase2/portrait/correction/`. Gates stay Max 1 LSB, portrait PSNR
-≥52 dB and neutral PSNR ≥65 dB. Additional GPU tests cover missing data,
-stale epochs, aliases, real RG32 fields, F32 alpha, exact caller reservations,
-empty no-allocation and budget refusal. Complete raw/composed WGSL is validated
-by Naga; there are no hidden fragment exclusions. The script also runs the
-repository-wide shader scan, records its separate exit status, and preserves a
-nonzero script exit if an unrelated concurrent shader fails. Passing leaf
-reports and comparison artifacts are still written in that situation.
-
-## Exact Hessian arithmetic regression
-
-The `hessian-exact` evidence directory records the first-error repair separately
-from the original leaf and composition reports. Real production LLVM on the
-recorded `znver5`/FMA host moves the green-channel normalization after the raw
-`R+2G+B` extrema and uses a fused high-minus-rounded-low calculation. Its red
-`yy` dot product groups the 49 taps into 16 exact integer symmetry sums, folds
-the normalization into each coefficient, then performs a specific SIMD/FMA
-reduction. The correction shader mirrors those operations, including the final
-fused `yy * 71.4 + vessel`; no epsilon or pixel/control adjustment is used.
+Run the existing control, revision and shader checks from the workspace root
+with
 
 ```sh
-python ml/tools/generate_hessian_exact_native.py
-bash ml/tools/verify_hessian_exact_checkpoints.sh final
-bash ml/tools/verify_hessian_exact_full.sh
-python ml/tools/record_hessian_exact.py
+cargo test --locked -p pm-gpu-engine --test portrait_correction --test portrait_composition --test shaders
 ```
 
-The strict checkpoint test computes its candidate preparation from original
-linear source/mask/coordinate/occupancy inputs through the public API. Native
-intermediates are comparison targets only. Full regression preparation rebuilds
-both genuine JIT providers and verifies every rebuilt output against the
-existing hashed fixtures. It saves copies of the existing test assertions with
-only evidence paths changed, leaving shared composition sources and reports
-untouched. The summary retains a nonzero exit while any full-S3 gate fails.
-This repair is not acceptance of Core integration or the rest of S3.
-
-This leaf does not connect Core, sidecars, SDK/backend or the full S3 factory.
-It does not claim large-source/ROI/performance acceptance. Full-canvas-only
-validation is deliberate; dimensions above the device/envelope or the actual
-caller budget are rejected. The previously recorded 368 cases remain separate
-and are not rewritten by this verification script.
+The GPU resource checks are ignored by default. Historical image comparisons
+used a maximum delta of 1 LSB, portrait PSNR of at least 52 dB and neutral
+PSNR of at least 65 dB. The commands above do not repeat those comparisons.

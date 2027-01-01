@@ -13,6 +13,24 @@ fn lerp_clamped(a: f32, b: f32, t: f32, low: f32, high: f32) -> f32 {
     }
 }
 
+// Interpolate user percentages before the warp applies its response curve.
+// In particular, a linked 80 → [0, 80] at 150% must not increase the right side.
+fn shoulder_pair(base: [f32; 3], full: [f32; 3], t: f32, min: f32) -> [f32; 3] {
+    if base == full {
+        return base;
+    }
+    let values =
+        |[all, left, right]: [f32; 3]| [left, right].map(|offset| (all + offset).clamp(min, 100.0));
+    let a = values(base);
+    let b = values(full);
+    let [left, right] = [0, 1].map(|i| lerp_clamped(a[i], b[i], t, min, 100.0));
+    if left == right {
+        [left, 0.0, 0.0]
+    } else {
+        [0.0, left, right]
+    }
+}
+
 fn lerp_opt(a: Option<f32>, b: Option<f32>, master_a: f32, master_b: f32, t: f32) -> Option<f32> {
     if a.is_none() && b.is_none() {
         return None;
@@ -184,8 +202,7 @@ impl Blend<'_> {
             retouch_double_chin_fold, retouch_double_chin_shadow, retouch_jawline,
             retouch_beard, retouch_beard_shadow, retouch_beard_stubble, retouch_neck_wrinkles,
             retouch_forehead_wrinkles, retouch_frown_wrinkles, retouch_crow_feet,
-            retouch_nasal_wrinkles, retouch_nasolabial_folds, retouch_nasolabial_folds_left,
-            retouch_nasolabial_folds_right, retouch_cheek_wrinkles, retouch_marionette_lines,
+            retouch_nasal_wrinkles, retouch_cheek_wrinkles, retouch_marionette_lines,
             retouch_perioral_wrinkles, retouch_body_blemish, retouch_armpit_fold,
             retouch_stretch_marks, retouch_tattoo_remove, retouch_neutral_gray,
             retouch_body_neutral_gray, retouch_textured_smooth, face_hl_smooth, face_hl_high,
@@ -198,6 +215,86 @@ impl Blend<'_> {
         blend_fields!(self, out, -100.0, 100.0;
             skin_glow, skin_texture, skin_temperature, skin_tint, face_bright,
         );
+        self.nasolabial_folds(out);
+        self.linked_gains(out);
+    }
+
+    /// Interpolating a rising master and a falling child independently can
+    /// turn on an effect that is zero at both endpoints. Interpolate the
+    /// effective signals, retaining the slider representation when possible.
+    fn linked_gains(self, out: &mut AdjustParams) {
+        let Self { base, full, t } = self;
+        let interpolate = |from: [f32; 2], to: [f32; 2], max: f32| {
+            [0, 1].map(|i| lerp_clamped(from[i], to[i], t, 0., max))
+        };
+        let project = |values: [f32; 2],
+                       actual: [f32; 2],
+                       master: &mut f32,
+                       left: &mut f32,
+                       right: &mut f32| {
+            if values
+                .iter()
+                .zip(actual)
+                .all(|(a, b)| (a - b).abs() <= 1e-5)
+            {
+                return;
+            }
+            if values == [0.; 2] {
+                *master = 0.;
+                return;
+            }
+            *master = master.max(values[0]).max(values[1]);
+            [*left, *right] = values.map(|v| (v / *master * 100.).clamp(0., 100.));
+        };
+        project(
+            interpolate(base.chin_degrees(), full.chin_degrees(), 100.),
+            out.chin_degrees(),
+            &mut out.retouch_double_chin,
+            &mut out.retouch_double_chin_fold,
+            &mut out.retouch_double_chin_shadow,
+        );
+        project(
+            interpolate(base.beard_degrees(), full.beard_degrees(), 100.),
+            out.beard_degrees(),
+            &mut out.retouch_beard,
+            &mut out.retouch_beard_shadow,
+            &mut out.retouch_beard_stubble,
+        );
+        // The contour floor belongs to the final mixer, never to the disabled endpoint.
+        project(
+            interpolate(base.stereo_products(), full.stereo_products(), 100.),
+            out.stereo_products(),
+            &mut out.neutral_gray_stereoscopic,
+            &mut out.retouch_feature_lighting,
+            &mut out.retouch_contour_lighting,
+        );
+    }
+
+    fn nasolabial_folds(self, out: &mut AdjustParams) {
+        // The renderer uses max(master, side). Blending those three fields
+        // separately would dim an unchanged side when unlinking a preset.
+        let effective = |p: &AdjustParams| {
+            [
+                p.retouch_nasolabial_folds_left,
+                p.retouch_nasolabial_folds_right,
+            ]
+            .map(|side| p.retouch_nasolabial_folds.max(side))
+        };
+        let from = effective(self.base);
+        let to = effective(self.full);
+        if from == to {
+            return;
+        }
+        let [left, right] = [0, 1].map(|i| lerp_clamped(from[i], to[i], self.t, 0.0, 100.0));
+        if left == right {
+            out.retouch_nasolabial_folds = left;
+            out.retouch_nasolabial_folds_left = 0.0;
+            out.retouch_nasolabial_folds_right = 0.0;
+        } else {
+            out.retouch_nasolabial_folds = 0.0;
+            out.retouch_nasolabial_folds_left = left;
+            out.retouch_nasolabial_folds_right = right;
+        }
     }
 
     fn reshape(self, out: &mut AdjustParams) {
@@ -334,17 +431,41 @@ impl Blend<'_> {
         blend_fields!(self, out, 0.0, 100.0;
             retouch_hair_part, retouch_hair_remove, retouch_hair_remove_bg,
             retouch_hair_remove_person, retouch_hair_strand, retouch_hair_flyaway,
-            retouch_hair_smooth, retouch_hair_gloss, retouch_hair_gray, hair_color_amount,
+            retouch_hair_smooth, retouch_hair_remove_frizzy, retouch_hair_gloss, retouch_hair_gray, hair_color_amount,
             retouch_hand_veins, retouch_hand_neutral, retouch_foot_veins, body_slim_inc,
-            body_fluency, body_height, swan_neck, right_shoulder, chest_lift, slim_waist, hips,
+            body_fluency, body_height, swan_neck, chest_lift, slim_waist, hips,
             pregnant_protect,
         );
         blend_fields!(self, out, -100.0, 100.0;
             hair_crown, hair_crown_top, hair_volume, hair_volume_left, hair_volume_right,
             retouch_hair_color_unify, body_slim, upper_body_len, waist_len, long_legs,
             long_legs_thigh, long_legs_calf, thigh, calf, little_head, neck_len, slim_neck,
-            shoulder_width, slim_arm, chest_enlarge,
+            slim_arm, chest_enlarge,
         );
+        let angles = |p: &AdjustParams| {
+            [
+                p.right_shoulder,
+                p.right_shoulder_left,
+                p.right_shoulder_right,
+            ]
+        };
+        let widths = |p: &AdjustParams| {
+            [
+                p.shoulder_width,
+                p.shoulder_width_left,
+                p.shoulder_width_right,
+            ]
+        };
+        [
+            out.right_shoulder,
+            out.right_shoulder_left,
+            out.right_shoulder_right,
+        ] = shoulder_pair(angles(self.base), angles(self.full), self.t, 0.0);
+        [
+            out.shoulder_width,
+            out.shoulder_width_left,
+            out.shoulder_width_right,
+        ] = shoulder_pair(widths(self.base), widths(self.full), self.t, -100.0);
     }
 
     fn relight(self, out: &mut AdjustParams, has_amount: bool) {
@@ -354,8 +475,13 @@ impl Blend<'_> {
             relight_bg_dim, relight_delight, relight_sss, relight_ao,
         );
         if has_amount {
-            let base_relight_amount = if base.relight_enabled { base.relight_amount } else { 0.0 };
-            out.relight_amount = lerp_clamped(base_relight_amount, full.relight_amount, t, 0.0, 100.0);
+            let base_relight_amount = if base.relight_enabled {
+                base.relight_amount
+            } else {
+                0.0
+            };
+            out.relight_amount =
+                lerp_clamped(base_relight_amount, full.relight_amount, t, 0.0, 100.0);
         }
 
         out.relight_anchor = base.relight_anchor;
@@ -397,7 +523,10 @@ pub(super) fn interpolate_curves(base: &CurveBank, target: &CurveBank, t: f32) -
         xs.sort_by(f32::total_cmp);
         let mut dedup = Vec::with_capacity(xs.len());
         for x in xs {
-            if dedup.last().is_none_or(|&prev: &f32| (x - prev).abs() > 1e-4) {
+            if dedup
+                .last()
+                .is_none_or(|&prev: &f32| (x - prev).abs() > 1e-4)
+            {
                 dedup.push(x);
             }
         }

@@ -7,7 +7,7 @@ use super::encode::{
 };
 use crate::warp::{
     add2, chin_sharp_pushes, dot, len, mean_pts, mul, split_strength_pair, sub, FaceFrame,
-    LiquifyParams, WarpOp, PROTECT_EYES, PROTECT_MOUTH, PROTECT_NOSE,
+    LiquifyParams, Protect, WarpOp,
 };
 use crate::Face;
 
@@ -118,7 +118,7 @@ pub(super) fn collect_contour_push_ops(
 
     let inner_mid = mul(add2(lm[LM_L_EYE_INNER], lm[LM_R_EYE_INNER]), 0.5);
     let midline = add2(mul(inner_mid, 0.6), mul(lm[LM_NOSE_BRIDGE_UPPER], 0.4));
-    let protect = PROTECT_EYES | PROTECT_NOSE | PROTECT_MOUTH;
+    let protect = Protect::EYES | Protect::NOSE | Protect::MOUTH;
 
     // Anatomical temple lies above lm[1]/lm[17] at outer brow tail height (lm[43]/lm[101]).
     let l_brow_dy = dot(sub(lm[LM_CONTOUR_L_TEMPLE], lm[LM_L_BROW_TAIL]), ey).max(0.06 * fh);
@@ -245,7 +245,7 @@ pub(super) fn collect_contour_push_ops(
 
     // Submental double-chin contour tuck (`double_chin`, 0..100):
     // Gently lifts sagging submental fullness directly beneath the lower jawline & chin tip
-    // upward toward the mandible while strictly locking mouth/lips via `PROTECT_MOUTH`.
+    // upward toward the mandible while strictly locking mouth/lips via `Protect::MOUTH`.
     let dc_t = (p.double_chin / 100.0).clamp(0.0, 1.0);
     if dc_t > 1e-4 {
         let lift_c = dc_t * 0.062 * fh;

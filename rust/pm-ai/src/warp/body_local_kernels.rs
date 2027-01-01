@@ -21,8 +21,8 @@ use anyhow::Result;
 use pm_render_contract::geometry::SubjectSampling;
 
 use builders::{
-    build_body_fluency, build_chest_enlarge, build_chest_lift, build_hips, build_right_shoulder,
-    build_shoulder_width, build_slim_arm, build_slim_legs, build_slim_waist, build_swan_neck,
+    build_body_fluency, build_chest_enlarge, build_chest_lift, build_hips, build_shoulders,
+    build_slim_arm, build_slim_legs, build_slim_waist, build_swan_neck,
     build_vertical_torso, SceneContext,
 };
 use head_mesh::StructuredHeadPass;
@@ -95,7 +95,7 @@ impl PreparedAnalyticBody {
             ] {
                 outcomes.push(AnalyticFeatureOutcome {
                     feature_key: key,
-                    raw_value: raw_param(key, p),
+                    raw_value: key.raw(p),
                     applied: false,
                     available: false,
                     reason: "invalid active face selection",
@@ -167,35 +167,26 @@ impl PreparedAnalyticBody {
             reason: swan_reason,
         });
 
-        // 3. `right_shoulder`
-        let (rs_op, rs_avail, rs_reason) = build_right_shoulder(&scene, p.right_shoulder);
-        let rs_applied = rs_op.is_some();
-        if let Some(mut op) = rs_op {
+        // 3–4. Square shoulders, then narrow and widen on the requested sides.
+        let shoulders = build_shoulders(&scene, p);
+        let angle_applied = shoulders.angle.is_some();
+        let width_applied = shoulders.widths.iter().any(Option::is_some);
+        for mut op in shoulders.angle.into_iter().chain(shoulders.widths.into_iter().flatten()) {
             op.prepare_substeps(sw, sh, &masks);
             stages.push(AnalyticStage::Subject(op, SubjectSampling::Silhouette));
         }
-        outcomes.push(AnalyticFeatureOutcome {
-            feature_key: FeatureKey::RightShoulder,
-            raw_value: p.right_shoulder,
-            applied: rs_applied,
-            available: rs_avail,
-            reason: rs_reason,
-        });
-
-        // 4. `shoulder_width`
-        let (sw_op, sw_avail, sw_reason) = build_shoulder_width(&scene, p.shoulder_width);
-        let sw_applied = sw_op.is_some();
-        if let Some(mut op) = sw_op {
-            op.prepare_substeps(sw, sh, &masks);
-            stages.push(AnalyticStage::Subject(op, SubjectSampling::Silhouette));
+        for (key, applied, reason) in [
+            (FeatureKey::RightShoulder, angle_applied, "smooth meshless outward-square right-shoulder warp"),
+            (FeatureKey::ShoulderWidth, width_applied, "smooth meshless cosine shoulder-width warp"),
+        ] {
+            outcomes.push(AnalyticFeatureOutcome {
+                feature_key: key,
+                raw_value: key.raw(p),
+                applied,
+                available: shoulders.unavailable.is_none(),
+                reason: shoulders.unavailable.unwrap_or(reason),
+            });
         }
-        outcomes.push(AnalyticFeatureOutcome {
-            feature_key: FeatureKey::ShoulderWidth,
-            raw_value: p.shoulder_width,
-            applied: sw_applied,
-            available: sw_avail,
-            reason: sw_reason,
-        });
 
         // 5. `slim_arm`
         let (arm_op, arm_avail, arm_reason) = build_slim_arm(&scene, p.slim_arm);
@@ -222,8 +213,7 @@ impl PreparedAnalyticBody {
                 reason: "disabled by requested pregnant protection",
             });
         } else {
-            let (waist_op, waist_avail, waist_reason) =
-                build_slim_waist(&scene, p.slim_waist, &masks);
+            let (waist_op, waist_avail, waist_reason) = build_slim_waist(&scene, p, &masks);
             let waist_applied = waist_op.is_some();
             if let Some(mut op) = waist_op {
                 op.prepare_substeps(sw, sh, &masks);
@@ -452,27 +442,6 @@ fn stage_forward(
     match stage {
         AnalyticStage::Head(hp) => hp.forward(p, masks),
         AnalyticStage::Op(op) | AnalyticStage::Subject(op, _) => op.forward(p, sw, sh, masks),
-    }
-}
-
-fn raw_param(key: FeatureKey, p: &LiquifyParams) -> f32 {
-    match key {
-        FeatureKey::LittleHead => p.little_head,
-        FeatureKey::NeckLen => p.neck_len,
-        FeatureKey::SlimNeck => p.slim_neck,
-        FeatureKey::SwanNeck => p.swan_neck,
-        FeatureKey::RightShoulder => p.right_shoulder,
-        FeatureKey::SlimArm => p.slim_arm,
-        FeatureKey::SlimWaist => p.slim_waist,
-        FeatureKey::Hips => p.hips,
-        FeatureKey::Thigh => p.thigh,
-        FeatureKey::Calf => p.calf,
-        FeatureKey::BodyFluency => p.body_fluency,
-        FeatureKey::ChestEnlarge => p.chest_enlarge,
-        FeatureKey::ChestLift => p.chest_lift,
-        FeatureKey::ShoulderWidth => p.shoulder_width,
-        FeatureKey::WaistLen => p.waist_len,
-        FeatureKey::UpperBodyLen => p.upper_body_len,
     }
 }
 

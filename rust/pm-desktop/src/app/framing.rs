@@ -1,4 +1,5 @@
-use super::{Activity, Desktop, HistoryAction};
+use super::{Activity, Desktop, HistoryAction, ToolDecision};
+use crate::shortcuts::CommandId as Cmd;
 use crate::composition::{Action, Composition};
 use pm_engine::{crop::SourceSize, project::PhotoEntry};
 
@@ -73,7 +74,7 @@ impl Desktop {
         } else if self.workspace.tool_exit {
             // Second Esc while the exit prompt is already up confirms discarding the crop draft
             // instead of toggling `tool_exit` in an endless cancel/dismiss loop.
-            self.complete_tool(false);
+            self.complete_tool(ToolDecision::Discard);
         } else {
             self.request_tool_exit();
         }
@@ -81,7 +82,7 @@ impl Desktop {
 
     pub(super) fn toggle_crop(&mut self) {
         if self.editor.activity.is_composing() {
-            self.finish_exclusive_activity(true);
+            self.prepare_command(Cmd::ToggleCrop);
             return;
         }
         if self.editor.is_modal_busy() || self.workspace.gallery {
@@ -94,7 +95,7 @@ impl Desktop {
             width: info.width,
             height: info.height,
         };
-        if !self.finish_exclusive_activity(true) {
+        if !self.prepare_command(Cmd::ToggleCrop) {
             return;
         }
         self.commit(None);
@@ -131,7 +132,8 @@ impl Desktop {
         e.changed_at = None;
     }
 
-    pub(super) fn finish_crop(&mut self, accept: bool) -> bool {
+    pub(super) fn finish_crop(&mut self, decision: ToolDecision) -> bool {
+        let accept = decision == ToolDecision::Apply;
         let source = self.editor.info.as_ref().map(|info| SourceSize {
             width: info.width,
             height: info.height,

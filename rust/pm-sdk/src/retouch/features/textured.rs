@@ -1,8 +1,7 @@
 //! Native textured smoothing using optional FP17 or the installed FaceSkin plane.
-use super::affine::Similarity;
+use super::affine::{digest, Similarity};
 use super::*;
 use anyhow::ensure;
-use sha2::{Digest, Sha256};
 
 mod parser;
 
@@ -10,10 +9,6 @@ const W: usize = 288;
 const H: usize = 384;
 const TEMPLATE_SHA: &str = "6d2f69d12416a7f8037838084a976115dde9ec4aa6c0d1e39a1cec21e4aec1a8";
 type Points = [[f32; 2]; 142];
-
-fn digest(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
-}
 
 fn template(model: &mut RetouchEndpointModel) -> Result<Points> {
     let identity = model.identity();
@@ -23,14 +18,12 @@ fn template(model: &mut RetouchEndpointModel) -> Result<Points> {
         sha == identity.model_sha256,
         "Textured candidate SHA mismatch or retired RGB graph"
     );
-    let report = model.model_path().with_extension("onnx.export.json");
+    let [(_, points), (_, report)] = pm_ai::model_paths::textured_companions(model.model_path());
     ensure!(
         digest(&fs::read(report)?) == identity.report_sha256,
         "Textured diagnostic report SHA mismatch"
     );
-    let json: serde_json::Value = serde_json::from_slice(&fs::read(
-        model.model_path().with_extension("template.json"),
-    )?)?;
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(points)?)?;
     let pts: Vec<[f32; 2]> = serde_json::from_value(json["points"].clone())?;
     let bytes: Vec<_> = pts.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
     ensure!(
@@ -44,7 +37,7 @@ fn template(model: &mut RetouchEndpointModel) -> Result<Points> {
 // A single reflected canvas axis reverses the winding of the ordered
 // landmarks. Restore it before fitting, and include it in both warps.
 fn fit_landmarks(src: &Points, dst: &Points, y_sign: f64) -> Result<Similarity> {
-    let fit = Similarity::fit_non_collinear(src, dst, y_sign)
+    let fit = affine::fit_non_collinear(src, dst, y_sign)
         .context("degenerate primary landmarks")?;
     let scale = fit.a.hypot(fit.b);
     ensure!(scale.is_finite() && scale > 1e-9, "invalid similarity scale");
@@ -67,46 +60,6 @@ fn projected_roi(fit: Similarity, full: (u32, u32)) -> [u32; 4] {
     rect
 }
 
-// OpenCV INTER_LINEAR uses a 10-bit affine accumulator and 5-bit sample fractions.
-fn warp(fit: Similarity, src: &[u8], sw: usize, [dw, dh]: [usize; 2], border: u8) -> Vec<u8> {
-    let sh = src.len() / 3 / sw;
-    let fixed = |v: f64| (v * 1024.).round_ties_even() as i64;
-    let mut out = vec![0; dw * dh * 3];
-    out.par_chunks_exact_mut(dw * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let y = fit.y_sign * y as f64;
-            let ox = fixed(fit.tx - fit.b * y) + 16;
-            let oy = fixed(fit.ty + fit.a * y) + 16;
-            for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
-                let fx = (ox + fixed(fit.a * x as f64)) >> 5;
-                let fy = (oy + fixed(fit.b * x as f64)) >> 5;
-                let (i, j) = (fx >> 5, fy >> 5);
-                let (u, v) = ((fx & 31) as u32, (fy & 31) as u32);
-                let mut acc = [512u32; 3];
-                for (px, py, w) in [
-                    (i, j, (32 - u) * (32 - v)),
-                    (i + 1, j, u * (32 - v)),
-                    (i, j + 1, (32 - u) * v),
-                    (i + 1, j + 1, u * v),
-                ] {
-                    let q = if (px as usize) < sw && (py as usize) < sh {
-                        &src[(py as usize * sw + px as usize) * 3..][..3]
-                    } else {
-                        &[border; 3]
-                    };
-                    for c in 0..3 {
-                        acc[c] += q[c] as u32 * w;
-                    }
-                }
-                for c in 0..3 {
-                    pixel[c] = (acc[c] >> 10) as u8;
-                }
-            }
-        });
-    out
-}
-
 fn align(fit: Similarity, src: &[u8], width: usize, k: usize) -> Vec<u8> {
     let scale = (1 << k) as f64;
     let m = Similarity {
@@ -116,23 +69,9 @@ fn align(fit: Similarity, src: &[u8], width: usize, k: usize) -> Vec<u8> {
         tx: fit.tx * scale,
         ty: fit.ty * scale,
     };
-    let mut data = warp(m.inverse(), src, width, [W << k, H << k], 0);
-    for level in (0..k).rev() {
-        let w = W << level;
-        let mut dst = vec![0; w * (H << level) * 3];
-        for (p, rgb) in dst.chunks_exact_mut(3).enumerate() {
-            let i = (p / w * 4 * w + p % w * 2) * 3;
-            for c in 0..3 {
-                let j = i + c;
-                rgb[c] = ((data[j] as u16
-                    + data[j + 3] as u16
-                    + data[j + 6 * w] as u16
-                    + data[j + 6 * w + 3] as u16
-                    + 2)
-                    >> 2) as u8;
-            }
-        }
-        data = dst;
+    let mut data = affine::warp_u8::<3>(m, src, [width, src.len() / 3 / width], [W << k, H << k], 0);
+    for level in (1..=k).rev() {
+        data = resize::downsample_2x_u8::<3>(&data, W << level, H << level);
     }
     data
 }
@@ -226,12 +165,7 @@ impl Textured {
                 .filter(|x| x.len() == 194)
                 .with_context(|| format!("Textured face {index} requires native LM194"))?;
             let mut points = Points::try_from(&lm[..142]).unwrap();
-            if !ctx.geometry.is_identity() {
-                for p in &mut points {
-                    let (u, v) = ctx.geometry.source_to_output_norm(p[0] + 0.5, p[1] + 0.5)?;
-                    *p = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
-                }
-            }
+            affine::map_native_points(ctx, full, &mut points)?;
             let rect = projected_roi(fit_landmarks(&points, &target, y_sign)?, full);
             let [x, y, r, b] = rect;
             if r <= x || b <= y {
@@ -374,7 +308,7 @@ impl Textured {
                     ((e as f32 * fd) as f64 + (1. - fd as f64) * 127.) as u8
                 })
                 .collect();
-            let er = warp(f.fit, &es, W, [w, h], 127);
+            let er = affine::warp_u8_inverse::<3>(f.fit, &es, [W, H], [w, h], 127);
             f.delta.resize(w * h * 3, 0);
             f.delta
                 .par_chunks_exact_mut(3 * w)
@@ -406,53 +340,29 @@ impl Textured {
         self.applied = Some(d);
         Ok(())
     }
+}
 
-    pub(in crate::retouch) fn project(
+impl NativePatches for Textured {
+    fn full_extent(&self) -> [u32; 2] {
+        [self.full.0, self.full.1]
+    }
+
+    fn patches(&self) -> Result<impl Iterator<Item = ([u32; 4], &[i16])>> {
+        ensure!(self.applied.is_some(), "Textured apply incomplete");
+        Ok(self.faces.iter().map(|f| (f.rect, f.delta.as_slice())))
+    }
+
+    fn project(
         &self,
         frame: &mut Frame,
         canvas: [u32; 2],
         origin: [u32; 2],
         cancel: &CancellationToken,
     ) -> Result<()> {
-        ensure!(self.applied.is_some(), "Textured apply incomplete");
-        super::project_native(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            frame,
-            canvas,
-            origin,
-            cancel,
-        )?;
+        super::project_native(self.full, self.patches()?, frame, canvas, origin, cancel)?;
         pm_ai::portrait_trace::event(
             "textured_project",
             || serde_json::json!({"canvas":canvas,"origin":origin,"extent":[frame.width,frame.height]}),
-        );
-        Ok(())
-    }
-
-    pub(in crate::retouch) fn full_extent(&self) -> [u32; 2] {
-        [self.full.0, self.full.1]
-    }
-
-    pub(in crate::retouch) fn project_rgb_f32(
-        &self,
-        rgb: &mut [f32],
-        width: usize,
-        y_offset: usize,
-        height: usize,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-    ) -> Result<()> {
-        ensure!(self.applied.is_some(), "Textured apply incomplete");
-        super::project_native_rgb_f32(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            rgb,
-            width,
-            y_offset,
-            height,
-            canvas,
-            origin,
         );
         Ok(())
     }

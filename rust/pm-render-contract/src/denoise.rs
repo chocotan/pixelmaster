@@ -1,7 +1,7 @@
 use crate::{ElementType, MappingDescriptor, MappingRole, ProtocolError, ProtocolResult};
 use serde::{Deserialize, Serialize};
 
-/// Unrotated active Bayer window; all numeric calibration is consumed by Halide AOT.
+/// Sensor calibration for the unrotated Bayer window used in RAW denoising.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BayerMetadata {

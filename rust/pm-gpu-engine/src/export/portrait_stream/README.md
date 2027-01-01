@@ -1,37 +1,27 @@
-# Production S3 byte-DAG streaming
+# Streaming the S3 portrait graph
 
-`PortraitStreamPlan::new(composition_plan, epoch, edge)` owns the actual production
-`CompositionPlan`. Only immutable metadata getters were added to composition.
-`edge` is 1..512; full canvas remains <=16384 per side / 100,000,000 pixels.
+[PortraitStreamPlan::new](plan.rs) takes the same `CompositionPlan` as the
+full-canvas pass. The requested edge is 1–512 pixels. With semantic inputs
+the plan caps the edge at 384 to fit four source taps per pixel. The full
+canvas can reach 16,384 pixels per side and 100,000,000 pixels in total.
 
-Consumer API (all types exported from this module):
+## Inputs and publication
 
-```rust,ignore
-let plan = PortraitStreamPlan::new(composition, current_epoch.clone(), 512)?;
-let candidate = plan.run(ctx, one_pool, &mut verified_inputs,
-    private_directory, same_checkpoint_ledger.clone(), |epoch, event| {
-        // Check source/analysis/geometry/repair/parameters/AI/tensor/device/
-        // cancellation/IO-current revisions here against the locked current state.
-        current_epoch.require(epoch)?;
-        check_cancelled_and_current(event)
-    })?;
-// Each output reader read is <= edge² F32 straight-alpha pixels.
-// The original production exit decoded once and restored HDR residual once.
-let mut candidate = candidate;
-let reader = candidate.output()?;
-// Publish under the caller's existing Frame/Graph/cache publication lock:
-candidate.accept(ctx, &current_epoch, &verified_inputs, current_guard,
-    |complete| replace_accepted_once(complete))?;
-```
+The [product renderer](../product_renderer/product_job.rs) constructs the epoch
+and calls `PreparedS2Canvas::run_portrait`. A direct caller of
+[PortraitStreamPlan::run](mod.rs) supplies the current device, shared pool,
+verified inputs, private spool directory, shared checkpoint ledger and a
+cancellation and revision guard. `StreamCandidate::output()` lends a reader
+whose `max_window_pixels()` bounds each read. For callers publishing the
+candidate itself, `accept` rechecks the device, epoch, inputs and output
+under the caller's publication lock.
 
-`StreamInputs` requires actual verified S2 linear source, source-domain face/body
-RGBA8 mask, actual canvas RGBA32F SourceFields, real original occupancy (including
-its real 1x1 empty state), dense or ROI1 source semantics (four 150-byte taps per pixel at most) for body unification,
-and existing `PortraitStatistics`. `SemanticReader` is a distinct typed bank;
-local RGB/masks/F32 output planes use `PlaneDescriptor`, never fake source descriptors.
-All source readers verify immutable open-file/path identity, length and revisions.
-`StreamEpoch` pins complete parameters, prepared/checkpoint epochs, statistics,
-all material descriptors, upstream pins and optional complete moisture epoch.
+[StreamInputs](input.rs) supplies the S2 linear scene, source-space RGBA8
+face/body mask, global RGBA32F source fields and repair occupancy. Empty
+occupancy uses a 1 × 1 descriptor. Per-face frequency separation requires
+its own uploaded mask. Body unification uses original statistics and semantic
+samples of face, body and neck skin per owner. The epoch binds the controls,
+materials, source revisions, statistics and optional moisture inputs.
 
 Production byte Moisture uses `MaskProjection::SourceFields`. For quarter-turns
 and mirrors the reader exposes the working bytes and field tuples on the source
@@ -39,37 +29,40 @@ axes, then restores the result to display order. The UV values inside each tuple
 remain in the original mask coordinates. A single extra RGBA32F tile covers the
 largest temporary gather and is charged to the host reservation.
 
-Runtime:
+## Execution order and ownership
 
-* Prepare runs original canonical correction `prepare` and creates ORIGINAL bytes
-  and native protected-mask lanes from real fields/occupancy.
-* Original Fine/Coarse/Regional/Wide are from Task89 `CheckpointPlan`; dominant is
-  Task98 `DominantPlan` over ORIGINAL Regional and actual prepared global masks.
-* Local correction/surface/glow/unification/texture/HLF/clarity/exit dispatches
-  consume the same ordered production operations and stage lifetimes.
-* GPU sample functions emit exact integer source taps for sparse mask, occupancy
-  and semantic IO. CPU sorts/coalesces byte addresses only. Nonlinear fields never
-  become a full-canvas bounding texture or an invented zero mask.
-* Moisture uses Task105 pyramid from the actual PRE-MOISTURE working byte plane,
-  then the complete Task111 consumer with the same Arc ledger and one pool.
-* Local footprints are individual kernel/axis bounds with original global
-  coordinates. Canonical HLF reduction and constant by-value array indexing stay
-  in the original production WGSL. No Host/profile/case arithmetic selection.
-* Local stage files are sealed before reads and released at native last use. Each
-  file owns a disk lease; foreign path identity preserves both file and charge.
-* All GPU textures come from the caller's pool. Readbacks, queue uploads, uniforms,
-  semantic windows, LUTs and other buffers are precharged through reserve_external.
-  Host/window and spool leases use the exact same CheckpointLedger Arc as globals.
-* `StreamEvent::AfterGpu` exposes borrowed bounded output bytes to QA; it cannot
-  retain feedback or change production arithmetic.
+1. Prepare original bytes and protected mask lanes from the scene, fields
+   and repair occupancy. `CheckpointPlan` produces the original Fine, Coarse,
+   Regional and Wide planes. `DominantPlan` reads original Regional and the
+   prepared global masks.
+2. Follow the [composition plan](../../passes/portrait_beauty/README.md) for
+   enabled operations. Moisture builds a pyramid from working bytes immediately
+   before moisturizing. The [consumer](../moisture_consumer/README.md) finishes
+   that stage before frequency separation. The exit restores the original HDR
+   residual and alpha once.
+3. GPU kernels produce integer taps for sparse masks, occupancy and semantics.
+   CPU code coalesces reads. Local stages use global coordinates and per-axis
+   footprints. Frequency separation uses its own resize coefficients and
+   reduction domains.
 
-Parent integration owns `export/mod.rs` and the shared RootNaga registry. Add only
-`pub mod portrait_stream;` there. `actual_shader_sources()` returns every real
-compiled stream module, including sparse-coordinate entrypoints. The pure
-`shader_sources_from_components(&canonical_composition_sources, &unification)`
-hook accepts actual production assembled components. `pipeline_plan()` and
-`composition()` expose the execution readout and original nested moisture plan.
-No Core/source/pool/S1/S6/SDK code is modified by this module.
+The stream reserves host and spool bytes on the same `CheckpointLedger` as its
+inputs. After trimming the pool, existing GPU residents plus planned buffers
+and textures must fit 384 MiB. `reserve_external` charges buffers to that pool.
+Sealed stage files are released at last use. A failed ownership check keeps
+the corresponding reservation charged.
 
-QA is in `tests/portrait_stream*`; scripts/artifacts live under
-`ml/tools/*portrait_stream*` and `ml/qa/wgpu-phase3/portrait-stream`.
+`pipeline_plan()` lists the execution stages. `composition()` exposes the
+underlying plan. The [shader module](shader.rs) assembles the production
+sources, including sparse-coordinate entry points. `StreamPoint::AfterGpu`
+lets a guard inspect borrowed output bytes.
+
+## Checks
+
+Run the [stream checks](../../../tests/portrait_stream.rs) from the workspace
+root with
+
+```sh
+cargo test --locked -p pm-gpu-engine --test portrait_stream
+```
+
+GPU and fixture-dependent comparisons marked as ignored need separate runs.

@@ -5,7 +5,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -198,16 +198,7 @@ fn variants(out: &Path, s: &mut Session, base: &RgbaImage, full: &RgbaImage) -> 
         json!({"gloss_cos":cos,"gloss_gain":gain,"smooth_effect":sm!=*base,"both_distinct":both!=*full&&both!=sm}),
     )?;
     let path = out.join("export.png");
-    s.export(
-        &recipe(100.),
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let png = image::open(path)?.to_rgba8();
+    let png = qa::export_png(s, &recipe(100.), &path)?;
     let reset = qa::preview(s, &recipe(0.), EDGE)?;
     let again = qa::preview(s, &recipe(100.), EDGE)?;
     qa::record(
@@ -496,16 +487,7 @@ fn native(out: &Path) -> Result<()> {
     full.save(out.join("native_zoom.png"))?;
     base.save(out.join("native_base.png"))?;
     let file = out.join("native.png");
-    s.export(
-        &recipe(100.),
-        ExportOptions {
-            path: file.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(file)?.into_rgba8();
+    let exported = qa::export_png(&mut s, &recipe(100.), &file)?;
     ensure!(exported.dimensions() == (width, height), "原片导出尺寸不符");
     let reference = imageops::crop_imm(&exported, x, y, w, h).to_image();
     let mismatch = reference

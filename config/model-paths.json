@@ -138,7 +138,8 @@
       "filename": "face_fluency_flow.onnx",
       "path": "custom/face_fluency_flow.onnx",
       "required": false,
-      "manifestId": "face-fluency-flow"
+      "manifestId": "face-fluency-flow",
+      "version": "v3_512_1to1_w1_r1_ep04"
     },
     "body_condition": {
       "category": "body_condition",

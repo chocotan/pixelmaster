@@ -12,6 +12,7 @@ use crate::{
 };
 use egui::{vec2, Align2, CursorIcon, FontId, Sense, Stroke, StrokeKind, Ui};
 use pm_engine::AdjustParams;
+use pm_render_contract::semantics::ActiveFace;
 use std::{collections::HashMap, sync::OnceLock};
 
 fn lower_cached_control_label(c: &'static Control) -> &'static str {
@@ -76,14 +77,14 @@ impl FilterState {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(5., 4.);
                 let all_role_label = if en { "All Roles" } else { "全角色" };
-                let filter_all = p.active_role_filter == 0 && p.active_face < 0.0;
-                if role_filter_pill(ui, all_role_label, filter_all, None) && !comparing {
-                    if p.active_role_filter != 0 || p.active_face >= 0.0 {
-                        p.active_role_filter = 0;
-                        p.active_face = -1.0;
-                        crate::trace::ui_trigger("role_tab", "all", "0");
-                        changed = Some("切换人物角色分组");
-                    }
+                let mut all_faces = matches!(p.face_selection(), Ok(ActiveFace::All));
+                let filter_all = p.active_role_filter == 0 && all_faces;
+                if role_filter_pill(ui, all_role_label, filter_all, None) && !comparing && !filter_all {
+                    p.active_role_filter = 0;
+                    p.active_face = ActiveFace::All.as_recipe_value();
+                    all_faces = true;
+                    crate::trace::ui_trigger("role_tab", "all", "0");
+                    changed = Some("切换人物角色分组");
                 }
                 for role in pm_sdk::PersonRole::ALL {
                     let count = role_counts[role.index()];
@@ -99,12 +100,13 @@ impl FilterState {
                     } else {
                         role.label_zh().to_owned()
                     };
-                    let selected = p.active_role_filter == code && p.active_face < 0.0;
+                    let selected = p.active_role_filter == code && all_faces;
                     if role_filter_pill(ui, &label, selected, Some(role_badge_color(role)))
                         && !comparing
                     {
                         p.active_role_filter = if p.active_role_filter == code { 0 } else { code };
-                        p.active_face = -1.0;
+                        p.active_face = ActiveFace::All.as_recipe_value();
+                        all_faces = true;
                         crate::trace::ui_trigger("role_tab", role.label_en(), &p.active_role_filter.to_string());
                         changed = Some("切换人物角色分组");
                     }
@@ -114,20 +116,18 @@ impl FilterState {
         }
 
         // Person chips: 全部人物 / 人物 1..N (with crisp circular face avatar thumbnails + role badges)
-        let active = p.active_face.round() as i32;
+        let active = p.face_selection().ok();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6., 4.);
-            if chip_button(ui, "全部人物", active < 0 && p.active_role_filter == 0, None)
-                && !comparing
-                && (active >= 0 || p.active_role_filter != 0)
-            {
-                p.active_face = -1.;
+            let all_selected = active == Some(ActiveFace::All) && p.active_role_filter == 0;
+            if chip_button(ui, "全部人物", all_selected, None) && !comparing && !all_selected {
+                p.active_face = ActiveFace::All.as_recipe_value();
                 p.active_role_filter = 0;
                 changed = Some("切换人物");
             }
             for &idx in selectable_faces {
                 let idx_usize = idx as usize;
-                let idx_i32 = idx as i32;
+                let target = ActiveFace::Index(idx);
                 let pred = face_roles.get(idx_usize).copied();
                 let eff_role = policy.resolve_role(idx_usize, pred);
                 let manual_code = p.face_role_overrides.get(idx_usize).copied().unwrap_or(0);
@@ -155,7 +155,7 @@ impl FilterState {
                 let (clicked, ctx_override) = person_avatar_chip_with_role(
                     ui,
                     &label,
-                    active == idx_i32,
+                    active == Some(target),
                     avatar,
                     &badge,
                     role_badge_color(eff_role),
@@ -174,15 +174,15 @@ impl FilterState {
                         changed = Some("修改人物角色");
                     }
                 }
-                if clicked && !comparing && active != idx_i32 {
-                    p.active_face = idx as f32;
+                if clicked && !comparing && active != Some(target) {
+                    p.active_face = target.as_recipe_value();
                     p.active_role_filter = 0;
                     crate::trace::ui_trigger("person_select", &label, &idx.to_string());
                     changed = Some("切换人物");
                 }
             }
         });
-        if active >= 0 {
+        if let Some(ActiveFace::Index(active)) = active {
             let active_u = active as usize;
             let pred = face_roles.get(active_u).copied();
             let eff_role = policy.resolve_role(active_u, pred);
@@ -227,7 +227,7 @@ impl FilterState {
                     }
                 }
                 if chip_button(ui, "切回全部", false, None) && !comparing {
-                    p.active_face = -1.;
+                    p.active_face = ActiveFace::All.as_recipe_value();
                     changed = Some("切换人物");
                 }
             });
@@ -332,7 +332,7 @@ impl FilterState {
                 let clear = ui
                     .interact(clear_rect, ui.id().with("search-clear"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(tr("清空搜索 (Esc)"));
+                    .on_hover_text(tr("清除搜索"));
                 clear.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
@@ -463,7 +463,7 @@ impl FilterState {
                     let auto_expand = c.children.iter().any(|child| {
                         (!term.is_empty() && control_label_matches(child, term))
                             || (self.adjusted_only && child.is_modified(p))
-                    });
+                    }) && !(c.bilateral_pair(p).is_some() && control_label_matches(c, term));
                     if let Some(label) =
                         control_with_children(ui, avail, c, p, comparing, auto_expand)
                     {

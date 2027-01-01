@@ -9,6 +9,7 @@ mod boundary;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pm_cache::SmallLru;
+use pm_render_contract::raster::dilate_disk;
 
 use super::super::dense::warp_analysis_identity;
 use super::super::neck_anchors::resolve_valid_lm194;
@@ -592,19 +593,9 @@ impl BodyProtectMasks {
 
     #[inline]
     fn sample_raw(&self, buf: &[f32], px: f32, py: f32) -> f32 {
-        let fx = ((px + 0.5) * self.w as f32 / self.sw - 0.5).clamp(0.0, (self.w - 1) as f32);
-        let fy = ((py + 0.5) * self.h as f32 / self.sh - 0.5).clamp(0.0, (self.h - 1) as f32);
-        let x0 = fx.floor() as usize;
-        let y0 = fy.floor() as usize;
-        let x1 = (x0 + 1).min(self.w - 1);
-        let y1 = (y0 + 1).min(self.h - 1);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let r0 = y0 * self.w;
-        let r1 = y1 * self.w;
-        let top = buf[r0 + x0] + (buf[r0 + x1] - buf[r0 + x0]) * tx;
-        let bot = buf[r1 + x0] + (buf[r1 + x1] - buf[r1 + x0]) * tx;
-        top + (bot - top) * ty
+        let fx = (px + 0.5) * self.w as f32 / self.sw - 0.5;
+        let fy = (py + 0.5) * self.h as f32 / self.sh - 0.5;
+        crate::warp::kernel::sample_lattice::<1>(buf, self.w, self.h, fx, fy)[0]
     }
 }
 
@@ -622,70 +613,14 @@ fn soften_binary(src: &[bool], w: usize, h: usize, dilate_r: usize, sigma: f32) 
     out
 }
 
-fn dilate_disk(src: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
-    let mut out = vec![false; w * h];
-    let r = radius as i64;
-    let half_w: Vec<i64> = (-r..=r)
-        .map(|dy| (((r * r - dy * dy) as f32).sqrt() + 0.5) as i64)
-        .collect();
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            if !src[row + x] {
-                continue;
-            }
-            for (k, dy) in (-r..=r).enumerate() {
-                let yy = y as i64 + dy;
-                if yy < 0 || yy >= h as i64 {
-                    continue;
-                }
-                let x0 = (x as i64 - half_w[k]).max(0) as usize;
-                let x1 = (x as i64 + half_w[k]).min(w as i64 - 1) as usize;
-                out[yy as usize * w + x0..=yy as usize * w + x1].fill(true);
-            }
-        }
-    }
-    out
-}
-
 fn gaussian_blur_1ch(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
+    use pm_render_contract::raster::{gaussian_weights, Border, SeparableKernel};
+
     if sigma < 0.35 || w == 0 || h == 0 {
         return;
     }
-    let radius = (3.0 * sigma).ceil() as usize;
-    let mut kernel: Vec<f32> = (0..=2 * radius)
-        .map(|k| {
-            let d = k as f32 - radius as f32;
-            (-0.5 * d * d / (sigma * sigma)).exp()
-        })
-        .collect();
-    let total: f32 = kernel.iter().sum();
-    for k in &mut kernel {
-        *k /= total;
-    }
-    let mut tmp = vec![0.0f32; w * h];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut sum = 0.0f32;
-            for (k, &wt) in kernel.iter().enumerate() {
-                let xx = (x + k).saturating_sub(radius).min(w - 1);
-                sum += wt * buf[row + xx];
-            }
-            tmp[row + x] = sum;
-        }
-    }
-    for y in 0..h {
-        let row = y * w;
-        buf[row..row + w].fill(0.0);
-        for (k, &wt) in kernel.iter().enumerate() {
-            let yy = (y + k).saturating_sub(radius).min(h - 1);
-            let srow = yy * w;
-            for x in 0..w {
-                buf[row + x] += wt * tmp[srow + x];
-            }
-        }
-    }
+    let kernel = gaussian_weights(sigma, (3.0 * sigma).ceil() as usize);
+    SeparableKernel::new(&kernel, Border::Clamp).apply(buf, w);
 }
 
 fn rasterize_polygon(buf: &mut [f32], w: usize, h: usize, poly: &[[f32; 2]]) {

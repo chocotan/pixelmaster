@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::uniforms::RasterParams;
 use super::{
     pipeline::{buffer, entry, pipeline},
@@ -212,19 +213,10 @@ impl CustomMaskPass {
                 entry(6, rasters),
             ],
         });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("custom mask compact raster"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(
-                output.metadata.width.div_ceil(8),
-                output.metadata.height.div_ceil(8),
-                1,
-            );
-        }
+        compute::dispatch(
+            encoder, &self.pipeline, &group, Some("custom mask compact raster"),
+            compute::groups_8x8([output.metadata.width, output.metadata.height]),
+        );
         if let Some(texture) = overlay {
             self.overlay
                 .encode(device, encoder, prepared, output, texture);

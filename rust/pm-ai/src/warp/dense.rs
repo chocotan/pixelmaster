@@ -40,7 +40,6 @@ use execute::build_face_only_dense;
 pub(super) use body_field::{build_stage_lattice, BodyFieldContext, BodyStage};
 pub use identity::register_analysis_warp_identity;
 pub(crate) use identity::warp_analysis_identity;
-pub(super) use organ::eval_mode_b_tables;
 pub(super) use semantic::{EyeSymSemanticStats, SemanticWarpGuard};
 pub(super) use execute::{FaceProtection, LiftLimits};
 
@@ -90,25 +89,9 @@ impl DenseWarpField {
         }
         let fx = (sx + 0.5) * self.width as f32 / self.source_width.max(1) as f32 - 0.5;
         let fy = (sy + 0.5) * self.height as f32 / self.source_height.max(1) as f32 - 0.5;
-        let fx = fx.clamp(0.0, (self.width - 1) as f32);
-        let fy = fy.clamp(0.0, (self.height - 1) as f32);
-        let x0 = fx.floor() as usize;
-        let y0 = fy.floor() as usize;
-        let x1 = (x0 + 1).min(self.width as usize - 1);
-        let y1 = (y0 + 1).min(self.height as usize - 1);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let w = self.width as usize;
-        let i00 = (y0 * w + x0) * 2;
-        let i10 = (y0 * w + x1) * 2;
-        let i01 = (y1 * w + x0) * 2;
-        let i11 = (y1 * w + x1) * 2;
-        let dx_top = self.xy[i00] + (self.xy[i10] - self.xy[i00]) * tx;
-        let dx_bot = self.xy[i01] + (self.xy[i11] - self.xy[i01]) * tx;
-        let dy_top = self.xy[i00 + 1] + (self.xy[i10 + 1] - self.xy[i00 + 1]) * tx;
-        let dy_bot = self.xy[i01 + 1] + (self.xy[i11 + 1] - self.xy[i01 + 1]) * tx;
-        let dx = dx_top + (dx_bot - dx_top) * ty;
-        let dy = dy_top + (dy_bot - dy_top) * ty;
+        let [dx, dy] = super::kernel::sample_lattice(
+            &self.xy, self.width as usize, self.height as usize, fx, fy,
+        );
         (
             if dx.is_finite() { dx } else { 0.0 },
             if dy.is_finite() { dy } else { 0.0 },

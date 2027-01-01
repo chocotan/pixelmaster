@@ -7,10 +7,40 @@ impl WgpuBackend {
         let Some(native) = self.engine.revision_snapshot()? else {
             return Ok(None);
         };
-        let curves = state.private_file_cache.as_ref().map_or(&state.curves, |saved| &saved.curves);
-        let local_curves = state.private_file_cache.as_ref().map_or(&state.local_curves, |saved| &saved.local_curves);
-        let s = native.sidecars;
-        Ok(Some(BackendRevisionSnapshot::Wgpu {
+        let curves = state
+            .private_file_cache
+            .as_ref()
+            .map_or(&state.curves, |saved| &saved.curves);
+        let local_curves = state
+            .private_file_cache
+            .as_ref()
+            .map_or(&state.local_curves, |saved| &saved.local_curves);
+        Ok(Some(state.snapshot_with_curves(
+            &native,
+            curves,
+            local_curves,
+        )))
+    }
+}
+
+impl super::state::BackendState {
+    /// A private export uses the working curves. Interactive readback uses
+    /// the accepted curves saved before that scope was opened.
+    pub(super) fn export_snapshot(
+        &self,
+        native: &pm_gpu_engine::revision_snapshot::GpuRevisionWitness,
+    ) -> BackendRevisionSnapshot {
+        self.snapshot_with_curves(native, &self.curves, &self.local_curves)
+    }
+
+    fn snapshot_with_curves(
+        &self,
+        native: &pm_gpu_engine::revision_snapshot::GpuRevisionWitness,
+        curves: &crate::curves::CurveBank,
+        local_curves: &super::local_color::LocalCurveBanks,
+    ) -> BackendRevisionSnapshot {
+        let s = &native.sidecars;
+        BackendRevisionSnapshot::Wgpu {
             source_content: native.source_content,
             sidecars: WgpuSidecarSnapshot {
                 source: s.source,
@@ -49,7 +79,7 @@ impl WgpuBackend {
             },
             accepted_graph: native
                 .graph_keys
-                .into_iter()
+                .iter()
                 .map(|k| AcceptedGraphNode {
                     node: k.node as u8,
                     upstream: k.upstream,
@@ -72,7 +102,7 @@ impl WgpuBackend {
                 .iter()
                 .map(|b| b.channels.clone())
                 .collect(),
-            raw_amount: state.raw_amount,
-        }))
+            raw_amount: self.raw_amount,
+        }
     }
 }

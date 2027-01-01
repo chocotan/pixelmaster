@@ -143,17 +143,22 @@ impl PortraitStage {
             stats.bypasses += 1;
             return Ok((input.clone(), upstream));
         };
+        let statistics = portrait.beauty_statistics.as_ref().map(|s| s.mean());
         let key = NodeKey {
             node: NodeId::SkinToneLut,
             upstream: upstream.fingerprint(),
             parameters: fingerprint(&(
-                bytemuck::bytes_of(&params.pack(portrait.statistics)?),
+                bytemuck::bytes_of(&params.pack(statistics)?),
                 "core-s4-f32",
             )),
             sidecars: fingerprint(&(
                 portrait.version,
                 geometry_key.fingerprint(),
-                portrait.statistics.map(|s| (s.mean_luma().to_bits(), s.is_grey())),
+                statistics.map(|s| (
+                    s.mean_luma().to_bits(),
+                    s.is_grey(),
+                    s.owner_means.map(|values| values.map(f32::to_bits)),
+                )),
             )),
             roi,
         };
@@ -187,12 +192,12 @@ impl PortraitStage {
                     has_skin: portrait.has_skin,
                 }),
                 geometry: Some(coordinates),
-                statistics: portrait.statistics,
+                statistics,
                 revision_hash: key.sidecars,
             },
             wgpu::TextureFormat::Rgba32Float,
         )?;
-        batch.reserve_buffers(pool, std::mem::size_of::<crate::uniforms::skin::SkinToneUniform>() as u64)?;
+        batch.reserve_buffers(pool, SkinTonePass::SHADER_UNIFORM_BYTES)?;
         node.encode(&ctx.device, encoder.as_mut().unwrap(), input, &output)?;
         // S4/S6 own separate charged registries; these bindings survive the final frame submit.
         drop(node);

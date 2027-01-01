@@ -3,6 +3,7 @@ mod rbf;
 
 use super::{smoothstep, SemanticWarpGuard};
 use crate::warp::{chin_sharp_pushes, split_strength_pair, ChinPush, FaceFrame, LiquifyParams};
+use crate::warp::kernel::{binomial3, LocalFrame};
 use crate::Face;
 use fluency::{CheekFluencySide, FluencyGrid};
 use rbf::{build_engine_a_rbfs, ContourRbfField};
@@ -48,9 +49,7 @@ fn rbf_guard_scale(dst: f32, source_keep: impl Fn(f32) -> f32) -> f32 {
 
 /// Smooth 33-knot continuous canonical face-space contour deformation field for one face.
 pub(super) struct CanonicalContourField {
-    origin: [f32; 2],
-    ex: [f32; 2],
-    ey: [f32; 2],
+    axes: LocalFrame,
     bw: f32,
     fh: f32,
     ly_min: f32,
@@ -102,11 +101,7 @@ impl CanonicalContourField {
             0.6 * inner_mid[0] + 0.4 * lm[73][0],
             0.6 * inner_mid[1] + 0.4 * lm[73][1],
         ];
-        let to_local = |pt: [f32; 2]| -> [f32; 2] {
-            let dx = pt[0] - origin[0];
-            let dy = pt[1] - origin[1];
-            [dx * ex[0] + dy * ex[1], dx * ey[0] + dy * ey[1]]
-        };
+        let axes = LocalFrame { origin, ex, ey };
 
         // Extrapolate temple anchors above lm[1]/lm[17] at outer brow tail height.
         let l_brow_dy = ((lm[1][0] - lm[43][0]) * ey[0] + (lm[1][1] - lm[43][1]) * ey[1]).max(0.06 * fh);
@@ -119,9 +114,9 @@ impl CanonicalContourField {
         const RIGHT_CHAIN: [usize; 17] = [17, 25, 26, 27, 28, 29, 30, 31, 32, 18, 19, 20, 21, 22, 23, 24, 0];
 
         let mut pts_l = Vec::with_capacity(18);
-        pts_l.push(to_local(temple_l));
+        pts_l.push(axes.local(temple_l));
         for &idx in &LEFT_CHAIN {
-            let p = to_local(lm[idx]);
+            let p = axes.local(lm[idx]);
             // Skip degenerate interior placeholders on partial synthetic faces while keeping chin tip (idx=0).
             if idx != 0 && p[0] > -0.10 * bw {
                 continue;
@@ -129,9 +124,9 @@ impl CanonicalContourField {
             pts_l.push(p);
         }
         let mut pts_r = Vec::with_capacity(18);
-        pts_r.push(to_local(temple_r));
+        pts_r.push(axes.local(temple_r));
         for &idx in &RIGHT_CHAIN {
-            let p = to_local(lm[idx]);
+            let p = axes.local(lm[idx]);
             if idx != 0 && p[0] < 0.10 * bw {
                 continue;
             }
@@ -143,7 +138,7 @@ impl CanonicalContourField {
         pts_r.sort_by(|a, b| a[1].total_cmp(&b[1]));
 
         let ly_min = pts_l[0][1].min(pts_r[0][1]);
-        let ly_max = to_local(lm[0])[1].max(pts_l.last().unwrap()[1]).max(pts_r.last().unwrap()[1]);
+        let ly_max = axes.local(lm[0])[1].max(pts_l.last().unwrap()[1]).max(pts_r.last().unwrap()[1]);
         if ly_max - ly_min < 8.0 {
             return None;
         }
@@ -186,9 +181,7 @@ impl CanonicalContourField {
         let contour_fluency_t = if has_smooth_flow { 0.0 } else { fluency_t };
         let fluency_left = CheekFluencySide::build(
             &pts_l,
-            origin,
-            ex,
-            ey,
+            axes,
             bw,
             -1.0,
             contour_fluency_t,
@@ -199,9 +192,7 @@ impl CanonicalContourField {
         );
         let fluency_right = CheekFluencySide::build(
             &pts_r,
-            origin,
-            ex,
-            ey,
+            axes,
             bw,
             1.0,
             contour_fluency_t,
@@ -211,17 +202,9 @@ impl CanonicalContourField {
             fscale_y,
         );
 
-        let smooth_arr = |arr: &mut [f32; CONTOUR_KNOTS], passes: usize| {
-            for _ in 0..passes {
-                let prev = *arr;
-                for k in 1..(CONTOUR_KNOTS - 1) {
-                    arr[k] = 0.25 * prev[k - 1] + 0.50 * prev[k] + 0.25 * prev[k + 1];
-                }
-            }
-        };
         // Gently denoise x_left / x_right knot positions themselves so the eval contour edge is C² smooth.
-        smooth_arr(&mut x_left, 2);
-        smooth_arr(&mut x_right, 2);
+        binomial3(&mut x_left, 2);
+        binomial3(&mut x_right, 2);
 
         // Slider strengths (-1..1 or 0..1)
         // Note: `face_small` is handled exclusively by `SmallFaceField` (Layer 2.5) so it never
@@ -321,8 +304,8 @@ impl CanonicalContourField {
         }
 
         // Four-pass binomial smoothing across the 33 knots guarantees a C² silky contour profile.
-        smooth_arr(&mut inward_left, 4);
-        smooth_arr(&mut inward_right, 4);
+        binomial3(&mut inward_left, 4);
+        binomial3(&mut inward_right, 4);
 
         // Compute conservative source-pixel bounding box for fast spatial culling.
         let pad_x = 0.85 * bw;
@@ -356,9 +339,7 @@ impl CanonicalContourField {
             .then(|| FluencyGrid::build(&fluency_left, &fluency_right, bw, fh, ly_min, ly_max));
 
         Some(Self {
-            origin,
-            ex,
-            ey,
+            axes,
             bw,
             fh,
             ly_min,
@@ -379,46 +360,28 @@ impl CanonicalContourField {
     }
 
     #[inline]
-    fn fallback_eye_keep(&self, sx: f32, sy: f32) -> f32 {
-        let [cx, cy, rx, ry] = self.prot_ellipses[0];
+    fn ellipse_keep(&self, sx: f32, sy: f32, [cx, cy, rx, ry]: [f32; 4], edges: [f32; 2]) -> f32 {
         if rx <= 1.0 || ry <= 1.0 {
             return 1.0;
         }
         let min_r = (0.06 * self.bw).max(8.0);
-        let rx = rx.max(min_r);
-        let ry = ry.max(min_r);
-        let dx = sx - cx;
-        let dy = sy - cy;
-        let lx = dx * self.ex[0] + dy * self.ex[1];
-        let ly = dx * self.ey[0] + dy * self.ey[1];
-        let u = lx / rx;
-        let v = ly / ry;
+        let [lx, ly] = self.axes.project([sx - cx, sy - cy]);
+        let u = lx / rx.max(min_r);
+        let v = ly / ry.max(min_r);
         let d2 = u * u + v * v;
-        let t = ((d2 - 0.88) / (1.85 - 0.88)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+        pm_render_contract::math::smoothstep01((d2 - edges[0]) / (edges[1] - edges[0]))
+    }
+
+    #[inline]
+    fn fallback_eye_keep(&self, sx: f32, sy: f32) -> f32 {
+        self.ellipse_keep(sx, sy, self.prot_ellipses[0], [0.88, 1.85])
     }
 
     #[inline]
     fn fallback_organ_keep(&self, sx: f32, sy: f32) -> f32 {
-        let mut keep = 1.0f32;
-        let min_r = (0.06 * self.bw).max(8.0);
-        for &[cx, cy, rx, ry] in &self.prot_ellipses {
-            if rx <= 1.0 || ry <= 1.0 {
-                continue;
-            }
-            let rx = rx.max(min_r);
-            let ry = ry.max(min_r);
-            let dx = sx - cx;
-            let dy = sy - cy;
-            let lx = dx * self.ex[0] + dy * self.ex[1];
-            let ly = dx * self.ey[0] + dy * self.ey[1];
-            let u = lx / rx;
-            let v = ly / ry;
-            let d2 = u * u + v * v;
-            let t = ((d2 - 0.8464) / (2.0164 - 0.8464)).clamp(0.0, 1.0);
-            keep *= t * t * (3.0 - 2.0 * t);
-        }
-        keep
+        self.prot_ellipses.iter().fold(1.0, |keep, &zone| {
+            keep * self.ellipse_keep(sx, sy, zone, [0.8464, 2.0164])
+        })
     }
 
     /// Evaluate smooth backward contour displacement `(dx, dy)` in source pixels.
@@ -431,10 +394,7 @@ impl CanonicalContourField {
         if sx < self.bounds[0] || sx > self.bounds[2] || sy < self.bounds[1] || sy > self.bounds[3] {
             return (0.0, 0.0);
         }
-        let rx_o = sx - self.origin[0];
-        let ry_o = sy - self.origin[1];
-        let lx = rx_o * self.ex[0] + ry_o * self.ex[1];
-        let ly = rx_o * self.ey[0] + ry_o * self.ey[1];
+        let [lx, ly] = self.axes.local([sx, sy]);
 
         let mut d_local_x = 0.0f32;
         let mut d_local_y = 0.0f32;
@@ -502,10 +462,7 @@ impl CanonicalContourField {
         // below. Its support overlaps the neck, collars and held microphones.
         let mut arch = 0.0;
         if self.chin_dy.abs() > 0.05 {
-            let cdx = sx - self.chin_pt[0];
-            let cdy = sy - self.chin_pt[1];
-            let clx = cdx * self.ex[0] + cdy * self.ex[1];
-            let cly = cdx * self.ey[0] + cdy * self.ey[1];
+            let [clx, cly] = self.axes.project(crate::warp::sub([sx, sy], self.chin_pt));
             let u = clx / (0.52 * self.bw);
             let v = cly / (0.30 * self.fh);
             let r2 = u * u + v * v;
@@ -541,7 +498,7 @@ impl CanonicalContourField {
         // after undoing the remaining contour parts at this destination.
         let rbf_m = self.rbf_main.eval_backward(sx, sy);
         let mut chin = self.rbf_chin.eval_backward(sx + rbf_m[0], sy + rbf_m[1]);
-        let projection = self.ey.map(|v| v * arch);
+        let projection = self.axes.ey.map(|v| v * arch);
         for push in &self.chin_pushes {
             let rx = sx - push.center[0];
             let ry = sy - push.center[1];
@@ -561,8 +518,7 @@ impl CanonicalContourField {
             return (0.0, 0.0);
         }
 
-        let mut dx = self.ex[0] * d_local_x + self.ey[0] * d_local_y + rbf_m[0];
-        let mut dy = self.ex[1] * d_local_x + self.ey[1] * d_local_y + rbf_m[1];
+        let [mut dx, mut dy] = crate::warp::add2(self.axes.vector([d_local_x, d_local_y]), rbf_m);
 
         // Pixel-accurate semantic protection (background/hair damping + two-sided organ & eye-socket lock)
         if let Some(g) = guard {

@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{uniforms::CompositionParams as ComposeParams, AcceptedRepairs, RepairEpoch};
 use anyhow::{ensure, Context, Result};
 use wgpu::util::DeviceExt;
@@ -281,26 +282,13 @@ impl RepairCompositionPass {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native S1 repair composition"),
             source: wgpu::ShaderSource::Wgsl(
-                shader_source()
-                    .replace(
-                        "texture_storage_2d<r32float,write>",
-                        if coverage_format == wgpu::TextureFormat::R32Float {
-                            "texture_storage_2d<r32float,write>"
-                        } else {
-                            "texture_storage_2d<rgba32float,write>"
-                        },
-                    )
-                    .into(),
+                crate::passes::precision::storage_format(shader_source(), &["coverage"], coverage_format).into(),
             ),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("S1 repaired source before S2"),
-            layout: Some(&pl),
-            module: &shader,
-            entry_point: Some("compose"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::pipeline(
+            device, &shader, Some(&pl),
+            "S1 repaired source before S2", "compose", cache,
+        );
         Self {
             layout,
             pipeline,
@@ -411,13 +399,10 @@ impl RepairCompositionPass {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("source-space repair composition"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(p.extent[0].div_ceil(8), p.extent[1].div_ceil(8), 1);
+        compute::dispatch(
+            encoder, &self.pipeline, &group, Some("source-space repair composition"),
+            compute::groups_8x8([p.extent[0], p.extent[1]]),
+        );
         Ok(())
     }
 }

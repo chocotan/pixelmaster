@@ -39,6 +39,35 @@ fn ring(a: Pt, b: Pt, c: Pt, d: Pt) -> Option<Ring> {
     Some(res)
 }
 
+// Type 1010 measures the radial gap on the entire eye rim, but only
+// displacements on the first arc (including both corners) bound the gain.
+// Samples 24..=27 still move even when their weights exceed the candidates.
+fn outer_corner_limit(
+    axis_px: Pt,
+    amount: f32,
+    clearance_px: f32,
+    samples: impl Iterator<Item = (usize, f32)>,
+) -> f32 {
+    const LAST_ARC_SAMPLE: usize = 14;
+    // Source-pixel initial gap and the strict double-precision comparison
+    // used to skip negligible motion before dividing by its length.
+    const INITIAL_GAP_PX: f32 = 10_000.;
+    const MIN_MOTION_PX: f64 = 0.0001;
+    let gap_px = clearance_px.min(INITIAL_GAP_PX);
+    let mut limit = 1.0_f32;
+    for (index, weight) in samples {
+        if index > LAST_ARC_SAMPLE {
+            continue;
+        }
+        let motion = mul(axis_px, amount * weight);
+        let length_px = dot(motion, motion).sqrt();
+        if f64::from(length_px) > MIN_MOTION_PX {
+            limit = limit.min(gap_px / length_px);
+        }
+    }
+    limit
+}
+
 // Fixed strips can cross on profile views or tightly closed eyes. In
 // that case, as for the two dynamic lid stages, triangulate the source
 // before applying motion. This keeps diagonals stable while dragging.
@@ -189,16 +218,27 @@ impl<'a> Eye<'a> {
                 (false, true) => [0., 0.48, 0.78, 1., 0.38, 0.35, 0.18, 0.08, 0.],
                 (false, false) => [0.10081, 0.30027, 0.50, 0.85, 0.34, 0.42, 0.25, 0.10, 0.],
             };
-            let clearance = (0..28)
+            // Recompute all 28 source-pixel gaps after the inner adjustment.
+            let clearance_px = (0..28)
                 .map(|i| len(sub(dst[i + 28], self.center)) - len(sub(dst[i], self.center)))
                 .fold(f32::INFINITY, f32::min)
                 .max(0.);
-            let axis = mul(sub(self.inner, self.outer), if inner { 0.5 } else { -0.5 });
-            let amount = t * 0.1200001;
-            let limit = (clearance / (len(axis) * amount.abs()).max(1e-6)).min(1.);
-            let shift = mul(axis, amount * limit);
-            for (j, w) in weights.into_iter().enumerate() {
-                let i = ((if inner { 10 } else { 24 }) + j) % 28;
+            let first = if inner { 10 } else { 24 };
+            let samples = weights
+                .into_iter()
+                .enumerate()
+                .map(|(j, w)| ((first + j) % 28, w));
+            // Full-scale gain is a fraction of the half-span between corners.
+            const CORNER_GAIN: f32 = 0.1200001;
+            let axis_px = mul(sub(self.inner, self.outer), if inner { 0.5 } else { -0.5 });
+            let amount = t * CORNER_GAIN;
+            let limit = if inner {
+                (clearance_px / (len(axis_px) * amount.abs()).max(1e-6)).min(1.)
+            } else {
+                outer_corner_limit(axis_px, amount, clearance_px, samples.clone())
+            };
+            let shift = mul(axis_px, amount * limit);
+            for (i, w) in samples {
                 dst[i] = add2(dst[i], mul(shift, w));
             }
         }

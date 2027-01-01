@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe};
+use pm_sdk::Recipe;
 use serde_json::json;
 use std::path::Path;
 
@@ -215,16 +215,7 @@ fn portrait(out: &Path) -> Result<()> {
         )?;
     }
     let file = out.join("combined-full.png");
-    s.export(
-        &chain,
-        ExportOptions {
-            path: file.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let export = image::open(file)?.to_rgba8();
+    let export = qa::export_png(&mut s, &chain, &file)?;
     let preview = qa::preview(&mut s, &chain, export.width().max(export.height()))?;
     let unequal = preview
         .pixels()

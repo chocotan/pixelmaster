@@ -76,12 +76,10 @@ fn environment_configuration_boundaries() {
                     .env("PM_AI_CACHE_DIR", "env-cache")
                     .env("ORT_DYLIB_PATH", "env-ort")
                     .env_remove("PM_RENDER_BACKEND")
-                    .env_remove("PM_RUNTIME_DIR")
-                    .env_remove("PM_HALIDE_WORKER");
+                    .env_remove("PM_RUNTIME_DIR");
                 if case == "default" {
                     child
                         .env("PM_RUNTIME_DIR", "/missing/retired-runtime")
-                        .env("PM_HALIDE_WORKER", "/missing/retired-worker")
                         .env("PM_RENDER_BACKEND", "invalid");
                 }
                 if let Some((name, value)) = retired {
@@ -97,10 +95,8 @@ fn environment_configuration_boundaries() {
             };
             run("default", None);
             run("valid", None);
-            for name in ["PM_RUNTIME_DIR", "PM_HALIDE_WORKER"] {
-                for value in ["", "/missing/retired-resource"] {
-                    run("retired", Some((name, value)));
-                }
+            for value in ["", "/missing/retired-resource"] {
+                run("retired", Some(("PM_RUNTIME_DIR", value)));
             }
         }
     }

@@ -5,7 +5,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -232,16 +232,7 @@ fn variants(
     }
     let r = recipe(amount);
     let file = out.join(format!("{id}_export.png"));
-    s.export(
-        &r,
-        ExportOptions {
-            path: file.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(file)?.to_rgba8();
+    let exported = qa::export_png(s, &r, &file)?;
     let frame = s.render_region(&r, 235, 53, 546, 966, false)?;
     let crop = imageops::crop_imm(&exported, 235, 53, 546, 966).to_image();
     let small = qa::preview(s, &r, EDGE / 2)?;
@@ -480,16 +471,7 @@ fn native(out: &Path) -> Result<()> {
     tile.save(out.join("native_tile.png"))?;
     raw.save(out.join("native_off.png"))?;
     let dst = out.join("native.png");
-    s.export(
-        &edit,
-        ExportOptions {
-            path: dst.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(dst)?.into_rgba8();
+    let exported = qa::export_png(&mut s, &edit, &dst)?;
     ensure!(exported.dimensions() == size, "原尺寸导出画幅变化");
     let crop = imageops::crop_imm(&exported, l, t, w, h).to_image();
     let peak = tile

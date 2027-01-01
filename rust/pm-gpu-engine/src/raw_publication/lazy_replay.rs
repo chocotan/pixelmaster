@@ -7,7 +7,7 @@ use crate::passes::s0_source_pyramid::{downsample, Rows, SourceUpload, MAX_PROXY
 use std::sync::Mutex;
 
 /// Immutable proxy mip pyramids for `original` and post-DCP `cleaned`, plus the exact
-/// 64x64 Halide tone-statistics sample pairs. Owned strongly by the caller's session state
+/// 64×64 tone-statistics sample pairs. Owned strongly by the caller's session state
 /// (and weakly by `LineageEvidence`) so photo reset/close immediately releases its host charge.
 pub(crate) struct CleanedProxyCache {
     pub(crate) width: u32,

@@ -14,47 +14,12 @@ use std::path::Path;
 
 pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v6";
 
-/// IEC 61966-2-1 sRGB encoding that keeps scene highlights above 1.
-pub fn linear_to_srgb(value: f32) -> f32 {
-    encode_srgb(value.max(0.0))
-}
-
-/// Display transfer for a normalized component. Clamp before the curve to
-/// preserve signed zero and propagate NaN, unlike the scene-light entry point.
-#[inline]
-pub fn linear_to_srgb_clamped(value: f32) -> f32 {
-    encode_srgb(value.clamp(0.0, 1.0))
-}
-
-#[inline]
-fn encode_srgb(value: f32) -> f32 {
-    if value <= 0.003_130_8 {
-        12.92 * value
-    } else {
-        1.055 * value.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-/// IEC 61966-2-1 sRGB decoding that keeps extended-range highlights.
-pub fn srgb_to_linear(value: f32) -> f32 {
-    decode_srgb(value.max(0.0))
-}
-
-/// Decode a normalized sRGB component with the same input policy as
-/// [`linear_to_srgb_clamped`].
-#[inline]
-pub(crate) fn srgb_to_linear_clamped(value: f32) -> f32 {
-    decode_srgb(value.clamp(0.0, 1.0))
-}
-
-#[inline]
-fn decode_srgb(value: f32) -> f32 {
-    if value <= 0.040_45 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
-}
+// Existing decoder entry points accept scene highlights but suppress negative light.
+pub use pm_render_contract::color::{
+    linear_to_srgb_clamped, linear_to_srgb_nonnegative as linear_to_srgb,
+    srgb_to_linear_nonnegative as srgb_to_linear,
+};
+pub(crate) use pm_render_contract::color::srgb_to_linear_clamped;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]

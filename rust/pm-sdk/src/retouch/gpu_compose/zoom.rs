@@ -1,6 +1,6 @@
 //! Resident correction for source-rendered zoom crops. Shrinking stays on the area sampler.
-use super::{prepare_hd_rois, FlyawayGuide, Frame, HighResRoiDetail};
-use crate::retouch::registry::StageId;
+use super::hd_roi::{prepare_hd_rois, FlyawayGuide, HighResRoiDetail};
+use crate::Frame;
 use wgpu::util::DeviceExt;
 
 const PARAM_BYTES: usize = 48;
@@ -61,13 +61,12 @@ impl ZoomProjector {
             let super::hd_roi::HighResRoiSource::Gpu512(batch, _) = detail.source else {
                 return None;
             };
-            let is_qyg = detail.stage_id == StageId::FaceDeoil;
-            let is_quzhi = detail.stage_id == StageId::FaceMole;
+            let has_correction = detail.stage_id.spec().detail_correction().is_some();
             for (entry, &[l, t, r, b]) in batch.deltas.iter().zip(&batch.full_roi_rects) {
                 let w = r.saturating_sub(l) as usize;
                 let h = b.saturating_sub(t) as usize;
                 let has_super_res = entry.edge > w.max(h);
-                if w == 0 || h == 0 || (!has_super_res && !is_qyg && !is_quzhi) {
+                if w == 0 || h == 0 || (!has_super_res && !has_correction) {
                     continue;
                 }
                 if entry.edge > 1024 || r > size[0] || b > size[1] {

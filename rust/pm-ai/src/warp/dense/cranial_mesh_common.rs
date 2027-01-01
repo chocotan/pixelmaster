@@ -2,7 +2,8 @@
 //! 194-landmark cranial warp meshes (`CrownMeshField` and `HairVolumeMeshField`).
 
 use super::SemanticWarpGuard;
-use crate::geometry::orient2d;
+use crate::warp::kernel::{fill_cavity, incircle_det};
+pub(super) use crate::warp::kernel::{binomial3, sub as sub2};
 
 /// Keep the original connectivity and displacement away from collapsing
 /// triangles. A blend towards the source varies signed area quadratically.
@@ -65,28 +66,8 @@ pub(in crate::warp) fn clamp_edge_factor(sx: f32, sy: f32, sw: f32, sh: f32) -> 
 }
 
 #[inline]
-pub(super) fn sub2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-#[inline]
 pub(super) fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
-}
-
-/// Interior `[0.25, 0.5, 0.25]` binomial smoothing preserving endpoints.
-pub(super) fn binomial3(arr: &mut [f32], passes: usize) {
-    let len = arr.len();
-    if len < 3 {
-        return;
-    }
-    let mut prev = vec![0.0f32; len];
-    for _ in 0..passes {
-        prev.copy_from_slice(arr);
-        for k in 1..len - 1 {
-            arr[k] = 0.25 * prev[k - 1] + 0.5 * prev[k] + 0.25 * prev[k + 1];
-        }
-    }
 }
 
 /// Lock face-core skin, organs, ears, and eyeglasses on both destination and sampled source
@@ -298,20 +279,6 @@ impl TriangleGridIndex {
     }
 }
 
-#[inline]
-fn in_ccw_circumcircle(a: [f64; 2], b: [f64; 2], c: [f64; 2], p: [f64; 2]) -> bool {
-    let ax = a[0] - p[0];
-    let ay = a[1] - p[1];
-    let bx = b[0] - p[0];
-    let by = b[1] - p[1];
-    let cx = c[0] - p[0];
-    let cy = c[1] - p[1];
-    let det = (ax * ax + ay * ay) * (bx * cy - by * cx)
-        - (bx * bx + by * by) * (ax * cy - ay * cx)
-        + (cx * cx + cy * cy) * (ax * by - ay * bx);
-    det > 1e-12
-}
-
 /// Deterministic, scale-normalized Bowyer-Watson 2D Delaunay triangulation for small
 /// landmark meshes (`pts.len() <= u16::MAX - 3`).
 pub(super) fn delaunay_2d_u16(pts: &[[f32; 2]]) -> Vec<[u16; 3]> {
@@ -376,7 +343,7 @@ pub(super) fn delaunay_2d_u16(pts: &[[f32; 2]]) -> Vec<[u16; 3]> {
         let mut i = 0usize;
         while i < tris.len() {
             let t = tris[i];
-            if in_ccw_circumcircle(coords[t[0]], coords[t[1]], coords[t[2]], p) {
+            if incircle_det(coords[t[0]], coords[t[1]], coords[t[2]], p) > 1e-12 {
                 bad_edges.push([t[0], t[1]]);
                 bad_edges.push([t[1], t[2]]);
                 bad_edges.push([t[2], t[0]]);
@@ -385,29 +352,7 @@ pub(super) fn delaunay_2d_u16(pts: &[[f32; 2]]) -> Vec<[u16; 3]> {
                 i += 1;
             }
         }
-        if bad_edges.is_empty() {
-            continue;
-        }
-        for (ei, &e) in bad_edges.iter().enumerate() {
-            let mut shared = false;
-            for (ej, &other) in bad_edges.iter().enumerate() {
-                if ei != ej
-                    && ((e[0] == other[0] && e[1] == other[1])
-                        || (e[0] == other[1] && e[1] == other[0]))
-                {
-                    shared = true;
-                    break;
-                }
-            }
-            if !shared {
-                let o = orient2d(coords[e[0]], coords[e[1]], p);
-                if o > 1e-13 {
-                    tris.push([e[0], e[1], p_idx]);
-                } else if o < -1e-13 {
-                    tris.push([e[1], e[0], p_idx]);
-                }
-            }
-        }
+        fill_cavity(&mut tris, &bad_edges, &coords, p_idx, 1e-13);
     }
 
     tris.into_iter()

@@ -4,7 +4,9 @@ use super::{
     CachedFeatureDelta512,
 };
 use anyhow::Result;
-use pm_cache::{CachePartition, CacheStore, PinLevel, PutBlobRequest};
+use pm_cache::{CachePartition, CacheStore, PinLevel};
+#[cfg(test)]
+use pm_cache::PutBlobRequest;
 
 pub(super) const MAX_REQUEST_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -58,6 +60,7 @@ pub(super) fn get_sparse_feature_deltas(
     })
 }
 
+#[cfg(test)]
 pub(super) fn put_tiled(
     kind: PayloadKind,
     store: &CacheStore,
@@ -94,6 +97,7 @@ pub(super) fn put_tiled(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn get_tiled(
     kind: PayloadKind,
     cache: &crate::execution::CacheManager,

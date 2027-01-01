@@ -8,17 +8,16 @@ use crate::session_state::{SourceVersion, StashedAnalysis};
 use crate::{AdjustParams, Frame};
 
 use super::features;
-use super::keys::{FeatureDeltaKey, RamTiledStageKey, TiledBlockKey};
+use super::keys::FeatureDeltaKey;
+#[cfg(test)]
+use super::{TiledBlockKey, TILED_BLOCK_CACHE_LIMIT};
 use super::registry::{self, StageId, COUNT};
-use super::{
-    Cache, RetouchRuntime, View, FEATURE_DELTA_CACHE_LIMIT, RAM_TILED_STAGE_MAX_BYTES,
-    TILED_BLOCK_CACHE_LIMIT,
-};
+use super::{Cache, RetouchRuntime, View, FEATURE_DELTA_CACHE_LIMIT};
 
 pub(crate) struct DraftL1L2Cache {
     pub(crate) key: String,
     pub(crate) strengths: [f32; COUNT],
-    pub(crate) sub_key: [u32; 24],
+    pub(crate) sub_key: super::CompositionKey,
     pub(crate) keep_tex_q: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -37,7 +36,7 @@ pub(crate) struct InteractiveWarpBase {
     pub(crate) mask_key: String,
     pub(crate) non_warp_l3_sig: u64,
     pub(crate) strengths: [f32; COUNT],
-    pub(crate) sub_key: [u32; 24],
+    pub(crate) sub_key: super::CompositionKey,
     pub(crate) keep_tex_q: u32,
     pub(crate) model_generation: u64,
     pub(crate) model_stamps_sig: u64,
@@ -74,17 +73,11 @@ impl RetouchRuntime {
         self.feature_delta_cache.retain(|k, _| !affected[k.stage]);
         self.feature_delta_order.retain(|k| !affected[k.stage]);
         self.partial_feature_deltas.retain(|k, _| !affected[k.stage]);
-        self.tiled_block_cache.retain(|k, _| !affected[k.stage]);
-        self.tiled_block_order.retain(|k| !affected[k.stage]);
-        self.ram_tiled_stage_cache.retain(|k, v| {
-            let keep = !affected[k.stage];
-            if !keep {
-                self.ram_tiled_stage_bytes =
-                    self.ram_tiled_stage_bytes.saturating_sub(v.len().saturating_mul(4));
-            }
-            keep
-        });
-        self.ram_tiled_stage_order.retain(|k| !affected[k.stage]);
+        #[cfg(test)]
+        {
+            self.tiled_block_cache.retain(|k, _| !affected[k.stage]);
+            self.tiled_block_order.retain(|k| !affected[k.stage]);
+        }
         if (0..COUNT).any(|i| affected[i] && registry::is_wrinkle_v2_stage(i)) {
             self.raw_wrinkles_512.clear();
         }
@@ -125,11 +118,11 @@ impl RetouchRuntime {
         self.region_caches.clear();
         self.feature_delta_cache.clear();
         self.feature_delta_order.clear();
-        self.tiled_block_cache.clear();
-        self.tiled_block_order.clear();
-        self.ram_tiled_stage_cache.clear();
-        self.ram_tiled_stage_order.clear();
-        self.ram_tiled_stage_bytes = 0;
+        #[cfg(test)]
+        {
+            self.tiled_block_cache.clear();
+            self.tiled_block_order.clear();
+        }
         self.draft_l1_l2_cache = None;
         self.cached_live_l3 = None;
         self.cached_display_source = None;
@@ -146,7 +139,7 @@ impl RetouchRuntime {
         self.photo_l2_lru.clear();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "wgpu-backend"))]
     pub(crate) fn has_stashed_photo(&self, path: &Path) -> bool {
         self.photo_l2_lru.iter().any(|e| e.path == path)
     }
@@ -297,6 +290,7 @@ impl RetouchRuntime {
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_tiled_block(&mut self, key: TiledBlockKey, block: Arc<Vec<f32>>) {
         if !self.tiled_block_cache.contains_key(&key) {
             self.tiled_block_order.push_back(key.clone());
@@ -305,40 +299,6 @@ impl RetouchRuntime {
         while self.tiled_block_cache.len() > TILED_BLOCK_CACHE_LIMIT {
             if let Some(evict) = self.tiled_block_order.pop_front() {
                 self.tiled_block_cache.remove(&evict);
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub(crate) fn get_ram_tiled_stage(&mut self, key: &RamTiledStageKey) -> Option<Arc<Vec<f32>>> {
-        let hit = self.ram_tiled_stage_cache.get(key).cloned()?;
-        if let Some(pos) = self.ram_tiled_stage_order.iter().position(|k| k == key) {
-            self.ram_tiled_stage_order.remove(pos);
-            self.ram_tiled_stage_order.push_back(key.clone());
-        }
-        Some(hit)
-    }
-
-    pub(crate) fn insert_ram_tiled_stage(&mut self, key: RamTiledStageKey, data: Arc<Vec<f32>>) {
-        let bytes = data.len().saturating_mul(4);
-        if bytes == 0 || bytes > RAM_TILED_STAGE_MAX_BYTES {
-            return;
-        }
-        if let Some(prev) = self.ram_tiled_stage_cache.remove(&key) {
-            self.ram_tiled_stage_bytes =
-                self.ram_tiled_stage_bytes.saturating_sub(prev.len().saturating_mul(4));
-            self.ram_tiled_stage_order.retain(|k| k != &key);
-        }
-        self.ram_tiled_stage_order.push_back(key.clone());
-        self.ram_tiled_stage_cache.insert(key, data);
-        self.ram_tiled_stage_bytes = self.ram_tiled_stage_bytes.saturating_add(bytes);
-        while self.ram_tiled_stage_bytes > RAM_TILED_STAGE_MAX_BYTES {
-            if let Some(evict) = self.ram_tiled_stage_order.pop_front() {
-                if let Some(removed) = self.ram_tiled_stage_cache.remove(&evict) {
-                    self.ram_tiled_stage_bytes =
-                        self.ram_tiled_stage_bytes.saturating_sub(removed.len().saturating_mul(4));
-                }
             } else {
                 break;
             }

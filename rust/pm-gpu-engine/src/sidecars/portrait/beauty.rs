@@ -89,7 +89,7 @@ impl SidecarStore {
                 })?);
                 ctx.mark_pipeline_cache_dirty();
             }
-            let patches = self.repair.host.as_ref().map(|b| b.header.patches.as_slice()).unwrap_or(&[]);
+            let patches = self.repair.host().map(|b| b.header.patches.as_slice()).unwrap_or(&[]);
             let lookup_size = if patches.is_empty() { [1, 1] } else { [source.width, source.height] };
             let face_size = [face.metadata.width, face.metadata.height];
             let hlf_size = self
@@ -117,7 +117,15 @@ impl SidecarStore {
             });
             let mask = need_face.then(|| {
                 let t = create(face_size, wgpu::TextureFormat::Rgba8Unorm);
-                write_f16(&ctx.queue, &t, face_size[0], face_size[1], &face.host, 4);
+                let mut protected;
+                let pixels = if let Some(exclusion) = &self.portrait.face_skin_exclusion {
+                    protected = face.host.to_vec();
+                    pm_render_contract::semantics::attenuate_face_skin(&mut protected, exclusion);
+                    protected.as_slice()
+                } else {
+                    face.host.as_ref()
+                };
+                write_f16(&ctx.queue, &t, face_size[0], face_size[1], pixels, 4);
                 t
             });
             let hlf_tex = need_hlf.then(|| {

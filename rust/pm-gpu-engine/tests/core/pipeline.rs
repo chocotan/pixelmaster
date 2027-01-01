@@ -183,7 +183,7 @@ fn gpu_core_exposure_cpu_frames_cache_roi_and_source_replacement() {
     assert_eq!(graph.last_stats.dispatches, 2);
     assert!(graph.last_stats.hits >= 1);
     assert!(!graph.last_stats.dirty.contains(NodeId::GeomWarp));
-    // Halide exposure uses the measured ProPhoto response LUT, not linear RGB * 2.
+    // Exposure uses the measured ProPhoto response LUT.
     for (pixel, before) in exposed
         .rgba
         .chunks_exact(4)

@@ -1,228 +1,41 @@
-/// O(N) separable 2D box blur for planar interleaved RGB (`edge * edge * 3`).
-pub(crate) fn box_blur_rgb_2d(rgb: &[f32], edge: usize, r: usize) -> Vec<f32> {
-    if edge == 0 || r == 0 {
-        return rgb.to_vec();
-    }
-    let mut tmp = vec![0.0f32; edge * edge * 3];
-    let mut dst = vec![0.0f32; edge * edge * 3];
-    for y in 0..edge {
-        let row = y * edge;
-        for c in 0..3 {
-            let mut sum = 0.0f32;
-            let init_end = r.min(edge - 1);
-            for x in 0..=init_end {
-                sum += rgb[(row + x) * 3 + c];
-            }
-            for x in 0..edge {
-                let x0 = x.saturating_sub(r);
-                let x1 = (x + r).min(edge - 1);
-                if x > 0 {
-                    if x + r < edge {
-                        sum += rgb[(row + x + r) * 3 + c];
-                    }
-                    if x > r {
-                        sum -= rgb[(row + x - r - 1) * 3 + c];
-                    }
-                }
-                tmp[(row + x) * 3 + c] = sum / (x1 - x0 + 1) as f32;
-            }
-        }
-    }
-    for x in 0..edge {
-        for c in 0..3 {
-            let mut sum = 0.0f32;
-            let init_end = r.min(edge - 1);
-            for y in 0..=init_end {
-                sum += tmp[(y * edge + x) * 3 + c];
-            }
-            for y in 0..edge {
-                let y0 = y.saturating_sub(r);
-                let y1 = (y + r).min(edge - 1);
-                if y > 0 {
-                    if y + r < edge {
-                        sum += tmp[((y + r) * edge + x) * 3 + c];
-                    }
-                    if y > r {
-                        sum -= tmp[((y - r - 1) * edge + x) * 3 + c];
-                    }
-                }
-                dst[(y * edge + x) * 3 + c] = sum / (y1 - y0 + 1) as f32;
-            }
-        }
-    }
-    dst
-}
+use pm_render_contract::raster::{box_mean_clipped, BoxWindow, Morphology};
 
-/// O(N) separable 2D box blur for single-channel image (`edge * edge`).
 pub(crate) fn box_blur_gray_2d(src: &[f32], edge: usize, r: usize) -> Vec<f32> {
-    if edge == 0 || r == 0 {
-        return src.to_vec();
-    }
-    let mut tmp = vec![0.0f32; edge * edge];
-    let mut dst = vec![0.0f32; edge * edge];
-    for y in 0..edge {
-        let row = y * edge;
-        let mut sum = 0.0f32;
-        let init_end = r.min(edge - 1);
-        for x in 0..=init_end {
-            sum += src[row + x];
-        }
-        for x in 0..edge {
-            let x0 = x.saturating_sub(r);
-            let x1 = (x + r).min(edge - 1);
-            if x > 0 {
-                if x + r < edge {
-                    sum += src[row + x + r];
-                }
-                if x > r {
-                    sum -= src[row + x - r - 1];
-                }
-            }
-            tmp[row + x] = sum / (x1 - x0 + 1) as f32;
-        }
-    }
-    for x in 0..edge {
-        let mut sum = 0.0f32;
-        let init_end = r.min(edge - 1);
-        for y in 0..=init_end {
-            sum += tmp[y * edge + x];
-        }
-        for y in 0..edge {
-            let y0 = y.saturating_sub(r);
-            let y1 = (y + r).min(edge - 1);
-            if y > 0 {
-                if y + r < edge {
-                    sum += tmp[(y + r) * edge + x];
-                }
-                if y > r {
-                    sum -= tmp[(y - r - 1) * edge + x];
-                }
-            }
-            dst[y * edge + x] = sum / (y1 - y0 + 1) as f32;
-        }
-    }
-    dst
+    box_mean_clipped::<1>(src, [edge, edge], r)
 }
 
-/// Normalized convolution RGB blur with per-pixel weights `weights` (zero-weight exterior pixels
-/// never bleed into masked skin boundaries). Returns `(blurred_rgb, weight_coverage)`.
-#[allow(dead_code)]
-pub(crate) fn normalized_masked_blur_rgb(
-    rgb: &[f32],
-    weights: &[f32],
-    edge: usize,
-    r: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let n = edge * edge;
-    let mut weighted = vec![0.0f32; n * 3];
-    for i in 0..n {
-        let w = weights[i];
-        if w > 0.0 {
-            let p = i * 3;
-            weighted[p] = rgb[p] * w;
-            weighted[p + 1] = rgb[p + 1] * w;
-            weighted[p + 2] = rgb[p + 2] * w;
-        }
-    }
-    let num = box_blur_rgb_2d(&weighted, edge, r);
-    let den = box_blur_gray_2d(weights, edge, r);
-    let mut out = vec![0.0f32; n * 3];
-    for i in 0..n {
-        let d = den[i];
-        let p = i * 3;
-        if d > 1e-4 {
-            let inv = 1.0 / d;
-            out[p] = (num[p] * inv).clamp(0.0, 1.0);
-            out[p + 1] = (num[p + 1] * inv).clamp(0.0, 1.0);
-            out[p + 2] = (num[p + 2] * inv).clamp(0.0, 1.0);
-        } else {
-            out[p] = rgb[p];
-            out[p + 1] = rgb[p + 1];
-            out[p + 2] = rgb[p + 2];
-        }
-    }
-    (out, den)
-}
+/// Keep f32 accumulation distinct from the wide accumulator in wrinkle masks.
+pub(crate) fn box_blur_reflected<T: Copy + Into<f32> + Sync>(
+    src: &[T],
+    w: usize,
+    h: usize,
+    size: usize,
+) -> Vec<f32> {
+    use pm_render_contract::raster::reflected_mean_line;
+    use rayon::prelude::*;
 
-#[inline]
-fn push_monotone_extrema(
-    deque: &mut Vec<(usize, f32)>,
-    head: usize,
-    idx: usize,
-    val: f32,
-    is_max: bool,
-) {
-    while deque.len() > head {
-        let tail = deque[deque.len() - 1].1;
-        let dominated = if is_max { val >= tail } else { val <= tail };
-        if dominated {
-            deque.pop();
-        } else {
-            break;
-        }
-    }
-    deque.push((idx, val));
-}
-
-#[inline]
-fn morph_pass_1d(
-    edge: usize,
-    radius: usize,
-    is_max: bool,
-    deque: &mut Vec<(usize, f32)>,
-    get: impl Fn(usize, usize) -> f32,
-    mut set: impl FnMut(usize, usize, f32),
-) {
-    let init_end = radius.min(edge - 1);
-    for outer in 0..edge {
-        deque.clear();
-        let mut head = 0usize;
-        for k in 0..=init_end {
-            let raw = get(outer, k);
-            let v = if is_max { 0.0f32.max(raw) } else { 1.0f32.min(raw) };
-            push_monotone_extrema(deque, head, k, v, is_max);
-        }
-        for inner in 0..edge {
-            let next_right = inner + radius;
-            if inner > 0 && next_right < edge {
-                let raw = get(outer, next_right);
-                let v = if is_max { 0.0f32.max(raw) } else { 1.0f32.min(raw) };
-                push_monotone_extrema(deque, head, next_right, v, is_max);
+    let mut rows = vec![0.0; w * h];
+    rows.par_chunks_exact_mut(w)
+        .zip(src.par_chunks_exact(w))
+        .for_each(|(dst, row)| reflected_mean_line(row, dst, 1, size));
+    let mut columns = vec![0.0; w * h];
+    columns.par_chunks_exact_mut(h)
+        .enumerate()
+        .for_each(|(x, col)| reflected_mean_line(&rows[x..], col, w, size));
+    rows.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..w {
+                row[x] = columns[x * h + y];
             }
-            let min_idx = inner.saturating_sub(radius);
-            while deque[head].0 < min_idx {
-                head += 1;
-            }
-            set(outer, inner, deque[head].1);
-        }
-    }
+        });
+    rows
 }
 
-/// Exact O(edge^2) separable 2D morphological dilation (`is_max = true`) or erosion (`is_max = false`).
+/// Mask defaults are directional: 0 limits dilation, 1 limits erosion.
 pub(crate) fn morph_extrema_2d(src: &[f32], edge: usize, radius: usize, is_max: bool) -> Vec<f32> {
-    if edge == 0 || radius == 0 {
-        return src.to_vec();
-    }
-    let mut tmp = vec![0.0f32; edge * edge];
-    let mut dst = vec![0.0f32; edge * edge];
-    let mut deque: Vec<(usize, f32)> = Vec::with_capacity((radius * 2 + 2).min(edge + 2));
-    morph_pass_1d(
-        edge,
-        radius,
-        is_max,
-        &mut deque,
-        |y, x| src[y * edge + x],
-        |y, x, v| tmp[y * edge + x] = v,
-    );
-    morph_pass_1d(
-        edge,
-        radius,
-        is_max,
-        &mut deque,
-        |x, y| tmp[y * edge + x],
-        |x, y, v| dst[y * edge + x] = v,
-    );
-    dst
+    let op = if is_max { Morphology::Dilate } else { Morphology::Erode };
+    BoxWindow::centered(radius).mask_extrema(op, src, [edge, edge])
 }
 
 /// Separable O(edge^2) morphological dilation followed by box feathering for single-channel ROI masks.

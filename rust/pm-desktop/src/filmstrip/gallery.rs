@@ -1,13 +1,13 @@
 use super::{
-    controls::{import, menu},
+    controls::{export_hint, import, menu},
     Action, Document, Filmstrip, Filter, Sort,
 };
 use crate::{
-    i18n::{is_en, pick, tr},
+    i18n::{is_en, tr, tr_fmt},
     icons::paint,
     library::widgets::{target, text, Palette},
     style,
-    widgets::{at, button, Look},
+    widgets::{at, Btn, Look},
 };
 use egui::{vec2, AboveOrBelow, Align2, FontId, Rect, ScrollArea, StrokeKind, Ui, UiBuilder};
 use std::{collections::HashSet, path::PathBuf};
@@ -38,9 +38,9 @@ impl Filmstrip {
         let x = (bounds.width() - width) * 0.5;
         let multi = self.selected.len() > 1;
         let base_header_h = if width < if is_en() { 1100. } else { 1010. } {
-            92.
+            72.
         } else {
-            48.
+            40.
         };
         let cull_bar_h = if self.culling.has_bar() { 44. } else { 0. };
         let header_h = base_header_h + cull_bar_h + if multi { 42. } else { 0. };
@@ -58,26 +58,19 @@ impl Filmstrip {
             style::medium_font(ui.ctx(), 18.),
             p.text,
         );
-        let stats = if is_en() {
-            if hidden > 0 {
-                format!(
-                    "{} selected ({hidden} hidden)  ·  {n} / {total}",
-                    self.selected.len()
-                )
-            } else if self.selected.len() > 1 {
-                format!("{} selected  ·  {n} / {total}", self.selected.len())
-            } else {
-                format!("Showing {n} / {total}")
-            }
-        } else if hidden > 0 {
-            format!(
-                "已选 {} 张，含 {hidden} 张已隐藏  ·  显示 {n} / {total} 张",
-                self.selected.len()
+        let count = self.selected.len();
+        let stats = if hidden > 0 {
+            tr_fmt(
+                "已选 {selected} 张，含 {hidden} 张已隐藏  ·  显示 {visible} / {total} 张",
+                &[("selected", &count), ("hidden", &hidden), ("visible", &n), ("total", &total)],
             )
-        } else if self.selected.len() > 1 {
-            format!("已选 {} 张  ·  显示 {n} / {total} 张", self.selected.len())
+        } else if multi {
+            tr_fmt(
+                "已选 {selected} 张  ·  显示 {visible} / {total} 张",
+                &[("selected", &count), ("visible", &n), ("total", &total)],
+            )
         } else {
-            format!("显示 {n} / {total} 张")
+            tr_fmt("显示 {visible} / {total} 张", &[("visible", &n), ("total", &total)])
         };
         let stats_rect = text(
             ui,
@@ -92,11 +85,8 @@ impl Filmstrip {
                 egui::pos2(stats_rect.right() + 10., header.min.y + 3.),
                 vec2(sel_w, 22.),
             );
-            let resp = target(ui, sel_all, "全选", true).on_hover_text(if is_en() {
-                format!("Select all {n} visible photos")
-            } else {
-                format!("全选当前可见的 {n} 张照片")
-            });
+            let resp = target(ui, sel_all, "全选", true)
+                .on_hover_text(tr_fmt("全选当前可见的 {count} 张照片", &[("count", &n)]));
             if resp.hovered() {
                 ui.painter().rect_filled(sel_all, 4, p.hover);
             }
@@ -111,13 +101,6 @@ impl Filmstrip {
                 self.select_all_visible(doc);
             }
         }
-        text(
-            ui,
-            header.min + vec2(0., 40.),
-            "双击照片进入精修，按住 Ctrl 或 Shift 多选，右键可批量操作",
-            13.,
-            p.muted,
-        );
         if self.culling.has_bar() {
             let cull_bar = at(bounds, x, 20. + base_header_h + 6., width, 36.);
             action = self.ai_culling_bar(ui, cull_bar, p, doc).or(action);
@@ -131,67 +114,56 @@ impl Filmstrip {
                 (1., p.selected_border),
                 StrokeKind::Inside,
             );
-            let count = self.selected.len();
             let left_text = text(
                 ui,
                 bar.left_center() + vec2(12., 0.),
-                &if is_en() {
-                    format!("{count} photo(s) selected")
-                } else {
-                    format!("已选中 {count} 张照片")
-                },
+                &tr_fmt("已选中 {count} 张照片", &[("count", &count)]),
                 13.,
                 p.accent,
             );
             let mut bx = left_text.right() + 16.;
             let export_w = if is_en() { 84. } else { 78. };
-            if button(
-                ui,
-                Rect::from_min_size(egui::pos2(bx, bar.top() + 4.), vec2(export_w, 26.)),
-                "download",
-                "导出",
-                &if is_en() {
-                    format!("Export {count} selected photo(s)  Ctrl + E")
-                } else {
-                    format!("导出已选 {count} 张照片  Ctrl + E")
-                },
-                Look::Active,
-            )
-            .clicked()
+            if Btn::new("导出")
+                .leading("download")
+                .hint(&export_hint(count))
+                .show(
+                    ui,
+                    Rect::from_min_size(egui::pos2(bx, bar.top() + 4.), vec2(export_w, 26.)),
+                    Look::Active,
+                )
+                .clicked()
             {
                 action = Some(Action::Export);
             }
             bx += export_w + 8.;
             if total > 1 {
                 let sync_w = if is_en() { 116. } else { 94. };
-                if button(
-                    ui,
-                    Rect::from_min_size(egui::pos2(bx, bar.top() + 4.), vec2(sync_w, 26.)),
-                    "copy-check",
-                    "同步设置",
-                    "将当前照片参数同步到所选照片  Ctrl + Shift + S",
-                    Look::Box,
-                )
-                .clicked()
+                if Btn::new("同步设置")
+                    .leading("copy-check")
+                    .show(
+                        ui,
+                        Rect::from_min_size(egui::pos2(bx, bar.top() + 4.), vec2(sync_w, 26.)),
+                        Look::Box,
+                    )
+                    .clicked()
                 {
                     action = Some(Action::Sync);
                 }
                 bx += sync_w + 8.;
             }
             let rm_w = if is_en() { 86. } else { 78. };
-            if button(
-                ui,
-                Rect::from_min_size(egui::pos2(bx, bar.top() + 4.), vec2(rm_w, 26.)),
-                "trash-2",
-                "移除",
-                &if is_en() {
-                    format!("Remove {count} selected photo(s) from project (originals stay on disk)")
-                } else {
-                    format!("从项目移除已选 {count} 张照片（保留磁盘原图）")
-                },
-                Look::Box,
-            )
-            .clicked()
+            if Btn::new("移除")
+                .leading("trash-2")
+                .hint(&tr_fmt(
+                    "从项目移除已选 {count} 张照片（保留磁盘原图）",
+                    &[("count", &count)],
+                ))
+                .show(
+                    ui,
+                    Rect::from_min_size(egui::pos2(bx, bar.top() + 4.), vec2(rm_w, 26.)),
+                    Look::Box,
+                )
+                .clicked()
             {
                 let targets = self.selected.clone();
                 self.request_remove_many(targets);
@@ -201,15 +173,10 @@ impl Filmstrip {
                 egui::pos2(bar.right() - clear_w - 8., bar.top() + 4.),
                 vec2(clear_w, 26.),
             );
-            if button(
-                ui,
-                clear_rect,
-                "x",
-                "取消多选",
-                "取消多选，仅保留当前照片",
-                Look::Flat,
-            )
-            .clicked()
+            if Btn::new("取消多选")
+                .leading("x")
+                .show(ui, clear_rect, Look::Flat)
+                .clicked()
             {
                 self.clear_multi_selection(active);
             }
@@ -263,15 +230,10 @@ impl Filmstrip {
                             r.center() + vec2(0., 54.),
                             vec2(128., 30.),
                         );
-                        if button(
-                            ui,
-                            reset_r,
-                            "rotate-ccw",
-                            "显示全部照片",
-                            "清除筛选条件",
-                            Look::Box,
-                        )
-                        .clicked()
+                        if Btn::new("显示全部照片")
+                            .leading("rotate-ccw")
+                            .show(ui, reset_r, Look::Box)
+                            .clicked()
                         {
                             self.reset_filter();
                         }
@@ -428,7 +390,7 @@ impl Filmstrip {
         if multi_photo {
             let auto_rect = at(row, next_x, 0., auto_w, 32.);
             let resp = p
-                .option_pill(ui, auto_rect, "自动下张", self.auto_advance, true)
+                .option_pill(ui, auto_rect, "自动推进", self.auto_advance, true)
                 .on_hover_text(tr(
                     "评星 (1-5) 或标旗 (P/X/U) 后自动跳转到下一张照片",
                 ));
@@ -446,29 +408,20 @@ impl Filmstrip {
         } else {
             Look::Box
         };
-        let cull_label = if cull_running {
-            pick("停止选片", "Stop AI")
-        } else {
-            pick("AI 选片", "AI Cull")
-        };
-        let cull_tip = pick(
-            "离线 AI 智能选片：检测闭眼、眼部对焦锐度与连拍分组精选",
-            "Offline AI Smart Culling: closed-eye detection, eye focus sharpness & burst best picks",
-        );
-        if button(ui, cull_rect, "sparkles", cull_label, cull_tip, cull_look).clicked() {
+        let cull_label = if cull_running { "停止选片" } else { "AI 选片" };
+        let cull_tip = tr("离线 AI 智能选片：检测闭眼、眼部对焦锐度与连拍分组精选");
+        if Btn::new(cull_label)
+            .leading("sparkles")
+            .hint(cull_tip)
+            .show(ui, cull_rect, cull_look)
+            .clicked()
+        {
             self.culling.start(ui.ctx(), doc);
         }
 
         let import_x = cull_x + cull_w + 8.;
         let import_rect = at(row, import_x, 0., import_w, 32.);
-        let import_btn = button(
-            ui,
-            import_rect,
-            "",
-            "",
-            "导入图片或文件夹",
-            Look::Box,
-        );
+        let import_btn = Btn::custom("导入").show(ui, import_rect, Look::Box);
         let import_label = tr("导入");
         let import_galley = ui.painter().layout_no_wrap(
             import_label.to_owned(),

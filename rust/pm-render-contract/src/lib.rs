@@ -8,6 +8,7 @@ mod handle;
 mod inpaint;
 pub mod inpaint_geometry;
 pub mod geometry;
+pub mod raster;
 pub mod orientation;
 pub mod optical;
 pub use optical::{
@@ -16,7 +17,8 @@ pub use optical::{
 };
 mod lifecycle;
 mod mapping;
-mod protocol;
+mod repair;
+mod sidecar;
 mod source;
 mod tensor;
 pub mod raw_timing;
@@ -34,22 +36,13 @@ pub use inpaint::{
     InpaintBundlePatch, InpaintPatchDescriptor, INPAINT_BUNDLE_HEADER_BYTES, INPAINT_BUNDLE_MAGIC,
     INPAINT_BUNDLE_VERSION, MAX_INPAINT_PATCHES, MAX_INPAINT_PATCH_EDGE,
 };
-pub use lifecycle::{FailureAction, Lifecycle, RendererState};
-pub use mapping::{
-    mapping_identity, validate_received_fd, ElementType, MappingDescriptor, MappingIdentity,
-    MappingRole, ReadOnlyMapping, SealedMemfd, MAX_MAPPING_BYTES,
+pub use lifecycle::RendererState;
+pub use mapping::{ElementType, MappingDescriptor, MappingRole, MAX_MAPPING_BYTES};
+pub use repair::{EyeRepair, RemoveDiagnostic, RemoveOperation};
+pub use sidecar::{
+    RevisionDomain, RevisionSnapshot, SidecarDescriptorError, SidecarKind, SidecarRevisions,
 };
-pub use protocol::{
-    EyeRepair, RemoveOperation, RemoveDiagnostic,
-    render_parameter_index, ErrorCode, Message, Packet, ProtocolSocket, RenderParameterBlock,
-    RenderPurpose, RevisionDomain, RevisionSnapshot, SidecarDescriptorError, SidecarKind,
-    SidecarRevisions, SourceRgbStatistics, SourceRgbStatisticsRegion, WireWorkerState,
-    AOT_PIPELINE_REVISION, CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_MASKS, LOCAL_ADJUSTMENT_RECORDS,
-    LOCAL_ADJUSTMENT_SEMANTICS, LOCAL_CURVE_FLOATS, LOCAL_CURVE_SAMPLES, LOCAL_HSL_FLOATS,
-    MAX_PROTOCOL_FDS, MAX_PROTOCOL_PAYLOAD, RENDER_PARAMETER_FLOATS, RENDER_SCHEMA_REVISION,
-};
-
-pub use source::{SourceEncoding, SourceMetadata};
+pub use source::{SourceEncoding, SourceMetadata, SourceRgbStatistics, SourceRgbStatisticsRegion};
 pub use tensor::{
     AiArtifactDescriptor, AiArtifactKind, AiArtifactPayloadDescriptor, AiDiscardReason,
     AiTransaction, AiTransform, ReadOnlyTensorBundle, SealedTensorBundle, TensorBundleDescriptor,
@@ -58,9 +51,10 @@ pub use tensor::{
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::str::FromStr;
 
+/// Version reported by the viewport execution contract.
 pub const CONTRACT_VERSION: u32 = 8;
+pub const RENDER_SCHEMA_REVISION: u64 = 20;
 pub const MAX_SOURCE_PIXELS: u64 = 100_000_000;
 pub const MAX_SOURCE_DIMENSION: u32 = 16_384;
 pub const MAX_PREVIEW_WIDTH: u32 = 4_096;
@@ -73,6 +67,13 @@ pub const MAX_COLOR_EDITOR_SELECTIONS: u32 = 4;
 pub const MAX_INPAINT_ATLAS: u32 = 2_048;
 pub const MAX_RENDER_SIDECARS: usize = 11;
 
+pub const LOCAL_ADJUSTMENT_RECORDS: usize = 134;
+pub const LOCAL_ADJUSTMENT_MASKS: usize = 6;
+pub const LOCAL_ADJUSTMENT_SEMANTICS: usize = 17;
+pub const CUSTOM_MASK_SLOTS: usize = 32;
+pub const LOCAL_CURVE_SAMPLES: usize = 256;
+pub const LOCAL_CURVE_FLOATS: usize = LOCAL_ADJUSTMENT_RECORDS * LOCAL_CURVE_SAMPLES * 4;
+pub const LOCAL_HSL_FLOATS: usize = LOCAL_ADJUSTMENT_RECORDS * 24;
 pub const LOCAL_ADJUSTMENT_VALUE_COUNT: usize = 14;
 pub const LOCAL_ADJUSTMENT_AI_RECORDS: usize = LOCAL_ADJUSTMENT_MASKS * LOCAL_ADJUSTMENT_SEMANTICS;
 
@@ -251,44 +252,11 @@ impl RenderRegion {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum CandidateCase {
-    Neutral,
-    Ramp,
-    Extreme,
-    NanInjection,
-    EmptyMask,
-    EdgeSampling,
-}
-
-impl CandidateCase {
-    pub const fn as_u32(self) -> u32 {
-        match self {
-            Self::Neutral => 0,
-            Self::Ramp => 1,
-            Self::Extreme => 2,
-            Self::NanInjection => 3,
-            Self::EmptyMask => 4,
-            Self::EdgeSampling => 5,
-        }
-    }
-}
-
-impl FromStr for CandidateCase {
-    type Err = ContractError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "neutral" => Ok(Self::Neutral),
-            "ramp" => Ok(Self::Ramp),
-            "extreme" => Ok(Self::Extreme),
-            "nan-injection" => Ok(Self::NanInjection),
-            "empty-mask" => Ok(Self::EmptyMask),
-            "edge-sampling" => Ok(Self::EdgeSampling),
-            _ => Err(ContractError::UnknownCase(value.to_owned())),
-        }
-    }
+pub enum RenderPurpose {
+    Preview,
+    ExportTile,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -301,7 +269,6 @@ pub struct GpuIdentity {
     pub compute_capability_minor: i32,
     pub cuda_driver_api_version: i32,
     pub nvidia_kernel_driver: String,
-    pub halide_target: String,
     pub ptx_target: String,
     #[serde(default)]
     pub platform_name: String,
@@ -311,39 +278,6 @@ pub struct GpuIdentity {
     pub device_vendor: String,
     #[serde(default)]
     pub device_type: String,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct RenderMetrics {
-    pub extent: RenderExtent,
-    pub case: CandidateCase,
-    pub exposure: f32,
-    pub samples: u32,
-    pub command_wall_ms: f64,
-    pub submit_p95_ms: f64,
-    pub submit_p99_ms: f64,
-    pub device_sync_p95_ms: f64,
-    pub readback_p95_ms: f64,
-    pub total_p95_ms: f64,
-    pub total_p99_ms: f64,
-    pub checksum: u64,
-    pub mean_luma: f64,
-    pub min_channel: u8,
-    pub max_channel: u8,
-    pub non_finite_inputs: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum WorkerResponse {
-    Probe {
-        contract_version: u32,
-        identity: GpuIdentity,
-    },
-    Render {
-        contract_version: u32,
-        metrics: RenderMetrics,
-    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -366,7 +300,6 @@ pub enum ContractError {
         canvas_height: u32,
         halo: u32,
     },
-    UnknownCase(String),
     ZeroExtent,
 }
 
@@ -398,13 +331,13 @@ impl fmt::Display for ContractError {
                 formatter,
                 "render region {width}x{height}+{origin_x}+{origin_y} with halo {halo} exceeds {canvas_width}x{canvas_height}"
             ),
-            Self::UnknownCase(value) => write!(formatter, "unknown candidate case: {value}"),
             Self::ZeroExtent => write!(formatter, "image extent must be non-zero"),
         }
     }
 }
 
 impl std::error::Error for ContractError {}
+pub mod color;
 pub mod gpu_abi;
 pub mod gpu_budget;
 pub mod hdr;

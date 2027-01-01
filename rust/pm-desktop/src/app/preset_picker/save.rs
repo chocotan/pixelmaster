@@ -330,11 +330,7 @@ impl Desktop {
                 self.reload_presets_with_ctx(ctx);
             }
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to save preset · {err:#}")
-                } else {
-                    format!("保存预设失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("保存预设失败")));
             }
         }
     }

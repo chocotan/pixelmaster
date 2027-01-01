@@ -2,7 +2,7 @@ use super::batch_edits::BatchUndo;
 use super::dialogs::{SyncDialog, SyncGroups};
 use super::*;
 use crate::adjust::{ColorPickTarget, PendingColorSample};
-use crate::i18n::{is_en, tr};
+use crate::i18n::tr;
 use egui::Key;
 use pm_engine::presets::EditPreset;
 use std::path::PathBuf;
@@ -128,8 +128,8 @@ impl Desktop {
             return;
         }
         if let Some(tool) = self.editor.activity.manual() {
-            if let Some(accept) = self.editor.tools.shortcuts(ui, tool) {
-                self.close_tool(accept);
+            if let Some(decision) = self.editor.tools.shortcuts(ui, tool) {
+                self.close_tool(decision);
                 ui.ctx().request_repaint();
             }
         } else if self.editor.activity.is_ai_removing() {
@@ -153,11 +153,7 @@ impl Desktop {
         if std::mem::take(&mut self.editor.sync_tools) {
             let photo = &self.doc.as_ref().unwrap().project.photos[self.editor.index];
             if let Err(err) = self.editor.tools.sync_photo(ctx, photo) {
-                self.error = Some(if is_en() {
-                    format!("Failed to restore tool state · {err:#}")
-                } else {
-                    format!("无法恢复工具状态 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("无法恢复工具状态")));
             }
             self.editor.ai_remove.sync_photo(photo);
         }
@@ -248,13 +244,11 @@ impl Desktop {
                         self.notify(tr("已更新虚化对焦深度"));
                     }
                     Ok(Err(err)) => {
-                        self.error = Some(if is_en() {
-                            format!("Depth focus pick failed · {err:#}")
-                        } else {
-                            format!("虚化对焦拾取失败 · {err:#}")
-                        });
+                        self.error = Some(format!("{} · {err:#}", tr("虚化对焦拾取失败")));
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.error = Some(format!("{} · {}", tr("虚化对焦拾取失败"), tr("取样已中断")));
+                    }
                 }
             }
         }
@@ -279,11 +273,7 @@ impl Desktop {
             }
             Ok(None) => {}
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Color sample failed · {err:#}")
-                } else {
-                    format!("取色失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("取色失败")));
             }
         }
     }
@@ -311,7 +301,7 @@ impl Desktop {
                     || self.editor.canvas.original
                     || space;
                 let can_zoom = self.editor.canvas.size.is_some()
-                    && !self.editor.ai_preview_pending
+                    && !self.editor.ai_preview_pending()
                     && self
                         .editor
                         .canvas
@@ -350,10 +340,8 @@ impl Desktop {
                 } else {
                     self.editor.canvas.set_live_liquify(None);
                 }
-                let active = self
-                    .editor
-                    .canvas
-                    .paint(ui, view, self.editor.ai_preview_pending);
+                let pending = self.editor.ai_preview_pending();
+                let active = self.editor.canvas.paint(ui, view, pending);
                 self.editor.sync_pending_live();
                 if let Some((response, painter, rect, panning)) = active {
                     let e = &mut self.editor;

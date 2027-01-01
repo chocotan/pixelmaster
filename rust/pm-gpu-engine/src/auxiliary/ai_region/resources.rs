@@ -51,7 +51,6 @@ pub struct GpuPreparedTensor {
     pub(super) transaction: AiTransaction,
     pub(super) descriptor: TensorBundleDescriptor,
     pub(super) buffer: wgpu::Buffer,
-    pub(super) native_aot: bool,
 }
 impl GpuPreparedTensor {
     pub fn buffer(&self) -> &wgpu::Buffer {
@@ -59,20 +58,6 @@ impl GpuPreparedTensor {
     }
     pub fn descriptor(&self) -> &TensorBundleDescriptor {
         &self.descriptor
-    }
-    /// Development AOT oracle replay only; this cannot construct a production owned input.
-    pub fn readback_aot_prototype(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        reserved_bytes: u64,
-    ) -> Result<Vec<f32>> {
-        ensure!(self.native_aot, "not an explicit AOT prototype plan");
-        ensure!(
-            reserved_bytes >= self.descriptor.byte_len * 2,
-            "AI tensor readback/host reservation insufficient"
-        );
-        read_f32(device, queue, &self.buffer)
     }
     pub fn readback(
         &self,

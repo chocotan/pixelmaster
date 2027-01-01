@@ -54,11 +54,7 @@ impl Desktop {
         match presets::list_with_diagnostics() {
             Ok((list, _skipped)) => self.workspace.presets = Some(list),
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to load presets · {err:#}")
-                } else {
-                    format!("读取预设失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("读取预设失败")));
             }
         }
     }
@@ -78,11 +74,7 @@ impl Desktop {
                 }
             }
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to load presets · {err:#}")
-                } else {
-                    format!("读取预设失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("读取预设失败")));
             }
         }
     }
@@ -104,11 +96,7 @@ impl Desktop {
                 match preset.save(&path) {
                     Ok(()) => self.reload_presets_with_ctx(ctx),
                     Err(err) => {
-                        self.error = Some(if is_en() {
-                            format!("Failed to update favorite · {err:#}")
-                        } else {
-                            format!("更新收藏状态失败 · {err:#}")
-                        });
+                        self.error = Some(format!("{} · {err:#}", tr("更新收藏状态失败")));
                     }
                 }
             }
@@ -153,20 +141,12 @@ impl Desktop {
                         self.reload_presets_with_ctx(ctx);
                     }
                     Err(err) => {
-                        self.error = Some(if is_en() {
-                            format!("Failed to update preset · {err:#}")
-                        } else {
-                            format!("更新预设失败 · {err:#}")
-                        });
+                        self.error = Some(format!("{} · {err:#}", tr("更新预设失败")));
                     }
                 }
             }
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to capture current settings · {err:#}")
-                } else {
-                    format!("捕获当前参数失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("捕获当前参数失败")));
             }
         }
     }
@@ -259,11 +239,7 @@ impl Desktop {
                 format!("已导出预设「{}」", preset.name)
             }),
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to export preset · {err:#}")
-                } else {
-                    format!("导出预设失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("导出预设失败")));
             }
         }
     }
@@ -287,11 +263,7 @@ impl Desktop {
                 self.reload_presets_with_ctx(ctx);
             }
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to duplicate preset · {err:#}")
-                } else {
-                    format!("另存预设失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("另存预设失败")));
             }
         }
     }

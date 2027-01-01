@@ -21,6 +21,16 @@ pub const SILKWORM_CURVE_WORDS: usize = 12;
 /// Bytes packed per eye for the analytical pretarsal `silkworm` lower-lid curve.
 pub const SILKWORM_CURVE_BYTES: usize = SILKWORM_CURVE_WORDS * 4;
 
+/// S6 samples iris detail in output pixels. These bounds are independent of
+/// the catchlight ROI and also bound taps when the local S1 scale varies.
+pub const IRIS_SHARPEN_SCALE: f32 = 360.0;
+pub const IRIS_SHARPEN_MIN_PX: f32 = 1.5;
+pub const IRIS_SHARPEN_MAX_PX: f32 = 8.0;
+
+pub fn iris_sharpen_radius(local_extent: f32) -> f32 {
+    (local_extent / IRIS_SHARPEN_SCALE).clamp(IRIS_SHARPEN_MIN_PX, IRIS_SHARPEN_MAX_PX)
+}
+
 /// Analytical lower-eyelid quadratic curve for one eye in source-normalized UV space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SilkwormEyeCurve {

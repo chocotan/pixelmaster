@@ -1,4 +1,4 @@
-//! Native `portrait.h` deoil + face/body unification, before signed texture.
+//! Reduce highlights and unify face and body tone before signed texture adjustments.
 //! No S3 FaceBright control: production `bright_deg` is literally zero.
 mod inputs;
 mod pass;

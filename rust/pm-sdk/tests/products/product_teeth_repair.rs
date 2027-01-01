@@ -4,7 +4,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -192,16 +192,7 @@ fn delivery(out: &Path, s: &mut Session, mouth: Rect, size: (u32, u32)) -> Resul
     let patch = s.render_region(&on, x, y, w, h, false)?;
     let off = s.render_region(&recipe(0., false), x, y, w, h, false)?;
     let path = out.join("DSC07526-native.png");
-    s.export(
-        &on,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(path)?.into_rgba8();
+    let exported = qa::export_png(s, &on, &path)?;
     ensure!(exported.dimensions() == size, "原尺寸导出画幅变化");
     let roi = imageops::crop_imm(&exported, x, y, w, h).to_image();
     let peak = patch

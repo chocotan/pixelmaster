@@ -1,6 +1,8 @@
 //! Joint garment correction on the ordered RGB byte canvas, before any display scaling.
+#[cfg(test)]
+use super::Pixels;
 use super::{
-    Cache, CancellationToken, Context, Frame, Path, Pixels, Result, SparseSubParams, StageData,
+    Cache, CancellationToken, Context, Frame, Path, Result, SparseSubParams, StageData,
     StageId, COUNT,
 };
 use pm_ai::clothes_wrinkle::ClothesWrinkleModelOutput;
@@ -222,6 +224,7 @@ impl ClothesWrinkleStage {
 }
 
 enum GarmentEndpoint<'a> {
+    #[cfg(test)]
     F32(&'a [f32]),
     U8(&'a [u8]),
 }
@@ -246,6 +249,7 @@ impl<'a> GarmentGuard<'a> {
         }
         let endpoint = match &cache.stages[i].as_ref()?.data {
             StageData::ClothesWrinkle(stage) => GarmentEndpoint::U8(stage.blended_rgb()),
+            #[cfg(test)]
             StageData::Full(Pixels::Memory(endpoint)) => GarmentEndpoint::F32(endpoint),
             _ => return None,
         };
@@ -265,6 +269,7 @@ impl<'a> GarmentGuard<'a> {
 
     pub(in crate::retouch) fn delta(&self, i: usize, c: usize) -> f32 {
         let ep = match self.endpoint {
+            #[cfg(test)]
             GarmentEndpoint::F32(buf) => (buf[i * 3 + c] * 255.0).round(),
             GarmentEndpoint::U8(buf) => f32::from(buf[i * 3 + c]),
         };

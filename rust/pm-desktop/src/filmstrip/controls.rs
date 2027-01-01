@@ -1,7 +1,8 @@
+use crate::shortcuts::CommandId as Cmd;
 use super::{Action, Document, Filmstrip, Filter, Flag, Sort};
 use crate::{
     canvas::Canvas,
-    i18n::{is_en, tr, tr_str},
+    i18n::{is_en, tr, tr_fmt, tr_photos, tr_str},
     icons::paint,
     library::widgets::{target, text, Palette},
     style,
@@ -132,6 +133,48 @@ fn pill(ui: &Ui, p: Palette, r: Rect, icon: &str, label: &str) -> Response {
     }
 }
 
+pub(super) fn export_hint(count: usize) -> String {
+    Cmd::Export.hint(&tr_fmt("导出已选 {count} 张照片", &[("count", &count)]))
+}
+
+pub(super) fn flag_action(flag: Flag, count: usize) -> String {
+    if count > 1 {
+        tr_fmt(
+            "将已选 {count} 张标记为「{flag}」",
+            &[("count", &count), ("flag", &flag.label())],
+        )
+    } else {
+        tr_fmt("标记为「{flag}」", &[("flag", &flag.label())])
+    }
+}
+
+pub(super) fn flag_notice(changed: usize, flag: Flag) -> Action {
+    Action::ChangedNotice(tr_fmt(
+        "已将 {photos} 标记为「{flag}」",
+        &[("photos", &tr_photos(changed)), ("flag", &flag.label())],
+    ))
+}
+
+fn star_count(stars: u8) -> String {
+    if stars == 1 {
+        tr("1 星").to_owned()
+    } else {
+        tr_fmt("{stars} 星", &[("stars", &stars)])
+    }
+}
+
+pub(super) fn rating_notice(changed: usize, stars: u8) -> Action {
+    let photos = tr_photos(changed);
+    Action::ChangedNotice(if stars == 0 {
+        tr_fmt("已清除 {photos} 的评分", &[("photos", &photos)])
+    } else {
+        tr_fmt(
+            "已将 {photos} 评为 {rating}",
+            &[("photos", &photos), ("rating", &star_count(stars))],
+        )
+    })
+}
+
 impl Filmstrip {
     pub(super) fn stars(
         &mut self,
@@ -156,15 +199,12 @@ impl Filmstrip {
         for star in 1..=5 {
             let b = at(r, (star - 1) as f32 * step, top_off, 18., 18.);
             let label = if multi_count > 1 {
-                if is_en() {
-                    format!("Rate {multi_count} selected photo(s) {star} star(s)")
-                } else {
-                    format!("为已选 {multi_count} 张评分 {star} 星")
-                }
-            } else if is_en() {
-                format!("Rate {star} star(s)")
+                tr_fmt(
+                    "为已选 {count} 张评分 {rating}",
+                    &[("count", &multi_count), ("rating", &star_count(star))],
+                )
             } else {
-                format!("评分 {star} 星")
+                tr_fmt("评分 {rating}", &[("rating", &star_count(star))])
             };
             let hit = target(ui, b, &label, enabled).on_hover_text(label);
             let size = if enabled && hit.hovered() { 15.4 } else { 14. };
@@ -205,17 +245,7 @@ impl Filmstrip {
                     let changed = self.set_rating_many(doc, &targets, next);
                     if changed > 0 {
                         ui.ctx().request_repaint();
-                        action = Some(Action::ChangedNotice(if next == 0 {
-                            if is_en() {
-                                format!("Cleared ratings on {changed} photo(s)")
-                            } else {
-                                format!("已清除 {changed} 张照片的评分")
-                            }
-                        } else if is_en() {
-                            format!("Rated {changed} photo(s) {next} star(s)")
-                        } else {
-                            format!("已将 {changed} 张照片评为 {next} 星")
-                        }));
+                        action = Some(rating_notice(changed, next));
                     }
                 } else {
                     let next = if rating == star { 0 } else { star };
@@ -342,35 +372,20 @@ impl Filmstrip {
         let hidden = self.hidden_selected(doc);
         let selected = self.selected.len();
         let total = doc.project.photos.len();
-        let full_count = if is_en() {
-            if hidden > 0 {
-                format!("{selected} selected ({hidden} hidden) / {total}")
-            } else if selected > 1 {
-                format!("{selected} / {total} selected")
-            } else {
-                format!("{total} photos")
-            }
-        } else if hidden > 0 {
-            format!("已选 {selected} 张，含 {hidden} 张已隐藏 / 共 {total} 张")
+        let (full_count, compact) = if hidden > 0 {
+            let counts: &[(&str, &dyn std::fmt::Display)] =
+                &[("selected", &selected), ("hidden", &hidden), ("total", &total)];
+            (
+                tr_fmt("已选 {selected} 张，含 {hidden} 张已隐藏 / 共 {total} 张", counts),
+                tr_fmt("{selected}·隐{hidden}", counts),
+            )
         } else if selected > 1 {
-            format!("已选 {selected} / 共 {total} 张")
+            (
+                tr_fmt("已选 {selected} / 共 {total} 张", &[("selected", &selected), ("total", &total)]),
+                format!("{selected}/{total}"),
+            )
         } else {
-            format!("共 {total} 张")
-        };
-        let compact = if is_en() {
-            if hidden > 0 {
-                format!("{selected}·{hidden}h")
-            } else if selected > 1 {
-                format!("{selected}/{total}")
-            } else {
-                format!("{total}")
-            }
-        } else if hidden > 0 {
-            format!("{selected}·隐{hidden}")
-        } else if selected > 1 {
-            format!("{selected}/{total}")
-        } else {
-            format!("{total} 张")
+            (tr_photos(total), tr_fmt("{total} 张", &[("total", &total)]))
         };
         let pill_font = FontId::proportional(11.5);
         let pill_text_w = ui
@@ -439,20 +454,15 @@ impl Filmstrip {
 
             let flag = Flag::get(doc, active);
             let multi_count = self.selected.len();
+            let flag_size = if is_en() { 11. } else { 12. };
             for (i, f) in Flag::ALL.into_iter().enumerate() {
                 let r = at(group_rect, i as f32 * flag_step, 0., flag_w, 24.);
-                let tip = if multi_count > 1 {
-                    if is_en() {
-                        format!("Mark {multi_count} selected photo(s) as {}", f.label())
-                    } else {
-                        format!("将已选 {multi_count} 张标记为「{}」", f.label())
-                    }
-                } else if is_en() {
-                    format!("Mark as {}", f.label())
+                let hit = target(ui, r, f.label(), true);
+                let hit = if multi_count > 1 {
+                    hit.on_hover_text(flag_action(f, multi_count))
                 } else {
-                    format!("标记为「{}」", f.label())
+                    hit
                 };
-                let hit = target(ui, r, f.label(), true).on_hover_text(tip);
                 let is_active = flag == f;
                 let color = if is_active {
                     let fill = if p.light { p.raised } else { p.selected };
@@ -477,9 +487,9 @@ impl Filmstrip {
                     Align2::CENTER_CENTER,
                     f.label(),
                     if is_active {
-                        style::medium_font(ui.ctx(), if is_en() { 11. } else { 12. })
+                        style::medium_font(ui.ctx(), flag_size)
                     } else {
-                        FontId::proportional(if is_en() { 11. } else { 12. })
+                        FontId::proportional(flag_size)
                     },
                     color,
                 );
@@ -488,11 +498,7 @@ impl Filmstrip {
                         let targets = self.action_targets(active, total);
                         let changed = self.set_flag_many(doc, &targets, f);
                         if changed > 0 {
-                            action = Some(Action::ChangedNotice(if is_en() {
-                                format!("Marked {changed} photo(s) as {}", f.label())
-                            } else {
-                                format!("已将 {changed} 张照片标记为「{}」", f.label())
-                            }));
+                            action = Some(flag_notice(changed, f));
                             ui.ctx().request_repaint();
                         }
                     } else {
@@ -525,7 +531,7 @@ impl Filmstrip {
             ui.painter().text(
                 auto_rect.center(),
                 Align2::CENTER_CENTER,
-                if is_en() { "Auto" } else { "自动下张" },
+                tr("自动下张"),
                 FontId::proportional(11.5),
                 if self.auto_advance { p.accent } else { p.secondary },
             );
@@ -569,7 +575,7 @@ impl Filmstrip {
             ui.painter().text(
                 stack_rect.center(),
                 Align2::CENTER_CENTER,
-                if is_en() { "RAW+J" } else { "折叠R+J" },
+                tr("折叠R+J"),
                 FontId::proportional(11.),
                 if self.view.stack_raw_jpeg { p.accent } else { p.secondary },
             );
@@ -585,7 +591,7 @@ impl Filmstrip {
             if left + 6. + sync_w <= max_left_x {
                 let sync = at(area, left - area.left() + 6., y, sync_w, 24.);
                 if pill(ui, p, sync, "copy-check", "同步")
-                    .on_hover_text(tr("批量同步当前照片参数  Ctrl + Shift + S"))
+                    .on_hover_text(Cmd::SyncSettings.hint(tr("同步设置")))
                     .clicked()
                 {
                     action = Some(Action::Sync);
@@ -595,11 +601,7 @@ impl Filmstrip {
             let exp_w = if is_en() { 56. } else { 48. };
             if left + 4. + exp_w <= max_left_x {
                 let exp_rect = at(area, left - area.left() + 4., y, exp_w, 24.);
-                let resp = target(ui, exp_rect, "导出", true).on_hover_text(if is_en() {
-                    format!("Export {selected} selected photo(s)  Ctrl + E")
-                } else {
-                    format!("导出已选 {selected} 张照片  Ctrl + E")
-                });
+                let resp = target(ui, exp_rect, "导出", true).on_hover_text(export_hint(selected));
                 ui.painter().rect_filled(
                     exp_rect,
                     style::R_XS,

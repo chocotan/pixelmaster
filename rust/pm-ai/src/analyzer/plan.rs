@@ -288,7 +288,7 @@ impl NativePhotoAnalyzer {
                 let up = [digest_people(&people.faces, &people.poses), digest_person_boxes(&primary_subjects.bodies), digest_person_boxes(&primary_subjects.garments)];
                 let (pixels, hat_mask, fine_masks, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v3-arm-guard+multiperson-geodesic-v4-512px-ratio-gate+aux-eyelash-skin-excl-v1+fine-body-hair-owner-v1",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v3-arm-guard+multiperson-geodesic-v4-512px-ratio-gate+aux-eyelash-skin-excl-v1+fine-body-hair-owner-v1+aux-beard-roi-v1",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,

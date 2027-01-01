@@ -66,7 +66,7 @@ fn raw_export_retry_binds_own_cache_cleanup_and_rejects_every_external_field() -
     for amount in [None, Some(0.5), Some(0.)] {
         let original = backend(amount);
         let mut work = original.clone();
-        let BackendRevisionSnapshot::Wgpu { accepted_graph, sidecars, .. } = &mut work else { unreachable!() };
+        let BackendRevisionSnapshot::Wgpu { accepted_graph, sidecars, .. } = &mut work;
         accepted_graph.clear(); sidecars.custom_key = None; sidecars.local_data_key = None;
         let current = Current { checks: Cell::new(0) }; let snapshot = snapshot();
         let old = Guard { backend:&original, current:&current, snapshot:&snapshot, committing:Cell::new(false) };
@@ -88,7 +88,7 @@ fn raw_export_retry_binds_own_cache_cleanup_and_rejects_every_external_field() -
         assert_eq!(proof, &work);
         let retry = Guard { backend:proof, current:&current, snapshot:&snapshot, committing:Cell::new(false) };
         retry.validate_backend(&work)?;
-        let BackendRevisionSnapshot::Wgpu { source_content, sidecars, curves, local_curves, raw_amount, accepted_graph } = &work else { unreachable!() };
+        let BackendRevisionSnapshot::Wgpu { source_content, sidecars, curves, local_curves, raw_amount, accepted_graph } = &work;
         let mut changed = Vec::new();
         for component in 0..3 {
             let mut source = *source_content;
@@ -97,7 +97,7 @@ fn raw_export_retry_binds_own_cache_cleanup_and_rejects_every_external_field() -
         }
         for field in ["geometry", "mask_bank", "ai_mask", "portrait_mask", "relight", "local_curve", "repair", "active_face", "analysis_key", "statistics_key", "custom_key", "local_data_key", "source", "repair_strength_bits"] {
             let mut candidate = work.clone();
-            let BackendRevisionSnapshot::Wgpu { sidecars, .. } = &mut candidate else { unreachable!() };
+            let BackendRevisionSnapshot::Wgpu { sidecars, .. } = &mut candidate;
             match field {
                 "geometry" => sidecars.geometry += 1, "mask_bank" => sidecars.mask_bank += 1,
                 "ai_mask" => sidecars.ai_mask += 1, "portrait_mask" => sidecars.portrait_mask += 1,
@@ -111,7 +111,7 @@ fn raw_export_retry_binds_own_cache_cleanup_and_rejects_every_external_field() -
         }
         for field in 0..4 {
             let mut candidate = work.clone();
-            let BackendRevisionSnapshot::Wgpu { curves, local_curves, raw_amount, accepted_graph, .. } = &mut candidate else { unreachable!() };
+            let BackendRevisionSnapshot::Wgpu { curves, local_curves, raw_amount, accepted_graph, .. } = &mut candidate;
             match field { 0 => curves[0][0].1 = 0.1, 1 => local_curves[0][0][0].1 = 0.1,
                 2 => *raw_amount = Some(0.25), _ => accepted_graph.push(AcceptedGraphNode { node:1,upstream:1,parameters:1,sidecars:1,roi:[0;7] }) }
             changed.push(candidate);

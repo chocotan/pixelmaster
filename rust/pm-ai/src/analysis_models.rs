@@ -289,7 +289,7 @@ impl AnalysisModelKind {
             Self::FaceSmoothFlow,
             "face_fluency_flow",
             AnalysisScope::Base,
-            "face_fluency_flow.onnx",
+            crate::face_flow::MODEL_FILENAME,
         )
         .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO"),
         AnalysisModelDescriptor::new(
@@ -396,7 +396,7 @@ impl AnalysisModelKind {
             trace::event("not_loaded", || serde_json::json!({"model": desc.id, "reason": "missing"}));
             return Ok(None);
         };
-        if let Err(error) = crate::model_manifest::verify_file(record, &path) {
+        if let Err(error) = binding.verify_installation(&path) {
             if explicit || self.strict() || binding.entry.required || ModelCatalogSnapshot::entered().is_some() {
                 return Err(error);
             }
@@ -500,15 +500,16 @@ impl AnalysisModelKind {
     ) -> Result<(AnalysisModel, Option<Arc<SessionTrace>>)> {
         ensure!(arena.is_none_or(|bytes| bytes > 0 && ep == "cuda"), "invalid analysis arena limit");
         let snapshot = self.catalog()?;
-        let record = snapshot.analysis_record(self)
+        let binding = snapshot.binding(self)
             .with_context(|| format!("{}: disabled or unregistered", self.id()))?;
+        let record = binding.record.as_ref().context("missing analysis model record")?;
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
             .context("invalid model filename")?;
         crate::model_manifest::ensure_not_retired(filename)?;
         ensure!(filename == record.filename, "{}: expected {}", self.id(), record.filename);
-        crate::model_manifest::verify_file(record, path)?;
+        binding.verify_installation(path)?;
         crate::session::ensure_ort_dylib()?;
         let resolved_cuda_dev = if ep.eq_ignore_ascii_case("cuda") {
             cuda_device_id.or_else(crate::session::active_cuda_device_id)

@@ -11,12 +11,7 @@ crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "visualcheck"
-path = "src/bin/visualcheck.rs"
-
-[[bin]]
-name = "wgpu_parity"
-path = "src/bin/wgpu_parity.rs"
-required-features = ["wgpu-backend"]
+path = "qa/visualcheck/main.rs"
 
 [[bin]]
 name = "wgpu_bench"

@@ -1,8 +1,10 @@
-// Port of generator/tone_color.cpp S5 and graph/common.h/detail.h; SDR linear sRGB IO.
+// Apply global and local tone controls in linear sRGB for SDR.
+/*@tone-boundary*/
 fn native_hdr() -> bool { return false; }
 fn write_display(xy: vec2<i32>, display: vec3<f32>, detailed: vec3<f32>, alpha: f32) {
     textureStore(output_image,xy,vec4(clamp(display,vec3(0.0),vec3(1.0)),alpha));
 }
+/*@end*/
 override STRUCTURE_ENABLED: bool = true;
 struct ToneParams {
     basic: vec4<f32>, endpoints: vec4<f32>, white_balance: vec4<f32>,
@@ -52,10 +54,12 @@ fn cat_cone(v: vec3<f32>) -> vec3<f32> {
 }
 const WB_INV_CAT = array<vec3<f32>,3>(vec3(1.8620679,-1.0112546,0.1491868),vec3(0.3875265,0.6214474,-0.0089740),vec3(-0.0158415,-0.0341229,1.0499644));
 const WB_RGB = array<vec3<f32>,3>(vec3(3.2404542,-1.5371385,-0.4985314),vec3(-0.9692660,1.8760108,0.0415560),vec3(0.0556434,-0.2040259,1.0572252));
+/*@wb-from-cone*/
 fn wb_from_cone(cone: vec3<f32>) -> vec3<f32> {
     let a=vec3(wb_dot(cone,WB_INV_CAT[0]),wb_dot(cone,WB_INV_CAT[1]),wb_dot(cone,WB_INV_CAT[2]));
     return clean3(vec3(wb_dot(a,WB_RGB[0]),wb_dot(a,WB_RGB[1]),wb_dot(a,WB_RGB[2])));
 }
+/*@end*/
 fn raw_wb(rgb: vec3<f32>) -> vec3<f32> {
     let raw = p.white_balance.x > 0.0;
     let reference_k = select(5250.0, 6500.0, raw);

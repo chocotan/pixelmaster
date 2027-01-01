@@ -1,5 +1,6 @@
 //! Stage 0 3D Portrait Relighting GPU Pass (`S4.5` Scene-Linear `Rgba16Float` / `Rgba32Float`).
 
+use crate::passes::compute;
 use crate::uniforms::relight::RelightParams;
 use anyhow::{ensure, Result};
 use std::num::NonZeroU64;
@@ -41,10 +42,7 @@ impl PortraitRelightPass {
         cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let source = if format == wgpu::TextureFormat::Rgba32Float {
-            SHADER_SOURCE.replace(
-                "texture_storage_2d<rgba16float, write>",
-                "texture_storage_2d<rgba32float, write>",
-            )
+            super::precision::storage_format(SHADER_SOURCE, &["dst_linear"], format)
         } else {
             SHADER_SOURCE.to_string()
         };
@@ -99,14 +97,10 @@ impl PortraitRelightPass {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("PortraitRelight compute pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::pipeline(
+            device, &module, Some(&pipeline_layout),
+            "PortraitRelight compute pipeline", "main", cache,
+        );
 
         let fallback_depth = device.create_texture_with_data(
             queue,
@@ -309,13 +303,10 @@ impl PortraitRelightPass {
             }
         };
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("S4.5 PortraitRelight"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(output.width().div_ceil(8), output.height().div_ceil(8), 1);
+        compute::dispatch(
+            encoder, &self.pipeline, &bind_group, Some("S4.5 PortraitRelight"),
+            compute::groups_8x8([output.width(), output.height()]),
+        );
         Ok(())
     }
 }

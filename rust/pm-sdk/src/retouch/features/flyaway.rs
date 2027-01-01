@@ -5,6 +5,9 @@ use crate::retouch::dsp::blur::{box_blur_gray_2d, morph_extrema_2d};
 use crate::retouch::dsp::{bilinear, smoothstep};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
 
+/// Both removal passes sample the same nominal face-scaled head crop.
+pub(super) const HEAD_TO_FACE_RATIO: f64 = 1.45;
+
 /// Grayscale 5x5 opening removes thin strands from the subject silhouette.
 /// Both endpoint masks and the final person/background split use this field.
 pub(super) fn open_person(person: &[f32], edge: usize) -> Vec<f32> {
@@ -130,34 +133,38 @@ impl Context {
         let sy = (b - t) as f64 / edge as f64;
         let mut person = vec![0.; edge * edge];
         let mut core = vec![0.; edge * edge];
-        let mut hair = vec![0.; edge * edge];
-        person
-            .par_chunks_exact_mut(edge)
-            .zip(core.par_chunks_exact_mut(edge))
-            .zip(hair.par_chunks_exact_mut(edge))
-            .enumerate()
-            .for_each(|(y, ((split, row), hair_row))| {
-                let py = (t + self.origin[1]) as f64 + (y as f64 + 0.5) * sy - 0.5;
-                for (x, veto) in row.iter_mut().enumerate() {
-                    let px = (l + self.origin[0]) as f64 + (x as f64 + 0.5) * sx - 0.5;
-                    let p = self.semantic_point(px, py);
-                    split[x] = p.mask(roi.slot, Sem::WholePerson as usize);
-                    let hair = p.mask(roi.slot, Sem::Hair as usize);
+        // Only the person branch needs a second pass over the unfiltered hair plane.
+        let mut person_hair = (!background).then(|| vec![0.; edge * edge]);
+        let sample_row = |y: usize,
+                          (split, row): (&mut [f32], &mut [f32]),
+                          mut hair_row: Option<&mut [f32]>| {
+            let py = (t + self.origin[1]) as f64 + (y as f64 + 0.5) * sy - 0.5;
+            for (x, veto) in row.iter_mut().enumerate() {
+                let px = (l + self.origin[0]) as f64 + (x as f64 + 0.5) * sx - 0.5;
+                let p = self.semantic_point(px, py);
+                split[x] = p.mask(roi.slot, Sem::WholePerson as usize);
+                let hair = p.mask(roi.slot, Sem::Hair as usize);
+                let occlusion = smoothstep(0.04, 0.40, hand(&p, roi.slot));
+                if let Some(hair_row) = hair_row.as_deref_mut() {
+                    // Erosion alone can leave a residual at the hairline.
                     hair_row[x] = hair;
-                    let occlusion = smoothstep(0.04, 0.40, hand(&p, roi.slot));
-                    if background {
-                        // Keep the trained hair-core guard for every resolution.
-                        let skin = p.mask(roi.slot, Sem::AllSkin as usize);
-                        *veto = smoothstep(0.25, 0.80, hair.max(skin)).max(occlusion);
-                    } else {
-                        // A soft, eroded core still retains a small residual
-                        // beside the hairline. Lock its fully covered pixels.
-                        *veto = smoothstep(0.80, 0.95, hair).max(occlusion);
-                    }
+                    *veto = smoothstep(0.80, 0.95, hair).max(occlusion);
+                } else {
+                    let skin = p.mask(roi.slot, Sem::AllSkin as usize);
+                    *veto = smoothstep(0.25, 0.80, hair.max(skin)).max(occlusion);
                 }
-            });
+            }
+        };
+        let rows = person.par_chunks_exact_mut(edge).zip(core.par_chunks_exact_mut(edge));
+        if let Some(hair) = &mut person_hair {
+            rows.zip(hair.par_chunks_exact_mut(edge))
+                .enumerate()
+                .for_each(|(y, (row, hair))| sample_row(y, row, Some(hair)));
+        } else {
+            rows.enumerate().for_each(|(y, row)| sample_row(y, row, None));
+        }
         let split = open_person(&person, edge);
-        if !background {
+        if let Some(hair) = person_hair {
             // Merge the eroded core, the hairline and hands before weighting.
             // Multiplying independent guards would square their soft edges.
             let eroded = morph_extrema_2d(&hair, edge, (edge / 128).clamp(2, 4), false);

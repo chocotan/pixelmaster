@@ -1,16 +1,13 @@
 //! Own two-logit ordinary-body route executor; successful predictions have no unknown class.
 
-use std::path::Path;
-
 use anyhow::{ensure, Context, Result};
-use ort::{
-    session::Session,
-    value::{TensorElementType, TensorRef, ValueType},
-};
-
+use crate::body_model;
+#[cfg(test)]
+use crate::body_model::check_f32 as check_tensor;
+#[cfg(test)]
+use ort::value::{TensorElementType, ValueType};
 use crate::{
     body_condition_inputs::{prepare_inputs, PreparedInputs, SIZE},
-    session::{pm_session, pm_session_cpu},
 };
 
 pub const MODEL_FILENAME: &str = "body_condition.onnx";
@@ -49,35 +46,11 @@ impl BodyConditionPrediction {
     }
 }
 
-pub struct BodyConditionV1 {
-    session: Session,
-}
+body_model::executor!(BodyConditionV1, "body_condition_v1", MODEL_FILENAME, |session| {
+    body_model::check_logits(session, &INPUT_SHAPE, &OUTPUT_SHAPE)
+});
 
 impl BodyConditionV1 {
-    pub(crate) fn session(&self) -> &Session { &self.session }
-
-    pub fn new(model_path: &str) -> Result<Self> {
-        check_filename(model_path)?;
-        Self::from_session(pm_session(model_path)?)
-    }
-
-    pub fn new_cpu(model_path: &str) -> Result<Self> {
-        check_filename(model_path)?;
-        Self::from_session(pm_session_cpu(model_path)?)
-    }
-
-    pub(crate) fn from_session(session: Session) -> Result<Self> {
-        ensure!(
-            session.inputs().len() == 1 && session.outputs().len() == 1,
-            "body_condition_v1 requires exactly image -> logits"
-        );
-        let input = &session.inputs()[0];
-        check_tensor(input.name(), input.dtype(), "image", &INPUT_SHAPE)?;
-        let output = &session.outputs()[0];
-        check_tensor(output.name(), output.dtype(), "logits", &OUTPUT_SHAPE)?;
-        Ok(Self { session })
-    }
-
     /// Uses RGB8 in the caller's proxy space and five SDK/SCRFD-order f32 points.
     pub fn infer(
         &mut self,
@@ -100,68 +73,18 @@ impl BodyConditionV1 {
         prepared: PreparedInputs,
     ) -> Result<BodyConditionPrediction> {
         validate_prepared(&prepared)?;
-        let image =
-            TensorRef::from_array_view(([1usize, 3, SIZE, SIZE], prepared.image.as_slice()))
-                .context("body_condition_v1 image tensor")?;
-        crate::session::SessionRunExt::run_shrunk(
+        body_model::run_logits(
             &mut self.session,
-            ort::inputs!["image" => image],
-            |e| anyhow::anyhow!("body_condition_v1 run: {e:?}"),
-            |outputs| {
-                ensure!(
-                    outputs.len() == 1,
-                    "body_condition_v1 requires exactly one output"
-                );
-                let (shape, data) = outputs
-                    .get("logits")
-                    .context("body_condition_v1 missing logits")?
-                    .try_extract_tensor::<f32>()
-                    .context("body_condition_v1 logits must be F32")?;
-                BodyConditionPrediction::from_logits(shape, data)
-            },
+            MODEL,
+            INPUT_SHAPE,
+            &prepared.image,
+            BodyConditionPrediction::from_logits,
         )
     }
 }
 
-fn check_filename(path: &str) -> Result<()> {
-    ensure!(
-        Path::new(path).file_name().and_then(|name| name.to_str()) == Some(MODEL_FILENAME),
-        "body_condition_v1 requires {MODEL_FILENAME}"
-    );
-    Ok(())
-}
-
-fn check_tensor(
-    name: &str,
-    dtype: &ValueType,
-    expected_name: &str,
-    expected_shape: &[i64],
-) -> Result<()> {
-    ensure!(
-        name == expected_name,
-        "body_condition_v1 tensor must be named {expected_name}, got {name}"
-    );
-    ensure!(matches!(dtype, ValueType::Tensor { ty, shape, .. }
-        if *ty == TensorElementType::Float32 && shape.len() == expected_shape.len()
-            && shape.iter().zip(expected_shape).enumerate().all(|(axis, (actual, expected))|
-                actual == expected || (axis == 0 && *actual == -1))),
-        "body_condition_v1 {name} must be F32 {expected_shape:?} with only batch dynamic, got {dtype:?}");
-    Ok(())
-}
-
 fn validate_prepared(prepared: &PreparedInputs) -> Result<()> {
-    ensure!(
-        prepared.image.len() == 3 * SIZE * SIZE,
-        "body_condition_v1 prepared image length mismatch"
-    );
-    ensure!(
-        prepared
-            .image
-            .iter()
-            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
-        "body_condition_v1 prepared image must be finite in [0,1]"
-    );
-    Ok(())
+    body_model::validate_unit_plane(MODEL, "image", &prepared.image, 3 * SIZE * SIZE)
 }
 
 #[cfg(test)]

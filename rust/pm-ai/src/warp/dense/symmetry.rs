@@ -1,5 +1,6 @@
 use super::{smoothstep, SemanticWarpGuard};
 use crate::anatomy::lm194;
+use crate::warp::kernel::{Bilinear, LocalFrame};
 use crate::warp::{add2, dot, mul, sub, FaceFrame, LiquifyParams};
 use crate::Face;
 
@@ -49,13 +50,11 @@ impl NeighborMask {
 /// the face symmetry axis while anchoring an outer boundary ring at zero displacement and gating
 /// with `SemanticWarpGuard` so background and clothing remain strictly fixed.
 pub(super) struct TpsSymmetryField {
-    origin: [f32; 2],
+    axes: LocalFrame,
     chin: [f32; 2],
     eye_to_cheek: [[f32; 2]; 2],
     ear_height: [f32; 4],
     neighbors: Vec<NeighborMask>,
-    ex: [f32; 2],
-    ey: [f32; 2],
     bw: f32,
     strength: f32,
     bounds: [f32; 4],
@@ -277,11 +276,8 @@ impl TpsSymmetryField {
             None => Self::legacy_axis(lm, frame),
         };
         let ex = [ey[1], -ey[0]];
-        let to_norm = |pt: [f32; 2]| -> [f32; 2] {
-            let dx = pt[0] - origin[0];
-            let dy = pt[1] - origin[1];
-            [(dx * ex[0] + dy * ex[1]) / bw, (dx * ey[0] + dy * ey[1]) / bw]
-        };
+        let axes = LocalFrame { origin, ex, ey };
+        let to_norm = |pt| axes.local(pt).map(|v| v / bw);
 
         // Smooth frontal-to-profile yaw fade (1.0 up to 0.22, smoothly tapering to 0.0 at 0.38)
         // so slight head turns never hard-cut symmetry while 3/4 profiles stay protected.
@@ -446,7 +442,7 @@ impl TpsSymmetryField {
 
         let r_bound = bw.max(fh) * 1.45;
         Some(Self {
-            origin,
+            axes,
             neighbors: neighbors
                 .iter()
                 .filter_map(|pts| {
@@ -468,8 +464,6 @@ impl TpsSymmetryField {
                 to_norm(lm[80])[1],
                 to_norm(frame.mouth_center)[1],
             ],
-            ex,
-            ey,
             bw,
             strength: sym_raw,
             bounds: [
@@ -498,34 +492,16 @@ impl TpsSymmetryField {
         if sx < self.bounds[0] || sx > self.bounds[2] || sy < self.bounds[1] || sy > self.bounds[3] {
             return (0.0, 0.0);
         }
-        let rx = sx - self.origin[0];
-        let ry = sy - self.origin[1];
-        let nx = (rx * self.ex[0] + ry * self.ex[1]) / self.bw;
-        let ny = (rx * self.ey[0] + ry * self.ey[1]) / self.bw;
+        let [nx, ny] = self.axes.local([sx, sy]).map(|v| v / self.bw);
         let r_env = nx.hypot(ny * 0.85);
         if r_env >= 1.32 {
             return (0.0, 0.0);
         }
         let gx = ((nx - self.nx_min) * self.inv_dx).clamp(0.0, (self.gw - 1) as f32);
         let gy = ((ny - self.ny_min) * self.inv_dy).clamp(0.0, (self.gh - 1) as f32);
-        let x0 = (gx.floor() as usize).min(self.gw - 2);
-        let y0 = (gy.floor() as usize).min(self.gh - 2);
-        let x1 = x0 + 1;
-        let y1 = y0 + 1;
-        let tx = gx - x0 as f32;
-        let ty = gy - y0 as f32;
-        let i00 = (y0 * self.gw + x0) * 2;
-        let i10 = (y0 * self.gw + x1) * 2;
-        let i01 = (y1 * self.gw + x0) * 2;
-        let i11 = (y1 * self.gw + x1) * 2;
-        let dlx_t = self.raw_xy[i00] + (self.raw_xy[i10] - self.raw_xy[i00]) * tx;
-        let dlx_b = self.raw_xy[i01] + (self.raw_xy[i11] - self.raw_xy[i01]) * tx;
-        let dly_t = self.raw_xy[i00 + 1] + (self.raw_xy[i10 + 1] - self.raw_xy[i00 + 1]) * tx;
-        let dly_b = self.raw_xy[i01 + 1] + (self.raw_xy[i11 + 1] - self.raw_xy[i01 + 1]) * tx;
-        let dlx = dlx_t + (dlx_b - dlx_t) * ty;
-        let dly = dly_t + (dly_b - dly_t) * ty;
-        let dx = self.ex[0] * dlx + self.ey[0] * dly;
-        let dy = self.ex[1] * dlx + self.ey[1] * dly;
+        let [dlx, dly] = Bilinear::last_interval([self.gw, self.gh], [gx, gy])
+            .interleaved(&self.raw_xy, self.gw);
+        let [dx, dy] = self.axes.vector([dlx, dly]);
         let mut allow;
         if let Some(g) = guard {
             allow = self.support(g, nx, ny, fx, fy);

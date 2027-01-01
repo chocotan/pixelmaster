@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::i18n::{is_en, tr};
+use crate::i18n::tr;
 use anyhow::{Context, Result};
 use pm_engine::project::project_root;
 
@@ -41,11 +41,7 @@ pub(super) fn load(previous: &[Item]) -> Result<Vec<Item>> {
     let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut candidates: Vec<(PathBuf, Option<fs::Metadata>)> = Vec::new();
     for entry in fs::read_dir(&root).with_context(|| {
-        if is_en() {
-            format!("Failed to read projects folder {}", root.display())
-        } else {
-            format!("无法读取项目目录 {}", root.display())
-        }
+        format!("{} {}", tr("无法读取项目目录"), root.display())
     })? {
         let Ok(entry) = entry else { continue };
         let path = entry.path();

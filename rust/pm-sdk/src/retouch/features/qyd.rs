@@ -1,19 +1,17 @@
 //! Dedicated Qyd/Wocan material; no generic 4-channel ROI, under-eye Refiner or HD reinjection.
 //! Protection uses available PM semantic planes, not the unavailable reference 17-plane parser.
+use super::affine::digest;
+use super::resize::resize_f32;
 use super::*;
 use crate::masks::hlf::{box_blur_reflect101, erode_rect_5x5, fill_polygon_u8};
 use crate::retouch::guards::rasterize_eyelash_rim_protection;
 use anyhow::ensure;
 use geometry::{Geometry, Points, N};
+use pm_ai::model_paths::EYE_BAG_TEMPLATE_SHA256 as TEMPLATE_SHA;
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
-use sha2::{Digest, Sha256};
 mod geometry;
 
-const TEMPLATE_SHA: &str = "1e1bca8e8b7c760e81ed76da4dec51173e0d43b3b264c4e79d21ddb02587919f";
 const PROTECTION: &str = "PM skin + lens + soft rim >80; eye D2/B3, LM194 lash guard, rim D4/B5, lip D9, hand/arm, hair, clothing, background, mouth, neck veto; LM194 nose D19/B9, upper lid B15; PM proxies, no reference17 or manual10010";
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 fn rle(mask: &[u8]) -> Vec<[usize; 2]> {
     let mut runs: Vec<[usize; 2]> = Vec::new();
     for &v in mask {
@@ -163,8 +161,8 @@ fn protection(
     // PM's lash head attenuates FaceSkin only. Glasses and stage makeup can
     // therefore leave exposed lash roots. Reuse the SDK's native rim guard.
     let lashes = rasterize_eyelash_rim_protection(&geo.points, N);
-    let skin = geo.canonical_gray(&skin)?;
-    let veto = geo.canonical_gray(&veto)?;
+    let skin = geo.canonical::<1>(&skin)?;
+    let veto = geo.canonical::<1>(&veto)?;
     let poly = |ids: &[usize]| {
         let mut out = vec![0; N * N];
         let p: Vec<_> = ids.iter().map(|&i| geo.points[i].map(f32::trunc)).collect();
@@ -303,11 +301,11 @@ impl Qyd {
         mut fetch: impl FnMut([u32; 4]) -> Result<Vec<u8>>,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        let raw = fs::read(model.model_path().with_extension("template.bin"))?;
-        ensure!(
-            raw.len() == 194 * 8 && digest(&raw) == TEMPLATE_SHA,
-            "Qyd requires pinned 1024 LM194 template"
-        );
+        let target = pm_ai::model_paths::load_pinned_lm194(
+            &model.model_path().with_extension("template.bin"),
+            TEMPLATE_SHA,
+        )
+        .context("Qyd requires pinned 1024 LM194 template")?;
         let trace_active = pm_ai::portrait_trace::active();
         let qyd_sha = if trace_active {
             digest(&fs::read(model.model_path())?)
@@ -319,14 +317,6 @@ impl Qyd {
         } else {
             String::new()
         };
-        let mut target = [[0.; 2]; 194];
-        for (v, bytes) in target.iter_mut().flatten().zip(raw.chunks_exact(4)) {
-            *v = f32::from_le_bytes(bytes.try_into().unwrap());
-        }
-        ensure!(
-            target.iter().flatten().all(|v| v.is_finite()),
-            "Qyd invalid template"
-        );
         pm_ai::portrait_trace::event(
             "qyd_model",
             || serde_json::json!({"sha256":qyd_sha,"wocan_sha256":wocan_sha,"template_sha256":TEMPLATE_SHA,"full":full,"semantic_contract":PROTECTION,"work_grid":"current native output; reference HD selection unavailable"}),
@@ -356,12 +346,7 @@ impl Qyd {
                 points.iter().flatten().all(|v| v.is_finite()),
                 "Qyd nonfinite LM194 for face {id}"
             );
-            if !ctx.geometry.is_identity() {
-                for p in &mut points {
-                    let (u, v) = ctx.geometry.source_to_output_norm(p[0] + 0.5, p[1] + 0.5)?;
-                    *p = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
-                }
-            }
+            affine::map_native_points(ctx, full, &mut points)?;
             let visibility = face
                 .visibility_142
                 .as_deref()
@@ -378,7 +363,7 @@ impl Qyd {
                 .position(|&idx| idx == id as i32)
                 .with_context(|| format!("Qyd face {id} lacks semantic owner"))?;
             let src = fetch(geo.rect)?;
-            let canonical = geo.canonical(&src)?;
+            let canonical = geo.canonical::<3>(&src)?;
             let gate = protection(ctx, slot, &geo, full, cancel)?;
             let mut rgb = vec![0.; N * N * 3];
             let mut mask = vec![0.; N * N];
@@ -411,12 +396,12 @@ impl Qyd {
                 let (repair, m) = eye_material(out)?;
                 geometry::paste::<3>(
                     &mut rgb,
-                    &geometry::resize::<3>(&repair, 512, 384, ew, eh),
+                    &resize_f32::<3>(&repair, 512, 384, ew, eh),
                     rect,
                 );
                 geometry::paste::<1>(
                     &mut mask,
-                    &geometry::resize::<1>(&m, 512, 384, ew, eh),
+                    &resize_f32::<1>(&m, 512, 384, ew, eh),
                     rect,
                 );
                 geometry::paste::<1>(&mut field, &vec![1.; ew * eh], rect);
@@ -438,7 +423,7 @@ impl Qyd {
             );
             geometry::paste::<1>(
                 &mut w,
-                &geometry::resize::<1>(&prediction, 384, 128, sw, sh),
+                &resize_f32::<1>(&prediction, 384, 128, sw, sh),
                 strip,
             );
             let wocan = geometry::blur(&w, 25)
@@ -564,46 +549,15 @@ impl Qyd {
         self.applied = Some((q, keep));
         Ok(())
     }
-    pub(in crate::retouch) fn full_extent(&self) -> [u32; 2] {
+}
+
+impl NativePatches for Qyd {
+    fn full_extent(&self) -> [u32; 2] {
         [self.full.0, self.full.1]
     }
-    pub(in crate::retouch) fn project(
-        &self,
-        frame: &mut Frame,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-        cancel: &CancellationToken,
-    ) -> Result<()> {
+
+    fn patches(&self) -> Result<impl Iterator<Item = ([u32; 4], &[i16])>> {
         ensure!(self.applied.is_some(), "Qyd material not composed");
-        super::project_native(
-            self.full,
-            self.faces.iter().map(|f| (f.geo.rect, f.delta.as_slice())),
-            frame,
-            canvas,
-            origin,
-            cancel,
-        )
-    }
-    pub(in crate::retouch) fn project_rgb_f32(
-        &self,
-        rgb: &mut [f32],
-        width: usize,
-        y_offset: usize,
-        height: usize,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-    ) -> Result<()> {
-        ensure!(self.applied.is_some(), "Qyd material not composed");
-        super::project_native_rgb_f32(
-            self.full,
-            self.faces.iter().map(|f| (f.geo.rect, f.delta.as_slice())),
-            rgb,
-            width,
-            y_offset,
-            height,
-            canvas,
-            origin,
-        );
-        Ok(())
+        Ok(self.faces.iter().map(|f| (f.geo.rect, f.delta.as_slice())))
     }
 }

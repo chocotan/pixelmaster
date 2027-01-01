@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -371,16 +371,7 @@ fn check(out: &Path, scene: Scene) -> Result<()> {
     }
     if id == "DSC01881" {
         let path = out.join("export.png");
-        s.export(
-            &recipe(100., 0),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let exported = image::open(path)?.to_rgba8();
+        let exported = qa::export_png(&mut s, &recipe(100., 0), &path)?;
         qa::record(
             out,
             "eyelid.export",

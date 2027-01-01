@@ -1,8 +1,7 @@
 //! Central runtime lookup for model paths defined in `config/model-paths.json`.
 //!
-//! Resolves both organized subdirectories (`models/pretrained/...`, `models/custom/...`,
-//! `ml/exports/retouch/...`) and legacy flat layouts (`models/<filename>`) so
-//! tests and custom `--models` directories continue to work without hardcoded paths.
+//! Model roots are supplied by the caller. Entries bind the graph and its
+//! resources independently of the project and any historical evaluation data.
 
 use std::{
     collections::BTreeMap,
@@ -14,8 +13,12 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod catalog;
+mod landmarks;
+mod legacy;
 mod native;
 pub use catalog::{ModelCatalogGuard, ModelCatalogSnapshot, VerifiedRuntimeBinding};
+pub use landmarks::{load_pinned_lm194, EYE_BAG_TEMPLATE_SHA256};
+pub use legacy::relocate_legacy_ml_path;
 pub(crate) use native::{native_file, native_file_by_directory, native_model};
 pub use native::textured_companions;
 
@@ -169,145 +172,45 @@ pub fn eye_dark_circles_template(model: &Path) -> Option<PathBuf> {
     (template.is_file() && model.is_file()).then_some(template)
 }
 
-/// Resolve a retouch model preset (`textured`, `blemish`, `flw`, ...) under `retouch_models_dir`.
-pub fn resolve_retouch_paths(
-    retouch_models_dir: &Path,
-    preset_key: &str,
-) -> crate::retouch_endpoint::RetouchPaths {
+impl RetouchModelEntry {
+    /// The caller owns the model root. Optional provenance is resolved only
+    /// from the path supplied in this entry, never from neighbouring datasets.
+    fn paths_under(&self, root: &Path) -> RetouchPaths {
+        let model = root.join(&self.model);
+        let reference_manifest = self.reference_manifest.as_ref().map(|rel| root.join(rel));
+        if let Some(legacy) = &self.legacy_model {
+            let legacy = root.join(legacy);
+            if !model.is_file() && legacy.is_file() {
+                return RetouchPaths {
+                    reference_manifest,
+                    ..RetouchPaths::from_model(legacy)
+                };
+            }
+        }
+        RetouchPaths {
+            model,
+            report: root.join(&self.report),
+            reference_manifest,
+        }
+    }
+}
+
+/// Resolve the selected graph, report and optional provenance under the
+/// supplied resource root. Only presets without a declared binding probe a
+/// historical flat layout. Missing declared paths must reach the verifier.
+pub fn resolve_retouch_paths(root: &Path, preset_key: &str) -> RetouchPaths {
     #[cfg(feature = "local-retouch")]
     if let Some(path) = crate::retouch_endpoint::candidate::path(preset_key) {
         return RetouchPaths::from_model(path);
     }
-    if preset_key == "face_textured_smooth" {
-        return crate::retouch_endpoint::RetouchPaths::from_model(
-            retouch_models_dir.join("retouch/face_textured_smooth.onnx"),
-        );
-    }
-    if let Ok(cfg) = load_config() {
-        if let Some(entry) = cfg.retouch_models.get(preset_key) {
-            let organized_model = retouch_models_dir.join(&entry.model);
-            let organized_report = retouch_models_dir.join(&entry.report);
-            let reference_manifest =
-                resolve_reference_manifest(retouch_models_dir, entry.reference_manifest.as_deref());
-            if organized_model.is_file() {
-                return crate::retouch_endpoint::RetouchPaths {
-                    model: organized_model,
-                    report: organized_report,
-                    reference_manifest,
-                };
-            }
-            if let Some(legacy) = &entry.legacy_model {
-                let legacy_model = retouch_models_dir.join(legacy);
-                if legacy_model.is_file() {
-                    let mut p = crate::retouch_endpoint::RetouchPaths::from_model(&legacy_model);
-                    p.reference_manifest = reference_manifest;
-                    return p;
-                }
-            }
-            return crate::retouch_endpoint::RetouchPaths {
-                model: organized_model,
-                report: organized_report,
-                reference_manifest,
-            };
+    if let Ok(catalog) = ModelCatalogSnapshot::capture_runtime() {
+        if let Some(entry) = catalog.config().retouch_models.get(preset_key) {
+            return entry.paths_under(root);
         }
     }
-    let organized_fallback = retouch_models_dir
-        .join("retouch")
-        .join(format!("{preset_key}.onnx"));
-    if organized_fallback.is_file() {
-        return crate::retouch_endpoint::RetouchPaths::from_model(organized_fallback);
-    }
-    crate::retouch_endpoint::RetouchPaths::from_model(
-        retouch_models_dir.join(format!("{preset_key}.onnx")),
-    )
-}
-
-fn resolve_reference_manifest(
-    retouch_models_dir: &Path,
-    configured_rel: Option<&str>,
-) -> Option<PathBuf> {
-    let rel = configured_rel?;
-    let primary = retouch_models_dir.join(rel);
-    if primary.is_file() {
-        return Some(primary);
-    }
-    // Support older `../data/pairs/<slug>/manifest.json` or `../data/pairs-<slug>/manifest.json` layouts.
-    if let Some(suffix) = rel.rsplit("pairs/").next() {
-        for fallback in [
-            retouch_models_dir.join(format!("../data/pairs/{suffix}")),
-            retouch_models_dir.join(format!("../data/pairs-{suffix}")),
-        ] {
-            if fallback.is_file() {
-                return Some(fallback);
-            }
-        }
-    }
-    Some(primary)
-}
-
-/// Relocate legacy absolute paths saved inside immutable SHA-locked manifests/reports
-/// (e.g. `/workspace/project/evaluations/...` or `.../data/pairs-...`)
-/// into the active repository/ML workspace without touching the hashed JSON bytes.
-pub fn relocate_legacy_ml_path(recorded: &str, hints: &[&Path]) -> PathBuf {
-    let raw = Path::new(recorded);
-    if raw.is_file() {
-        return raw.to_path_buf();
-    }
-
-    if let Some(idx) = recorded.find("evaluations/") {
-        let suffix = &recorded[idx + "evaluations/".len()..];
-        for hint in hints {
-            for ancestor in hint.ancestors().take(6) {
-                for prefix in ["evaluations", "ml/evaluations"] {
-                    let cand = ancestor.join(prefix).join(suffix);
-                    if cand.is_file() {
-                        return cand;
-                    }
-                }
-            }
-        }
-        if let Ok(cfg) = load_config() {
-            if let Some(ev_dir) = &cfg.evaluations_dir {
-                let cand = PathBuf::from(ev_dir).join(suffix);
-                if cand.is_file() {
-                    return cand;
-                }
-            }
-        }
-    }
-
-    if let Some(idx) = recorded.find("data/pairs-") {
-        let suffix = &recorded[idx + "data/pairs-".len()..];
-        for hint in hints {
-            for ancestor in hint.ancestors().take(6) {
-                for prefix in ["data/pairs", "ml/data/pairs"] {
-                    let cand = ancestor.join(prefix).join(suffix);
-                    if cand.is_file() {
-                        return cand;
-                    }
-                }
-                for shared in ["data/shared", "ml/data/shared"] {
-                    let cand = ancestor.join(shared).join(format!("pairs-{suffix}"));
-                    if cand.is_file() {
-                        return cand;
-                    }
-                }
-                for models_base in ["data/models", "ml/data/models"] {
-                    let dir = ancestor.join(models_base);
-                    if let Ok(entries) = std::fs::read_dir(&dir) {
-                        for entry in entries.flatten() {
-                            let cand = entry.path().join("pairs").join(suffix);
-                            if cand.is_file() {
-                                return cand;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    raw.to_path_buf()
+    let name = format!("{preset_key}.onnx");
+    let organized = root.join("retouch").join(&name);
+    RetouchPaths::from_model(if organized.is_file() { organized } else { root.join(name) })
 }
 
 #[cfg(test)]

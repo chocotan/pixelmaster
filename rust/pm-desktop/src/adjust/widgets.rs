@@ -1,5 +1,5 @@
 use crate::{
-    i18n::{is_en, tr_str},
+    i18n::{is_en, tr, tr_str},
     icons::paint,
     style,
     widgets::{animate_bool, animated_body},
@@ -407,11 +407,7 @@ fn section_header_impl(
         let mut eye_down = false;
         let reset = if show_actions {
             let anchor_left = if allow_bypass {
-                let eye_tip = if is_en() {
-                    "Hold to bypass section (release to restore)"
-                } else {
-                    "按住暂隐该模块效果（松开自动恢复）"
-                };
+                let eye_tip = tr("按住暂隐该模块效果（松开自动恢复）");
                 let eye_resp = ui
                     .interact(
                         eye_rect,

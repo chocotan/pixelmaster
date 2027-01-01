@@ -15,7 +15,7 @@ pub(super) const ANALYSIS_MODEL_FILES: [&str; 10] = [
     crate::pose::MODEL_FILENAME,
     crate::body_parser::MODEL_FILENAME,
     "face_parser.onnx",
-    "face_fluency_flow.onnx",
+    crate::face_flow::MODEL_FILENAME,
     "pm_landmark_142.onnx",
     "pm_landmark_ext52.onnx",
     crate::body_condition_v1::MODEL_FILENAME,
@@ -26,7 +26,7 @@ pub(super) const ANALYSIS_MODEL_FILES: [&str; 10] = [
 struct ModelFile<'a> {
     id: &'static str,
     revision: &'a str,
-    external: &'a str,
+    sibling: &'a str,
     path: Option<PathBuf>,
 }
 
@@ -44,11 +44,11 @@ fn model_files_for_scope<'a>(
         incomplete |= binding.entry.required && path.is_none();
         let id = binding.kind.id();
         let revision = record.source.revision.as_str();
-        files.push(ModelFile { id, revision, external: "", path: path.clone() });
+        files.push(ModelFile { id, revision, sibling: "", path: path.clone() });
         if let Some(path) = path {
-            for external in record.artifact.external_data.keys() {
+            for (sibling, _) in record.sibling_artifacts() {
                 files.push(ModelFile {
-                    id, revision, external, path: Some(path.with_file_name(external)),
+                    id, revision, sibling, path: Some(path.with_file_name(sibling)),
                 });
             }
         }
@@ -60,7 +60,7 @@ fn model_files_for_scope<'a>(
         // Legacy, standalone inventory also tracks unregistered development candidates.
         for binding in catalog.bindings(scope).filter(|b| b.record.is_none()) {
             files.push(ModelFile {
-                id: binding.kind.id(), revision: "", external: "",
+                id: binding.kind.id(), revision: "", sibling: "",
                 path: binding.installed_path(directory).ok()?,
             });
         }
@@ -169,8 +169,7 @@ fn file_sha256(path: &Path) -> Option<[u8; 32]> {
     Some(hash.finalize().into())
 }
 
-/// Cheap version guard for the same files consumed by `modelset_key`.
-/// Contents are hashed only when one of these file identities changes.
+/// Metadata guard for the same graph and sibling files consumed by `modelset_key`.
 pub fn modelset_file_stamps(models_dir: &Path) -> Option<Vec<Option<pm_cache::SourceFileStat>>> {
     modelset_file_stamps_for_scope(models_dir, AnalysisScope::Full)
 }
@@ -187,8 +186,8 @@ pub fn modelset_file_stamps_for_scope(
     }).collect()
 }
 
-/// Hash graphs and declared initializers in stable adapter order. Return the file hashes
-/// from the same pass for the SDK's per-file digest cache.
+/// Hash file stamps for the graphs, initializers and adapter resources in stable
+/// order. Return the same stamps and digests for the SDK's per-file cache.
 pub fn modelset_key_with_file_hashes(
     models_dir: &Path,
 ) -> Option<([u8; 32], Vec<(PathBuf, pm_cache::SourceFileStat, [u8; 32])>)> {
@@ -237,7 +236,7 @@ pub fn modelset_key_with_file_hashes_for_scope(
     }
     let mut file_hashes = Vec::with_capacity(entries.len());
     for (file, canonical, stat, digest) in entries {
-        for field in [file.id, file.revision, file.external] {
+        for field in [file.id, file.revision, file.sibling] {
             hash.update((field.len() as u64).to_le_bytes());
             hash.update(field.as_bytes());
         }

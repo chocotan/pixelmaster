@@ -1,5 +1,6 @@
 //! S4's typed public controls. Percentages use the existing AdjustParams units.
 use anyhow::{ensure, Result};
+use pm_render_contract::semantics::PERSON_SLOTS;
 
 pub use pm_render_contract::semantics::ActiveFace;
 
@@ -41,13 +42,28 @@ impl TryFrom<u8> for SkinPreset {
 /// (matching the reference pipeline), F64 sum, F32 result.
 /// Also records whole-image 32x32 monochrome detection (`max - min <= 10`,
 /// matching the reference pipeline) for S4 `SKIN_GREY` protection.
-/// The legacy producer explicitly reports 160 when fewer than 16 samples exist.
+/// The global mean defaults to 160 when fewer than 16 samples qualify.
 #[derive(Clone, Copy, Debug)]
 pub struct SkinToneStats {
     mean_luma_srgb_byte: f32,
     is_grey: bool,
+    /// Present only for all-people analysis with reliable samples. Each entry is
+    /// indexed by semantic owner, never by the face detection index.
+    pub(crate) owner_means: Option<[f32; PERSON_SLOTS]>,
 }
 impl SkinToneStats {
+    pub(crate) const MIN_SAMPLES: u32 = 16;
+    const FALLBACK_MEAN: f32 = 160.0;
+
+    pub(crate) fn from_samples(sum: f64, samples: u32, is_grey: bool) -> Result<Self> {
+        let mean = if samples < Self::MIN_SAMPLES {
+            Self::FALLBACK_MEAN
+        } else {
+            (sum / f64::from(samples)) as f32
+        };
+        Self::with_grey(mean.clamp(0.0, 255.0), is_grey)
+    }
+
     pub fn new(mean_luma_srgb_byte: f32) -> Result<Self> {
         Self::with_grey(mean_luma_srgb_byte, false)
     }
@@ -59,6 +75,7 @@ impl SkinToneStats {
         Ok(Self {
             mean_luma_srgb_byte,
             is_grey,
+            owner_means: None,
         })
     }
     pub fn mean_luma(self) -> f32 {
@@ -139,7 +156,7 @@ impl SkinToneParams {
         );
         let tr = translucency(
             self.translucency,
-            stats.map_or(160.0, SkinToneStats::mean_luma),
+            stats.map_or(SkinToneStats::FALLBACK_MEAN, SkinToneStats::mean_luma),
         );
         let mut packed = SkinToneUniform {
             amounts: [
@@ -248,7 +265,7 @@ pub fn translucency(degree: f32, source_mean: f32) -> (usize, usize, [f32; 3]) {
     let avg = if source_mean > 1.0 {
         f64::from(source_mean.clamp(0.0, 255.0))
     } else {
-        160.0
+        f64::from(SkinToneStats::FALLBACK_MEAN)
     };
     const KNOTS: [(f64, f64); 7] = [
         (0.0, 1.15),

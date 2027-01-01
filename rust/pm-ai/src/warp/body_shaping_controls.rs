@@ -67,6 +67,12 @@ pub enum FeatureKey {
     UpperBodyLen,
 }
 
+// The existing support report has one signed amount. An average would
+// incorrectly report a pair of opposite width adjustments as inactive.
+fn dominant_side([left, right]: [f32; 2]) -> f32 {
+    if right.abs() > left.abs() { right } else { left }
+}
+
 impl FeatureKey {
     pub const ALL: [Self; 16] = [
         Self::LittleHead,
@@ -108,13 +114,13 @@ impl FeatureKey {
         }
     }
 
-    fn raw(self, p: &LiquifyParams) -> f32 {
+    pub(super) fn raw(self, p: &LiquifyParams) -> f32 {
         match self {
             Self::LittleHead => p.little_head,
             Self::NeckLen => p.neck_len,
             Self::SlimNeck => p.slim_neck,
             Self::SwanNeck => p.swan_neck,
-            Self::RightShoulder => p.right_shoulder,
+            Self::RightShoulder => dominant_side(p.shoulder_angles()),
             Self::SlimArm => p.slim_arm,
             Self::SlimWaist => p.slim_waist,
             Self::Hips => p.hips,
@@ -123,7 +129,7 @@ impl FeatureKey {
             Self::BodyFluency => p.body_fluency,
             Self::ChestEnlarge => p.chest_enlarge,
             Self::ChestLift => p.chest_lift,
-            Self::ShoulderWidth => p.shoulder_width,
+            Self::ShoulderWidth => dominant_side(p.shoulder_widths()),
             Self::WaistLen => p.waist_len,
             Self::UpperBodyLen => p.upper_body_len,
         }

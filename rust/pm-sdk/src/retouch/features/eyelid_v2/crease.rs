@@ -1,5 +1,6 @@
 //! Map the six styles to a crease, its support mask and luminance-dependent gain.
 use super::sampling::sat8_round_even;
+use crate::retouch::dsp::morphology::dilate_box_u8;
 use super::{AppliedKey, EyelidStyle, GENERATOR_PIXELS, GENERATOR_SIZE};
 
 #[inline]
@@ -385,43 +386,6 @@ fn rasterize_curve_mask(cx: &[f64], cy: &[f64], size: usize) -> Vec<u8> {
     canvas
 }
 
-fn dilate_box_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-    if radius == 0 {
-        return src.to_vec();
-    }
-    let mut tmp = vec![0u8; w * h];
-    for y in 0..h {
-        let srow = &src[y * w..(y + 1) * w];
-        let trow = &mut tmp[y * w..(y + 1) * w];
-        for x in 0..w {
-            let lo = x.saturating_sub(radius);
-            let hi = (x + radius).min(w - 1);
-            let mut m = 0u8;
-            for &v in &srow[lo..=hi] {
-                if v > m {
-                    m = v;
-                }
-            }
-            trow[x] = m;
-        }
-    }
-    let mut out = vec![0u8; w * h];
-    for y in 0..h {
-        let lo = y.saturating_sub(radius);
-        let hi = (y + radius).min(h - 1);
-        let orow = &mut out[y * w..(y + 1) * w];
-        for py in lo..=hi {
-            let trow = &tmp[py * w..(py + 1) * w];
-            for x in 0..w {
-                if trow[x] > orow[x] {
-                    orow[x] = trow[x];
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Exact OpenCV `cv2.GaussianBlur(src, (21, 21), 0)` (`sigma = 0.3*((21-1)*0.5 - 1) + 0.8 = 3.5`).
 fn gaussian_blur_21_u8(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     const R: usize = 10;
@@ -437,46 +401,18 @@ fn gaussian_blur_21_u8(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     for k in &mut kernel {
         *k = (*k as f64 / sum) as f32;
     }
-    // Reflect-101 border matching OpenCV default BORDER_DEFAULT.
-    let reflect = |idx: isize, n: usize| -> usize {
-        let mut i = idx;
-        let max = n as isize - 1;
-        if max <= 0 {
-            return 0;
-        }
-        while i < 0 || i > max {
-            if i < 0 {
-                i = -i;
-            }
-            if i > max {
-                i = 2 * max - i;
-            }
-        }
-        i as usize
-    };
-    let mut tmp = vec![0.0_f32; w * h];
-    for y in 0..h {
-        let srow = &src[y * w..(y + 1) * w];
-        let trow = &mut tmp[y * w..(y + 1) * w];
-        for x in 0..w {
-            let mut acc = 0.0_f32;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let px = reflect(x as isize + ki as isize - R as isize, w);
-                acc += f32::from(srow[px]) * kw;
-            }
-            trow[x] = acc;
-        }
+    use pm_render_contract::raster::{Border, SeparableKernel};
+    let filter = SeparableKernel::new(&kernel, Border::Reflect101);
+    let mut tmp = vec![0.0; w * h];
+    for (row, dst) in src.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
+        filter.horizontal(row, dst, 1);
     }
-    let mut out = vec![0u8; w * h];
-    for y in 0..h {
-        let orow = &mut out[y * w..(y + 1) * w];
-        for x in 0..w {
-            let mut acc = 0.0_f32;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let py = reflect(y as isize + ki as isize - R as isize, h);
-                acc += tmp[py * w + x] * kw;
-            }
-            orow[x] = sat8_round_even(acc);
+    let mut vertical = vec![0.0; w];
+    let mut out = vec![0; w * h];
+    for (y, row) in out.chunks_exact_mut(w).enumerate() {
+        filter.vertical(&tmp, y, &mut vertical);
+        for (dst, &value) in row.iter_mut().zip(&vertical) {
+            *dst = sat8_round_even(value);
         }
     }
     out

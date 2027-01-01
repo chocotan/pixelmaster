@@ -1,10 +1,12 @@
 pub mod beauty_makeup;
+pub(crate) mod compute;
 pub(crate) mod face_surgery;
 pub mod lens_blur;
 pub mod local_pro_grading;
 pub mod portrait_relight;
 pub(crate) mod remove_gingiva;
 pub mod precision;
+pub(crate) mod shader_source;
 pub mod retouch_composite;
 pub mod s0_raw_demosaic;
 pub(crate) mod s0_source_pyramid;

@@ -86,19 +86,15 @@ impl Desktop {
                 if self.error.is_none() {
                     let pname = tr_str(&preset.name);
                     self.notify(if is_en() {
-                        format!("Applied preset \"{pname}\" · Ctrl+Z to undo")
+                        format!("Applied preset \"{pname}\" · {} to undo", crate::shortcuts::CommandId::Undo.label())
                     } else {
-                        format!("已应用预设「{pname}」· Ctrl+Z 可撤销")
+                        format!("已应用预设「{pname}」· {} 可撤销", crate::shortcuts::CommandId::Undo.label())
                     });
                 }
                 ctx.request_repaint();
             }
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to apply preset · {err:#}")
-                } else {
-                    format!("应用预设失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("应用预设失败")));
             }
         }
     }
@@ -139,11 +135,7 @@ impl Desktop {
                 ctx.request_repaint();
             }
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to adjust preset strength · {err:#}")
-                } else {
-                    format!("调节预设强度失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("调节预设强度失败")));
             }
         }
     }
@@ -168,9 +160,9 @@ impl Desktop {
         self.commit(Some(&format!("撤回预设：{}", active.name)));
         let aname = tr_str(&active.name);
         self.notify(if is_en() {
-            format!("Reverted preset \"{aname}\" · Ctrl+Z to undo")
+            format!("Reverted preset \"{aname}\" · {} to undo", crate::shortcuts::CommandId::Undo.label())
         } else {
-            format!("已恢复应用「{aname}」前的参数 · Ctrl+Z 可撤销")
+            format!("已恢复应用「{aname}」前的参数 · {} 可撤销", crate::shortcuts::CommandId::Undo.label())
         });
         ctx.request_repaint();
     }
@@ -209,11 +201,7 @@ impl Desktop {
         }) {
             Ok(outcome) => outcome,
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Batch apply preset failed · {err:#}")
-                } else {
-                    format!("批量应用预设失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("批量应用预设失败")));
                 return;
             }
         };

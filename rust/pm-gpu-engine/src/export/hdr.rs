@@ -1,5 +1,4 @@
 use anyhow::{ensure, Result};
-use pm_render_contract::{render_parameter_index as index, RenderParameterBlock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportFormat {
@@ -26,26 +25,24 @@ pub struct OutputContract {
 }
 
 impl OutputContract {
-    /// Reads the existing native parameter schema, including EXPORT_HDR/HDR_ENABLED validation.
-    pub fn from_parameters(parameters: &RenderParameterBlock) -> Result<Self> {
-        parameters.validate()?;
-        let hdr_export = parameters.get(index::EXPORT_HDR) == 1.0;
-        let sdr_active = parameters.get(index::HDR_ENABLED) == 1.0 && !hdr_export;
+    /// Bind SDR or HDR output to the same validated controls for every tile.
+    pub fn from_controls(
+        format: ExportFormat,
+        hdr_enabled: bool,
+        max_ev: f32,
+        rendition: [f32; 6],
+    ) -> Result<Self> {
+        let hdr_export = format == ExportFormat::HdrRgba32Float;
+        ensure!(!hdr_export || hdr_enabled, "HDR export requires HDR enabled");
+        ensure!(
+            (0.0..=5.0).contains(&max_ev)
+                && rendition.iter().all(|v| (-100.0..=100.0).contains(v)),
+            "invalid HDR rendition parameters"
+        );
         Ok(Self {
-            format: if hdr_export {
-                ExportFormat::HdrRgba32Float
-            } else {
-                ExportFormat::SdrRgba8
-            },
-            hdr: hdr_export
-                .then(|| HdrColorMetadata::linear_srgb_d65(parameters.get(index::HDR_MAX_EV))),
-            sdr_rendition: std::array::from_fn(|i| {
-                if sdr_active {
-                    parameters.get(index::SDR_RENDITION_BASE + i)
-                } else {
-                    0.0
-                }
-            }),
+            format,
+            hdr: hdr_export.then(|| HdrColorMetadata::linear_srgb_d65(max_ev)),
+            sdr_rendition: if hdr_enabled && !hdr_export { rendition } else { [0.0; 6] },
         })
     }
 

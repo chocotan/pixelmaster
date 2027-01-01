@@ -4,6 +4,7 @@ use super::forehead::{Arch, ForeheadField};
 use super::hair_volume_mesh::HairVolumeMeshField;
 use super::{smoothstep, SemanticWarpGuard};
 use crate::warp::{dot, uv_mesh::resolve_194_points, FaceFrame, LiquifyParams};
+use crate::warp::kernel::{binomial3, LocalFrame};
 use crate::Face;
 
 const CRANIAL_RAYS: usize = 27;
@@ -19,9 +20,7 @@ pub(super) enum CranialArchField {
 
 /// Preserve the semantic ray fallback for analyses with only 106 landmarks.
 pub(super) struct CranialRays {
-    center: [f32; 2],
-    ex: [f32; 2],
-    ey: [f32; 2],
+    axes: LocalFrame,
     bw: f32,
     fh: f32,
     hl_t: f32,
@@ -212,16 +211,8 @@ impl CranialArchField {
         }
 
         // Four-pass binomial smoothing guarantees a C² smooth arch & crown silhouette.
-        let smooth_27 = |arr: &mut [f32; CRANIAL_RAYS]| {
-            for _ in 0..4 {
-                let prev = *arr;
-                for k in 1..(CRANIAL_RAYS - 1) {
-                    arr[k] = 0.25 * prev[k - 1] + 0.50 * prev[k] + 0.25 * prev[k + 1];
-                }
-            }
-        };
-        smooth_27(&mut r_hl);
-        smooth_27(&mut r_cr);
+        binomial3(&mut r_hl, 4);
+        binomial3(&mut r_cr, 4);
 
         let max_r = r_cr
             .iter()
@@ -236,9 +227,7 @@ impl CranialArchField {
             center[1] + if has_vol { max_r * 0.65 } else { max_r * 0.45 },
         ];
         Some(Self::Legacy(CranialRays {
-            center,
-            ex,
-            ey,
+            axes: LocalFrame { origin: center, ex, ey },
             bw,
             fh,
             hl_t,
@@ -310,10 +299,8 @@ impl CranialRays {
         if sx < self.bounds[0] || sx > self.bounds[2] || sy < self.bounds[1] || sy > self.bounds[3] {
             return (0.0, 0.0);
         }
-        let rx = sx - self.center[0];
-        let ry = sy - self.center[1];
-        let lx = rx * self.ex[0] + ry * self.ex[1];
-        let ly = rx * self.ey[0] + ry * self.ey[1];
+        let [rx, ry] = crate::warp::sub([sx, sy], self.axes.origin);
+        let [lx, ly] = self.axes.project([rx, ry]);
         let mut out_dx = 0.0f32;
         let mut out_dy = 0.0f32;
 
@@ -349,13 +336,13 @@ impl CranialRays {
                             (1.0 - g.face_core_lock_at(x, y)) * (1.0 - g.headwear_at(x, y))
                         };
                         let keep_dst = lock(fx, fy);
-                        let sfx = fx + self.ex[0] * shift_x * keep_dst * fscale_x;
-                        let sfy = fy + self.ex[1] * shift_x * keep_dst * fscale_y;
+                        let sfx = fx + self.axes.ex[0] * shift_x * keep_dst * fscale_x;
+                        let sfy = fy + self.axes.ex[1] * shift_x * keep_dst * fscale_y;
                         let keep_src = lock(sfx, sfy);
                         shift_x *= keep_dst.min(keep_src);
                     }
-                    out_dx += self.ex[0] * shift_x;
-                    out_dy += self.ex[1] * shift_x;
+                    out_dx += self.axes.ex[0] * shift_x;
+                    out_dy += self.axes.ex[1] * shift_x;
                 }
             }
         }

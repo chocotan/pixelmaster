@@ -2,7 +2,6 @@ use super::*;
 pub(super) use base::render_base_region;
 pub(crate) use base::render_full_base;
 pub(super) use canonical_region::ZoomMaterial;
-pub(super) use coverage::compute_tiled_need_rect;
 use super::request::{ModelSource, StageRequest, StageRoute, StageRoutes};
 
 mod base;
@@ -10,6 +9,7 @@ mod canonical_region;
 mod compose;
 mod coverage;
 mod display;
+mod draft;
 mod identity;
 mod interactive;
 use identity::MaterialScope;
@@ -28,7 +28,6 @@ struct RenderPlan<'a> {
     l1_p: AdjustParams,
     sub: SparseSubParams,
     rect: pm_render_contract::ViewportRect,
-    halo_pad: u32,
     exact_activation: [bool; COUNT],
     has_l3: bool,
     key: String,
@@ -37,6 +36,31 @@ struct RenderPlan<'a> {
     non_face_l1_key: String,
     model_generation: u64,
     model_stamps_sig: Option<u64>,
+}
+
+/// A region may be served by a containing cache. All other views use the
+/// current slot. Never fall through to a different region after eviction.
+#[derive(Clone, Copy)]
+struct CacheTarget {
+    view: View,
+    containing: Option<usize>,
+}
+
+impl CacheTarget {
+    fn get(self, rt: &RetouchRuntime) -> Result<&Cache> {
+        match self.containing {
+            Some(i) => rt.region_caches.get(i),
+            None => rt.cache(self.view),
+        }.context("retouch material unavailable")
+    }
+
+    fn get_mut<'a>(self, slots: &'a mut [Option<Cache>], regions: &'a mut [Cache]) -> Result<&'a mut Cache> {
+        match self.containing {
+            Some(i) => regions.get_mut(i),
+            None if matches!(self.view, View::Region { .. }) => regions.last_mut(),
+            None => slots.get_mut(self.view.slot()).and_then(Option::as_mut),
+        }.context("retouch material unavailable")
+    }
 }
 
 pub(super) fn transfer_region([x, y, w, h]: [u32; 4], [full_w, full_h]: [u32; 2]) -> [u32; 4] {
@@ -76,14 +100,7 @@ impl Session {
             if !interactive {
                 let strengths = self.retouch_degrees(params);
                 let native_p = strip_native_retouch_stages(*params, &strengths);
-                let need_transfer_pad = recipe_has_l3_grading(
-                    recipe,
-                    &native_p,
-                    strengths[StageId::EyeDarkCircles.index()] > 0.0,
-                    strengths[StageId::FaceDeoil.index()] > 0.0,
-                    strengths[StageId::EyeWhiten.index()] > 0.0,
-                    strengths[StageId::BodySkinUnify.index()] > 0.0,
-                )?;
+                let need_transfer_pad = recipe_has_l3_grading(recipe, &native_p)?;
                 if need_transfer_pad {
                     let hp = backend_params(self, &native_p);
                     let (full_w, full_h) = self
@@ -146,13 +163,7 @@ impl Session {
             .output_size(&backend_params(self, &native_p))?;
         if !any_enabled {
             self.ensure_gpu_warp_synced(params)?;
-            let hp = backend_params(
-                self,
-                &crate::masks::strip_halide_vertical_stretch_if_pose(
-                    self.doc.analysis.as_deref(),
-                    &native_p,
-                ),
-            );
+            let hp = backend_params(self, &native_p);
             return run_with_renderer_retry(self, &hp, |engine| {
                 base::render_base_scaled_region(
                     engine,
@@ -253,10 +264,6 @@ impl Session {
         // interactive approximations during slider drag without forcing pipeline-wide exact misses.
         let caller_interactive = interactive;
         let any_enabled = strengths.iter().any(|&d| d != 0.0);
-        let any_features = strengths
-            .iter()
-            .enumerate()
-            .any(|(i, &d)| d != 0.0 && !is_tiled_stage(i));
         if any_enabled && dir.is_none() {
             bail!(
                 "AI 精修模型未配置：请设置 retouchModelsDir 或 PM_RETOUCH_MODELS，指向 ml/exports"
@@ -327,7 +334,7 @@ impl Session {
             view,
             interactive: interactive && !exact_warp_fallback,
             caller_interactive,
-            any_features,
+            any_features: any_enabled,
             dir: dir.as_deref(),
         };
         let plan = RenderPlan::prepare(self, recipe, request, native_p)?;
@@ -458,7 +465,7 @@ pub(crate) fn full_preview(w: u32, h: u32, options: PreviewOptions) -> bool {
         || (options.max_width >= w && options.max_height >= h)
 }
 
-/// Canonical preview target dimensions shared by BOTH Halide-only and AI-retouch preview paths
+/// Canonical preview target dimensions shared by GPU and AI-retouch preview paths
 /// so enabling/disabling AI retouch never shifts output size by 1px due to intermediate rounding.
 pub(crate) fn preview_dimensions(out_w: u32, out_h: u32, options: PreviewOptions) -> (u32, u32) {
     let ow = out_w.max(1);
@@ -491,7 +498,7 @@ pub(crate) fn preview_dimensions(out_w: u32, out_h: u32, options: PreviewOptions
     )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn fit_frame(frame: Frame, options: PreviewOptions) -> Frame {
     let (w, h) = preview_dimensions(frame.width, frame.height, options);
     fit_frame_to(frame, w, h)

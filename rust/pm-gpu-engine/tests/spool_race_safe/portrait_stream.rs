@@ -1,8 +1,7 @@
 use super::*;
 #[path="support.rs"] mod support;
 use support::*;
-use crate::export::portrait_checkpoint::{CheckpointLedger,CheckpointMemory};
-use std::{fs,sync::{Arc,Barrier,atomic::Ordering}};
+use std::{fs, sync::{atomic::Ordering, Barrier}};
 #[test]
 fn actual_stage_partial_short_replacement_and_barrier_drop_are_safe() {
  let _fork=crate::private_spool::test_fork::no_fork();

@@ -1,14 +1,10 @@
-//! Turn the selector envelope into nine disjoint core masks with feathered boundaries.
-//! The two nasolabial planes are weighted independently at slider application.
+//! Geometric support for the overlapping selectors, including the jaw and organ guards.
 use super::filters::{
     box_blur_reflect101_f32, dilate_binary_u8, euclidean_distance_transform_outside,
     gaussian_blur_9x9_sigma2_f32, morph_1d_f32, smoothstep_f32,
 };
-use super::selectors::{
-    select_bbw, select_czw, select_flw_combined, select_ljw, select_mow, select_ttw, select_yzw,
-    select_zzw,
-};
-use super::{Points194, NOSTRIL_RING_IDX, POU_IDX_LJW, POU_ZONE_COUNT};
+use super::selectors::Selectors;
+use super::{Points194, NOSTRIL_RING_IDX, POU_ZONE_COUNT};
 use crate::masks::hlf::fill_polygon_u8;
 use pm_ai::anatomy::lm194;
 use pm_ai::wrinkles_323::{WRINKLES_323_PIXELS, WRINKLES_323_SIDE};
@@ -166,8 +162,7 @@ pub(super) fn build_anatomical_pou_1024(
         .collect();
 
     // Split 4: ZZW tight cutaneous perioral ring (exact Euclidean distance to outer lip contour).
-    let mut lip_poly = vec![0u8; n * n];
-    fill_polygon_u8(&mut lip_poly, n, n, &pts[73..95], 255);
+    let lip_poly = lip_mask(&pts);
     let dist_to_lip = euclidean_distance_transform_outside(&lip_poly, n, n);
 
     let mut x_zzw_l_knots = [
@@ -359,8 +354,23 @@ pub(super) fn build_anatomical_pou_1024(
             },
         );
 
-    // Explicit 1024x1024 landmark organ protection mask (lips/oral, nostrils, dilated eyes, brows).
-    let mut organ_block = lip_poly;
+    (
+        [
+            w_ttw, w_czw, w_yzw, w_bbw, w_ljw, w_mow, w_zzw, w_flw_l, w_flw_r,
+        ],
+        organ_allow(&pts, lip_poly),
+    )
+}
+
+fn lip_mask(pts: &Points194) -> Vec<u8> {
+    let n = WRINKLES_323_SIDE;
+    let mut mask = vec![0u8; n * n];
+    fill_polygon_u8(&mut mask, n, n, &pts[73..95], 255);
+    mask
+}
+
+fn organ_allow(pts: &Points194, mut organ_block: Vec<u8>) -> Vec<f32> {
+    let n = WRINKLES_323_SIDE;
     // FaceSkin can include the ears. Stop at the per-face jaw contour, carrying
     // its temple endpoints upward to leave the full forehead under skin control.
     let mut face = vec![0u8; n * n];
@@ -393,23 +403,16 @@ pub(super) fn build_anatomical_pou_1024(
         .map(|v| f32::from(v) / 255.0)
         .collect();
     let organ_blur = gaussian_blur_9x9_sigma2_f32(&organ_f, n, n);
-    let organ_allow: Vec<f32> = organ_blur
+    organ_blur
         .into_iter()
         .map(|v| (1.0 - v).clamp(0.0, 1.0))
-        .collect();
-
-    (
-        [
-            w_ttw, w_czw, w_yzw, w_bbw, w_ljw, w_mow, w_zzw, w_flw_l, w_flw_r,
-        ],
-        organ_allow,
-    )
+        .collect()
 }
 
 /// The central forehead selector subtracts c1 where the glabella selector uses
 /// it. Pool that competition across the same brow span and 21-row feather as
 /// the selectors. A single noisy c1 pixel must not split a horizontal line.
-fn glabella_share(p: &[[i32; 2]; 194], forehead: &[f32], glabella: &[f32]) -> Vec<f32> {
+pub(super) fn glabella_share(p: &[[i32; 2]; 194], forehead: &[f32], glabella: &[f32]) -> Vec<f32> {
     let n = WRINKLES_323_SIDE;
     let left = p[2][0].min(p[11][0]).clamp(0, n as i32) as usize;
     let right = p[2][0].max(p[11][0]).clamp(0, n as i32) as usize;
@@ -429,7 +432,7 @@ fn glabella_share(p: &[[i32; 2]; 194], forehead: &[f32], glabella: &[f32]) -> Ve
 
 /// Transfer only the disputed part of an existing partition. Neither operation
 /// adds a new residual, increases the all-on envelope or borrows from the mouth.
-fn refine_zone_ownership(
+pub(super) fn refine_zone_ownership(
     weights: &mut [Vec<f32>; POU_ZONE_COUNT],
     p: &[[i32; 2]; 194],
     glabella: &[f32],
@@ -473,82 +476,12 @@ fn refine_zone_ownership(
     }
 }
 
-/// Build all 9 quantized `C^1` Partition-of-Unity zone masks (`W_z * E_wrinkle * P_organ`) once per face.
-pub(super) fn build_pou_zone_masks_q16(
-    f_pts: &Points194,
-    gate: &[f32],
-    planes: &[f32],
-    scale: f32,
-) -> [Vec<u16>; POU_ZONE_COUNT] {
+pub(super) fn cheek_evidence(inputs: &Selectors<'_>) -> Vec<f32> {
     let n = WRINKLES_323_SIDE;
-    let npix = WRINKLES_323_PIXELS;
-    let p_raw: [[i32; 2]; 194] = std::array::from_fn(|i| {
-        [
-            (f_pts[i][0] / 1.5).trunc() as i32,
-            (f_pts[i][1] / 1.5).trunc() as i32,
-        ]
-    });
-    let plane = |c: usize| -> &[f32] { &planes[c * npix..(c + 1) * npix] };
-
-    // Unified neural wrinkle envelope E_wrinkle = max(combined_323, c6_cheek_env * (W_ljw > 0.1)) * P_organ.
-    let mut combined = select_ttw(&p_raw, gate, plane(1), plane(2));
-    let merge = |acc: &mut [f32], m: &[f32]| {
-        for (a, b) in acc.iter_mut().zip(m) {
-            if *b > *a {
-                *a = *b;
-            }
-        }
-    };
-    let czw = select_czw(&p_raw, gate, plane(1));
-    let glabella = glabella_share(&p_raw, &combined, &czw);
-    merge(&mut combined, &czw);
-    drop(czw);
-    merge(
-        &mut combined,
-        &select_yzw(&p_raw, gate, plane(4), plane(5), plane(7)),
-    );
-    merge(
-        &mut combined,
-        &select_bbw(&p_raw, gate, plane(1), plane(4), plane(8)),
-    );
-    merge(
-        &mut combined,
-        &select_ljw(f_pts, &p_raw, gate, plane(4), plane(6), scale),
-    );
-    merge(
-        &mut combined,
-        &select_mow(&p_raw, gate, plane(0), plane(3), plane(6)),
-    );
-    merge(&mut combined, &select_zzw(f_pts, &p_raw, gate, plane(0)));
-    let folds = select_flw_combined(gate, plane(4), plane(6));
-    merge(&mut combined, &folds);
-
-    let c6 = plane(6);
-    let c6_bin: Vec<f32> = (0..npix)
+    let c6 = inputs.plane(6);
+    let gate = inputs.gate;
+    let c6_bin: Vec<f32> = (0..WRINKLES_323_PIXELS)
         .map(|i| if c6[i] * gate[i] > 0.025 { 1.0 } else { 0.0 })
         .collect();
-    let c6_cheek_blur = box_blur_reflect101_f32(&c6_bin, n, n, 21, 21);
-
-    let (mut w_pou, organ_allow) = build_anatomical_pou_1024(f_pts);
-    let w_ljw_ref = &w_pou[POU_IDX_LJW];
-    let env_organ: Vec<f32> = (0..npix)
-        .into_par_iter()
-        .map(|i| {
-            let cheek_env = if w_ljw_ref[i] > 0.1 {
-                c6_cheek_blur[i] * gate[i]
-            } else {
-                0.0
-            };
-            (combined[i].max(cheek_env) * organ_allow[i]).clamp(0.0, 1.0)
-        })
-        .collect();
-
-    refine_zone_ownership(&mut w_pou, &p_raw, &glabella, &folds, gate);
-    std::array::from_fn(|zi| {
-        w_pou[zi]
-            .par_iter()
-            .zip(&env_organ)
-            .map(|(&w, &e)| ((w * e).clamp(0.0, 1.0) * 65535.0).round() as u16)
-            .collect()
-    })
+    box_blur_reflect101_f32(&c6_bin, n, n, 21, 21)
 }

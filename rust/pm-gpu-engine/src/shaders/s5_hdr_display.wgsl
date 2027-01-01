@@ -9,7 +9,7 @@ fn native_wb_dot(v: vec3<f32>, w: vec3<f32>) -> f32 {
     return (products.x + products.y) + products.z;
 }
 fn native_from_cat(cone: vec3<f32>) -> vec3<f32> {
-    // Original Float AOT folds inverse CAT × RGB coefficients before its nine-term reduction.
+    // Combine inverse CAT and RGB coefficients before the nine-term reduction.
     let r0=native_wb_dot(cone,vec3(6.0339460372924805,-3.2769241333007812,0.4834330081939697));
     let r1=native_wb_dot(cone,vec3(-0.59568190574646,-0.9552506804466248,0.013794280588626862));
     let r2=native_wb_dot(cone,vec3(0.007897485978901386,0.017011336982250214,-0.5234402418136597));

@@ -8,6 +8,7 @@
 //! feathered with a radius-3 triangular StackBlur. The result is independent of
 //! image resolution, so preview and tiled export share one catchlight geometry.
 
+use pm_render_contract::math::smoothstep01;
 use std::collections::VecDeque;
 
 use pm_ai::analyzer::PhotoAnalysis;
@@ -432,37 +433,6 @@ fn reconstruct_by_dilation(marker: &mut [u8], mask: &[u8], side: usize) {
     }
 }
 
-/// Triangular blur with replicated borders. Each pass stores a truncated byte,
-/// so rounding a two-dimensional sum at the end biases the catchlight edge.
-fn stack_blur(plane: &[u8], side: usize) -> Vec<u8> {
-    let kernel: Vec<u32> = (1..=BLUR_RADIUS as u32 + 1).chain((1..=BLUR_RADIUS as u32).rev()).collect();
-    let divisor = (BLUR_RADIUS as u32 + 1).pow(2);
-    let tap = |index: usize, delta: usize| (index + delta).saturating_sub(BLUR_RADIUS).min(side - 1);
-    let mut horizontal = vec![0u8; side * side];
-    for y in 0..side {
-        for x in 0..side {
-            let sum: u32 = kernel
-                .iter()
-                .enumerate()
-                .map(|(k, w)| w * u32::from(plane[y * side + tap(x, k)]))
-                .sum();
-            horizontal[y * side + x] = (sum / divisor) as u8;
-        }
-    }
-    let mut out = vec![0u8; side * side];
-    for y in 0..side {
-        for x in 0..side {
-            let sum: u32 = kernel
-                .iter()
-                .enumerate()
-                .map(|(k, w)| w * u32::from(horizontal[tap(y, k) * side + x]))
-                .sum();
-            out[y * side + x] = (sum / divisor) as u8;
-        }
-    }
-    out
-}
-
 /// One `200x200` feathered catchlight plane from an eye-crop gray image.
 fn catchlight_mask(gray: &[u8], width: usize, height: usize) -> Vec<u8> {
     let roi = resize_to_roi(gray, width, height);
@@ -483,12 +453,9 @@ fn catchlight_mask(gray: &[u8], width: usize, height: usize) -> Vec<u8> {
             if diff >= MASK_THRESHOLD { 255 } else { 0 }
         })
         .collect();
-    stack_blur(&binary, EYE_HIGHLIGHT_ROI)
-}
-
-fn smoothstep01(x: f32) -> f32 {
-    let t = x.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    pm_render_contract::raster::triangular_blur_u8(
+        &binary, EYE_HIGHLIGHT_ROI, EYE_HIGHLIGHT_ROI, BLUR_RADIUS,
+    )
 }
 
 /// Estimate iris center and radius in full-source pixels from the semantic bank (falling back to

@@ -107,18 +107,14 @@ fn mock_compute(
     stage: &StageExchange,
 ) -> Result<ProcessedStage> {
     StageCache::new(session).invalidate(frame, stage);
-    let data = if stage.spec.id.is_tiled() {
-        StageData::Full(Pixels::Memory(vec![0.6; 12].into()))
-    } else {
-        StageData::Sparse(vec![SparseDeltaPatch {
-            rect: [0, 0, 2, 2],
-            delta: vec![0.1; 12],
-            body_mask: None,
-            wocan_mask: None,
-            multihead_masks: None,
-            high_freq_rgb: None,
-        }])
-    };
+    let data = StageData::Sparse(vec![SparseDeltaPatch {
+        rect: [0, 0, 2, 2],
+        delta: vec![0.1; 12],
+        body_mask: None,
+        wocan_mask: None,
+        multihead_masks: None,
+        high_freq_rgb: None,
+    }]);
     Ok(ProcessedStage {
         data,
         feature_deltas: None,
@@ -147,7 +143,6 @@ fn independent_roi_input_keeps_full_frame_unmaterialized() -> Result<()> {
     let params = AdjustParams::default();
     let mut running = RunningInput::default();
     for (pos, &i) in EXEC_ORDER.iter().enumerate() {
-        if is_tiled_stage(i) { continue; }
         let mut strengths = [0.0; COUNT];
         strengths[i] = 100.0;
         let request = frame(&params, &strengths, "g:2x2", false);

@@ -3,6 +3,7 @@
 //! four-ring support with different weights for shortening and lengthening.
 use super::cranial_mesh_common::TriangleGridIndex;
 use super::SemanticWarpGuard;
+use crate::anatomy::lm194;
 use crate::warp::{
     absolute_pair, add2, dot, len, mul, split_strength_pair, sub, FaceFrame, LiquifyParams,
 };
@@ -10,6 +11,14 @@ use crate::Face;
 
 type Point = [f32; 2];
 type Triangle = [u16; 3];
+
+// Each side stores the brow contour, moving support and fixed boundary in
+// consecutive rings. Offsets below are vertex indices, never pixel distances.
+const SHAPE_RING_LEN: usize = 28;
+const SHAPE_MIDDLE: usize = SHAPE_RING_LEN;
+const SHAPE_OUTER: usize = SHAPE_MIDDLE + SHAPE_RING_LEN;
+const SHAPE_TAIL: usize = SHAPE_RING_LEN / 2;
+type ShapeSupport = [Point; SHAPE_OUTER + SHAPE_RING_LEN];
 
 fn midpoint(a: Point, b: Point) -> Point {
     mul(add2(a, b), 0.5)
@@ -21,7 +30,7 @@ fn unit(v: Point) -> Option<Point> {
 }
 
 // Catmull-Rom at half steps, repeating both endpoint controls.
-fn half_steps(p: [Point; 8]) -> [Point; 15] {
+fn half_steps(p: [Point; 8]) -> [Point; SHAPE_TAIL + 1] {
     std::array::from_fn(|i| {
         let k = i / 2;
         if i % 2 == 0 {
@@ -34,7 +43,7 @@ fn half_steps(p: [Point; 8]) -> [Point; 15] {
 }
 
 struct Brow {
-    contour: [Point; 28],
+    contour: [Point; SHAPE_RING_LEN],
     center: [Point; 9],
     lid: [Point; 3],
 }
@@ -71,9 +80,9 @@ impl Brow {
             midpoint(b[5], head),
             head,
         ]);
-        let mut contour = [[0.; 2]; 28];
-        contour[..15].copy_from_slice(&top);
-        contour[15..].copy_from_slice(&bottom[1..14]);
+        let mut contour = [[0.; 2]; SHAPE_RING_LEN];
+        contour[..=SHAPE_TAIL].copy_from_slice(&top);
+        contour[SHAPE_TAIL + 1..].copy_from_slice(&bottom[1..SHAPE_TAIL]);
         Self {
             contour,
             center: c,
@@ -89,20 +98,20 @@ impl Brow {
             / 3.
     }
 
-    fn shape_support(&self, other: &Self, up: Point, root: Point) -> Option<[Point; 84]> {
-        let mut s = [[0.; 2]; 84];
-        s[..28].copy_from_slice(&self.contour);
-        let gap = self.eye_gap(&s[15..28]);
+    fn shape_support(&self, other: &Self, up: Point, root: Point) -> Option<ShapeSupport> {
+        let mut s = [[0.; 2]; SHAPE_OUTER + SHAPE_RING_LEN];
+        s[..SHAPE_RING_LEN].copy_from_slice(&self.contour);
+        let gap = self.eye_gap(&s[SHAPE_TAIL + 1..SHAPE_RING_LEN]);
         let radial = |i: usize, k: f32| {
             let c = self.center[i.saturating_sub(3).min(8)];
             add2(c, mul(sub(self.contour[i], c), k))
         };
-        for i in 0..=14 {
-            s[28 + i] = radial(i, 1.600001);
+        for i in 0..=SHAPE_TAIL {
+            s[SHAPE_MIDDLE + i] = radial(i, 1.600001);
         }
         let tip = sub(s[0], s[1]);
-        s[28] = add2(s[28], mul(tip, 1.400001));
-        let outward = unit(sub(s[28], s[0]))?;
+        s[SHAPE_MIDDLE] = add2(s[SHAPE_MIDDLE], mul(tip, 1.400001));
+        let outward = unit(sub(s[SHAPE_MIDDLE], s[0]))?;
         let limit = len(sub(s[0], root));
         let other_head = other.center[1];
         let clearance = len(sub(other.contour[0], other_head)) * 1.500001;
@@ -129,12 +138,12 @@ impl Brow {
                     q = add2(q, mul(tip, 2.500001));
                 }
             } else {
-                q = add2(q, sub(q, s[28 + i]));
+                q = add2(q, sub(q, s[SHAPE_MIDDLE + i]));
             }
-            s[56 + i] = q;
+            s[SHAPE_OUTER + i] = q;
         }
-        for i in 15..28 {
-            let mid = 0.700001 * (0.900001 + 0.015001 * (i - 15) as f32);
+        for i in SHAPE_TAIL + 1..SHAPE_RING_LEN {
+            let mid = 0.700001 * (0.900001 + 0.015001 * (i - (SHAPE_TAIL + 1)) as f32);
             let mid = if i >= 26 {
                 mid * (1. + 0.300001 * (i - 25) as f32)
             } else {
@@ -145,8 +154,8 @@ impl Brow {
             } else {
                 1.
             };
-            s[28 + i] = sub(s[i], mul(up, gap * mid));
-            s[56 + i] = sub(s[i], mul(up, gap * 1.800001 * outer));
+            s[SHAPE_MIDDLE + i] = sub(s[i], mul(up, gap * mid));
+            s[SHAPE_OUTER + i] = sub(s[i], mul(up, gap * 1.800001 * outer));
         }
         Some(s)
     }
@@ -190,7 +199,11 @@ impl Brow {
 // Stitch the upper and lower arcs, then consecutive closed support rings.
 // The arch uses a fan at each extremity and staggered diagonals by the head.
 fn topology(length: bool) -> Vec<Triangle> {
-    let (n, rings) = if length { (24u16, 4) } else { (28, 3) };
+    let (n, rings) = if length {
+        (24u16, 4)
+    } else {
+        (SHAPE_RING_LEN as u16, 3)
+    };
     let mut triangles = Vec::with_capacity(if length { 332 } else { 278 });
     let mut lower = n - 1;
     let stop = if length { 10 } else { 11 };
@@ -264,6 +277,13 @@ fn gap<const N: usize>(
         .fold(f32::INFINITY, f32::min)
 }
 
+// Even a unilateral edit uses both source brows. Measure
+// clearance from the moving support to the fixed boundary in source pixels.
+fn arch_gap_px(src: &[ShapeSupport; 2]) -> f32 {
+    const MAX_ARCH_GAP_PX: f32 = 100_000.0;
+    gap(src, SHAPE_MIDDLE, SHAPE_OUTER, 0..SHAPE_RING_LEN).min(MAX_ARCH_GAP_PX)
+}
+
 struct Geometry {
     brows: [Brow; 2],
     up: Point,
@@ -274,13 +294,15 @@ struct Geometry {
 impl Geometry {
     fn new(pts: &[Point]) -> Option<Self> {
         let brows = [
-            Brow::new(&pts[0..9], &pts[18..23]),
-            Brow::new(&pts[9..18], &pts[36..41]),
+            Brow::new(&pts[lm194::LEFT_BROW], &pts[lm194::LEFT_EYE]),
+            Brow::new(&pts[lm194::RIGHT_BROW], &pts[lm194::RIGHT_EYE]),
         ];
         let [a, b] = brows.each_ref().map(|br| br.contour[0]);
         let root = midpoint(a, b);
         // Expanded points 159 and 233 are knots of the forehead arch and midline.
-        let up = unit(sub(add2(pts[153], pts[192]), mul(root, 2.)))?;
+        const MIDLINE_KNOT: usize = lm194::MIDLINE.start + 2;
+        let forehead = add2(pts[lm194::FOREHEAD_TOP], pts[MIDLINE_KNOT]);
+        let up = unit(sub(forehead, mul(root, 2.)))?;
         let horizontal = unit(sub(a, b))?;
         Some(Self {
             brows,
@@ -291,19 +313,38 @@ impl Geometry {
     }
 
     fn shape(&self, controls: [[f32; 2]; 5]) -> Option<TriangleGridIndex> {
-        let [h, d, t, w, s] = controls;
+        const FLATTEN_GAIN: f32 = 0.65001;
+        const RAISE_GAIN: f32 = 1.100001;
+        const HEIGHT_GAIN: f32 = 0.5;
+        const DISTANCE_GAIN: f32 = -0.3500001;
+        const TILT_RADIANS: f32 = 0.0800001;
+        const THICKNESS_GAIN: f32 = 0.400001;
+        let [height, distance, tilt, thickness_control, arch] = controls;
         let src = [
             self.brows[0].shape_support(&self.brows[1], self.up, self.root)?,
             self.brows[1].shape_support(&self.brows[0], self.up, self.root)?,
         ];
-        let lower = gap(&src, 28, 56, 15..28);
-        let upper = gap(&src, 28, 56, 2..28);
-        let spacing = gap(&src, 28, 56, [0, 1, 2, 12, 13, 14].into_iter());
+        let lower = gap(
+            &src,
+            SHAPE_MIDDLE,
+            SHAPE_OUTER,
+            SHAPE_TAIL + 1..SHAPE_RING_LEN,
+        );
+        let upper = gap(&src, SHAPE_MIDDLE, SHAPE_OUTER, 2..SHAPE_RING_LEN);
+        let spacing = gap(
+            &src,
+            SHAPE_MIDDLE,
+            SHAPE_OUTER,
+            [0, 1, 2, 12, 13, 14].into_iter(),
+        );
         let thickness = (5..=9)
-            .flat_map(|i| src.iter().map(move |v| len(sub(v[i], v[28 - i]))))
+            .flat_map(|i| {
+                src.iter()
+                    .map(move |v| len(sub(v[i], v[SHAPE_RING_LEN - i])))
+            })
             .fold(f32::INFINITY, f32::min)
             * 0.25;
-        let arch = gap(&src, 0, 28, 0..28);
+        let arch_scale = arch_gap_px(&src);
         let mut dst = src;
         for side in 0..2 {
             if controls.iter().all(|x| x[side] == 0.) {
@@ -311,27 +352,38 @@ impl Geometry {
             }
             let sign = if side == 0 { -1. } else { 1. };
             let pivot = self.brows[side].center[4];
-            let dh = 0.5 * h[side] * if h[side] > 0. { lower } else { upper };
-            let dx = -0.3500001 * d[side] * sign * spacing;
-            let angle = 0.0800001 * t[side] * sign;
-            let width = 0.400001 * w[side] * if w[side] > 0. { lower } else { thickness };
-            let peak = arch * s[side] * if s[side] < 0. { 0.65001 } else { 1.100001 };
-            for (i, pt) in dst[side][..56].iter_mut().enumerate() {
-                let j = i % 28;
+            let dh = HEIGHT_GAIN * height[side] * if height[side] > 0. { lower } else { upper };
+            let dx = DISTANCE_GAIN * distance[side] * sign * spacing;
+            let angle = TILT_RADIANS * tilt[side] * sign;
+            let width_support = if thickness_control[side] > 0. {
+                lower
+            } else {
+                thickness
+            };
+            let width = THICKNESS_GAIN * thickness_control[side] * width_support;
+            let arch_gain = if arch[side] < 0. {
+                FLATTEN_GAIN
+            } else {
+                RAISE_GAIN
+            };
+            let peak = arch_scale * arch[side] * arch_gain;
+            for (i, pt) in dst[side][..SHAPE_OUTER].iter_mut().enumerate() {
+                let j = i % SHAPE_RING_LEN;
                 *pt = add2(add2(*pt, mul(self.up, dh)), mul(self.horizontal, dx));
                 if angle != 0. {
                     let [x, y] = sub(*pt, pivot);
-                    let (sn, cs) = (angle * ROTATION[i / 28][j]).sin_cos();
+                    let (sn, cs) = (angle * ROTATION[i / SHAPE_RING_LEN][j]).sin_cos();
                     *pt = add2(pivot, [x * cs + y * sn, y * cs - x * sn]);
                 }
-                let edge = if j < 14 {
+                let edge = if j < SHAPE_TAIL {
                     1.
-                } else if j > 14 {
+                } else if j > SHAPE_TAIL {
                     -1.
                 } else {
                     0.
                 };
-                *pt = add2(*pt, mul(self.up, edge * width + peak * ARCH[j.min(28 - j)]));
+                let arch_weight = ARCH[j.min(SHAPE_RING_LEN - j)];
+                *pt = add2(*pt, mul(self.up, edge * width + peak * arch_weight));
             }
         }
         Some(TriangleGridIndex::build(
@@ -343,7 +395,7 @@ impl Geometry {
     }
 }
 
-const ROTATION: [[f32; 28]; 2] = [
+const ROTATION: [[f32; SHAPE_RING_LEN]; 2] = [
     [
         0.34, 0.7, 0.7, 1., 1., 1., 1., 1., 1., 1., 1., 1., 1., 0.82, 0.65, 0.75, 0.6, 0.6, 0.6,
         0.6, 0.7, 1., 0.76, 0.4, 0.45, 0.4, 0.35, 0.5,
@@ -353,7 +405,7 @@ const ROTATION: [[f32; 28]; 2] = [
         0.75, 0.75, 1., 1., 0.45, 0.5, 0.3, 0.33, 0.38, 0.2,
     ],
 ];
-const ARCH: [f32; 15] = [
+const ARCH: [f32; SHAPE_TAIL + 1] = [
     -0.2000003, -0.2000003, -0.2000003, 0., 0.1000001, 0.3000001, 0.5, 0.7, 0.8, 0.7, 0.5,
     0.3000001, 0.1000001, -0.2000003, -0.2000003,
 ];
@@ -492,7 +544,7 @@ impl BrowField {
         let pts = face
             .landmarks_194
             .as_deref()
-            .filter(|v| v.len() == 194 && v.iter().flatten().all(|x| x.is_finite()))?;
+            .filter(|v| v.len() == lm194::TOTAL && v.iter().flatten().all(|x| x.is_finite()))?;
         let geo = Geometry::new(pts)?;
         let mut fields = Vec::new();
         // Pull back lengthening, shortening and then the shared shape mesh.
@@ -503,7 +555,7 @@ impl BrowField {
             fields.push(geo.shape(shape)?);
         }
         // Consume all seven controls only after the geometry is ready. A gated
-        // tail must stay stationary through subsequent legacy operations.
+        // tail must stay stationary through subsequent analytic operations.
         p.brow_dist = 0.;
         p.brow_dist_left = None;
         p.brow_dist_right = None;

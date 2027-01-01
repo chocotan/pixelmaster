@@ -433,8 +433,9 @@ pub(crate) const FACIAL_PRESETS: &[FacialPreset] = &[
     },
 ];
 
-/// Single source of truth for all facial reshape parameters reset/controlled by `FACIAL_PRESETS`
-/// (covers all `FACE_RESHAPE_TABS` controls, keeping orthogonal `sym_liquify` independent).
+/// The cards own 40 controls, including the always-zero brow ends, M lip and mouth tilt.
+/// Seventeen controls also have two numeric side offsets. Eye and brow spacing have
+/// optional overrides, handled separately. Other reshape edits belong to the photo.
 const FACIAL_PRESET_KEYS: &[(fn(&AdjustParams) -> f32, fn(&mut AdjustParams) -> &mut f32)] = &[
     (|p| p.face_fluency, |p| &mut p.face_fluency),
     (|p| p.face_small, |p| &mut p.face_small),
@@ -442,9 +443,6 @@ const FACIAL_PRESET_KEYS: &[(fn(&AdjustParams) -> f32, fn(&mut AdjustParams) -> 
     (|p| p.face_slim, |p| &mut p.face_slim),
     (|p| p.face_slim_left, |p| &mut p.face_slim_left),
     (|p| p.face_slim_right, |p| &mut p.face_slim_right),
-    (|p| p.v_face, |p| &mut p.v_face),
-    (|p| p.v_face_left, |p| &mut p.v_face_left),
-    (|p| p.v_face_right, |p| &mut p.v_face_right),
     (|p| p.temple, |p| &mut p.temple),
     (|p| p.temple_left, |p| &mut p.temple_left),
     (|p| p.temple_right, |p| &mut p.temple_right),
@@ -458,21 +456,11 @@ const FACIAL_PRESET_KEYS: &[(fn(&AdjustParams) -> f32, fn(&mut AdjustParams) -> 
     (|p| p.hegu_left, |p| &mut p.hegu_left),
     (|p| p.hegu_right, |p| &mut p.hegu_right),
     (|p| p.chin_len, |p| &mut p.chin_len),
-    (|p| p.chin_sharp, |p| &mut p.chin_sharp),
-    (|p| p.chin_sharp_left, |p| &mut p.chin_sharp_left),
-    (|p| p.chin_sharp_right, |p| &mut p.chin_sharp_right),
     (|p| p.chin_tuck, |p| &mut p.chin_tuck),
-    (|p| p.dianxiaba, |p| &mut p.dianxiaba),
-    (|p| p.shouxiaba, |p| &mut p.shouxiaba),
     (|p| p.philtrum, |p| &mut p.philtrum),
     (|p| p.mid_face, |p| &mut p.mid_face),
     (|p| p.lower_face, |p| &mut p.lower_face),
     (|p| p.hairline, |p| &mut p.hairline),
-    (|p| p.forehead_width, |p| &mut p.forehead_width),
-    (|p| p.forehead_height, |p| &mut p.forehead_height),
-    (|p| p.face3d_pitch, |p| &mut p.face3d_pitch),
-    (|p| p.face3d_yaw, |p| &mut p.face3d_yaw),
-    (|p| p.face3d_roll, |p| &mut p.face3d_roll),
     (|p| p.eye_size, |p| &mut p.eye_size),
     (|p| p.eye_size_left, |p| &mut p.eye_size_left),
     (|p| p.eye_size_right, |p| &mut p.eye_size_right),
@@ -492,15 +480,6 @@ const FACIAL_PRESET_KEYS: &[(fn(&AdjustParams) -> f32, fn(&mut AdjustParams) -> 
     (|p| p.eye_pos, |p| &mut p.eye_pos),
     (|p| p.eye_pos_left, |p| &mut p.eye_pos_left),
     (|p| p.eye_pos_right, |p| &mut p.eye_pos_right),
-    (|p| p.eye_corner_in, |p| &mut p.eye_corner_in),
-    (|p| p.eye_corner_in_left, |p| &mut p.eye_corner_in_left),
-    (|p| p.eye_corner_in_right, |p| &mut p.eye_corner_in_right),
-    (|p| p.eye_corner_out, |p| &mut p.eye_corner_out),
-    (|p| p.eye_corner_out_left, |p| &mut p.eye_corner_out_left),
-    (|p| p.eye_corner_out_right, |p| &mut p.eye_corner_out_right),
-    (|p| p.eye_lid_down, |p| &mut p.eye_lid_down),
-    (|p| p.eye_lid_down_left, |p| &mut p.eye_lid_down_left),
-    (|p| p.eye_lid_down_right, |p| &mut p.eye_lid_down_right),
     (|p| p.brow_thick, |p| &mut p.brow_thick),
     (|p| p.brow_thick_left, |p| &mut p.brow_thick_left),
     (|p| p.brow_thick_right, |p| &mut p.brow_thick_right),
@@ -523,90 +502,96 @@ const FACIAL_PRESET_KEYS: &[(fn(&AdjustParams) -> f32, fn(&mut AdjustParams) -> 
     (|p| p.nose_size, |p| &mut p.nose_size),
     (|p| p.nose_len, |p| &mut p.nose_len),
     (|p| p.nose_bridge, |p| &mut p.nose_bridge),
-    (|p| p.nose_root, |p| &mut p.nose_root),
     (|p| p.nose_wing, |p| &mut p.nose_wing),
     (|p| p.nose_tip, |p| &mut p.nose_tip),
-    (|p| p.nose_shift, |p| &mut p.nose_shift),
     (|p| p.mouth_size, |p| &mut p.mouth_size),
     (|p| p.mouth_width, |p| &mut p.mouth_width),
     (|p| p.mouth_pos, |p| &mut p.mouth_pos),
-    (|p| p.mouth_shift, |p| &mut p.mouth_shift),
     (|p| p.mouth_m, |p| &mut p.mouth_m),
     (|p| p.mouth_tilt, |p| &mut p.mouth_tilt),
     (|p| p.upper_lip, |p| &mut p.upper_lip),
     (|p| p.lower_lip, |p| &mut p.lower_lip),
 ];
 
-/// ECMAScript `Math.round(x)` semantics in `f64` (ties round toward +infinity: `-2.5 -> -2.0`).
-#[inline]
-fn js_round(x: f64) -> f64 {
-    (x + 0.5).floor()
-}
+pub(super) const DEFAULT_FACIAL_STRENGTH: f32 = 100.0;
+const PRESET_TOLERANCE: f32 = 0.01;
+const FULL_PERCENT: i32 = 100;
 
 pub(crate) fn apply_facial_preset(p: &mut AdjustParams, preset_id: usize, strength: f32) {
-    // Validate `preset_id` BEFORE mutating/resetting any user parameters.
+    // An unknown card must not clear an existing edit.
     let Some(preset) = FACIAL_PRESETS.iter().find(|item| item.id == preset_id) else {
         return;
     };
-    for control in super::schema::face_reshape_fields().filter(|c| c.absolute.is_some()) {
-        control.reset(p);
+    if !strength.is_finite() {
+        return;
     }
+    // Clear only the two spacing controls. Forehead width and height can still
+    // require the shared side-version marker, including explicit zero overrides.
+    p.eye_dist_left = None;
+    p.eye_dist_right = None;
+    p.brow_dist_left = None;
+    p.brow_dist_right = None;
+    p.reshape_sides_version = None;
+    p.reshape_sides_version = p.has_reshape_sides().then_some(1);
+
     for &(_, field_mut) in FACIAL_PRESET_KEYS {
         *field_mut(p) = 0.;
     }
-    if preset.id == 0 {
-        return;
-    }
-    let k = f64::from(strength.clamp(0., 100.)) / 100.0;
+    // Degree and coefficients are integers. Signed division truncates toward zero
+    // after multiplication, e.g. 35 at 50% is 17, and -31 at 50% is -15.
+    let degree = strength.clamp(0.0, FULL_PERCENT as f32) as i32;
     for &(field, base, nonneg) in preset.values {
-        let mut scaled = js_round(f64::from(base) * k);
-        scaled = if nonneg {
-            scaled.clamp(0.0, 100.0)
-        } else {
-            scaled.clamp(-100.0, 100.0)
-        };
-        *field(p) = scaled as f32;
+        let scaled = base as i32 * degree / FULL_PERCENT;
+        let minimum = if nonneg { 0 } else { -FULL_PERCENT };
+        *field(p) = scaled.clamp(minimum, FULL_PERCENT) as f32;
     }
 }
 
-/// True iff every controlled facial parameter in `p` still matches `preset_id` at `strength`.
-/// Detects Undo/Redo or manual parameter edits so preset-strength drag never clobbers custom state.
+/// Normalize only a temporary copy. Equal left and right spacing is equivalent to
+/// a linked control, while asymmetric forehead edits are outside the card.
+fn comparable_controls(p: &AdjustParams) -> Option<AdjustParams> {
+    let mut effective = *p;
+    effective.normalize_reshape_key();
+    if effective.eye_dist_left.is_some() || effective.brow_dist_left.is_some() {
+        return None;
+    }
+    Some(effective)
+}
+
+pub(super) fn facial_preset_is_neutral(p: &AdjustParams) -> bool {
+    comparable_controls(p).is_some_and(|effective| {
+        FACIAL_PRESET_KEYS
+            .iter()
+            .all(|&(get, _)| get(&effective).abs() <= PRESET_TOLERANCE)
+    })
+}
+
+/// Track edits only to fields the selected card actually writes.
 pub(crate) fn matches_facial_preset(p: &AdjustParams, preset_id: usize, strength: f32) -> bool {
     if preset_id == 0 {
         return true;
     }
-    if !FACIAL_PRESETS.iter().any(|item| item.id == preset_id) {
+    if !strength.is_finite() || !FACIAL_PRESETS.iter().any(|item| item.id == preset_id) {
         return false;
     }
+    let Some(effective) = comparable_controls(p) else {
+        return false;
+    };
     let mut expected = AdjustParams::default();
     apply_facial_preset(&mut expected, preset_id, strength);
-    let mut effective = *p;
-    effective.normalize_reshape_key();
-    if effective.has_reshape_sides() {
-        return false;
-    }
-    let p = &effective;
     FACIAL_PRESET_KEYS
         .iter()
-        .all(|&(get, _)| (get(p) - get(&expected)).abs() <= 0.01)
+        .all(|&(get, _)| (get(&effective) - get(&expected)).abs() <= PRESET_TOLERANCE)
 }
 
-/// Infers `(preset_id, strength)` from `p` so switching photos, reopening projects, or toggling
-/// the Beauty panel restores the active facial preset and its strength slider seamlessly.
+/// Infer UI state without rewriting a loaded photo. The largest coefficient gives
+/// the narrowest range of integer degrees consistent with truncation.
 pub(crate) fn infer_facial_preset(p: &AdjustParams) -> Option<(usize, f32)> {
-    let mut effective = *p;
-    effective.normalize_reshape_key();
-    if effective.has_reshape_sides() {
-        return None;
-    }
-    if FACIAL_PRESET_KEYS
-        .iter()
-        .all(|&(get, _)| get(&effective).abs() <= 0.01)
-    {
+    let effective = comparable_controls(p)?;
+    if facial_preset_is_neutral(&effective) {
         return None;
     }
     for preset in FACIAL_PRESETS.iter().filter(|item| item.id > 0) {
-        let mut probe = effective;
         let Some(&(anchor_field, anchor_base, _)) = preset
             .values
             .iter()
@@ -614,19 +599,20 @@ pub(crate) fn infer_facial_preset(p: &AdjustParams) -> Option<(usize, f32)> {
         else {
             continue;
         };
-        if anchor_base.abs() < 1.0 {
+        let magnitude = anchor_base.abs() as u32;
+        let mut probe = effective;
+        let actual = anchor_field(&mut probe).abs();
+        if magnitude == 0 || !actual.is_finite() || actual > anchor_base.abs() + PRESET_TOLERANCE {
             continue;
         }
-        let actual = *anchor_field(&mut probe);
-        let ratio = (actual / anchor_base) * 100.0;
-        if !(0.5..=101.0).contains(&ratio) {
-            continue;
-        }
-        let est = ratio.round().clamp(1.0, 100.0) as i32;
-        for delta in [0, -1, 1, -2, 2] {
-            let cand = (est + delta).clamp(1, 100) as f32;
-            if matches_facial_preset(&effective, preset.id, cand) {
-                return Some((preset.id, cand));
+        // v <= |base| * degree / 100 < v + 1
+        let v = (actual + PRESET_TOLERANCE) as u32;
+        let full = FULL_PERCENT as u32;
+        let first = (v * full).div_ceil(magnitude).max(1);
+        let end = ((v + 1) * full).div_ceil(magnitude).min(full + 1);
+        for degree in first..end {
+            if matches_facial_preset(&effective, preset.id, degree as f32) {
+                return Some((preset.id, degree as f32));
             }
         }
     }

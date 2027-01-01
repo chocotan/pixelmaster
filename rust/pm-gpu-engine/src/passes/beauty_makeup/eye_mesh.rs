@@ -19,6 +19,7 @@ struct Mesh {
     // Proxy extent, template units per proxy pixel, normalized gain.
     scale: [f32; 4],
     transform: [f32; 4],
+    mirror: [u32; 4], // Resolved per-eye U reflection, padded to the WGSL row alignment.
     vertices: [[f32; 4]; 49],
     lid: [[f32; 2]; 24],
     triangles: [u32; 72],
@@ -78,10 +79,15 @@ impl Bindings {
             || f32::from_bits(packed.flags[0]) > 0.;
         let light_active = params.active();
         if let Some(bank) = bank.filter(|_| light_active || guard_eyes) {
-            let (s, c) = params.rotation.to_radians().sin_cos();
-            let transform = [c, s, params.offset[0] / 200., -params.offset[1] / 200.];
+            let poses = params.transforms().map(|pose| {
+                let (s, c) = pose.rotation.to_radians().sin_cos();
+                let transform = [c, s, pose.offset[0] / 200., -pose.offset[1] / 200.];
+                (transform, u32::from(pose.mirror))
+            });
             let [w, h] = bank.extent().map(|v| v as f32);
             for eye in bank.eyes() {
+                // A blink can omit either side, so enumeration order is not a side ID.
+                let (transform, mirror) = poses[eye.side as usize];
                 let gain = if light_active {
                     params.amount * params.gains[eye.side as usize]
                 } else {
@@ -110,6 +116,7 @@ impl Bindings {
                 meshes.push(Mesh {
                     bounds,
                     transform,
+                    mirror: [mirror, 0, 0, 0],
                     scale: [w, h, 110. / eye.radius, gain],
                     vertices,
                     lid: eye.lid,

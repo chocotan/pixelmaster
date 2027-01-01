@@ -16,10 +16,6 @@ pub(super) fn project(
         .multihead_masks_512
         .as_deref()
         .context("missing blemish confidence planes")?;
-    let detail = entry
-        .high_freq_512
-        .as_deref()
-        .context("missing blemish detail plane")?;
     let [l, t, r, b] = area.rect;
     let width = (r - l) as usize;
     let height = (b - t) as usize;
@@ -36,15 +32,13 @@ pub(super) fn project(
         .collect();
     let mut delta = vec![0.; width * height * 3];
     let mut masks = vec![0.; delta.len()];
-    let mut high_freq = vec![0.; delta.len()];
     let mut skin = vec![0.; width * height];
     delta
         .par_chunks_exact_mut(width * 3)
         .zip(masks.par_chunks_exact_mut(width * 3))
-        .zip(high_freq.par_chunks_exact_mut(width * 3))
         .zip(skin.par_chunks_exact_mut(width))
         .enumerate()
-        .for_each(|(y, (((delta_row, heads_row), detail_row), skin_row))| {
+        .for_each(|(y, ((delta_row, heads_row), skin_row))| {
             let (y0, y1, ty) = taps(area.off_y + y, area.full_rh);
             for (x, &(x0, x1, tx)) in xs.iter().enumerate() {
                 let i00 = y0 * edge + x0;
@@ -76,7 +70,6 @@ pub(super) fn project(
                     let i = 3 * x + ch;
                     delta_row[i] = sample(&entry.delta_512) * role_scale;
                     heads_row[i] = sample(heads).clamp(0., 1.);
-                    detail_row[i] = sample(detail);
                 }
             }
         });
@@ -86,6 +79,6 @@ pub(super) fn project(
         body_mask: Some(skin),
         wocan_mask: None,
         multihead_masks: Some(masks),
-        high_freq_rgb: Some(high_freq),
+        high_freq_rgb: None,
     })
 }

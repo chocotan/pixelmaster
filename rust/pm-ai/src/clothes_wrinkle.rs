@@ -4,7 +4,7 @@ pub use cascade::{infer_on, render, render_on, ClothesWrinkleModelOutput};
 
 use crate::{
     inference_cancellation::InferenceRun,
-    session::standalone::{StandaloneTarget, TargetKey},
+    session::{slots::TargetSession, standalone::StandaloneTarget},
 };
 use anyhow::{ensure, Context, Result};
 use ort::{
@@ -12,17 +12,16 @@ use ort::{
     value::{TensorElementType, TensorRef, ValueType},
 };
 use pm_cache::FileStamp;
-use std::{path::Path, sync::Mutex};
+use std::path::Path;
 
 #[derive(PartialEq)]
-struct Key {
+struct ModelFiles {
     guide: FileStamp,
     repair: FileStamp,
-    target: TargetKey,
 }
 
-impl Key {
-    fn capture(models_dir: &Path, target: &StandaloneTarget) -> Result<Self> {
+impl ModelFiles {
+    fn capture(models_dir: &Path) -> Result<Self> {
         let stamp = |name: &str| {
             let path = models_dir.join("retouch").join(name);
             FileStamp::from_path(&path).with_context(|| format!("inspect {}", path.display()))
@@ -30,36 +29,30 @@ impl Key {
         Ok(Self {
             guide: stamp("clothes_wrinkle_guide.onnx")?,
             repair: stamp("clothes_wrinkle_repair.onnx")?,
-            target: target.key.clone(),
         })
     }
 }
 
 struct Pair {
-    key: Key,
     guide: Session,
     repair: Session,
 }
 
-static SESSIONS: Mutex<Option<Pair>> = Mutex::new(None);
+static SESSIONS: TargetSession<ModelFiles, Pair> = TargetSession::new();
 
 pub fn provider_label() -> &'static str {
-    SESSIONS
-        .lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().map(|pair| pair.key.target.label()))
-        .unwrap_or("unloaded")
+    SESSIONS.provider().unwrap_or("unloaded")
 }
 
 pub fn unload_idle_sessions() -> usize {
-    SESSIONS
-        .try_lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
-        .map_or(0, |_| 2)
+    if SESSIONS.try_unload_idle() {
+        2
+    } else {
+        0
+    }
 }
 
-fn load_pair(key: Key, target: &StandaloneTarget) -> Result<Pair> {
+fn load_pair(files: &ModelFiles, target: &StandaloneTarget) -> Result<Pair> {
     let load =
         |file: &FileStamp, inputs: &[(&str, i64)], outputs: &[(&str, i64)]| -> Result<Session> {
             let path = &file.canonical_path;
@@ -86,12 +79,12 @@ fn load_pair(key: Key, target: &StandaloneTarget) -> Result<Pair> {
             Ok(model)
         };
     let guide = load(
-        &key.guide,
+        &files.guide,
         &[("t12", 3)],
         &[("t52", 1), ("t78", 1), ("t92", 1)],
     )?;
-    let repair = load(&key.repair, &[("t26", 3), ("t98", 3)], &[("t109", 3)])?;
-    Ok(Pair { key, guide, repair })
+    let repair = load(&files.repair, &[("t26", 3), ("t98", 3)], &[("t109", 3)])?;
+    Ok(Pair { guide, repair })
 }
 
 fn with_pair<T>(
@@ -99,23 +92,15 @@ fn with_pair<T>(
     target: &mut StandaloneTarget,
     run: impl FnOnce(&mut Pair, InferenceRun) -> Result<T>,
 ) -> Result<T> {
-    let mut slot = SESSIONS
-        .lock()
-        .map_err(|_| anyhow::anyhow!("clothes_wrinkle lock poisoned"))?;
-    let key = Key::capture(models_dir, target)?;
-    if slot.as_ref().is_none_or(|pair| pair.key != key) {
-        *slot = None;
-        let pair = load_pair(key, target)?;
-        ensure!(
-            pair.key == Key::capture(models_dir, target)?,
-            "clothes_wrinkle models or device changed during load"
-        );
-        *slot = Some(pair);
-    }
-    run(
-        slot.as_mut().context("missing clothes_wrinkle sessions")?,
-        target.begin_run()?,
-    )
+    let mut slot = SESSIONS.acquire_files_on(
+        "clothes_wrinkle",
+        target,
+        || ModelFiles::capture(models_dir),
+        load_pair,
+        "clothes_wrinkle models or device changed during load",
+    )?;
+    let cached = slot.as_mut().context("missing clothes_wrinkle sessions")?;
+    run(&mut cached.session, target.begin_run()?)
 }
 
 fn validate_input(name: &str, w: usize, h: usize, unit: usize, data: &[f32]) -> Result<()> {

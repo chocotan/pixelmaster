@@ -44,39 +44,32 @@ impl Session {
         crop_rect_when_no_l3: [u32; 4],
         display_extent: Option<[u32; 2]>,
     ) -> Result<Frame> {
-        let can_gpu = !matches!(view, View::Full) && {
-            let cache_opt = match contain_region_idx {
-                Some(idx) => self.retouch.region_caches.get(idx),
-                None => self.retouch.cache(view),
-            };
-            cache_opt.is_some_and(|c| {
-                gpu_compose::can_use_gpu_composite(
-                    self.engine.as_deref(),
-                    c,
-                    strengths,
-                    keep_texture,
-                )
-            })
+        let target = CacheTarget {
+            view,
+            containing: contain_region_idx,
         };
+        let can_gpu = !matches!(view, View::Full)
+            && gpu_compose::can_use_gpu_composite(
+                self.engine.as_deref(),
+                target.get(&self.retouch)?,
+                strengths,
+                keep_texture,
+            );
         if can_gpu {
             let engine_box = self.engine.take().context("renderer unavailable")?;
             let readback_before = engine_box.readback_ms_total();
             engine_box.set_cancellation_flag(Some(self.cancel.operation_flag()));
             let started = Instant::now();
-            let gpu_res = {
+            let gpu_res = (|| {
                 let rt = &mut self.retouch;
-                let cache = match contain_region_idx {
-                    Some(idx) => &mut rt.region_caches[idx],
-                    None => match view {
-                        View::Region { .. } => rt.region_caches.last_mut().unwrap(),
-                        _ => rt.caches[view.slot()].as_mut().unwrap(),
-                    },
-                };
-                let makeup_assets = gpu_compose::prepare_makeup_protect_assets(
+                let cache = target.get_mut(&mut rt.caches[..], &mut rt.region_caches)?;
+                let makeup_assets = gpu_compose::prepare_protection(
                     cache,
                     &mut rt.makeup_protect_masks,
                     strengths,
-                );
+                    &self.cancel,
+                )?;
+                self.cancel.check()?;
                 let l2_offset = live_l3.map_or([0, 0], |_| {
                     [crop_rect_when_no_l3[0], crop_rect_when_no_l3[1]]
                 });
@@ -96,7 +89,7 @@ impl Session {
                     crop_rect_when_no_l3,
                     display_extent,
                 )
-            };
+            })();
             engine_box.set_cancellation_flag(None);
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
             let readback = readback_before
@@ -105,9 +98,11 @@ impl Session {
             self.engine = Some(engine_box);
             crate::pipeline::record_backend_timings(self, elapsed, readback);
             let mut out = gpu_res?;
-            pm_ai::portrait_trace::event("retouch_gpu_compose", || serde_json::json!({
-                "interactive": interactive, "elapsed_ms": elapsed,
-            }));
+            pm_ai::portrait_trace::event("retouch_gpu_compose", || {
+                serde_json::json!({
+                    "interactive": interactive, "elapsed_ms": elapsed,
+                })
+            });
             self.cancel.check()?;
             out.gpu_ms = self.diagnostics.timings.backend_wall_ms;
             if live_l3.is_none()
@@ -117,13 +112,7 @@ impl Session {
                 let sub_key = compose_sub_key(sub);
                 let keep_tex_q = crate::retouch::keys::keep_texture_key(keep_texture);
                 let rt = &mut self.retouch;
-                let cache = match contain_region_idx {
-                    Some(idx) => &mut rt.region_caches[idx],
-                    None => match view {
-                        View::Region { .. } => rt.region_caches.last_mut().unwrap(),
-                        _ => rt.caches[view.slot()].as_mut().unwrap(),
-                    },
-                };
+                let cache = target.get_mut(&mut rt.caches[..], &mut rt.region_caches)?;
                 if crop_rect_when_no_l3 == [0, 0, cache.base.width, cache.base.height]
                     && out.width == cache.base.width
                     && out.height == cache.base.height
@@ -143,13 +132,8 @@ impl Session {
         let compose_started = Instant::now();
         let (base_id, l2_id, base_w, base_h, l2_arc) = {
             let cancel = self.cancel.clone();
-            let cache = match contain_region_idx {
-                Some(idx) => &mut self.retouch.region_caches[idx],
-                None => match view {
-                    View::Region { .. } => self.retouch.region_caches.last_mut().unwrap(),
-                    _ => self.retouch.caches[view.slot()].as_mut().unwrap(),
-                },
-            };
+            let rt = &mut self.retouch;
+            let cache = target.get_mut(&mut rt.caches[..], &mut rt.region_caches)?;
             gpu_compose::materialize_gpu512_stages(cache, strengths, None, &cancel)?;
             let (l2_id, l2_arc) = ensure_composed_l2_arc(
                 cache,
@@ -159,24 +143,27 @@ impl Session {
                 view,
                 strict_upstream,
             )?;
-            (cache.base_id, l2_id, cache.base.width, cache.base.height, l2_arc)
+            (
+                cache.base_id,
+                l2_id,
+                cache.base.width,
+                cache.base.height,
+                l2_arc,
+            )
         };
         let compose_ms = compose_started.elapsed().as_secs_f64() * 1000.0;
         self.diagnostics.timings.cpu_compose_ms += compose_ms;
         self.diagnostics.detailed.l2_compose_ms += compose_ms;
 
         #[cfg(feature = "wgpu-backend")]
-        if let Some(l3) = live_l3.filter(|_| {
+        if let (Some(l3), Some(engine)) = (
+            live_l3,
             self.engine
                 .as_deref()
-                .is_some_and(|e| e.supports_gpu_retouch_composite())
-        }) {
+                .filter(|e| e.supports_gpu_retouch_composite()),
+        ) {
             let l2_offset = [crop_rect_when_no_l3[0], crop_rect_when_no_l3[1]];
-            let engine = self.engine.as_deref().unwrap();
-            let cache_ref = match contain_region_idx {
-                Some(idx) => &self.retouch.region_caches[idx],
-                None => self.retouch.cache(view).context("missing retouch cache for display")?,
-            };
+            let cache_ref = target.get(&self.retouch)?;
             let transfer_started = Instant::now();
             let rgba = engine.transfer_l3_rgba8_for_display(
                 Some((base_id, l2_id)),
@@ -205,10 +192,7 @@ impl Session {
 
         let out = if let Some(l3) = live_l3 {
             let l2_offset = [crop_rect_when_no_l3[0], crop_rect_when_no_l3[1]];
-            let base_rgba = match contain_region_idx {
-                Some(idx) => &self.retouch.region_caches[idx].base.rgba,
-                None => &self.retouch.cache(view).context("missing retouch cache for transfer")?.base.rgba,
-            };
+            let base_rgba = &target.get(&self.retouch)?.base.rgba;
             let transfer_started = Instant::now();
             let mut out = transfer_l3_after_l2_slices(
                 base_rgba,

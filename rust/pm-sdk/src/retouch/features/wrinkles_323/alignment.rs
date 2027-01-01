@@ -5,8 +5,8 @@ use super::{
     Points194, NOSTRIL_RING_IDX,
 };
 use crate::masks::hlf::fill_polygon_u8;
-use crate::retouch::features::Context;
-use anyhow::{ensure, Result};
+use crate::retouch::features::{affine, Context};
+use anyhow::Result;
 use pm_ai::wrinkles_323::{WRINKLES_323_CANON, WRINKLES_323_SIDE};
 use rayon::prelude::*;
 
@@ -126,26 +126,13 @@ struct Sim2D {
 
 impl Sim2D {
     fn fit(src: &Points194, dst: &Points194, mirrored: bool) -> Result<Self> {
-        let x_sign = if mirrored { -1.0 } else { 1.0 };
-        let mean = |p: &Points194, c: usize| p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.0;
-        let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
-        let (mut xx, mut yy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0);
-        for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (x_sign * (f64::from(s[0]) - sx), f64::from(s[1]) - sy);
-            let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
-            xx += x * x;
-            yy += y * y;
-            dot += x * u + y * v;
-            cross += x * v - y * u;
-        }
-        let var = xx + yy;
-        ensure!(var > 1e-8, "WrinklesMain323 degenerate 194 landmarks");
-        let (a, b) = (dot / var, cross / var);
-        let det = a * a + b * b;
-        ensure!(
-            det.is_finite() && det > 1e-12,
-            "WrinklesMain323 singular similarity"
-        );
+        let affine::HorizontalFit {
+            a,
+            b,
+            x_sign,
+            source: [sx, sy],
+            target: [dx, dy],
+        } = affine::fit_horizontal(src, dst, mirrored, "WrinklesMain323")?;
         Ok(Self {
             a,
             b,

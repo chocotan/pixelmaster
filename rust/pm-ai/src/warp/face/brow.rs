@@ -8,12 +8,14 @@ use super::encode::{
     LM_L_BROW_HEAD, LM_L_BROW_PEAK, LM_L_BROW_TAIL, LM_R_BROW_HEAD, LM_R_BROW_PEAK, LM_R_BROW_TAIL,
 };
 use crate::warp::{
-    add2, dot, len, mul, sub, LiquifyParams, WarpOp, PROTECT_MOUTH, PROTECT_NOSE,
-    PROTECT_SEM_EYES, PROTECT_SEM_GLASSES, PROTECT_SEM_HEAD,
+    add2, dot, len, mul, sub, LiquifyParams, Protect, WarpOp,
 };
 
-const PROTECT_BROW: u32 =
-    PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_EYES | PROTECT_SEM_HEAD | PROTECT_SEM_GLASSES;
+const PROTECT_BROW: Protect = Protect::NOSE
+    .union(Protect::MOUTH)
+    .union(Protect::SEM_EYES)
+    .union(Protect::SEM_HEAD)
+    .union(Protect::SEM_GLASSES);
 
 /// Section 13: Eyebrow Geometry (`brow_height`, `brow_thick`, `brow_len`, `brow_tilt`, `brow_tail`).
 pub(super) fn collect_brow_core_ops(

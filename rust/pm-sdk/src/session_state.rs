@@ -104,40 +104,37 @@ impl DecodedLruCache {
         Self { capacity, ..Self::new(u64::MAX) }
     }
 
-    #[allow(dead_code)]
-    pub fn has_candidate(&self, path: &std::path::Path, stamp: (u64, std::time::SystemTime)) -> bool {
-        self.entries.iter().any(|(p, v, _, _)| p == path && v.stamp == stamp)
-    }
-
     pub fn get_by_stamp(
         &mut self,
         path: &std::path::Path,
         stamp: (u64, std::time::SystemTime),
     ) -> Option<(SourceVersion, Arc<pm_engine::DecodedImage>, Option<RawColorMeta>)> {
+        self.get_matching(path, |v| v.stamp == stamp)
+    }
+
+    fn get_matching(
+        &mut self,
+        path: &std::path::Path,
+        matches_version: impl Fn(&SourceVersion) -> bool,
+    ) -> Option<(SourceVersion, Arc<pm_engine::DecodedImage>, Option<RawColorMeta>)> {
         let pos = self
             .entries
             .iter()
-            .position(|(p, v, _, _)| p == path && v.stamp == stamp)?;
+            .position(|(p, v, _, _)| p == path && matches_version(v))?;
         let item = self.entries.remove(pos);
         let out = (item.1, item.2.clone(), item.3.clone());
         self.entries.push(item);
         Some(out)
     }
 
-    #[allow(dead_code)]
-    pub fn get(
+    #[cfg(test)]
+    fn get(
         &mut self,
         path: &std::path::Path,
         version: SourceVersion,
     ) -> Option<(Arc<pm_engine::DecodedImage>, Option<RawColorMeta>)> {
-        let pos = self
-            .entries
-            .iter()
-            .position(|(p, v, _, _)| p == path && *v == version)?;
-        let item = self.entries.remove(pos);
-        let out = (item.2.clone(), item.3.clone());
-        self.entries.push(item);
-        Some(out)
+        self.get_matching(path, |v| *v == version)
+            .map(|(_, decoded, metadata)| (decoded, metadata))
     }
 
     pub fn insert(
@@ -289,7 +286,7 @@ impl LoadedDocument {
 }
 
 /// Dirty-tracking signatures, DCP profile cache, and base preview frame cache
-/// kept synchronized with the active Halide renderer session.
+/// kept synchronized with the active renderer session.
 pub(crate) struct RendererSyncState {
     pub active_dcp_key: Option<(String, i32)>,
     pub active_dcp_wb: Option<(i32, i32)>,
@@ -307,11 +304,14 @@ pub(crate) struct RendererSyncState {
         Arc<pm_engine::DecodedImage>,
     )>,
     pub preview_hlf: pm_cache::WeakOwnerCache<PhotoAnalysis, Arc<crate::masks::HlfAtlas>>,
-    pub last_active_face: f32,
-    pub last_makeup_protect: bool,
+    /// None means the selection binding is stale or has never been published.
+    pub last_active_face: Option<pm_render_contract::semantics::ActiveFace>,
+    pub last_face_protection: Option<crate::retouch::makeup_protect::PortraitProtection>,
+    /// A rejected installation may have replaced only part of the accepted analysis.
+    pub analysis_rollback: Option<crate::pipeline::AnalysisWrites>,
     pub skin_texture: Option<crate::masks::skin_texture::Published>,
     pub last_geometry_sig: Vec<f32>,
-    pub gingiva_key: Option<(u64, u32, [u32; 2], u64)>,
+    pub gingiva_key: Option<crate::session::gingiva::GingivaKey>,
     pub body_support_sig: Vec<f32>,
     pub gpu_warp_deferred: bool,
     pub geometry_body_support: Option<pm_ai::warp::BodySupportReport>,
@@ -347,8 +347,9 @@ impl Default for RendererSyncState {
             dcp_cache: HashMap::new(),
             dcp_100_cache: None,
             preview_hlf: pm_cache::WeakOwnerCache::new(4),
-            last_active_face: -2.0,
-            last_makeup_protect: false,
+            last_active_face: None,
+            last_face_protection: None,
+            analysis_rollback: None,
             skin_texture: None,
             last_geometry_sig: Vec::new(),
             gingiva_key: None,
@@ -379,6 +380,21 @@ impl Default for RendererSyncState {
 }
 
 impl RendererSyncState {
+    /// A source reload replaces the renderer's host copies as well as GPU
+    /// residency. An ordinary VRAM trim leaves these signatures valid.
+    pub(crate) fn invalidate_source_sidecars(&mut self) {
+        self.analysis_rollback = None;
+        self.last_optical_lut_sig = None;
+        self.last_optical_request = None;
+        self.active_optical_lut = None;
+        self.last_relight_sig = None;
+        self.last_relight_hash = None;
+        self.relight_revision = self.relight_revision.wrapping_add(1);
+        self.active_relight_anchor = None;
+        self.base_preview_cache = None;
+        self.base_preview_artifact = None;
+    }
+
     /// Reset per-photo dirty signatures and preview cache while retaining parsed DCP files.
     pub fn reset_for_photo(&mut self) {
         self.active_dcp_key = None;
@@ -387,20 +403,14 @@ impl RendererSyncState {
         self.dcp_100_cache = None;
         #[cfg(feature = "wgpu-backend")]
         self.raw_owned.reset_for_photo();
-        self.last_active_face = -2.0;
-        self.last_makeup_protect = false;
+        self.last_active_face = None;
+        self.last_face_protection = None;
         self.skin_texture = None;
         self.last_geometry_sig.clear();
         self.body_support_sig.clear();
         self.gpu_warp_deferred = false;
         self.geometry_body_support = None;
-        self.last_optical_lut_sig = None;
-        self.last_optical_request = None;
-        self.active_optical_lut = None;
-        self.last_relight_sig = None;
-        self.last_relight_hash = None;
-        self.relight_revision = self.relight_revision.wrapping_add(1);
-        self.active_relight_anchor = None;
+        self.invalidate_source_sidecars();
         self.last_curves_sig.clear();
         self.active_luts = Default::default();
         self.last_local_pro_grading_sig = None;
@@ -409,8 +419,6 @@ impl RendererSyncState {
         self.last_global_curves = None;
         self.last_local_curves.clear();
         self.denoise_ready = None;
-        self.base_preview_cache = None;
-        self.base_preview_artifact = None;
         self.last_params = None;
     }
 

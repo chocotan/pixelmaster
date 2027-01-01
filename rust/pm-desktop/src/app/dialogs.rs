@@ -1,5 +1,5 @@
 use super::{workspace::CopiedSettings, *};
-use crate::style::{shortcut_label, COMMAND_KEY};
+use crate::shortcuts::CommandId as Cmd;
 use crate::{filmstrip::BatchScope, library::widgets::Palette};
 use pm_engine::{
     presets::EditPreset,
@@ -52,7 +52,7 @@ impl Desktop {
                 self.editor.gesture = true;
                 self.commit(Some("重置全局调整"));
                 if self.error.is_none() {
-                    self.notify(shortcut_label("已重置全局调整 · Ctrl+Z 可撤销"));
+                    self.notify(Cmd::Undo.hint(crate::i18n::tr("已重置全局调整")));
                 }
             }
             Err(e) => {
@@ -82,7 +82,7 @@ impl Desktop {
         self.editor.gesture = true;
         self.commit(Some("重置人像美颜"));
         if self.error.is_none() {
-            self.notify(shortcut_label("已重置人像美颜 · Ctrl+Z 可撤销"));
+            self.notify(Cmd::Undo.hint(crate::i18n::tr("已重置人像美颜")));
         }
     }
 
@@ -233,7 +233,7 @@ impl Desktop {
                     confirmed = true;
                 }
             });
-            if confirmed && self.finish_exclusive_activity(true) {
+            if confirmed && self.settle_activity() {
                 self.commit(None);
                 let doc = self.doc.as_mut().unwrap();
                 if i < doc.project.photos.len() {

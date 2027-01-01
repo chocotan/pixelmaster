@@ -218,8 +218,7 @@ pub(super) fn panel(
             ui,
             ui.id().with("local-reset-all"),
             r.with_min_x(r.right() - reset_w),
-        )
-        .on_hover_text(tr("重置当前蒙版局部参数"));
+        );
         reset.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,

@@ -91,16 +91,12 @@ impl PreparedRoi {
         completed: &mut Vec<CachedFeatureDelta512>,
     ) -> Result<ComputedRoi512> {
         let started = Instant::now();
-        let (delta, wocan, multihead, high_freq) = match prediction {
+        let (delta, wocan, multihead) = match prediction {
             Prediction::Rgb(mut delta) => {
                 let wocan = self.refine(cache, request, &mut delta)?;
-                (delta, wocan, None, None)
+                (delta, wocan, None)
             }
-            Prediction::Blemish {
-                delta,
-                masks,
-                high_freq,
-            } => (delta, None, Some(masks), Some(high_freq)),
+            Prediction::Blemish { delta, masks } => (delta, None, Some(masks)),
         };
         let entry_idx = completed.len();
         completed.push(CachedFeatureDelta512 {
@@ -110,7 +106,8 @@ impl PreparedRoi {
             mask_512: self.mask_ref.mask_512.pixels().into(),
             wocan_512: wocan.map(Into::into),
             multihead_masks_512: multihead.map(Into::into),
-            high_freq_512: high_freq.map(Into::into),
+            // The cache format still accepts the optional detail plane from older builds.
+            high_freq_512: None,
         });
         trace_cpu_phase(request.stage, "delta_refine_freeze", started, 0.0);
         Ok(ComputedRoi512 {

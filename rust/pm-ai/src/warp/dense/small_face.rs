@@ -2,8 +2,8 @@
 mod face3d;
 
 use super::{smoothstep, SemanticWarpGuard};
-use crate::geometry::orient2d;
 use crate::warp::{FaceFrame, LiquifyParams};
+use crate::warp::kernel::{fill_cavity, incircle_det, CroppedDisplacement, RasterTriangle};
 use crate::Face;
 use crate::anatomy::lm194;
 use crate::warp::uv_mesh::{resolve_194_points, FaceUvAtlas};
@@ -55,20 +55,6 @@ fn select_head_pose_class(pts194: &[[f32; 2]; 194]) -> usize {
     0
 }
 
-#[inline]
-fn in_ccw_circumcircle(a: [f64; 2], b: [f64; 2], c: [f64; 2], p: [f64; 2]) -> bool {
-    let ax = a[0] - p[0];
-    let ay = a[1] - p[1];
-    let bx = b[0] - p[0];
-    let by = b[1] - p[1];
-    let cx = c[0] - p[0];
-    let cy = c[1] - p[1];
-    let det = (ax * ax + ay * ay) * (bx * cy - by * cx)
-        - (bx * bx + by * by) * (ax * cy - ay * cx)
-        + (cx * cx + cy * cy) * (ax * by - ay * bx);
-    det > 1e-9
-}
-
 /// Deterministic Bowyer-Watson 2D Delaunay triangulation for small landmark meshes (<= 256 pts).
 fn delaunay_2d(pts: &[[f32; 2]]) -> Vec<[usize; 3]> {
     let n = pts.len();
@@ -108,7 +94,7 @@ fn delaunay_2d(pts: &[[f32; 2]]) -> Vec<[usize; 3]> {
         let mut bad_edges: Vec<[usize; 2]> = Vec::new();
         let mut kept: Vec<[usize; 3]> = Vec::with_capacity(tris.len());
         for t in tris.drain(..) {
-            if in_ccw_circumcircle(coords[t[0]], coords[t[1]], coords[t[2]], p) {
+            if incircle_det(coords[t[0]], coords[t[1]], coords[t[2]], p) > 1e-9 {
                 bad_edges.push([t[0], t[1]]);
                 bad_edges.push([t[1], t[2]]);
                 bad_edges.push([t[2], t[0]]);
@@ -117,27 +103,7 @@ fn delaunay_2d(pts: &[[f32; 2]]) -> Vec<[usize; 3]> {
             }
         }
         tris = kept;
-        for i in 0..bad_edges.len() {
-            let e = bad_edges[i];
-            let mut shared = false;
-            for (j, other) in bad_edges.iter().enumerate() {
-                if i != j
-                    && ((e[0] == other[0] && e[1] == other[1])
-                        || (e[0] == other[1] && e[1] == other[0]))
-                {
-                    shared = true;
-                    break;
-                }
-            }
-            if !shared {
-                let o = orient2d(coords[e[0]], coords[e[1]], p);
-                if o > 1e-10 {
-                    tris.push([e[0], e[1], p_idx]);
-                } else if o < -1e-10 {
-                    tris.push([e[1], e[0], p_idx]);
-                }
-            }
-        }
+        fill_cavity(&mut tris, &bad_edges, &coords, p_idx, 1e-10);
     }
 
     tris.retain(|t| t[0] < n && t[1] < n && t[2] < n);
@@ -373,14 +339,11 @@ impl WarpLayer {
         let fscale_y = fh_grid as f32 / sh_safe;
 
         struct SmallTri {
-            p0: [f32; 2],
-            p1: [f32; 2],
-            p2: [f32; 2],
+            raster: RasterTriangle,
             d0: [f32; 2],
             d1: [f32; 2],
             d2: [f32; 2],
             inv_w: [f32; 3],
-            inv_det: f32,
             min_x: usize,
             max_x: usize,
             min_y: usize,
@@ -397,22 +360,13 @@ impl WarpLayer {
             {
                 continue;
             }
-            let p0 = [
-                (dst[i0][0] + 0.5) * fscale_x - 0.5,
-                (dst[i0][1] + 0.5) * fscale_y - 0.5,
-            ];
-            let p1 = [
-                (dst[i1][0] + 0.5) * fscale_x - 0.5,
-                (dst[i1][1] + 0.5) * fscale_y - 0.5,
-            ];
-            let p2 = [
-                (dst[i2][0] + 0.5) * fscale_x - 0.5,
-                (dst[i2][1] + 0.5) * fscale_y - 0.5,
-            ];
-            let det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
-            if det.abs() < 1e-5 {
+            let [p0, p1, p2] = [i0, i1, i2].map(|i| [
+                (dst[i][0] + 0.5) * fscale_x - 0.5,
+                (dst[i][1] + 0.5) * fscale_y - 0.5,
+            ]);
+            let Some(raster) = RasterTriangle::new([p0, p1, p2], 1e-5) else {
                 continue;
-            }
+            };
             let min_x = p0[0].min(p1[0]).min(p2[0]).floor().clamp(0.0, (fw - 1) as f32) as usize;
             let max_x = p0[0].max(p1[0]).max(p2[0]).ceil().clamp(0.0, (fw - 1) as f32) as usize;
             let min_y =
@@ -420,14 +374,11 @@ impl WarpLayer {
             let max_y =
                 p0[1].max(p1[1]).max(p2[1]).ceil().clamp(0.0, (fh_grid - 1) as f32) as usize;
             active_tris.push(SmallTri {
-                p0,
-                p1,
-                p2,
+                raster,
                 d0,
                 d1,
                 d2,
                 inv_w: inv_w.map_or([1.0; 3], |w| [w[i0], w[i1], w[i2]]),
-                inv_det: 1.0 / det,
                 min_x,
                 max_x,
                 min_y,
@@ -485,33 +436,17 @@ impl WarpLayer {
                     }
                     let ry0 = tri.min_y.max(y_start);
                     let ry1 = tri.max_y.min(y_end - 1);
-                    let p0 = tri.p0;
-                    let p1 = tri.p1;
-                    let p2 = tri.p2;
                     let d0 = tri.d0;
                     let d1 = tri.d1;
                     let d2 = tri.d2;
-                    let inv_det = tri.inv_det;
                     for py_i in ry0..=ry1 {
                         let py = py_i as f32;
                         let vd_y = (py + 0.5) * inv_fscale_y - 0.5;
                         let row_off = (py_i - y_start) * rw * 2;
                         for px_i in tri.min_x..=tri.max_x {
                             let px = px_i as f32;
-                            let w0 = ((p1[0] - px) * (p2[1] - py)
-                                - (p2[0] - px) * (p1[1] - py))
-                                * inv_det;
-                            if w0 < -1e-4 {
-                                continue;
-                            }
-                            let w1 = ((p2[0] - px) * (p0[1] - py)
-                                - (p0[0] - px) * (p2[1] - py))
-                                * inv_det;
-                            if w1 < -1e-4 {
-                                continue;
-                            }
-                            let w2 = 1.0 - w0 - w1;
-                            if w2 < -1e-4 {
+                            let [w0, w1, w2] = tri.raster.weights(px, py);
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                                 continue;
                             }
                             let w0 = w0.max(0.0);
@@ -579,37 +514,13 @@ impl WarpLayer {
     }
 
     #[inline]
-    fn sample_grid(&self, x: usize, y: usize) -> (f32, f32) {
-        if x < self.ox || y < self.oy {
-            return (0.0, 0.0);
-        }
-        let lx = x - self.ox;
-        let ly = y - self.oy;
-        if lx >= self.rw || ly >= self.rh {
-            return (0.0, 0.0);
-        }
-        let i = (ly * self.rw + lx) * 2;
-        (self.xy[i], self.xy[i + 1])
-    }
-
-    #[inline]
     fn eval(&self, sx: f32, sy: f32, fscale_x: f32, fscale_y: f32) -> (f32, f32) {
-        let fx = ((sx + 0.5) * fscale_x - 0.5).clamp(0.0, (self.fw - 1) as f32);
-        let fy = ((sy + 0.5) * fscale_y - 0.5).clamp(0.0, (self.fh - 1) as f32);
-        let x0 = fx.floor() as usize;
-        let y0 = fy.floor() as usize;
-        let x1 = (x0 + 1).min(self.fw - 1);
-        let y1 = (y0 + 1).min(self.fh - 1);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let (dx00, dy00) = self.sample_grid(x0, y0);
-        let (dx10, dy10) = self.sample_grid(x1, y0);
-        let (dx01, dy01) = self.sample_grid(x0, y1);
-        let (dx11, dy11) = self.sample_grid(x1, y1);
-        let dx_t = dx00 + (dx10 - dx00) * tx;
-        let dx_b = dx01 + (dx11 - dx01) * tx;
-        let dy_t = dy00 + (dy10 - dy00) * tx;
-        let dy_b = dy01 + (dy11 - dy01) * tx;
-        (dx_t + (dx_b - dx_t) * ty, dy_t + (dy_b - dy_t) * ty)
+        CroppedDisplacement {
+            grid: [self.fw, self.fh],
+            origin: [self.ox, self.oy],
+            size: [self.rw, self.rh],
+            xy: &self.xy,
+        }
+        .sample([sx, sy], [fscale_x, fscale_y])
     }
 }

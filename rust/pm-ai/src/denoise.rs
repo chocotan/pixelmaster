@@ -1,5 +1,5 @@
 //! LightCraft's pinned RawNIND Bayer weights, executed by PixelMaster's ONNX
-//! runtime. All Bayer normalization, gain and image composition belong to AOT.
+//! runtime. The RAW pipeline owns Bayer normalization, gain and image composition.
 use crate::tensor_boundary::PreparedModelExecutor;
 use anyhow::Result;
 use ort::session::Session;

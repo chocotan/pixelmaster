@@ -99,7 +99,7 @@ fn local_overlay(
     (analysis.proxy_width, analysis.proxy_height, rgba)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn build_local_overlay_rgba_with_liquify(
     analysis: &PhotoAnalysis,
     params: &AdjustParams,

@@ -15,6 +15,7 @@ mod area_resize;
 pub mod portrait_trace;
 pub mod body_condition_inputs;
 pub mod body_condition_v1;
+mod body_model;
 pub mod body_parser;
 pub mod body_shaping_local_v1;
 pub mod body_shaping_local_v1_inputs;
@@ -194,15 +195,11 @@ pub fn f16_to_rgb8(width: u32, height: u32, px: &[u8]) -> image::RgbImage {
             let r = half::f16::from_le_bytes([px[i], px[i + 1]]).to_f32();
             let g = half::f16::from_le_bytes([px[i + 2], px[i + 3]]).to_f32();
             let b = half::f16::from_le_bytes([px[i + 4], px[i + 5]]).to_f32();
-            img.put_pixel(
-                x,
-                y,
-                image::Rgb([
-                    (r.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8,
-                    (g.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8,
-                    (b.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8,
-                ]),
-            );
+            // This analyzer truncates fractional codes. The mask guide rounds them.
+            let rgb = [r, g, b].map(|v| {
+                (pm_render_contract::color::linear_to_gamma22_clamped(v) * 255.0) as u8
+            });
+            img.put_pixel(x, y, image::Rgb(rgb));
         }
     }
     img

@@ -28,6 +28,55 @@ const LM194_FOREHEAD_START: usize = 142;
 const LM194_FOREHEAD_TOP: usize = 153;
 const LM194_OUTER_CONTOUR_RANGE: Range<usize> = 109..165;
 
+pub(super) const RING_STEP: f32 = 0.1;
+pub(super) const RING_COUNT: usize = 5;
+pub(super) const RING_LEN: usize = 56;
+pub(super) const RING_START: usize = 246;
+const BASE_CONTOUR: usize = 115;
+
+/// Positions grow in the temple frame. Live area measurements keep their
+/// separate isotropic expansion around the nose tip.
+pub(super) const POSITION_GROWTH: [f32; 2] = [2.75, 1.5];
+
+fn position_matrix(vx: f32, vy: f32) -> [f32; 4] {
+    const TEMPLE_AXIS: [f32; 2] = [306., -4.6];
+    let [x, y] = TEMPLE_AXIS;
+    let vlen = vx.hypot(vy).max(1e-8);
+    let angle = ((vx * x + vy * y) / (vlen * x.hypot(y))).clamp(-1., 1.).acos();
+    let phi = if vy * x - vx * y < 0. { angle } else { -angle };
+    let (sp, cp) = phi.sin_cos();
+    let [horizontal, vertical] = POSITION_GROWTH;
+    let (x_neg_sin, y_sin, y_cos, x_cos) =
+        (-sp * horizontal, sp * vertical, cp * vertical, cp * horizontal);
+    // R(-phi) * diag(horizontal, vertical) * R(phi).
+    [
+        x_cos * cp + y_sin * sp, x_neg_sin * cp + y_cos * sp,
+        x_cos * (-sp) + y_sin * cp, x_neg_sin * (-sp) + y_cos * cp,
+    ]
+}
+
+/// Used for both the live position mesh and the project-authored UV
+/// template. The first 246 points contain the original 56-point contour.
+pub(super) fn append_position_rings(out: &mut Vec<[f32; 2]>) {
+    let contour = |i: usize| out[BASE_CONTOUR + i - LM194_JAW_START];
+    let cx = 0.5 * (contour(139)[0] + contour(111)[0]);
+    let cy = 0.5 * (contour(LM194_FOREHEAD_TOP)[1] + contour(LM194_CHIN_TIP)[1]);
+    let [vx, vy] = sub2(contour(LM194_TEMPLE_R), contour(LM194_TEMPLE_L));
+    append_rings(out, [cx, cy], position_matrix(vx, vy));
+}
+
+fn append_rings(out: &mut Vec<[f32; 2]>, [cx, cy]: [f32; 2], [m00, m01, m10, m11]: [f32; 4]) {
+    debug_assert_eq!(out.len(), RING_START);
+    for ring in 1..=RING_COUNT {
+        let step = ring as f32 * RING_STEP;
+        for j in 0..RING_LEN {
+            let c = out[BASE_CONTOUR + j];
+            let (dx, dy) = ((c[0] - cx) * step, (c[1] - cy) * step);
+            out.push([dx * m00 + dy * m01 + c[0], dx * m10 + dy * m11 + c[1]]);
+        }
+    }
+}
+
 const CHEEK_CUSTOM_T: [&[f64]; 4] = [
     &[0.0, 0.25, 0.55, 0.7, 0.8, 0.9, 1.0],
     &[0.0, 0.25, 0.6, 0.8, 0.9, 1.0],
@@ -256,12 +305,15 @@ fn expand_cheek(pts: &[[f32; 2]; LM194_COUNT], spec: CheekSpec<'_>, out: &mut Ve
     out.push(lerp2(pts[spec.mouth_jaw], pts[spec.mouth_corner], 2.0 / 3.0));
 }
 
+pub(super) enum MeshExpansion {
+    Position,
+    Scale,
+}
+
 pub(super) fn expand_194_to_526(
     pts: &[[f32; 2]; LM194_COUNT],
-    for_scale: bool,
-    ring_step: f32,
     yaw_deg: f32,
-    rc: &[f32; 8],
+    expansion: MeshExpansion,
 ) -> [[f32; 2]; NUM_VERTS] {
     let mut out = Vec::with_capacity(NUM_VERTS);
 
@@ -345,28 +397,9 @@ pub(super) fn expand_194_to_526(
     }
 
     // Block 11: 5 outer rings × 56 contour vertices [246..525] (280 verts)
-    let (cx, cy, m00, m01, m10, m11) = if for_scale {
-        (pts[LM194_NOSE_TIP][0], pts[LM194_NOSE_TIP][1], 1.0f32, 0.0f32, 0.0f32, 1.0f32)
-    } else {
-        let cx = 0.5 * (pts[139][0] + pts[111][0]);
-        let cy = 0.5 * (pts[LM194_FOREHEAD_TOP][1] + pts[LM194_CHIN_TIP][1]);
-        let vx = pts[LM194_TEMPLE_R][0] - pts[LM194_TEMPLE_L][0];
-        let vy = pts[LM194_TEMPLE_R][1] - pts[LM194_TEMPLE_L][1];
-        let vlen = vx.hypot(vy).max(1e-8);
-        let dot_v = ((vx * rc[1] + rc[0] * vy) / (vlen * rc[2])).clamp(-1.0, 1.0);
-        let ang = dot_v.acos();
-        let phi = if vy * rc[1] + vx * rc[3] < 0.0 { ang } else { -ang };
-        let (sp, cp) = phi.sin_cos();
-        let (v28, v26, v36, v32) = (sp * rc[6] * 0.5, sp * rc[5] * 0.5, cp * rc[4] * 0.5, cp * rc[7] * 0.5);
-        (cx, cy, v32 * cp + v26 * sp, v28 * cp + v36 * sp, v32 * (-sp) + v26 * cp, v28 * (-sp) + v36 * cp)
-    };
-    let contour_base: Vec<[f32; 2]> = out[115..171].to_vec();
-    for ring in 1..=5 {
-        let step = ring as f32 * ring_step;
-        for &c in &contour_base {
-            let (dx, dy) = ((c[0] - cx) * step, (c[1] - cy) * step);
-            out.push([dx * m00 + dy * m01 + c[0], dx * m10 + dy * m11 + c[1]]);
-        }
+    match expansion {
+        MeshExpansion::Position => append_position_rings(&mut out),
+        MeshExpansion::Scale => append_rings(&mut out, pts[LM194_NOSE_TIP], [1., 0., 0., 1.]),
     }
 
     debug_assert_eq!(out.len(), NUM_VERTS);

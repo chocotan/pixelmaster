@@ -65,7 +65,7 @@ pub fn shader_sources_from_all_components(
     let mut exit = exit.to_owned();
     if format == wgpu::TextureFormat::Rgba16Float {
         exit = crate::passes::precision::nearest_even_fp16(
-            &exit.replace("rgba32float", "rgba16float"),
+            &crate::passes::precision::storage_format(&exit, &["output_image"], format),
             "output_image",
         );
     }

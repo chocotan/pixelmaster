@@ -6,7 +6,7 @@ use image::{Rgb, RgbImage, RgbaImage};
 use pm_render_contract::RenderExtent;
 use pm_sdk::{
     liquify::{LiquifyBrushMode as Mode, LiquifyDab},
-    ExportOptions, Recipe, RenderFidelity, Session, ViewportJob,
+    Recipe, RenderFidelity, Session, ViewportJob,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -464,16 +464,7 @@ fn history(out: &Path, session: &mut Session, input: &Path, base: &RgbaImage) ->
     )?;
 
     let path = out.join("export.png");
-    session.export(
-        &Recipe::default(),
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(path)?.into_rgba8();
+    let exported = qa::export_png(session, &Recipe::default(), &path)?;
     let mismatch = exported
         .pixels()
         .zip(pushed.pixels())

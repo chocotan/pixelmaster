@@ -347,24 +347,6 @@ pub(crate) fn compute_relative_warp_grid_with_support_and_optical(
 
 /// Relative UV displacement grid over a rendered RGBA8 base. Reuse the
 /// settled mappings, including the quarter-source HeadNarrow lattice.
-#[allow(dead_code)]
-pub(crate) fn compute_relative_warp_grid_cached_768(
-    analysis: &PhotoAnalysis,
-    base_params: &AdjustParams,
-    live_params: &AdjustParams,
-    grid_w: u32,
-    grid_h: u32,
-) -> Result<Vec<f32>> {
-    compute_relative_warp_grid_cached_768_with_optical(
-        analysis,
-        base_params,
-        live_params,
-        None,
-        grid_w,
-        grid_h,
-    )
-}
-
 pub(crate) fn compute_relative_warp_grid_cached_768_with_optical(
     analysis: &PhotoAnalysis,
     base_params: &AdjustParams,
@@ -377,7 +359,7 @@ pub(crate) fn compute_relative_warp_grid_cached_768_with_optical(
     // undo the two-source mixture already present in the cached frame.
     for params in [base_params, live_params] {
         let controls = crate::masks::liquify_params_from_adjust(params);
-        let selected = (params.active_face >= 0.).then_some(params.active_face as usize);
+        let selected = params.face_selection()?.index();
         let regions = pm_ai::warp::dense::body_subject_regions(analysis, &controls, selected)?;
         anyhow::ensure!(
             regions.is_empty(),

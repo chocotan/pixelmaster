@@ -1,5 +1,5 @@
 //! Bounded line-orientation analysis for Crop Auto. This produces geometry
-//! metadata only; the proxy pixels and corrected image are rendered by Halide.
+//! metadata only; the proxy pixels and corrected image are rendered by the GPU.
 //! Uses LightCraft upright.rs's Sobel/relative-threshold and horizontal/vertical
 //! consensus approach (b70ae174, MIT); segment/RANSAC Upright is a separate tool.
 //! Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.

@@ -8,10 +8,11 @@ impl PreparedFace {
     /// own bounds through Fluency, independently of this list.
     pub(super) fn layer_bounds(&self) -> impl Iterator<Item = [f32; 4]> {
         let organs = &self.organs;
-        let has_tables = !organs.eye_sym_tables.is_empty() || !organs.organ_tables.is_empty();
+        let has_analytic = !self.prefix.eye_warp.is_empty()
+            || !organs.organ_warp.is_empty()
+            || !organs.liquid_warp.is_empty();
         [
             self.small_face.as_ref().map(|f| f.bounds()),
-            organs.smile.as_ref().map(|f| f.bounds()),
             self.cranial.as_ref().map(|f| f.bounds()),
             self.hair_volume.as_ref().map(|f| f.bounds()),
             self.crown.as_ref().map(|f| f.bounds()),
@@ -23,8 +24,12 @@ impl PreparedFace {
             organs.mouth_mesh.as_ref().map(|f| f.bounds()),
             organs.eye_mesh.as_ref().map(|f| f.bounds()),
             organs.nose_mesh.as_ref().map(|f| f.bounds()),
-            self.tps_sym.as_ref().map(|f| f.bounds()),
-            has_tables.then_some(organs.organ_bounds),
+            self.prefix.symmetry.as_ref().map(|f| f.bounds()),
+            has_analytic.then_some(organs.organ_bounds),
+            self.prefix.smile.as_ref().map(|f| f.bounds()),
+            self.prefix.upper_lip.as_ref().map(|f| f.bounds()),
+            organs.negative_m.as_ref().map(|f| f.bounds()),
+            organs.eye_refine.as_ref().map(|f| f.bounds()),
         ]
         .into_iter()
         .flatten()

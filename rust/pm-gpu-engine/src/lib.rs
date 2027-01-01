@@ -70,6 +70,8 @@ impl std::error::Error for DisplayRoiNotResident {}
 pub struct WgpuRenderEngine {
     context: GpuContext,
     sampler: BasicSampler,
+    // Device-owned, independent of source and viewport dimensions.
+    lens_blur: Mutex<Option<Arc<passes::lens_blur::LensBlurPass>>>,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -227,6 +229,7 @@ impl WgpuRenderEngine {
         Ok(Self {
             context,
             sampler,
+            lens_blur: Mutex::new(None),
             inner,
         })
     }
@@ -619,6 +622,33 @@ impl WgpuRenderEngine {
         self.context.check()
     }
 
+    fn lens_blur_pass(&self) -> Result<Arc<passes::lens_blur::LensBlurPass>> {
+        let mut slot = self
+            .lens_blur
+            .lock()
+            .map_err(|_| anyhow!("lens blur pipeline lock poisoned"))?;
+        self.context.check()?;
+        if let Some(pass) = slot.as_ref() {
+            return Ok(Arc::clone(pass));
+        }
+        // Serialize only construction. Failed validation leaves the slot empty
+        // so a subsequent frame can retry. Never hold the render graph lock here.
+        let pass = pm_render_contract::span_timing::measure("wgpu.lensBlurBuild", "wgpu.lensBlur", || {
+            self.context.with_validation_scope("LensBlurPass", |device, _| {
+                Ok(passes::lens_blur::LensBlurPass::new(
+                    device,
+                    self.context.pipeline_cache(),
+                ))
+            })
+        })?;
+        let pass = Arc::new(pass);
+        *slot = Some(Arc::clone(&pass));
+        drop(slot);
+        self.context.mark_pipeline_cache_dirty();
+        self.context.maybe_save_pipeline_cache();
+        Ok(pass)
+    }
+
     pub fn run_lens_blur_rgba8(
         &self,
         rgba: &mut [u8],
@@ -629,18 +659,17 @@ impl WgpuRenderEngine {
         depth_values: &[f32],
         uniform: passes::lens_blur::LensBlurUniform,
     ) -> Result<()> {
-        passes::lens_blur::LensBlurPass::run_rgba8_in_place(
-            &self.context.device,
-            &self.context.queue,
-            self.context.pipeline_cache(),
+        let frame = passes::lens_blur::LensBlurFrame::new(
             rgba,
-            frame_w,
-            frame_h,
-            depth_w,
-            depth_h,
+            [frame_w, frame_h],
+            [depth_w, depth_h],
             depth_values,
             uniform,
-        )
+        )?;
+        pm_render_contract::span_timing::measure("wgpu.lensBlur", "stage.Overlays", || {
+            self.lens_blur_pass()?
+                .dispatch(&self.context.device, &self.context.queue, frame)
+        })
     }
 }
 

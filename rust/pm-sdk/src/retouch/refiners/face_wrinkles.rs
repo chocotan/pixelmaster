@@ -1,5 +1,6 @@
 use super::{DeltaRefiner, RefineCtx};
 use crate::retouch::dsp::smoothstep;
+use crate::retouch::features::Wrinkle323Zone;
 use crate::retouch::guards::anatomy as lm_geom;
 use crate::retouch::guards::{
     apply_semantic_diff_gate, face_landmarks_in_roi, HeadFrame, HeadRollBelt,
@@ -7,7 +8,7 @@ use crate::retouch::guards::{
 use pm_ai::anatomy::{lm106, lm194};
 use pm_ai::body_parser::LocalToneSemantic;
 
-/// Suppress hair strand overlap (`SEM_HAIR = 5`) inside facial wrinkle zones so
+/// Suppress hair strand overlap inside facial wrinkle zones so
 /// bangs/wisps over forehead, temples, or cheeks are never blurred by facial wrinkle removal.
 fn suppress_hair_overlap(ctx: &RefineCtx<'_>, delta_512: &mut [f32]) {
     let [l, t, r, b] = ctx.rect;
@@ -26,7 +27,7 @@ fn suppress_hair_overlap(ctx: &RefineCtx<'_>, delta_512: &mut [f32]) {
                 continue;
             }
             let cx = ox + (x as f64 + 0.5) * rw * inv_e;
-            let hair = ctx.context.mask(cx, cy, ctx.roi.slot, 5);
+            let hair = ctx.context.mask(cx, cy, ctx.roi.slot, LocalToneSemantic::Hair.as_usize());
             if hair > 0.08 {
                 let keep = (1.0 - smoothstep(0.08, 0.55, hair)).clamp(0.0, 1.0);
                 delta_512[p] *= keep;
@@ -281,61 +282,192 @@ impl NasolabialNoseShield {
     }
 }
 
-/// Smooth anatomical zone gate for nasolabial folds (`Flw`):
-/// focuses strictly on the nose-alar to mouth-corner fold corridor while preventing
-/// cross-zone bleed onto nose dorsum/tip/nostril openings, central philtrum, forehead, or chin.
-/// Returns a smooth L/R side mask (`0.0 = viewer-left`, `1.0 = viewer-right`) for independent left/right control.
-pub(super) struct NasolabialZoneRefiner;
+/// The legacy square endpoint shares the eight anatomical zones with the
+/// dedicated producer. Each zone retains its own head-relative limits.
+pub(super) struct WrinkleRefiner(pub(super) Wrinkle323Zone);
 
-impl DeltaRefiner for NasolabialZoneRefiner {
-    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
+impl DeltaRefiner for WrinkleRefiner {
+    fn refine(&self, ctx: &RefineCtx<'_>, delta: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
-        let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
-        let ie = frame.inter_eye;
-        let ml = lm_geom::mouth_left_corner(&lm);
-        let mr = lm_geom::mouth_right_corner(&lm);
-        let mouth_v = frame.proj_v([(ml[0] + mr[0]) * 0.5, (ml[1] + mr[1]) * 0.5]);
-        HeadRollBelt::KeepBox {
-            u_full: ie * 0.88,
-            u_zero: ie * 1.15,
-            v_top_zero: ie * 0.14,
-            v_top_full: ie * 0.34,
-            v_bot_full: mouth_v - ie * 0.04,
-            v_bot_zero: mouth_v + ie * 0.06,
-        }
-        .apply(&frame, ctx.edge, delta_512);
+        // Frown lines are centered between the inner canthi. Other zones
+        // use the midpoint of both eyes, which differs on a turned head.
+        let origin = if self.0 == Wrinkle323Zone::Czw {
+            let li = lm_geom::left_eye_inner(&lm);
+            let ri = lm_geom::right_eye_inner(&lm);
+            [(li[0] + ri[0]) * 0.5, (li[1] + ri[1]) * 0.5]
+        } else {
+            HeadFrame::eye_mid(&lm)
+        };
+        let frame = HeadFrame::from_landmarks(&lm, origin, lm_geom::nose_subnasale(&lm))?;
+        self.apply_zone(&lm, &frame, ctx.edge, delta);
+        suppress_hair_overlap(ctx, delta);
+        (self.0 == Wrinkle323Zone::Flw).then(|| build_head_side_mask(&frame, ctx.edge))
+    }
+}
 
-        if let Some(shield) = NasolabialNoseShield::from_landmarks(&frame, &lm, mouth_v, ctx.edge) {
-            let edge = ctx.edge;
-            for y in 0..edge {
-                let py = y as f32 + 0.5;
-                let row = y * edge;
-                for x in 0..edge {
-                    let p = (row + x) * 3;
-                    if delta_512[p] == 0.0 && delta_512[p + 1] == 0.0 && delta_512[p + 2] == 0.0 {
-                        continue;
+impl WrinkleRefiner {
+    fn apply_zone(&self, lm: &[[f32; 2]], frame: &HeadFrame, edge: usize, delta: &mut [f32]) {
+        use Wrinkle323Zone as Zone;
+        let ie = frame.inter_eye;
+        let mouth_v = || {
+            let ml = lm_geom::mouth_left_corner(lm);
+            let mr = lm_geom::mouth_right_corner(lm);
+            frame.proj_v([(ml[0] + mr[0]) * 0.5, (ml[1] + mr[1]) * 0.5])
+        };
+        match self.0 {
+            Zone::Flw => apply_nasolabial(lm, frame, mouth_v(), edge, delta),
+            Zone::Ljw => apply_cheek(frame, mouth_v(), edge, delta),
+            // Crow's feet and lower eyelid
+            Zone::Yzw => {
+                HeadRollBelt::KeepBox {
+                    u_full: ie * 1.25,
+                    u_zero: ie * 1.55,
+                    v_top_zero: -ie * 0.46,
+                    v_top_full: -ie * 0.24,
+                    v_bot_full: ie * 0.42,
+                    v_bot_zero: ie * 0.66,
+                }
+                .apply(frame, edge, delta);
+            }
+            // Forehead above the lower brow edge
+            Zone::Ttw => {
+                let brow_low = lm_geom::max_brow_v(lm, frame);
+                if brow_low.is_finite() {
+                    let band = (-brow_low).max(frame.inter_eye * 0.14).max(10.0);
+                    HeadRollBelt::KeepAbove {
+                        v_full: brow_low,
+                        v_zero: brow_low + band * 0.75,
                     }
-                    let pt = [x as f32 + 0.5, py];
-                    let keep = shield.keep_at(frame.proj_u(pt), frame.proj_v(pt));
-                    if keep < 1.0 {
-                        delta_512[p] *= keep;
-                        delta_512[p + 1] *= keep;
-                        delta_512[p + 2] *= keep;
-                    }
+                    .apply(frame, edge, delta);
+                }
+            }
+            // Glabella
+            Zone::Czw => {
+                HeadRollBelt::KeepBox {
+                    u_full: ie * 0.48,
+                    u_zero: ie * 0.78,
+                    v_top_zero: -ie * 1.15,
+                    v_top_full: -ie * 0.85,
+                    v_bot_full: ie * 0.05,
+                    v_bot_zero: ie * 0.25,
+                }
+                .apply(frame, edge, delta);
+            }
+            // Marionette lines below the mouth corners
+            Zone::Mow => {
+                let mouth_v = mouth_v();
+                let chin_v = frame.proj_v(lm_geom::chin_tip(lm));
+                HeadRollBelt::KeepBox {
+                    u_full: ie * 0.88,
+                    u_zero: ie * 1.15,
+                    v_top_zero: mouth_v - ie * 0.06,
+                    v_top_full: mouth_v + ie * 0.04,
+                    v_bot_full: chin_v + ie * 0.12,
+                    v_bot_zero: chin_v + ie * 0.34,
+                }
+                .apply(frame, edge, delta);
+            }
+            // Nasal bridge
+            Zone::Bbw => {
+                let nose_v = frame.proj_v(lm_geom::nose_tip(lm));
+                HeadRollBelt::KeepBox {
+                    u_full: ie * 0.40,
+                    u_zero: ie * 0.66,
+                    v_top_zero: -ie * 0.22,
+                    v_top_full: -ie * 0.04,
+                    v_bot_full: nose_v + ie * 0.08,
+                    v_bot_zero: nose_v + ie * 0.28,
+                }
+                .apply(frame, edge, delta);
+            }
+            // Perioral ring
+            Zone::Zzw => {
+                let nose_v = frame.proj_v(lm_geom::nose_subnasale(lm));
+                let chin_v = frame.proj_v(lm_geom::chin_tip(lm));
+                HeadRollBelt::KeepBox {
+                    u_full: ie * 0.44,
+                    u_zero: ie * 0.62,
+                    v_top_zero: nose_v - ie * 0.04,
+                    v_top_full: nose_v + ie * 0.06,
+                    v_bot_full: chin_v - ie * 0.06,
+                    v_bot_zero: chin_v + ie * 0.14,
+                }
+                .apply(frame, edge, delta);
+            }
+        }
+    }
+}
+
+/// Restrict each fold to the nose-to-mouth corridor, respecting the
+/// existing off-axis bypass for the nose and philtrum shield.
+fn apply_nasolabial(
+    lm: &[[f32; 2]],
+    frame: &HeadFrame,
+    mouth_v: f32,
+    edge: usize,
+    delta: &mut [f32],
+) {
+    let ie = frame.inter_eye;
+    HeadRollBelt::KeepBox {
+        u_full: ie * 0.88,
+        u_zero: ie * 1.15,
+        v_top_zero: ie * 0.14,
+        v_top_full: ie * 0.34,
+        v_bot_full: mouth_v - ie * 0.04,
+        v_bot_zero: mouth_v + ie * 0.06,
+    }
+    .apply(frame, edge, delta);
+
+    if let Some(shield) = NasolabialNoseShield::from_landmarks(frame, lm, mouth_v, edge) {
+        for y in 0..edge {
+            let py = y as f32 + 0.5;
+            let row = y * edge;
+            for x in 0..edge {
+                let p = (row + x) * 3;
+                if delta[p] == 0.0 && delta[p + 1] == 0.0 && delta[p + 2] == 0.0 {
+                    continue;
+                }
+                let pt = [x as f32 + 0.5, py];
+                let keep = shield.keep_at(frame.proj_u(pt), frame.proj_v(pt));
+                if keep < 1.0 {
+                    delta[p] *= keep;
+                    delta[p + 1] *= keep;
+                    delta[p + 2] *= keep;
                 }
             }
         }
-        suppress_hair_overlap(ctx, delta_512);
-        Some(build_head_side_mask(&frame, ctx.edge))
+    }
+}
+
+/// Preserve the central nose and glabella between the lateral cheek bands.
+fn apply_cheek(frame: &HeadFrame, mouth_v: f32, edge: usize, delta: &mut [f32]) {
+    let ie = frame.inter_eye;
+    for y in 0..edge {
+        let py = y as f32 + 0.5;
+        let row = y * edge;
+        for x in 0..edge {
+            let pt = [x as f32 + 0.5, py];
+            let u = frame.proj_u(pt).abs();
+            let v = frame.proj_v(pt);
+            let ku_in = smoothstep(ie * 0.34, ie * 0.62, u);
+            let ku_out = 1.0 - smoothstep(ie * 1.18, ie * 1.48, u);
+            let kv_top = smoothstep(ie * 0.14, ie * 0.36, v);
+            let kv_bot = 1.0 - smoothstep(mouth_v + ie * 0.18, mouth_v + ie * 0.44, v);
+            let keep = ku_in * ku_out * kv_top * kv_bot;
+            if keep < 1.0 {
+                let p = (row + x) * 3;
+                delta[p] *= keep;
+                delta[p + 1] *= keep;
+                delta[p + 2] *= keep;
+            }
+        }
     }
 }
 
 /// Lower-face support for stubble and beard shadow. The face-skin channel
 /// includes ears, so restrict both endpoints to the jaw and protect the
 /// nostril and lip contours even where the parser assigns them to skin.
-/// Also returns a dense-beard core protection mask (`0..1`) used when `retouch_beard_protect`
-/// is enabled to preserve intentional mustache/goatee shapes while clearing stray stubble.
+/// Styled-beard coverage belongs to the separate FaceParser group restore.
 pub(super) struct BeardBelowNoseRefiner;
 
 impl DeltaRefiner for BeardBelowNoseRefiner {
@@ -386,90 +518,7 @@ impl DeltaRefiner for BeardBelowNoseRefiner {
             }
         }
 
-        // Estimate reference upper-cheek skin luminance to detect dense intentional beard hair.
-        let mut skin_sum = 0.0f32;
-        let mut skin_cnt = 0u32;
-        for y in (0..edge).step_by(2) {
-            let py = y as f32 + 0.5;
-            for x in (0..edge).step_by(2) {
-                let px = x as f32 + 0.5;
-                let u = ((px - frame.origin[0]) * frame.ex[0] + (py - frame.origin[1]) * frame.ex[1]).abs();
-                let v = frame.proj_v([px, py]);
-                if u >= ie * 0.28 && u <= ie * 0.85 && v >= ie * 0.18 && v <= nose_v - ie * 0.04 {
-                    let p = (y * edge + x) * 3;
-                    if p + 2 < ctx.input_px.len() && ctx.mask_px[y * edge + x] > 0.5 {
-                        let lum = 0.299 * ctx.input_px[p]
-                            + 0.587 * ctx.input_px[p + 1]
-                            + 0.114 * ctx.input_px[p + 2];
-                        skin_sum += lum;
-                        skin_cnt += 1;
-                    }
-                }
-            }
-        }
-        let skin_lum = if skin_cnt >= 16 { skin_sum / skin_cnt as f32 } else { 0.55 };
-        let mut raw = vec![0.0f32; edge * edge];
-        let chin_v = frame.proj_v(lm_geom::chin_tip(&lm));
-        let mouth_v = 0.5
-            * (frame.proj_v(lm_geom::mouth_left_corner(&lm))
-                + frame.proj_v(lm_geom::mouth_right_corner(&lm)));
-        for y in 0..edge {
-            let py = y as f32 + 0.5;
-            let row = y * edge;
-            for x in 0..edge {
-                let px = x as f32 + 0.5;
-                let v = frame.proj_v([px, py]);
-                if v < nose_v - ie * 0.05 || v > chin_v + ie * 0.35 {
-                    continue;
-                }
-                let u = ((px - frame.origin[0]) * frame.ex[0] + (py - frame.origin[1]) * frame.ex[1]).abs();
-                if u > ie * 0.95 {
-                    continue;
-                }
-                let p = (row + x) * 3;
-                if p + 2 < ctx.input_px.len() {
-                    let lum = 0.299 * ctx.input_px[p]
-                        + 0.587 * ctx.input_px[p + 1]
-                        + 0.114 * ctx.input_px[p + 2];
-                    let dark_drop = (skin_lum - lum).max(0.0);
-                    // Structured mustache arch (between nose & mouth) and chin goatee core
-                    let in_mustache = v >= nose_v + ie * 0.02
-                        && v <= mouth_v + ie * 0.08
-                        && u <= ie * 0.48;
-                    let in_goatee = v >= mouth_v + ie * 0.06
-                        && v <= chin_v + ie * 0.12
-                        && u <= ie * 0.42;
-                    let dark_w = smoothstep(0.05, 0.16, dark_drop);
-                    let prior = if in_mustache || in_goatee {
-                        (0.65 + 0.35 * smoothstep(0.025, 0.10, dark_drop)).min(1.0)
-                    } else {
-                        0.0
-                    };
-                    raw[row + x] = dark_w.max(prior);
-                }
-            }
-        }
-        // 3x3 box smooth so beard edges stay clean and contiguous.
-        let mut core = vec![0.0f32; edge * edge];
-        for y in 0..edge {
-            let y0 = y.saturating_sub(1);
-            let y1 = (y + 1).min(edge - 1);
-            for x in 0..edge {
-                let x0 = x.saturating_sub(1);
-                let x1 = (x + 1).min(edge - 1);
-                let mut acc = 0.0f32;
-                let mut cnt = 0.0f32;
-                for ny in y0..=y1 {
-                    let nr = ny * edge;
-                    for nx in x0..=x1 {
-                        acc += raw[nr + nx];
-                        cnt += 1.0;
-                    }
-                }
-                core[y * edge + x] = acc / cnt;
-            }
-        }
-        Some(core)
+        None
     }
 }
 
@@ -483,196 +532,6 @@ impl DeltaRefiner for EyelidTapeSideRefiner {
         let eye_mid = HeadFrame::eye_mid(&lm);
         let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
         Some(build_head_side_mask(&frame, ctx.edge))
-    }
-}
-
-/// Smooth periorbital zone gate for crow's-feet & eye-area lines (`Yzw`):
-/// covers outer canthi, lower-lid crow's-feet, and temples strictly inside the orbital band.
-pub(super) struct PeriorbitalZoneRefiner;
-
-impl DeltaRefiner for PeriorbitalZoneRefiner {
-    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
-        let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
-        let ie = frame.inter_eye;
-        HeadRollBelt::KeepBox {
-            u_full: ie * 1.25,
-            u_zero: ie * 1.55,
-            v_top_zero: -ie * 0.46,
-            v_top_full: -ie * 0.24,
-            v_bot_full: ie * 0.42,
-            v_bot_zero: ie * 0.66,
-        }
-        .apply(&frame, ctx.edge, delta_512);
-        suppress_hair_overlap(ctx, delta_512);
-        None
-    }
-}
-
-/// Smooth below-brow anatomical belt for forehead wrinkles (`Ttw`):
-/// keeps everything above the lower brow edge at 100% and tapers to 0.0 before the eye midline.
-pub(super) struct ForeheadBeltRefiner;
-
-impl DeltaRefiner for ForeheadBeltRefiner {
-    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
-        let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
-        let brow_low = lm_geom::max_brow_v(&lm, &frame);
-        if brow_low.is_finite() {
-            let band = (-brow_low).max(frame.inter_eye * 0.14).max(10.0);
-            HeadRollBelt::KeepAbove {
-                v_full: brow_low,
-                v_zero: brow_low + band * 0.75,
-            }
-            .apply(&frame, ctx.edge, delta_512);
-        }
-        suppress_hair_overlap(ctx, delta_512);
-        None
-    }
-}
-
-/// Smooth glabella box belt for frown / "11" lines (`Czw`):
-/// preserves 100% of the glabella & nasal-bridge zone while tapering to 0.0 outside.
-pub(super) struct GlabellaBeltRefiner;
-
-impl DeltaRefiner for GlabellaBeltRefiner {
-    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
-        let li = lm_geom::left_eye_inner(&lm);
-        let ri = lm_geom::right_eye_inner(&lm);
-        let glabella = [(li[0] + ri[0]) * 0.5, (li[1] + ri[1]) * 0.5];
-        let frame = HeadFrame::from_landmarks(&lm, glabella, lm_geom::nose_subnasale(&lm))?;
-        let ie = frame.inter_eye;
-        HeadRollBelt::KeepBox {
-            u_full: ie * 0.48,
-            u_zero: ie * 0.78,
-            v_top_zero: -ie * 1.15,
-            v_top_full: -ie * 0.85,
-            v_bot_full: ie * 0.05,
-            v_bot_zero: ie * 0.25,
-        }
-        .apply(&frame, ctx.edge, delta_512);
-        suppress_hair_overlap(ctx, delta_512);
-        None
-    }
-}
-
-/// Smooth marionette-line zone strictly below the mouth corners down to jawline (`Mow`).
-pub(super) struct MarionetteZoneRefiner;
-
-impl DeltaRefiner for MarionetteZoneRefiner {
-    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
-        let eye_mid = HeadFrame::eye_mid(&lm);
-        let sub = lm_geom::nose_subnasale(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, sub)?;
-        let ie = frame.inter_eye;
-        let ml = lm_geom::mouth_left_corner(&lm);
-        let mr = lm_geom::mouth_right_corner(&lm);
-        let mouth_v = frame.proj_v([(ml[0] + mr[0]) * 0.5, (ml[1] + mr[1]) * 0.5]);
-        let chin_v = frame.proj_v(lm_geom::chin_tip(&lm));
-        HeadRollBelt::KeepBox {
-            u_full: ie * 0.88,
-            u_zero: ie * 1.15,
-            v_top_zero: mouth_v - ie * 0.06,
-            v_top_full: mouth_v + ie * 0.04,
-            v_bot_full: chin_v + ie * 0.12,
-            v_bot_zero: chin_v + ie * 0.34,
-        }
-        .apply(&frame, ctx.edge, delta_512);
-        suppress_hair_overlap(ctx, delta_512);
-        None
-    }
-}
-
-/// Smooth nasal-bridge / bunny-line zone (`Bbw`).
-pub(super) struct NoseBridgeZoneRefiner;
-
-impl DeltaRefiner for NoseBridgeZoneRefiner {
-    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
-        let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
-        let ie = frame.inter_eye;
-        let nose_v = frame.proj_v(lm_geom::nose_tip(&lm));
-        HeadRollBelt::KeepBox {
-            u_full: ie * 0.40,
-            u_zero: ie * 0.66,
-            v_top_zero: -ie * 0.22,
-            v_top_full: -ie * 0.04,
-            v_bot_full: nose_v + ie * 0.08,
-            v_bot_zero: nose_v + ie * 0.28,
-        }
-        .apply(&frame, ctx.edge, delta_512);
-        suppress_hair_overlap(ctx, delta_512);
-        None
-    }
-}
-
-/// Smooth bilateral outer-cheek wrinkle zone (`Ljw`):
-/// covers lateral malar & mid-cheek creases while leaving central nose & glabella untouched.
-pub(super) struct CheekZoneRefiner;
-
-impl DeltaRefiner for CheekZoneRefiner {
-    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
-        let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
-        let ie = frame.inter_eye;
-        let ml = lm_geom::mouth_left_corner(&lm);
-        let mr = lm_geom::mouth_right_corner(&lm);
-        let mouth_v = frame.proj_v([(ml[0] + mr[0]) * 0.5, (ml[1] + mr[1]) * 0.5]);
-        let edge = ctx.edge;
-        for y in 0..edge {
-            let py = y as f32 + 0.5;
-            let row = y * edge;
-            for x in 0..edge {
-                let pt = [x as f32 + 0.5, py];
-                let u = frame.proj_u(pt).abs();
-                let v = frame.proj_v(pt);
-                let ku_in = smoothstep(ie * 0.34, ie * 0.62, u);
-                let ku_out = 1.0 - smoothstep(ie * 1.18, ie * 1.48, u);
-                let kv_top = smoothstep(ie * 0.14, ie * 0.36, v);
-                let kv_bot = 1.0 - smoothstep(mouth_v + ie * 0.18, mouth_v + ie * 0.44, v);
-                let keep = ku_in * ku_out * kv_top * kv_bot;
-                if keep < 1.0 {
-                    let p = (row + x) * 3;
-                    delta_512[p] *= keep;
-                    delta_512[p + 1] *= keep;
-                    delta_512[p + 2] *= keep;
-                }
-            }
-        }
-        suppress_hair_overlap(ctx, delta_512);
-        None
-    }
-}
-
-/// Smooth perioral wrinkle ring around the mouth (`Zzw`).
-pub(super) struct PerioralZoneRefiner;
-
-impl DeltaRefiner for PerioralZoneRefiner {
-    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
-        let eye_mid = HeadFrame::eye_mid(&lm);
-        let sub = lm_geom::nose_subnasale(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, sub)?;
-        let ie = frame.inter_eye;
-        let nose_v = frame.proj_v(sub);
-        let chin_v = frame.proj_v(lm_geom::chin_tip(&lm));
-        HeadRollBelt::KeepBox {
-            u_full: ie * 0.44,
-            u_zero: ie * 0.62,
-            v_top_zero: nose_v - ie * 0.04,
-            v_top_full: nose_v + ie * 0.06,
-            v_bot_full: chin_v - ie * 0.06,
-            v_bot_zero: chin_v + ie * 0.14,
-        }
-        .apply(&frame, ctx.edge, delta_512);
-        suppress_hair_overlap(ctx, delta_512);
-        None
     }
 }
 

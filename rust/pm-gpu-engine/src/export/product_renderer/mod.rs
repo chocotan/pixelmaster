@@ -23,12 +23,10 @@ mod checked_reader;
 mod prepare;
 mod portrait;
 mod windows;
-mod source_windows;
 mod renderer;
 mod render_tile;
 
-pub use windows::ProductWindows;
-pub use source_windows::ProductSourceWindows;
+pub use windows::{ProductSourceWindows, ProductWindows};
 pub use renderer::{ExportProductRenderer, ProductResources};
 
 pub use guide::{measure_tone_statistics, prepare_detail_guide, GlobalDetailGuide, GlobalToneStatistics};

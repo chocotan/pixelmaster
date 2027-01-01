@@ -34,7 +34,9 @@ impl InstanceId {
         if uuid.is_nil() {
             return Err(InstanceIdError::Nil);
         }
-        if uuid.hyphenated().to_string() != value {
+        let mut buffer = uuid::Uuid::encode_buffer();
+        let canonical: &str = uuid.hyphenated().encode_lower(&mut buffer);
+        if canonical != value {
             return Err(InstanceIdError::NonCanonical);
         }
         Ok(Self(*uuid.as_bytes()))
@@ -72,7 +74,9 @@ impl Serialize for InstanceId {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        let mut buffer = uuid::Uuid::encode_buffer();
+        let uuid = uuid::Uuid::from_bytes(self.0);
+        serializer.serialize_str(uuid.hyphenated().encode_lower(&mut buffer))
     }
 }
 

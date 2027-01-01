@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     library::widgets::truncate,
-    widgets::{at, button as action_button, Look},
+    widgets::{at, Btn, Look},
 };
 
 const MODES: [&str; 4] = ["关闭", "自动", "RAW 内嵌", "Lensfun"];
@@ -490,6 +490,22 @@ fn cached_lens_search(ui: &Ui, id: Id, query: &str, info: &LoadedPhotoInfo) -> A
     results
 }
 
+fn reveal_clipped_name(ui: &Ui, response: egui::Response, name: &str, extra: f32) -> egui::Response {
+    if response.hovered() || response.has_focus() {
+        let available = response.rect.width() - 2. * ui.spacing().button_padding.x - extra;
+        let text = egui::WidgetText::from(name).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            available.max(0.),
+            egui::TextStyle::Button,
+        );
+        if text.elided {
+            return response.on_hover_text(name);
+        }
+    }
+    response
+}
+
 fn override_picker(
     ui: &mut Ui,
     photo: &mut PhotoEntry,
@@ -534,15 +550,11 @@ fn override_picker(
     } else {
         Look::Off
     };
-    if action_button(
-        ui,
-        clear_rect,
-        "x",
-        "清除覆写",
-        "清除手动镜头覆写，恢复自动匹配",
-        clear_look,
-    )
-    .clicked()
+    if Btn::new("清除覆写")
+        .leading("x")
+        .hint("清除手动镜头覆写，恢复自动匹配")
+        .show(ui, clear_rect, clear_look)
+        .clicked()
     {
         changed |= photo.set_lens_profile_override(None);
     }
@@ -573,11 +585,8 @@ fn override_picker(
             } else {
                 ui.separator();
                 for name in results.iter() {
-                    if ui
-                        .selectable_label(current.as_deref() == Some(name.as_str()), name)
-                        .on_hover_text(name)
-                        .clicked()
-                    {
+                    let item = ui.selectable_label(current.as_deref() == Some(name.as_str()), name);
+                    if reveal_clipped_name(ui, item, name, 0.).clicked() {
                         next_override = Some(Some(name.clone()));
                     }
                 }
@@ -591,7 +600,8 @@ fn override_picker(
         )
     });
     if let Some(name) = current.as_deref() {
-        combo.response.on_hover_text(name);
+        let arrow = ui.spacing().icon_width + ui.spacing().icon_spacing;
+        reveal_clipped_name(ui, combo.response, name, arrow);
     }
 
     if let Some(choice) = next_override {
@@ -721,34 +731,11 @@ pub(super) fn section_controls(
         || photo.params.keystone_v.abs() > 1e-4
         || photo.params.keystone_h.abs() > 1e-4;
     let jump_row = row(ui, 28.);
-    let jump_label = if manual_geom_active {
-        if crate::i18n::is_en() {
-            format!(
-                "Geometry (Dist {:+.0} · Persp {:+.0}/{:+.0})",
-                photo.params.distortion, photo.params.keystone_v, photo.params.keystone_h
-            )
-        } else {
-            format!(
-                "透视与手动畸变 (畸变 {:+.0} · 透视 {:+.0}/{:+.0})",
-                photo.params.distortion, photo.params.keystone_v, photo.params.keystone_h
-            )
-        }
-    } else {
-        crate::i18n::tr("打开透视与手动畸变矫正…").to_owned()
-    };
-    if action_button(
-        ui,
-        jump_row,
-        "crop",
-        &jump_label,
-        "前往构图与几何面板调整手动镜头畸变、垂直/水平透视与旋转裁剪 (快捷键 C)",
-        if manual_geom_active {
-            Look::Active
-        } else {
-            Look::Box
-        },
-    )
-    .clicked()
+    let look = if manual_geom_active { Look::Active } else { Look::Box };
+    if Btn::new("透视与手动畸变…")
+        .leading("crop")
+        .show(ui, jump_row, look)
+        .clicked()
     {
         ui.ctx()
             .data_mut(|d| d.insert_temp(Id::new("pm-open-composition"), true));

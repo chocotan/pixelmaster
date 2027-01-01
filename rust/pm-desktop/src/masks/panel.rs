@@ -1,3 +1,4 @@
+use crate::shortcuts::CommandId as Cmd;
 use super::{
     adjustments, controls, custom_record,
     edit::{limit_text, Edit},
@@ -7,7 +8,7 @@ use super::{
 };
 use crate::{
     canvas::HistogramBins,
-    i18n::{is_en, tr},
+    i18n::tr,
     layout::INSPECTOR_CONTENT,
 };
 use anyhow::Result;
@@ -142,11 +143,7 @@ impl Masks {
     ) -> bool {
         let palette = Palette::get(ui.ctx());
         let r = row(ui, if active.is_empty() { 16. } else { 28. });
-        let custom_header = if is_en() {
-            format!("Custom Masks ({}/{SLOTS})", active.len())
-        } else {
-            format!("自定义蒙版 ({}/{SLOTS})", active.len())
-        };
+        let custom_header = format!("{} ({}/{SLOTS})", tr("自定义蒙版"), active.len());
         label(ui, r, &custom_header, 11., palette.secondary);
         ui.add_space(10.);
         if active.is_empty() {
@@ -160,7 +157,6 @@ impl Masks {
             child.disable();
         }
         if button(&mut child, end(r, 56.), "plus", "新建", Button::New)
-            .on_hover_text(tr("新建自定义蒙版（保留当前所选绘制工具）"))
             .on_disabled_hover_text(limit_text())
             .clicked()
         {
@@ -228,13 +224,9 @@ impl Masks {
 
     pub(super) fn overlay_button(&mut self, ui: &mut Ui, r: Rect) {
         let shown = self.effective_overlay();
-        let (width, text, style) = if shown {
-            (if is_en() { 112. } else { 95. }, "红膜开 (O)", Button::Selected)
-        } else {
-            (if is_en() { 112. } else { 106. }, "显示红膜 (O)", Button::Layer)
-        };
-        if button(ui, end(r, width), "eye", text, style)
-            .on_hover_text(tr("切换红色蒙版范围显示 (快捷键 O；新建未调参蒙版自动预览)"))
+        let style = if shown { Button::Selected } else { Button::Layer };
+        if button(ui, end(r, 104.), "eye", "蒙版叠加", style)
+            .on_hover_text(Cmd::MaskOverlay.hint(tr("切换蒙版叠加")))
             .clicked()
         {
             self.toggle_overlay();

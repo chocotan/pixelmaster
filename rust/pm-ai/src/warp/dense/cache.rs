@@ -104,9 +104,13 @@ pub(super) fn build_body_grid_cached(
         source: [analysis.source_width, analysis.source_height],
         max_edge,
         active_face,
-        controls: liquify.body_sig_bits(),
+        controls: (
+            liquify.body_sig_bits(),
+            liquify.shoulder_sides().map(f32::to_bits),
+        ),
     };
-    static BODY_CACHE: GridCache<[u32; 24], CachedBodyGrid> = OnceLock::new();
+    type BodyKey = ([u32; 24], [u32; 4]);
+    static BODY_CACHE: GridCache<BodyKey, CachedBodyGrid> = OnceLock::new();
     let cache = BODY_CACHE.get_or_init(|| Mutex::new(SmallLru::new(CACHE_CAPACITY)));
     let source = key.source;
     SmallLru::try_get_or_insert_with(cache, key, || {

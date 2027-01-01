@@ -131,7 +131,6 @@ pub fn pin_epoch(e: &mut ConsumerEpoch, directory: &Path) {
     for path in [
         root().join("native-provider.h"),
         root().join("moisture-consumer-native"),
-        root().join("project/rust/pm-halide-worker/halide/runtime/portraiture_water.h"),
     ] {
         checked_hash(&path, &manifest);
     }

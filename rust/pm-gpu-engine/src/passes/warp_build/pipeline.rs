@@ -1,7 +1,29 @@
 use super::{GeometryAnchors, shader_source};
+use crate::passes::compute;
 use crate::uniforms::warp::WarpBuildParams;
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
+use pm_render_contract::gpu_abi::{warp_mode_b as wire, WarpProtectMask};
+
+/// The reference GPU builder handles MLS pairs and legacy scale/push rows.
+/// Dense operations (rotation, stretch, eye and semantic protection) are
+/// sampled on the CPU before publishing an RG32F field.
+fn shader_constants() -> std::collections::HashMap<String, f64> {
+    std::collections::HashMap::from([
+        ("ROWS_PER_FACE".into(), wire::ROWS_PER_FACE as f64),
+        ("HEADER_ROWS".into(), wire::HEADER_ROWS as f64),
+        ("ROWS_PER_OP".into(), wire::ROWS_PER_OP as f64),
+        ("MAX_OPS".into(), wire::MAX_OPS as f64),
+        ("SENTINEL_THRESHOLD".into(), wire::SENTINEL_THRESHOLD.into()),
+        ("OP_SCALE".into(), wire::OP_SCALE.into()),
+        ("OP_PUSH".into(), wire::OP_PUSH.into()),
+        ("SCALE_CLAMP".into(), wire::SCALE_CLAMP.into()),
+        ("PUSH_UV_CLAMP".into(), wire::PUSH_UV_CLAMP.into()),
+        ("PROTECT_ELLIPSES".into(), WarpProtectMask::ELLIPSES.bits().into()),
+        ("PROTECT_SOFT".into(), WarpProtectMask::SOFT_65.bits().into()),
+        ("SOFT_STRENGTH".into(), wire::PROTECT_SOFT_STRENGTH.into()),
+    ])
+}
 
 pub struct WarpBuild { pipeline: wgpu::ComputePipeline, layout: wgpu::BindGroupLayout }
 
@@ -23,7 +45,17 @@ impl WarpBuild {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("WarpBuild MLS + analytical"), source: wgpu::ShaderSource::Wgsl(shader_source().into()) });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("WarpBuild layout"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("WarpBuild"), layout: Some(&pipeline_layout), module: &shader, entry_point: Some("main"), compilation_options: Default::default(), cache });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("WarpBuild"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &shader_constants(),
+                ..Default::default()
+            },
+            cache,
+        });
         Self { pipeline, layout }
     }
 
@@ -42,12 +74,10 @@ impl WarpBuild {
         let scratch = device.create_buffer(&wgpu::BufferDescriptor { label: Some("WarpBuild aligned RG32F"), size: plan.output_buffer_bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         let entries: Vec<_> = [&uniform,&table,&bounds,&scratch].iter().enumerate().map(|(binding,buffer)| wgpu::BindGroupEntry { binding: binding as u32, resource: buffer.as_entire_binding() }).collect();
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("WarpBuild"), layout: &self.layout, entries: &entries });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("WarpBuild"), timestamp_writes: None });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0,&bindings,&[]);
-            pass.dispatch_workgroups(params.field_size[0].div_ceil(8),params.field_size[1].div_ceil(8),1);
-        }
+        compute::dispatch(
+            encoder, &self.pipeline, &bindings, Some("WarpBuild"),
+            compute::groups_8x8(params.field_size),
+        );
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo { buffer: &scratch, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(plan.row_bytes), rows_per_image: Some(params.field_size[1]) } },
             wgpu::TexelCopyTextureInfo { texture: output, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },

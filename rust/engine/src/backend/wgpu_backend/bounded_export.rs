@@ -85,7 +85,7 @@ impl super::WgpuBackend {
     /// Public full native S1-S7 producer. SDK owns cancellation and final publication locking.
     pub fn export_file_with_snapshot(&self, request: BoundedExportRequest<'_>) -> Result<ExportResult> {
         use pm_gpu_engine::{export::{product_renderer::with_product_renderer,Halo,TilePlan},
-            passes::s5_tone_local::hdr::NativeHdrParams,uniforms::local::LocalControlRecord};
+            passes::s5_tone_local::hdr::NativeHdrParams};
         request.snapshot.validate()?;
         ensure!((1..=512).contains(&request.tile_edge),"bounded production tile edge must be 1..512");
         let current=FileGuard(request.current);JobSnapshotCurrent::check(&current,request.snapshot,ExportPoint::BeforeTile)?;
@@ -94,31 +94,25 @@ impl super::WgpuBackend {
         let params=state.source_params(request.params)?;
         let (width,height)=params.crop.frame(crate::crop::SourceSize {width:source.width,height:source.height})
             .map_err(anyhow::Error::msg)?.native_size();
-        let mut parameters=crate::HalideParameterSnapshot::new(request.snapshot.revisions.params_revision,params,[])?;
         let hdr=request.format==BoundedFileFormat::OpenExr;
-        if hdr {ensure!(params.hdr_enabled,"EXR requires actual HDR controls");parameters=parameters.with_hdr_export()?;}
-        let parameters=parameters.render_parameters();let output=OutputContract::from_parameters(&parameters)?;
-        let mut packed=super::wgpu_params::pack_with_geometry_for_output(&params,source,width,height,self.engine.has_geometry_sidecar()?,output.format())?;
+        let format = if hdr {
+            ensure!(params.hdr_enabled, "EXR requires actual HDR controls");
+            ExportFormat::HdrRgba32Float
+        } else {
+            ExportFormat::SdrRgba8
+        };
+        let (output, mut packed, portrait) = super::wgpu_params::pack_frame(
+            &params, source, [width, height], self.engine.has_geometry_sidecar()?,
+            request.snapshot.revisions.params_revision, format,
+        )?;
         let (effective_sidecars, lut_size)=state.effective_color_sidecars(&params)?;
         super::state::BackendState::patch_color_params(&mut packed,&effective_sidecars,lut_size);
-        let records=super::wgpu_params::local_records(&params)?.into_iter().map(|r|LocalControlRecord {mask:u32::from(r.mask),semantic:u32::from(r.semantic),values:r.values}).collect::<Vec<_>>();
+        let records = super::wgpu_params::gpu_local_records(&params)?;
         let local_color=super::wgpu_params::local_color_sidecars(&params)?;
-        let portrait=super::wgpu_params::portrait::pack(&params)?;
         let native_hdr=hdr.then(||NativeHdrParams::new(params.hdr_enabled,params.hdr_max_ev,true,
-            [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,params.sdr_shadows,params.sdr_whites,params.sdr_clarity])).transpose()?;
+            params.sdr_rendition())).transpose()?;
         let admitted = std::cell::Cell::new(false);
-        let backend_snapshot = |n: &pm_gpu_engine::revision_snapshot::GpuRevisionWitness| {
-            use crate::backend::snapshot::{BackendRevisionSnapshot,AcceptedGraphNode,WgpuSidecarSnapshot};
-            let s=&n.sidecars;
-            BackendRevisionSnapshot::Wgpu {source_content:n.source_content,sidecars:WgpuSidecarSnapshot {
-                source:s.source,mask_bank:s.mask_bank,ai_mask:s.ai_mask,portrait_mask:s.portrait_mask,active_face:s.active_face,
-                geometry:s.geometry,optical_lut:s.optical_lut,relight:s.relight,local_curve:s.local_curve,repair:s.repair,repair_strength_bits:s.repair_strength_bits,
-                analysis_key:s.analysis_key,statistics_key:s.statistics_key.map(|k|(k.source_id,k.source_revision,k.source_analysis_revision,k.mask_revision,k.semantic_revision,k.active_face,k.denoise_bits)),
-                custom_key:s.custom_key.map(|k|(k.source_id,k.source_revision,k.mask_revision,k.semantic_revision,k.controls_hash)),local_data_key:s.local_data_key},
-                accepted_graph:n.graph_keys.iter().map(|k|AcceptedGraphNode {node:k.node as u8,upstream:k.upstream,parameters:k.parameters,sidecars:k.sidecars,
-                    roi:[k.roi.origin_x,k.roi.origin_y,k.roi.width,k.roi.height,k.roi.canvas_width,k.roi.canvas_height,k.roi.mip]}).collect(),
-                curves:state.curves.channels.clone(),local_curves:state.local_curves.banks.iter().map(|b|b.channels.clone()).collect(),raw_amount:state.raw_amount}
-        };
+        let backend_snapshot = |native: &_| state.export_snapshot(native);
         self.engine.with_export_resources(request.ledger,|resources| {
             use crate::backend::snapshot::AcceptedGraphNode;
             let n=&resources.witness;
@@ -137,7 +131,7 @@ impl super::WgpuBackend {
                 && resources.witness.source_content.1==request.snapshot.revisions.source_revision,"actual backend source differs from snapshot");
             let descriptor=resources.source_input_descriptor(&portrait,hdr);
             let plan=TilePlan::new(RenderExtent::source(width,height)?,request.tile_edge,Halo::new(0)?)?;
-            let job=ExportJob::new(plan,descriptor,request.snapshot.revisions,parameters,
+            let job=ExportJob::new(plan,descriptor,request.snapshot.revisions,output,
                 pm_gpu_engine::texture_pool::DEFAULT_TEXTURE_BUDGET,request.host_limit)?;
             with_product_renderer(resources,&job,packed,portrait,native_hdr,&effective_sidecars,&records,&local_color,
                 request.spool_directory,request.snapshot,&current,|source,renderer| {

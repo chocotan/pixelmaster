@@ -115,14 +115,9 @@ tests/visual-artifacts/
 # Private research metadata and execution summaries stay local.
 **/source-manifest.json
 **/summary.json
-/rust/pm-halide-worker/
 /rust/engine/retired/
 /rust/pm-ai/retired/
 /rust/engine/RETIREMENT_HANDOFF.md
-/.github/workflows/build-halide-workers.yml
-/scripts/build-halide-*
-/scripts/verify-halide-*
-/scripts/lib/worker-version.sh
 /scripts/perf-bench.sh
 /scripts/run-tonecheck.sh
 /scripts/verify-visual-regression.sh

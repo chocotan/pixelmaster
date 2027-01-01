@@ -5,7 +5,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::{LocalToneSemantic as Sem, FACE_PROTECTION};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -91,16 +91,7 @@ fn replay(out: &Path, s: &mut Session, base: &RgbaImage, full: &RgbaImage) -> Re
         )?;
     }
     let path = out.join("export.png");
-    s.export(
-        &recipe(100.),
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let export = image::open(path)?.to_rgba8();
+    let export = qa::export_png(s, &recipe(100.), &path)?;
     let reset = qa::preview(s, &recipe(0.), EDGE)?;
     let again = qa::preview(s, &recipe(100.), EDGE)?;
     qa::record(

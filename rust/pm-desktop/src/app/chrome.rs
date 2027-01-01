@@ -7,11 +7,18 @@ use crate::{
     i18n::{is_en, tr},
     layout::{GALLERY_TOP_BAR, STRIP_COLLAPSED, STRIP_HEIGHT, TOP_BAR},
     library::widgets::Palette,
-    widgets::{at, button, line, Look},
+    shortcuts::CommandId as Cmd,
+    widgets::{at, line, Btn, Look},
 };
 use egui::{pos2, Rect, Ui};
 
 const ACTIONS_WIDTH: f32 = 276.;
+
+pub(super) enum ExportEntry {
+    Menu,
+    Shortcut,
+    Toolbar { failed: usize },
+}
 
 fn top_button(r: Rect, x: f32, width: f32) -> Rect {
     let h = 28.;
@@ -35,15 +42,9 @@ impl Desktop {
                     pos2(r.left(), r.bottom() - 0.5),
                     pos2(r.right(), r.bottom() - 0.5),
                 );
-                if button(
-                    ui,
-                    top_button(r, 10., 30.),
-                    "house",
-                    "",
-                    "返回项目库",
-                    Look::Flat,
-                )
-                .clicked()
+                if Btn::icon("house", "返回项目库")
+                    .show(ui, top_button(r, 10., 30.), Look::Flat)
+                    .clicked()
                 {
                     self.request_leave(ctx, Leave::Library);
                     return;
@@ -79,7 +80,29 @@ impl Desktop {
             .show(ctx, |ui| self.photos_ui(ui, true));
     }
 
+    pub(super) fn request_export(&mut self, entry: ExportEntry) {
+        // Inspecting a running queue or reopening a failure stays in the active tool.
+        // The menu and filmstrip historically start a fresh export after a failure.
+        let review = self.export.busy()
+            || match entry {
+                ExportEntry::Menu => false,
+                ExportEntry::Shortcut => self.export.last_failed_count() > 0,
+                ExportEntry::Toolbar { failed } => failed > 0,
+            };
+        if review || self.prepare_command(Cmd::Export) {
+            self.export.open = true;
+        } else if matches!(entry, ExportEntry::Toolbar { .. }) {
+            self.notify(tr("请先完成当前工具操作"));
+        } else {
+            self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再导出"));
+        }
+    }
+
     pub(super) fn quick_export(&mut self, ctx: &egui::Context) {
+        if !self.prepare_command(Cmd::QuickExport) {
+            self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再导出"));
+            return;
+        }
         if self.editor.is_modal_busy() {
             self.notify(tr("请先完成当前工具操作后再快速导出"));
             return;
@@ -108,7 +131,7 @@ impl Desktop {
             self.notify(tr("请先完成当前工具操作再移除照片"));
             return;
         }
-        if !self.finish_exclusive_activity(true) {
+        if !self.settle_activity() {
             self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再移除照片"));
             return;
         }
@@ -207,7 +230,7 @@ impl Desktop {
                 self.notify(tr("请先完成当前工具操作再切换照片"));
             }
             Some(Action::Open(i)) => {
-                if self.finish_exclusive_activity(true) {
+                if self.settle_activity() {
                     self.workspace.gallery = false;
                     if self.editor.index != i {
                         self.select(i);
@@ -224,36 +247,12 @@ impl Desktop {
                 }
             }
             Some(Action::CopySettings) => self.copy_settings(),
-            Some(Action::PasteSettings) => {
-                if self.finish_exclusive_activity(true) {
-                    self.paste_settings();
-                } else {
-                    self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再粘贴参数"));
-                }
-            }
-            Some(Action::Sync) => {
-                if self.finish_exclusive_activity(true) {
-                    self.workspace.open_sync();
-                } else {
-                    self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再同步设置"));
-                }
-            }
-            Some(Action::Export) => {
-                if self.export.busy() || self.finish_exclusive_activity(true) {
-                    self.export.open = true;
-                } else {
-                    self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再导出"));
-                }
-            }
-            Some(Action::QuickExport) => {
-                if self.finish_exclusive_activity(true) {
-                    self.quick_export(ui.ctx());
-                } else {
-                    self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再导出"));
-                }
-            }
+            Some(Action::PasteSettings) => self.paste_from_menu(),
+            Some(Action::Sync) => self.request_sync(Some(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再同步设置"))),
+            Some(Action::Export) => self.request_export(ExportEntry::Menu),
+            Some(Action::QuickExport) => self.quick_export(ui.ctx()),
             Some(Action::Remove(i)) => {
-                if self.finish_exclusive_activity(true) {
+                if self.settle_activity() {
                     self.workspace.remove = Some(i);
                 } else {
                     self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再移除照片"));
@@ -263,11 +262,7 @@ impl Desktop {
             Some(Action::Reveal(path)) => {
                 let dir = path.parent().unwrap_or(&path);
                 if let Err(err) = crate::export::open_folder_path(dir) {
-                    self.notify(if is_en() {
-                        format!("Failed to open source folder · {err}")
-                    } else {
-                        format!("无法打开原图目录 · {err}")
-                    });
+                    self.notify(format!("{} · {err}", tr("无法打开原图目录")));
                 }
             }
             _ => (),

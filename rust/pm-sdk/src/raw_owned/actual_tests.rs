@@ -3,7 +3,7 @@ use crate::{PreviewOptions, Recipe, RenderBackendKind, SdkConfig};
 use serde_json::json;
 
 #[test]
-#[ignore = "real installed model/ORT, GPU and locally packed photo DNG; ml/tools/verify_sdk_raw_owned.py"]
+#[ignore = "requires installed model/ORT, GPU, local 512x512 DNG and DCP fixtures"]
 fn sdk_owned_actual_multi_amount() -> Result<()> {
     let directory = PathBuf::from(std::env::var_os("PM_SDK_RAW_QA").context("PM_SDK_RAW_QA")?);
     fs::create_dir_all(&directory)?;
@@ -40,7 +40,6 @@ fn sdk_owned_actual_multi_amount() -> Result<()> {
     fs::write(directory.join("original.rgba8"), &original.rgba)?;
     let mut attempts = None;
     let mut rows = Vec::new();
-    let mut reference_rows = Vec::new();
     let mut material_identities = std::collections::BTreeMap::new();
     for amount in [50., 0., 100., 0., 50., 100., 0., 0.] {
         recipe.params.ai_denoise_amount = amount;
@@ -54,6 +53,8 @@ fn sdk_owned_actual_multi_amount() -> Result<()> {
         let content = accepted.lineage.accepted_stamp().content;
         if let Some(previous) = material_identities.insert(amount.to_bits(), content) {
             ensure!(previous == content, "repeated amount {amount} rebuilt its accepted native material");
+        } else {
+            capture_blended(accepted, amount, &directory)?;
         }
         let model = accepted.input.owners.model.lock().unwrap();
         let model_ref = model.as_ref().unwrap();
@@ -121,27 +122,10 @@ fn sdk_owned_actual_multi_amount() -> Result<()> {
             directory.join("runtime-estimate.json"),
             serde_json::to_vec_pretty(model_ref.runtime_estimate().unwrap())?,
         )?;
-        drop(model);
-        if !reference_rows
-            .iter()
-            .any(|r: &serde_json::Value| r["amount"].as_f64() == Some(f64::from(amount)))
-        {
-            reference_rows.push(super::reference::compare(
-                &sdk,
-                amount,
-                &frame.rgba,
-                &directory,
-            )?);
-        }
     }
-    let tone = super::reference::compare_tone(&mut sdk, &directory)?;
+    fs::copy(cleaned_spool(&sdk)?, directory.join("cleaned.f32"))?;
+    let tone = render_tone_crop(&mut sdk, options, &directory)?;
     let renderer = serde_json::to_value(sdk.engine.as_ref().unwrap().backend_identity())?;
-    let native_passed = tone["metrics"]["passed"] == true
-        && reference_rows.iter().all(|row| {
-            ["cleaned_float", "blended_float", "neutral_product"]
-                .iter()
-                .all(|key| row[key]["passed"] == true)
-        });
     let profiles = super::profiles::run(&mut sdk, &directory)?;
     let identities = super::identities::run(&mut sdk, &directory)?;
     let faults = super::faults::run(&mut sdk, &directory, &photo)?;
@@ -149,7 +133,7 @@ fn sdk_owned_actual_multi_amount() -> Result<()> {
         directory.join("actual-report.json"),
         serde_json::to_vec_pretty(&json!({
             "multi_amount_passed":true,"calibration_nn_calls":3,"amount_nn_delta":0,"rows":rows,
-            "native_reference":reference_rows,"native_tone":tone,"native_passed":native_passed,"faults":faults,
+            "tone_crop":tone,"faults":faults,
             "profiles":profiles,"identities":identities,
             "public_preview_without_ensure_workaround":true,
             "host_used":sdk.sync.raw_owned.budget.host.used_bytes(),
@@ -161,15 +145,76 @@ fn sdk_owned_actual_multi_amount() -> Result<()> {
             "product_acceptance":false
         }))?,
     )?;
-    ensure!(
-        native_passed,
-        "actual SDK Native-v2 comparison failed; report retained"
-    );
     Ok(())
 }
 
+fn cleaned_spool(sdk: &Session) -> Result<PathBuf> {
+    let root = sdk
+        .sync
+        .raw_owned
+        .directory
+        .as_ref()
+        .context("RAW directory")?;
+    for entry in fs::read_dir(root.path())? {
+        let path = entry?.path();
+        if path.to_string_lossy().ends_with(".cleaned.f32") {
+            return Ok(path);
+        }
+    }
+    anyhow::bail!("missing cleaned F32 spool")
+}
+
+fn capture_blended(accepted: &Accepted, amount: f32, directory: &Path) -> Result<()> {
+    let raw = &accepted.input.owners.raw;
+    let meta = &accepted.input.epoch.metadata;
+    ensure!(
+        meta.tiles(raw.width, raw.height).len() == 1 && meta.crop == [0, 0, 512, 512],
+        "this photographic fixture is explicitly one 512x512 sensor crop"
+    );
+    let extent = pm_render_contract::RenderExtent {
+        width: meta.crop[2],
+        height: meta.crop[3],
+    };
+    let mut pixels = vec![0; extent.pixels() as usize * 16];
+    accepted.lineage.read_source_window(
+        SourceWindow {
+            origin: [0, 0],
+            extent,
+        },
+        &mut pixels,
+    )?;
+    fs::write(
+        directory.join(format!("amount-{amount}.blended.f32")),
+        pixels,
+    )?;
+    Ok(())
+}
+
+fn render_tone_crop(
+    sdk: &mut Session,
+    options: PreviewOptions,
+    directory: &Path,
+) -> Result<serde_json::Value> {
+    let mut recipe = Recipe::default();
+    recipe.params.exposure = 0.23;
+    recipe.params.highlights = -17.;
+    recipe.params.shadows = 11.;
+    recipe.params.noise_reduction = 14.;
+    recipe.params.dehaze = 7.;
+    recipe.params.crop.rect = pm_engine::crop::CropRect {
+        x: 0.1,
+        y: 0.1,
+        width: 0.8,
+        height: 0.8,
+    };
+    let frame = sdk.render_preview(&recipe, options)?;
+    let file = "tone-crop.rgba8";
+    fs::write(directory.join(file), &frame.rgba)?;
+    Ok(json!({"file":file,"size":[frame.width,frame.height]}))
+}
+
 #[test]
-#[ignore = "actual CUDA or failed-CUDA session; isolated provider process via ml/tools/verify_sdk_raw_owned.py"]
+#[ignore = "requires an isolated process with an actual CUDA or failed-CUDA session"]
 fn sdk_owned_actual_provider_rejection() -> Result<()> {
     let directory = PathBuf::from(std::env::var_os("PM_SDK_RAW_QA").context("PM_SDK_RAW_QA")?);
     fs::create_dir_all(&directory)?;

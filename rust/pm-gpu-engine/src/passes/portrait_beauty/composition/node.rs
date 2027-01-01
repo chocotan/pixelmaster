@@ -8,7 +8,7 @@ pub fn sidecar_hash(key:CorrectionKey,statistics_key:StatisticsKey,precision:Sou
     sidecar_hash_with_canvas(key,statistics_key,precision,arithmetic,key.canvas)
 }
 pub fn sidecar_hash_with_canvas(key:CorrectionKey,statistics_key:StatisticsKey,precision:SourcePrecision,arithmetic:NativeArithmetic,canvas:[u32;2])->u64 {
-    fingerprint(&(key.source_id,key.source_revision,key.mask_revision,key.geometry_revision,key.repair_revision,key.canvas,statistics_key,precision,arithmetic,canvas,b"s3-hlf-prepared-rgb8-v6"))
+    fingerprint(&(key.source_id,key.source_revision,key.mask_revision,key.geometry_revision,key.repair_revision,key.canvas,statistics_key,precision,arithmetic,canvas,b"s3-moisture-hlf-prepared-rgb8-v7"))
 }
 pub fn sidecar_hash_with_hlf(key:CorrectionKey,statistics_key:StatisticsKey,precision:SourcePrecision,arithmetic:NativeArithmetic,canvas:[u32;2],face_hlf:&super::super::hlf_math::FaceHlfPlan)->u64 {
     let base = sidecar_hash_with_canvas(key,statistics_key,precision,arithmetic,canvas);

@@ -4,7 +4,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -169,7 +169,7 @@ fn orientation(
         ("flip", 0, false, true),
     ] {
         let mut render = |strength| -> Result<RgbaImage> {
-            let mut r = recipe(strength, 0., 0., if protected { 100. } else { 0. });
+            let mut r = recipe(strength, 100., 100., if protected { 100. } else { 0. });
             r.params.crop.quarter_turns = turn;
             r.params.crop.flip_h = h;
             r.params.crop.flip_v = v;
@@ -238,7 +238,7 @@ fn check(out: &Path, case: &Portrait) -> Result<()> {
     let edge = 1280;
     let mut s = qa::session(&file)?;
     let base = qa::preview(&mut s, &Recipe::default(), edge)?;
-    let full = qa::preview(&mut s, &recipe(100., 0., 0., 0.), edge)?;
+    let full = qa::preview(&mut s, &recipe(100., 100., 100., 0.), edge)?;
     let analysis = s
         .analysis_snapshot()
         .context("首次操作祛胡须未触发人脸分析")?;
@@ -264,11 +264,11 @@ fn check(out: &Path, case: &Portrait) -> Result<()> {
             serde_json::to_string(&pts)?,
         )?;
     }
-    let half = qa::preview(&mut s, &recipe(50., 0., 0., 0.), edge)?;
-    let stubble = qa::preview(&mut s, &recipe(0., 100., 0., 0.), edge)?;
-    let shadow = qa::preview(&mut s, &recipe(0., 0., 100., 0.), edge)?;
-    let protect = qa::preview(&mut s, &recipe(100., 0., 0., 100.), edge)?;
-    let only = qa::preview(&mut s, &recipe(0., 0., 0., 100.), edge)?;
+    let half = qa::preview(&mut s, &recipe(50., 100., 100., 0.), edge)?;
+    let stubble = qa::preview(&mut s, &recipe(100., 100., 0., 0.), edge)?;
+    let shadow = qa::preview(&mut s, &recipe(100., 0., 100., 0.), edge)?;
+    let protect = qa::preview(&mut s, &recipe(100., 100., 100., 100.), edge)?;
+    let only = qa::preview(&mut s, &recipe(0., 100., 100., 100.), edge)?;
     let frames = [&full, &half, &stubble, &shadow, &protect];
     let dim = base.dimensions();
     ensure!(
@@ -389,11 +389,8 @@ fn check(out: &Path, case: &Portrait) -> Result<()> {
     qa::record(
         out,
         &format!("beard.{id}.switch"),
-        "胡型保护单独启用不修图，联动不放大",
-        only == base
-            && (0.0..=1.0).contains(&kept)
-            && (!matches!(case.expected, Target::Stubble | Target::Shadow)
-                || (kept > 0. && kept < 1. && protect != full)),
+        "胡型保护单独启用不修图，主动祛须时开关两态逐字节一致",
+        only == base && (0.0..=1.0).contains(&kept) && protect == full,
         json!({"standalone_equal":only==base,"protected_projection":kept}),
     )?;
     let w = r - l;
@@ -413,16 +410,7 @@ fn check(out: &Path, case: &Portrait) -> Result<()> {
         orientation(out, &mut s, &base, &full, false)?;
         orientation(out, &mut s, &base, &protect, true)?;
         let path = out.join("export.png");
-        s.export(
-            &recipe(100., 0., 0., 0.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let exported = image::open(path)?.to_rgba8();
+        let exported = qa::export_png(&mut s, &recipe(100., 100., 100., 0.), &path)?;
         let reset = qa::preview(&mut s, &Recipe::default(), 1280)?;
         qa::record(
             out,

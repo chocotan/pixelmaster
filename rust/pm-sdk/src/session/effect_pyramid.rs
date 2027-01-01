@@ -16,6 +16,7 @@ impl Session {
         let Some(source_sha256) = self.doc.source_sha256 else { return Ok(None); };
         let custom_mask_digest = *self.doc.custom_masks_digest.lock().unwrap_or_else(|p| p.into_inner());
         let has_auxiliary_state = self.doc.has_unkeyed_auxiliary_state || self.doc.hair.enabled()
+            || self.doc.gingiva.uses_external_inputs(&recipe.params)
             || self.tools.is_active() || self.doc.remove_ops_digest != [0; 32];
         let identity = EffectPyramidIdentity::resolve(
             &self.cache_hub, &self.config, recipe, target_epoch, custom_mask_digest, has_auxiliary_state,

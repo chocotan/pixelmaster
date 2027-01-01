@@ -1,3 +1,4 @@
+mod autosave;
 mod encoding;
 mod recovery;
 
@@ -14,17 +15,15 @@ use std::{
     io::{BufReader, Read},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"PMNATIVE";
-// Project's logical version stays at 2. Only the outer PMNATIVE container
-// needs a version barrier for named snapshots.
-const VERSION: u32 = 2;
-// Older writers omit named snapshots. A file that contains them must be
-// refused by those writers before the project can be opened and overwritten.
-const VERSION_WITH_SNAPSHOTS: u32 = 3;
+// The project version describes the photo schema. The binary container
+// also owns the header, compressed history and shared payloads.
+const VERSION: u32 = 3;
+const CONTAINER_VERSION: u32 = 4;
 const MAX_BODY: u64 = 4 << 30;
 const MAX_COMPRESSED_BODY: u64 = 1 << 30;
 const BLOB_REF_KEY: &str = "$pmBlob";
@@ -73,86 +72,9 @@ fn sync_parent_dir(dir: &Path) {
     let _ = dir;
 }
 
-// Legacy clients delete an unreadable .autosave before opening the main
-// project. Keep named snapshots out of that path, even for a v2 main file.
-fn autosave_paths(project_path: &Path) -> [PathBuf; 2] {
-    [".autosave", ".autosave.v3"].map(|suffix| {
-        let mut path = project_path.as_os_str().to_os_string();
-        path.push(suffix);
-        PathBuf::from(path)
-    })
-}
+pub(crate) use autosave::{autosave_path, has_valid_autosave, remove_autosave_for, rename_autosave_for};
 
-fn ordered_autosaves(project_path: &Path) -> [(Option<SystemTime>, PathBuf); 2] {
-    let mut files = autosave_paths(project_path).map(|path| {
-        let modified = fs::symlink_metadata(&path)
-            .ok()
-            .filter(|meta| meta.is_file() && meta.len() > 0)
-            .and_then(|meta| meta.modified().ok());
-        (modified, path)
-    });
-    // Prefer the named backup for equal timestamps on coarse filesystems.
-    if files[1].0.is_some() && files[1].0 >= files[0].0 {
-        files.swap(0, 1);
-    }
-    files
-}
-
-pub(crate) fn autosave_path(project_path: &Path) -> PathBuf {
-    let [(_, newest), _] = ordered_autosaves(project_path);
-    newest
-}
-
-pub(crate) fn has_valid_autosave(project_path: &Path, project_stamp: &FileStamp) -> bool {
-    let [(Some(modified), path), _] = ordered_autosaves(project_path) else {
-        return false;
-    };
-    modified >= project_stamp.modified
-        && fs::File::open(path)
-            .ok()
-            .and_then(|file| header(BufReader::new(file)).ok())
-            .is_some()
-}
-
-fn remove_autosave_file(sidecar: &Path) -> Result<()> {
-    match fs::remove_file(sidecar) {
-        Ok(()) => {
-            if let Some(dir) = sidecar.parent() {
-                sync_parent_dir(dir);
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| {
-                if is_en() {
-                    format!("Failed to remove autosave backup {}", sidecar.display())
-                } else {
-                    format!("删除自动备份失败 {}", sidecar.display())
-                }
-            })
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn remove_autosave_for(project_path: &Path) -> Result<()> {
-    for sidecar in autosave_paths(project_path) {
-        remove_autosave_file(&sidecar)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn rename_autosave_for(old_path: &Path, new_path: &Path) {
-    for (old, new) in autosave_paths(old_path).into_iter().zip(autosave_paths(new_path)) {
-        if old.is_file() && fs::rename(&old, &new).is_ok() {
-            if let Some(dir) = new.parent() {
-                sync_parent_dir(dir);
-            }
-        }
-    }
-}
-
-pub(super) fn header(mut input: impl Read) -> Result<Header> {
+fn check_container_prefix(mut input: impl Read) -> Result<()> {
     let mut signature = [0; 8];
     input.read_exact(&mut signature)?;
     ensure!(&signature == MAGIC, "{}", tr("不是原生版工程"));
@@ -160,10 +82,16 @@ pub(super) fn header(mut input: impl Read) -> Result<Header> {
     input.read_exact(&mut bytes)?;
     let version = u32::from_le_bytes(bytes);
     ensure!(
-        matches!(version, 1 | VERSION | VERSION_WITH_SNAPSHOTS),
+        (1..=CONTAINER_VERSION).contains(&version),
         "{}",
         tr("不支持的工程版本")
     );
+    Ok(())
+}
+
+pub(super) fn header(mut input: impl Read) -> Result<Header> {
+    check_container_prefix(&mut input)?;
+    let mut bytes = [0; 4];
     input.read_exact(&mut bytes)?;
     let len = u32::from_le_bytes(bytes) as usize;
     ensure!(len <= 65536, "{}", tr("工程摘要过长"));
@@ -268,7 +196,7 @@ impl Document {
 
     pub fn open(path: &Path) -> Result<Self> {
         let stamp = FileStamp::new(&check_file(path)?)?;
-        let mut eligible = ordered_autosaves(path).into_iter()
+        let mut eligible = autosave::ordered_autosaves(path).into_iter()
             .filter(|(modified, _)| modified.is_some_and(|t| t >= stamp.modified))
             .map(|(_, path)| path)
             .peekable();
@@ -296,13 +224,23 @@ impl Document {
             Some(data) => data,
             None => decode_project_file(path)?,
         };
+        if recovered_from_autosave {
+            // A readable backup can belong to a newer main file. Check only
+            // its signature and version so a damaged body remains recoverable.
+            if let Err(err) = fs::File::open(path)
+                .map_err(anyhow::Error::from)
+                .and_then(check_container_prefix)
+            {
+                recovery.isolate(format!("{} · {err:#}", path.display()));
+            }
+        }
         if let Some(message) = recovery_error {
             recovery.isolate(message);
         }
         if eligible.peek().is_some() {
             recovery.isolate(pick(
-                "发现两份独立的自动备份。已打开较新的一份并保留两份文件",
-                "Two autosaves were found. The newer one is open and both files are preserved.",
+                "存在多份自动备份。已打开最新可读版本，所有备份均已保留",
+                "Multiple autosaves found. Opened the latest readable version and kept all backups.",
             ).into());
         }
         project.path = Some(path.to_owned());
@@ -388,40 +326,6 @@ impl Document {
     }
 
     /// Write a recovery sidecar without modifying the main file or its stamp.
-    pub(crate) fn save_autosave(mut self, generation: u64) -> Result<bool> {
-        ensure!(!self.incomplete_recovery, "{}", incomplete_recovery_message());
-        let path = self
-            .project
-            .path
-            .clone()
-            .with_context(|| tr("项目缺少保存路径"))?;
-        let dir = path.parent().with_context(|| tr("缺少项目目录"))?;
-        let [legacy, named] = autosave_paths(&path);
-        let (sidecar, previous) = if named_snapshot_count(&self.project) > 0 {
-            (named, legacy)
-        } else {
-            (legacy, named)
-        };
-        let tmp = Self::encode(&mut self.project, dir)?;
-        let disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
-        if generation != disk.generation {
-            return Ok(false);
-        }
-        disk.stamp.check_project(&path)?;
-        tmp.persist(&sidecar).with_context(|| {
-            if is_en() {
-                format!("Failed to write autosave backup {}", sidecar.display())
-            } else {
-                format!("写入自动备份失败 {}", sidecar.display())
-            }
-        })?;
-        sync_parent_dir(dir);
-        // Promote before retiring the previous format so a crash cannot
-        // discard the only durable state when adding/deleting the last name.
-        remove_autosave_file(&previous)?;
-        Ok(true)
-    }
-
     /// 针对移动硬盘改盘符或素材目录迁移，批量重新关联缺失原片路径并同步迁移 `project.meta` 评分/标记键。
     pub(crate) fn relink_folder(&mut self, chosen_dir: &Path) -> Result<usize> {
         ensure!(

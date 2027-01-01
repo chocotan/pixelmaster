@@ -67,7 +67,7 @@ pub(crate) fn curve_lut(channels: &Channels, samples: usize) -> Vec<f32> {
     values
 }
 
-/// Monotone cubic Hermite (Fritsch-Carlson), preserving the original Halide host
+/// Monotone cubic Hermite (Fritsch-Carlson), preserving the original host
 /// evaluation order. The Qt curve editor uses the same construction.
 pub(crate) fn natural_cubic_eval(points: &[(f32, f32)], x: f32) -> f32 {
     if points.is_empty() {

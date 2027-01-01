@@ -1,6 +1,6 @@
 use super::*;
 use crate::execution::ModelOutputServices;
-use crate::retouch::registry::{ExecKind, StageId};
+use crate::retouch::registry::{DetailCorrection, SparseAlpha, StageId};
 use pm_render_contract::gpu_abi::retouch_constants as blend;
 
 mod blemish;
@@ -66,33 +66,10 @@ struct PatchOverlapMeta {
     full_rh: usize,
 }
 
-// These RGB endpoints already contain mask conditioning; retain zero support, not a second blend.
+// Resolve the stage policy once before entering the pixel loop.
 #[inline]
-fn endpoint_alpha(stage: StageId, mask: f32) -> f32 {
-    if matches!(
-        stage,
-        StageId::NasolabialFolds
-            | StageId::BeardShadow
-            | StageId::BeardStubble
-            | StageId::TattooRemove
-            | StageId::EyeDarkCircles
-            | StageId::EyeBag
-            | StageId::EyelidEnhance
-            | StageId::HairGloss
-            | StageId::HairGray
-            | StageId::HairColPos
-            | StageId::HairColNeg
-            | StageId::TeethRepair
-            | StageId::EyelidTape
-            | StageId::JawlineEnhance
-            | StageId::FaceDeoil
-            | StageId::FaceMole
-            | StageId::LipWrinkles
-            | StageId::NeckWrinkles
-            | StageId::BodyBlemish
-            | StageId::ArmpitFold
-            | StageId::ClavicleEnhance
-    ) {
+fn endpoint_alpha(policy: SparseAlpha, mask: f32) -> f32 {
+    if policy == SparseAlpha::SupportOnly {
         if mask > 0.0 {
             1.0
         } else {
@@ -130,6 +107,38 @@ struct UpsampleStdParams<'a> {
     xts: &'a [f32],
 }
 
+impl UpsampleStdParams<'_> {
+    fn correct_detail(
+        &self,
+        correction: DetailCorrection,
+        delta: &mut [f32],
+        source: qyg_hd_glint::HdSourceCanvas<'_>,
+        rect: [u32; 4],
+    ) {
+        let correct = match correction {
+            DetailCorrection::Glint => qyg_hd_glint::apply_qyg_hd_glint_to_patch,
+            DetailCorrection::DarkCore => qyg_hd_glint::apply_quzhi_hd_dark_core_to_patch,
+        };
+        correct(
+            delta, source, rect, self.off_x, self.off_y, self.full_rw, self.full_rh,
+            self.edge, self.x0s, self.x1s, self.xts,
+        );
+    }
+}
+
+// Only the live path may have an ordered predecessor buffer. A restored
+// endpoint uses the same base as its original cache entry.
+fn detail_source<'a>(cache: &'a Cache, running_rgb: Option<&'a [f32]>) -> qyg_hd_glint::HdSourceCanvas<'a> {
+    let canvas_w = cache.base.width as usize;
+    if let Some(rgb) = running_rgb {
+        qyg_hd_glint::HdSourceCanvas::RgbF32 { rgb, canvas_w }
+    } else if let Some(rgb) = cache.base_rgb_f32.as_deref() {
+        qyg_hd_glint::HdSourceCanvas::RgbF32 { rgb, canvas_w }
+    } else {
+        qyg_hd_glint::HdSourceCanvas::RgbaU8 { rgba: &cache.base.rgba, canvas_w }
+    }
+}
+
 #[inline]
 fn upsample_standard_patch_row(
     inp: &UpsampleStdParams<'_>,
@@ -156,7 +165,8 @@ fn upsample_standard_patch_row(
     } else {
         1.0
     };
-    let unattenuated = matches!(inp.stage_id, StageId::HairFlyaway | StageId::HairStrand);
+    let alpha_policy = inp.stage_id.spec().sparse_alpha();
+    let unattenuated = alpha_policy == SparseAlpha::Strand;
     for dx in 0..inp.cw {
         if let Some(gr) = gate_row {
             if gr[dx] == 0 {
@@ -175,7 +185,7 @@ fn upsample_standard_patch_row(
         let tx = inp.xts[dx];
         let itx = 1.0 - tx;
         let mask_val = (m00 * itx + m10 * tx) * ity + (m01 * itx + m11 * tx) * ty;
-        let alpha = endpoint_alpha(inp.stage_id, mask_val);
+        let alpha = endpoint_alpha(alpha_policy, mask_val);
         if alpha <= 0.0 {
             continue;
         }
@@ -275,7 +285,7 @@ pub(in crate::retouch) fn can_use_gpu512_for_stage(
     if !stage_id.is_some_and(StageId::gpu512_eligible) {
         return false;
     }
-    let qyg_edge = stage_id.filter(|id| *id == StageId::FaceDeoil)
+    let qyg_edge = stage_id.filter(|id| id.spec().detail_correction() == Some(DetailCorrection::Glint))
         .and_then(|id| id.spec().square_edge()).map(|edge| edge as u32);
     let rx0 = origin[0];
     let ry0 = origin[1];

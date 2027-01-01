@@ -311,7 +311,7 @@ impl ModelRuntime {
         let resident_bytes = crate::retouch::model_pool::estimate_model_resident_bytes(preset);
         let tiling = stage
             .route
-            .pool_contract(stage.spec.id)
+            .pool_contract()
             .context("retouch stage does not use the endpoint model pool")?;
         let key = RetouchModelKey::build_with_contract(
             preset.key(),

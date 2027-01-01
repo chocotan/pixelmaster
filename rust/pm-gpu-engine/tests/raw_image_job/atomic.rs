@@ -7,7 +7,7 @@ use std::{
 
 #[test]
 fn source_replacement_cannot_pass_the_receipt_publication_lock() {
-    let c = fixtures::fixture(0, false, 1.0);
+    let c = fixtures::fixture(0, false);
     let p = fixtures::prepared(&c);
     let b = fixtures::bridge();
     let epoch = fixtures::transaction(&p, 0);

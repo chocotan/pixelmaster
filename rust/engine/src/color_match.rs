@@ -2,15 +2,35 @@
 //!
 //! Extracts compact 7-quantile L* + (a*, b*) mean/std statistics (~48 B binary / <= 200 B JSON)
 //! from any reference photo without retaining a single reference pixel or file path.
-//! Matches `s7_color_finish.wgsl::apply_color_match` 1:1 on CPU and GPU.
+//! CPU and S7 share the Lab transfer calibration. The GPU additionally
+//! handles gamut fitting and resolves the per-pixel skin protection weight.
 
 use std::{path::Path, sync::Arc};
 
 use anyhow::{ensure, Context, Result};
 use half::f16;
+use pm_render_contract::color::matching;
 
 use crate::decode::{linear_to_srgb_clamped, srgb_to_linear_clamped};
 use crate::{DecodedImage, SourceEncoding};
+
+/// Apply protection once to the two independent Lab controls. The branch
+/// producing the corrections owns its tone calibration and slider scales.
+fn blend_lab_correction(
+    [l, a, b]: [f32; 3],
+    [dl, da, db]: [f32; 3],
+    [tone, color]: [f32; 2],
+    skin_protect: f32,
+    skin_weight: f32,
+) -> [f32; 3] {
+    let protection = skin_protect.clamp(0.0, 1.0);
+    let skin = skin_weight.clamp(0.0, 1.0);
+    let l_mix = tone * (1.0 - matching::SKIN_LIGHTNESS_ATTENUATION * protection * skin);
+    let chroma_protection =
+        (protection * matching::SKIN_CHROMA_ATTENUATION).clamp(0.0, matching::SKIN_CHROMA_CAP);
+    let ab_mix = color * (1.0 - chroma_protection * skin);
+    lab_d65_to_srgb([(l + dl * l_mix).clamp(0.0, 100.0), a + da * ab_mix, b + db * ab_mix])
+}
 
 /// Spatial AI Color Match sidecar data passed from `pm-ai` through `pm-engine` to `pm-gpu-engine`.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,7 +95,7 @@ impl AiColorMatchData {
         })
     }
 
-    /// 1:1 CPU reference pixel evaluation matching `s7_color_finish.wgsl::apply_color_match`.
+    /// Spatial transfer with independent tone and color slider ratios.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_pixel_cpu(
         &self,
@@ -109,14 +129,13 @@ impl AiColorMatchData {
         );
         let src_lab = srgb_to_lab_d65(srgb);
         let cand_lab = srgb_to_lab_d65(cand);
-        let prot = skin_protect.clamp(0.0, 1.0);
-        let sw = skin_weight.clamp(0.0, 1.0);
-        let l_mix = strength * tone_scale.clamp(0.0, 2.0) * (1.0 - 0.30 * prot * sw);
-        let ab_mix = strength * color_scale.clamp(0.0, 2.0) * (1.0 - (prot * 1.35).clamp(0.0, 0.96) * sw);
-        let out_l = (src_lab[0] + (cand_lab[0] - src_lab[0]) * l_mix).clamp(0.0, 100.0);
-        let out_a = src_lab[1] + (cand_lab[1] - src_lab[1]) * ab_mix;
-        let out_b = src_lab[2] + (cand_lab[2] - src_lab[2]) * ab_mix;
-        lab_d65_to_srgb([out_l, out_a, out_b])
+        blend_lab_correction(
+            src_lab,
+            std::array::from_fn(|i| cand_lab[i] - src_lab[i]),
+            [tone_scale, color_scale].map(|scale| strength * scale.clamp(0.0, 2.0)),
+            skin_protect,
+            skin_weight,
+        )
     }
 }
 
@@ -442,7 +461,7 @@ impl ColorMatchStats {
         Self::from_decoded_image(&decoded)
     }
 
-    /// CPU reference pixel transfer matching `s7_color_finish.wgsl::apply_color_match` 1:1.
+    /// Statistical transfer at the default tone and color slider ratios (100%).
     pub fn apply_pixel_cpu(
         &self,
         src: &Self,
@@ -455,25 +474,29 @@ impl ColorMatchStats {
         if strength <= 1e-4 || !self.is_active() || !src.is_active() {
             return srgb;
         }
-        let [l, a, b] = srgb_to_lab_d65(srgb);
-        let dl_raw = eval_quantile_l_transfer(l, &src.l_quantiles, &self.l_quantiles) - l;
-        let dl = 20.0 * (dl_raw / 20.0).tanh();
-        let scale_a = (self.a_std / src.a_std.max(2.0)).clamp(0.55, 1.65);
-        let scale_b = (self.b_std / src.b_std.max(2.0)).clamp(0.55, 1.65);
-        let da_raw = ((a - src.a_mean) * scale_a + self.a_mean) - a;
-        let db_raw = ((b - src.b_mean) * scale_b + self.b_mean) - b;
-        let da = 34.0 * (da_raw / 34.0).tanh();
-        let db = 34.0 * (db_raw / 34.0).tanh();
+        let lab = srgb_to_lab_d65(srgb);
+        blend_lab_correction(
+            lab,
+            self.statistical_correction(src, lab),
+            [strength * matching::STATS_LIGHTNESS_GAIN, strength],
+            skin_protect,
+            skin_weight,
+        )
+    }
 
-        let prot = skin_protect.clamp(0.0, 1.0);
-        let sw = skin_weight.clamp(0.0, 1.0);
-        let ab_mix = strength * (1.0 - (prot * 1.35).clamp(0.0, 0.96) * sw);
-        let l_mix = strength * 0.55 * (1.0 - 0.30 * prot * sw);
-
-        let out_l = (l + dl * l_mix).clamp(0.0, 100.0);
-        let out_a = a + da * ab_mix;
-        let out_b = b + db * ab_mix;
-        lab_d65_to_srgb([out_l, out_a, out_b])
+    fn statistical_correction(&self, src: &Self, [l, a, b]: [f32; 3]) -> [f32; 3] {
+        let mapped_l = eval_quantile_l_transfer(l, &src.l_quantiles, &self.l_quantiles);
+        let chroma = |value: f32, mean: f32, std: f32, target_mean: f32, target_std: f32| {
+            let scale = (target_std / std.max(matching::SOURCE_STD_FLOOR))
+                .clamp(matching::CHROMA_SCALE_MIN, matching::CHROMA_SCALE_MAX);
+            let delta = ((value - mean) * scale + target_mean) - value;
+            matching::CHROMA_LIMIT * (delta / matching::CHROMA_LIMIT).tanh()
+        };
+        [
+            matching::LIGHTNESS_LIMIT * ((mapped_l - l) / matching::LIGHTNESS_LIMIT).tanh(),
+            chroma(a, src.a_mean, src.a_std, self.a_mean, self.a_std),
+            chroma(b, src.b_mean, src.b_std, self.b_mean, self.b_std),
+        ]
     }
 }
 
@@ -520,24 +543,7 @@ fn finalize_stats(
     Ok(stats)
 }
 
-#[inline]
-pub fn linear_srgb_to_lab_d65(lin: [f32; 3]) -> [f32; 3] {
-    let x = (0.4124564 * lin[0] + 0.3575761 * lin[1] + 0.1804375 * lin[2]) / 0.95047;
-    let y = 0.2126729 * lin[0] + 0.7151522 * lin[1] + 0.0721750 * lin[2];
-    let z = (0.0193339 * lin[0] + 0.1191920 * lin[1] + 0.9503041 * lin[2]) / 1.08883;
-    let f = |t: f32| {
-        let t = t.max(0.0);
-        if t > 0.008856452 {
-            t.cbrt()
-        } else {
-            7.787037 * t + 16.0 / 116.0
-        }
-    };
-    let fx = f(x);
-    let fy = f(y);
-    let fz = f(z);
-    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
-}
+pub use pm_render_contract::color::linear_srgb_to_lab_d65;
 
 #[inline]
 pub fn srgb_to_lab_d65(srgb: [f32; 3]) -> [f32; 3] {

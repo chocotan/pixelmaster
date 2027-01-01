@@ -1,19 +1,12 @@
 //! Native unified facial-wrinkle 1:1 ONNX inference (`face_wrinkles.onnx`).
 use crate::inference_cancellation::InferenceRun;
-use crate::session::{
-    accelerated_providers_for_device, active_cuda_device_id,
-    apply_shared_session_options_for_device, configured_conv_algo_search, ensure_ort_dylib,
-    record_session_cuda_shrink_device, standalone_cpu_forced, CudaExecutionPolicy,
-};
+use crate::session::{native::{dim_matches, load_native}, slots::ManagedOrtSession};
 use anyhow::{ensure, Context, Result};
 use ort::{
-    session::{builder::GraphOptimizationLevel, Session},
+    session::Session,
     value::{TensorElementType, TensorRef, ValueType},
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
+use std::path::{Path, PathBuf};
 
 pub const WRINKLES_323_SIDE: usize = 1024;
 pub const WRINKLES_323_PIXELS: usize = WRINKLES_323_SIDE * WRINKLES_323_SIDE;
@@ -29,13 +22,7 @@ pub struct Wrinkles323Outputs {
     pub color: Vec<f32>,
 }
 
-struct CachedSession {
-    stamp: [u8; 32],
-    provider: &'static str,
-    session: Session,
-}
-
-static SESSION: Mutex<Option<CachedSession>> = Mutex::new(None);
+static SESSION: ManagedOrtSession = ManagedOrtSession::new();
 
 pub fn model_path(models_dir: &Path) -> Option<PathBuf> {
     crate::model_paths::native_model(models_dir, "face_wrinkles", "face_wrinkles.onnx")
@@ -55,24 +42,11 @@ pub fn is_installed(models_dir: &Path) -> bool {
 }
 
 pub fn provider_label() -> &'static str {
-    SESSION
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|c| c.provider))
-        .unwrap_or("CPU")
+    SESSION.provider().unwrap_or("CPU")
 }
 
 pub fn unload_idle_sessions() -> usize {
-    if let Ok(mut guard) = SESSION.lock() {
-        if guard.take().is_some() {
-            return 1;
-        }
-    }
-    0
-}
-
-fn dim_matches(actual: i64, expected: i64) -> bool {
-    actual == expected || actual < 0
+    usize::from(SESSION.unload_idle())
 }
 
 fn validate_io(session: &Session) -> Result<()> {
@@ -115,65 +89,6 @@ fn validate_io(session: &Session) -> Result<()> {
     Ok(())
 }
 
-fn load_session(path: &Path) -> Result<(Session, &'static str)> {
-    ensure_ort_dylib()?;
-    if !standalone_cpu_forced() {
-        let policy = CudaExecutionPolicy {
-            conv_algo_search: configured_conv_algo_search(),
-            conv_max_workspace: false,
-            strict_fp32: true,
-        };
-        for (kind, cuda_dev, ep) in
-            accelerated_providers_for_device(policy, active_cuda_device_id(), None)
-        {
-            let attempt = Session::builder()
-                .map_err(|e| anyhow::anyhow!("wrinkles_323 builder: {e:?}"))
-                .and_then(|b| apply_shared_session_options_for_device(b, cuda_dev))
-                .and_then(|b| {
-                    b.with_optimization_level(GraphOptimizationLevel::Level3)
-                        .map_err(|e| anyhow::anyhow!("wrinkles_323 opt: {e:?}"))
-                })
-                .and_then(|b| {
-                    b.with_intra_threads(1)
-                        .map_err(|e| anyhow::anyhow!("wrinkles_323 intra: {e:?}"))
-                })
-                .and_then(|b| {
-                    b.with_execution_providers([ep])
-                        .map_err(|e| anyhow::anyhow!("wrinkles_323 EP {}: {e:?}", kind.label()))
-                })
-                .and_then(|mut b| {
-                    b.commit_from_file(path)
-                        .map_err(|e| anyhow::anyhow!("wrinkles_323 load {}: {e:?}", path.display()))
-                });
-            if let Ok(session) = attempt {
-                if validate_io(&session).is_ok() {
-                    record_session_cuda_shrink_device(&session, cuda_dev);
-                    return Ok((session, kind.label()));
-                }
-            }
-        }
-    }
-    let cpu_ep = ort::ep::CPU::default().build().error_on_failure();
-    let mut builder = apply_shared_session_options_for_device(
-        Session::builder().map_err(|e| anyhow::anyhow!("wrinkles_323 CPU builder: {e:?}"))?,
-        None,
-    )?
-    .with_optimization_level(GraphOptimizationLevel::Level3)
-    .map_err(|e| anyhow::anyhow!("wrinkles_323 CPU opt: {e:?}"))?
-    .with_intra_threads(6)
-    .map_err(|e| anyhow::anyhow!("wrinkles_323 intra threads: {e:?}"))?
-    .with_inter_threads(1)
-    .map_err(|e| anyhow::anyhow!("wrinkles_323 inter threads: {e:?}"))?
-    .with_execution_providers([cpu_ep])
-    .map_err(|e| anyhow::anyhow!("wrinkles_323 CPU EP: {e:?}"))?;
-    let session = builder
-        .commit_from_file(path)
-        .map_err(|e| anyhow::anyhow!("wrinkles_323 CPU load {}: {e:?}", path.display()))?;
-    validate_io(&session)?;
-    record_session_cuda_shrink_device(&session, None);
-    Ok((session, "CPU"))
-}
-
 /// Run `face_wrinkles.onnx` on signed `[-1, 1]` NCHW `t126 [1, 4, 1024, 1024]`.
 pub fn infer_in(models_dir: &Path, t126_nchw: &[f32]) -> Result<Wrinkles323Outputs> {
     ensure!(
@@ -181,18 +96,9 @@ pub fn infer_in(models_dir: &Path, t126_nchw: &[f32]) -> Result<Wrinkles323Outpu
         "face_wrinkles expects t126 [1, 4, 1024, 1024]"
     );
     let path = model_path(models_dir).context("face_wrinkles.onnx missing")?;
-    let stamp = pm_cache::FileStamp::from_path(&path)?.digest();
-    let mut slot = SESSION
-        .lock()
-        .map_err(|_| anyhow::anyhow!("face_wrinkles session lock poisoned"))?;
-    if slot.as_ref().is_none_or(|c| c.stamp != stamp) {
-        let (session, provider) = load_session(&path)?;
-        *slot = Some(CachedSession {
-            stamp,
-            provider,
-            session,
-        });
-    }
+    let mut slot = SESSION.acquire(&path, "face_wrinkles", || {
+        load_native(&path, "wrinkles_323", validate_io)
+    })?;
     let cached = slot.as_mut().context("missing face_wrinkles session")?;
     let v_in = TensorRef::from_array_view((
         [1, 4, WRINKLES_323_SIDE, WRINKLES_323_SIDE],

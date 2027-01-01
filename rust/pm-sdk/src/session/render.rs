@@ -84,7 +84,6 @@ impl Session {
         interactive: bool,
         expected_canvas: pm_render_contract::RenderExtent,
     ) -> Result<Attempt> {
-        retouch::validate_feature_geometry(&recipe.params)?;
         let manual = self.tools.is_active()
             && !(pre_warp && region.is_none() && self.display_warp().is_some());
         if manual
@@ -211,7 +210,6 @@ impl Session {
         queue: &wgpu::Queue,
     ) -> Result<Attempt> {
         let p = &recipe.params;
-        retouch::validate_feature_geometry(p)?;
         if self.owns_renderer || self.tools.is_active() || p.hdr_enabled || p.ai_denoise_amount > 0.
             || self.sync.raw_owned.has_source()
         { return Ok(Declined(Reason::UnsupportedMode)); }

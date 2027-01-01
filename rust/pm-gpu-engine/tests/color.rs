@@ -491,7 +491,7 @@ fn gpu_all_color_controls_match_scalar_reference() {
             std::fs::write(dir.join(format!("{name}-cpu.ppm")), ppm(&expected)).unwrap();
         }
     }
-    std::fs::write(dir.join("report.json"),format!("{{\"reference\":\"scalar CPU port of Halide formulas\",\"adapter\":\"{}\",\"width\":{w},\"height\":{h},\"cases\":[{}]}}",ctx.identity.name,reports.join(","))).unwrap();
+    std::fs::write(dir.join("report.json"),format!("{{\"reference\":\"independent scalar CPU color formulas\",\"adapter\":\"{}\",\"width\":{w},\"height\":{h},\"cases\":[{}]}}",ctx.identity.name,reports.join(","))).unwrap();
     ctx.check().unwrap();
     assert!(failures.is_empty(), "S7 numerical failures: {failures:?}");
 }

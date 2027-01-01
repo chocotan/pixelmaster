@@ -197,12 +197,12 @@ pub fn reconcile_ledger<G: IdGenerator>(
     entities.sort_by(|left, right| left.key.cmp(&right.key));
 
     let mut old_active = Vec::new();
-    let mut existing_retired = Vec::new();
+    let mut retired = Vec::new();
     if same_source {
         for record in previous {
             match record.state {
-                InstanceState::Active => old_active.push(record.clone()),
-                InstanceState::Retired { .. } => existing_retired.push(record.clone()),
+                InstanceState::Active => old_active.push(record),
+                InstanceState::Retired { .. } => retired.push(record),
             }
         }
     }
@@ -236,7 +236,7 @@ pub fn reconcile_ledger<G: IdGenerator>(
 
         // Retired records are tombstones, never positive candidates. A geometrically valid
         // tombstone match vetoes inheritance from a nearby active record.
-        if existing_retired
+        if retired
             .iter()
             .any(|retired| edge_cost(&retired.observation, &entity.observation).is_some())
         {
@@ -249,9 +249,9 @@ pub fn reconcile_ledger<G: IdGenerator>(
 
     let mut report = AssignmentReport::default();
     let mut reused_old = HashSet::new();
-    let mut assigned_ids = Vec::with_capacity(entities.len());
+    let mut assignments = Vec::with_capacity(entities.len());
     let mut active_records = Vec::with_capacity(entities.len());
-    for (index, entity) in entities.iter().enumerate() {
+    for (index, entity) in entities.into_iter().enumerate() {
         let assigned_old = best.assignment[index].filter(|_| !ambiguous[index]);
         let id = if let Some(old_index) = assigned_old {
             let id = old_active[old_index].id;
@@ -266,28 +266,21 @@ pub fn reconcile_ledger<G: IdGenerator>(
             }
             id
         };
-        assigned_ids.push(id);
+        assignments.push((entity.face_index, entity.pose_index, id));
         active_records.push(IdentityRecord {
             id,
             state: InstanceState::Active,
-            observation: entity.observation.clone(),
+            observation: entity.observation,
         });
     }
 
-    let mut retired_candidates = existing_retired
-        .into_iter()
-        .map(|record| (record, false))
-        .collect::<Vec<_>>();
-    for (index, mut record) in old_active.into_iter().enumerate() {
+    for (index, record) in old_active.into_iter().enumerate() {
         if !reused_old.contains(&index) {
-            record.state = InstanceState::Retired {
-                reason: InstanceRetirementReason::NotDetected,
-            };
             report.retired.push(record.id);
-            retired_candidates.push((record, true));
+            retired.push(record);
         }
     }
-    active_records.extend(retain_retired_records(retired_candidates));
+    active_records.extend(retain_retired_records(retired));
     active_records.sort_by_key(|record| record.id);
     report.reused.sort();
     report.created.sort();
@@ -303,11 +296,11 @@ pub fn reconcile_ledger<G: IdGenerator>(
     for pose in &mut next.poses {
         pose.instance_id = None;
     }
-    for (entity, id) in entities.iter().zip(assigned_ids) {
-        if let Some(face_index) = entity.face_index {
+    for (face_index, pose_index, id) in assignments {
+        if let Some(face_index) = face_index {
             next.faces[face_index].instance_id = Some(id);
         }
-        if let Some(pose_index) = entity.pose_index {
+        if let Some(pose_index) = pose_index {
             next.poses[pose_index].instance_id = Some(id);
         }
     }
@@ -386,21 +379,35 @@ fn ambiguous_assignments(costs: &[Vec<Option<i64>>], best: &Assignment) -> Vec<b
     ambiguous
 }
 
-fn retain_retired_records(mut records: Vec<(IdentityRecord, bool)>) -> Vec<IdentityRecord> {
-    records.sort_by_key(|(record, newly_retired)| {
-        let reason_priority = match record.state {
+fn retain_retired_records(
+    mut records: Vec<&IdentityRecord>,
+) -> impl Iterator<Item = IdentityRecord> + '_ {
+    // Previously active entries here are newly missed. Keep user deletions
+    // first, then newly missed entries, then older misses. Clone only survivors.
+    records.sort_by_key(|record| {
+        let priority = match record.state {
             InstanceState::Retired {
                 reason: InstanceRetirementReason::UserDeleted,
             } => 0,
+            InstanceState::Active => 1,
             InstanceState::Retired {
                 reason: InstanceRetirementReason::NotDetected,
-            } => 1,
-            InstanceState::Active => 2,
+            } => 2,
         };
-        (reason_priority, !*newly_retired, record.id)
+        (priority, record.id)
     });
-    records.truncate(MAX_RETIRED_IDENTITY_RECORDS);
-    records.into_iter().map(|(record, _)| record).collect()
+    records
+        .into_iter()
+        .take(MAX_RETIRED_IDENTITY_RECORDS)
+        .cloned()
+        .map(|mut retained| {
+            if retained.state == InstanceState::Active {
+                retained.state = InstanceState::Retired {
+                    reason: InstanceRetirementReason::NotDetected,
+                };
+            }
+            retained
+        })
 }
 
 fn generate_unique_id<G: IdGenerator>(
@@ -737,7 +744,6 @@ fn trimmed_squared_rms_distance(left: &[[f32; 2]], right: &[[f32; 2]]) -> Option
     let mean_squared = squared_distances[..keep].iter().sum::<f64>() / keep as f64;
     Some(mean_squared.sqrt())
 }
-
 
 #[cfg(test)]
 mod tests;

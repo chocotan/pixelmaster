@@ -6,18 +6,76 @@
 //! - Proxy-sized RGBA8 `hlf_face_mask`:
 //!   - `R`: pure face skin mask eroded (`5x5`) and feathered (`7x7 BORDER_REFLECT_101`) in 384x384 canonical face space
 //!   - `G`: `state+0x318` nose/brow/eye detail-permission (`255 - tri_blur_7(nose@128 | eyes@77)`)
-//!   - `B`: 1-based owning face ID (`1..=PERSON_SLOTS`, `0` = none) for overlapping-ROI isolation
+//!   - `B`: one-based ROI owner, with the high bit set for guard-only coverage
 //!   - `A`: reserved (`0`)
 
+use super::source_to_proxy;
+use pm_ai::person_role::{PersonRolePrediction, RoleBeautyCategory, RoleBeautyPolicy};
 use pm_ai::{analyzer::PhotoAnalysis, anatomy::lm194};
+use pm_render_contract::raster::{reflect101, triangular_blur_u8};
 use pm_render_contract::semantics::{
-    Bank, FaceHlfRegion, FineSemantic, HlfRegionKind, LocalToneSemantic, FACE_MASK_CHANNELS, FACE_PROTECTION,
+    ActiveFace, Bank, FaceHlfRegion, FineSemantic, HlfRegionKind, LocalToneSemantic, FACE_MASK_CHANNELS, FACE_PROTECTION,
     PERSON_SLOTS,
 };
 
 const CANONICAL_MASK_SIZE: usize = 384;
 const STATE318_SIZE: usize = 512;
 const STATE318_TRI_RADIUS: usize = 7;
+
+/// Keep the full face atlas for moisture and unification. Only HLF compares
+/// the blue owner byte against a one-based ROI number. Zero is a wildcard,
+/// so excluded owners must keep a distinct nonzero value even on overlaps.
+const GUARD_ONLY: u8 = 1 << 7;
+const _: () = assert!(PERSON_SLOTS < GUARD_ONLY as usize && PERSON_SLOTS <= u64::BITS as usize);
+
+/// The mask bank can skip or reorder detections. Resolve the policy by
+/// detection ID before assigning the compact per-ROI IDs used by the GPU.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FaceHlfScope {
+    excluded: u64,
+}
+
+impl FaceHlfScope {
+    pub(crate) fn resolve(
+        analysis: &PhotoAnalysis,
+        target: ActiveFace,
+        policy: &RoleBeautyPolicy,
+        roles: &[PersonRolePrediction],
+    ) -> Self {
+        let mut excluded = 0;
+        for id in 0..analysis.context.faces.len().min(PERSON_SLOTS) {
+            if target.includes_owner(id as i32)
+                && policy.face_scale(id, None, roles.get(id).copied(), RoleBeautyCategory::SkinSmooth) == 0.
+            {
+                excluded |= 1 << id;
+            }
+        }
+        Self { excluded }
+    }
+
+    fn excludes(self, id: usize) -> bool {
+        id < PERSON_SLOTS && self.excluded & (1 << id) != 0
+    }
+
+    /// An ownerless full-frame fallback cannot safely express a partial group.
+    pub(crate) fn can_apply(self, analysis: &PhotoAnalysis, target: ActiveFace) -> bool {
+        if self.excluded == 0 {
+            return true;
+        }
+        let Some(bank) = analysis.bank() else {
+            return false;
+        };
+        analysis.slot_faces().into_iter().take(bank.slots()).any(|owner| {
+            target.includes_owner(owner) && usize::try_from(owner).is_ok_and(|id| {
+                id < analysis.context.faces.len() && !self.excludes(id)
+            })
+        })
+    }
+
+    fn roi_owner(self, face: usize, region: u8) -> u8 {
+        if self.excludes(face) { region | GUARD_ONLY } else { region }
+    }
+}
 
 /// Reference 13-point nose + inner-brow T-zone polygon in 194-landmark topology.
 const NOSE_BROW_POLY_IDX: [usize; 13] = [5, 59, 62, 63, 64, 65, 58, 72, 71, 70, 69, 66, 14];
@@ -32,9 +90,10 @@ const EYE_RADIAL_SCALES: [f32; 8] = [1.5, 2.5, 2.5, 2.5, 2.0, 2.0, 2.0, 2.0];
 pub(crate) fn build_face_hlf_data(
     analysis: &PhotoAnalysis,
     bank: Bank<'_>,
-    active_face: f32,
+    active_face: ActiveFace,
     decoded: Option<&pm_engine::DecodedImage>,
     makeup_protect: bool,
+    scope: FaceHlfScope,
 ) -> Option<(u32, u32, Vec<u8>, Vec<FaceHlfRegion>)> {
     let pw = analysis.proxy_width as usize;
     let ph = analysis.proxy_height as usize;
@@ -47,9 +106,11 @@ pub(crate) fn build_face_hlf_data(
     let selected_slots: Vec<_> = analysis.slot_faces().into_iter()
         .take(bank.slots())
         .enumerate()
-        .filter(|&(_, fi)| (fi as usize) < analysis.context.faces.len()
-            && (active_face < 0.0 || fi == active_face as i32))
-        .map(|(slot, fi)| (slot, fi as usize))
+        .filter_map(|(slot, owner)| {
+            let id = usize::try_from(owner).ok()?;
+            (id < analysis.context.faces.len() && active_face.includes_owner(owner))
+                .then_some((slot, id))
+        })
         .collect();
 
     if selected_slots.is_empty() {
@@ -243,7 +304,7 @@ pub(crate) fn build_face_hlf_data(
             .and_then(|lm| build_state318_512(lm, srx, sry, srw, srh));
 
         regions.push(region);
-        let face_id = regions.len() as u8;
+        let face_id = scope.roi_owner(face_idx, regions.len() as u8);
 
         let roi_w_f = (rx1 - rx0) as f32;
         let roi_h_f = (ry1 - ry0) as f32;
@@ -282,15 +343,6 @@ pub(crate) fn build_face_hlf_data(
         return Some((1, 1, vec![0, 255, 0, 0], Vec::new()));
     }
     Some((analysis.proxy_width, analysis.proxy_height, rgba, regions))
-}
-
-#[inline]
-fn source_to_proxy(value: f32, source: u32, proxy: u32) -> f32 {
-    if source <= 1 || proxy <= 1 {
-        0.0
-    } else {
-        value * (proxy - 1) as f32 / (source - 1) as f32
-    }
 }
 
 /// The shared FaceSkin class includes ears and nostril openings. Apply the
@@ -423,7 +475,7 @@ fn build_state318_512(
         fill_polygon_u8(&mut canvas, STATE318_SIZE, STATE318_SIZE, &eye_poly, 77);
     }
 
-    let blurred = triangular_blur_2d_u8(&canvas, STATE318_SIZE, STATE318_SIZE, STATE318_TRI_RADIUS);
+    let blurred = triangular_blur_u8(&canvas, STATE318_SIZE, STATE318_SIZE, STATE318_TRI_RADIUS);
     Some(blurred.into_iter().map(|v| 255u8 - v).collect())
 }
 
@@ -467,91 +519,10 @@ pub(crate) fn fill_polygon_u8(buf: &mut [u8], w: usize, h: usize, poly: &[[f32; 
     }
 }
 
-/// Exact integer separable 2D triangular blur (`denom = (r + 1)^2`, edge clamp).
-fn triangular_blur_2d_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-    if radius == 0 || w == 0 || h == 0 {
-        return src.to_vec();
-    }
-    let r = radius as isize;
-    let denom = ((radius + 1) * (radius + 1)) as u32;
-    let mut tmp = vec![0u8; w * h];
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let out = &mut tmp[y * w..(y + 1) * w];
-        for x in 0..w {
-            let xi = x as isize;
-            let mut sum = 0u32;
-            for k in -r..=r {
-                let qx = (xi + k).clamp(0, (w - 1) as isize) as usize;
-                let wt = (r + 1 - k.abs()) as u32;
-                sum += wt * u32::from(row[qx]);
-            }
-            out[x] = (sum / denom) as u8;
-        }
-    }
-    let mut dst = vec![0u8; w * h];
-    for y in 0..h {
-        let yi = y as isize;
-        let out = &mut dst[y * w..(y + 1) * w];
-        for x in 0..w {
-            let mut sum = 0u32;
-            for k in -r..=r {
-                let qy = (yi + k).clamp(0, (h - 1) as isize) as usize;
-                let wt = (r + 1 - k.abs()) as u32;
-                sum += wt * u32::from(tmp[qy * w + x]);
-            }
-            out[x] = (sum / denom) as u8;
-        }
-    }
-    dst
-}
-
-/// Separable 5x5 rectangular morphological erosion matching OpenCV `cv::erode(MORPH_RECT, 5x5)`.
+/// A 5×5 square skips out-of-bounds taps, equivalent to repeating edge pixels.
 pub(crate) fn erode_rect_5x5(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut tmp = vec![0u8; w * h];
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let out = &mut tmp[y * w..(y + 1) * w];
-        for x in 0..w {
-            let xi = x as isize;
-            let mut m = 255u8;
-            for dx in -2..=2isize {
-                let qx = (xi + dx).clamp(0, (w - 1) as isize) as usize;
-                m = m.min(row[qx]);
-            }
-            out[x] = m;
-        }
-    }
-    let mut dst = vec![0u8; w * h];
-    for y in 0..h {
-        let yi = y as isize;
-        let out = &mut dst[y * w..(y + 1) * w];
-        for x in 0..w {
-            let mut m = 255u8;
-            for dy in -2..=2isize {
-                let qy = (yi + dy).clamp(0, (h - 1) as isize) as usize;
-                m = m.min(tmp[qy * w + x]);
-            }
-            out[x] = m;
-        }
-    }
-    dst
-}
-
-#[inline]
-fn reflect101(mut idx: isize, len: isize) -> usize {
-    if len <= 1 {
-        return 0;
-    }
-    loop {
-        if idx < 0 {
-            idx = -idx;
-        } else if idx >= len {
-            idx = 2 * len - 2 - idx;
-        } else {
-            return idx as usize;
-        }
-    }
+    use pm_render_contract::raster::{BoxWindow, Morphology};
+    BoxWindow::centered(2).extrema(Morphology::Erode, src, [w, h])
 }
 
 /// Normalized square box filter with `BORDER_REFLECT_101`.

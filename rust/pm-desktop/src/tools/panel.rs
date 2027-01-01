@@ -1,8 +1,9 @@
+use crate::shortcuts::CommandId as Cmd;
 mod liquify;
 mod repair;
 mod widgets;
 
-use super::{Action, Tool, Tools};
+use super::{Action, Tool, ToolDecision, Tools};
 use egui::{Key, Ui};
 
 impl Tools {
@@ -35,11 +36,11 @@ impl Tools {
         action
     }
 
-    pub fn shortcuts(&mut self, ui: &Ui, tool: Tool) -> Option<bool> {
+    pub(crate) fn shortcuts(&mut self, ui: &Ui, tool: Tool) -> Option<ToolDecision> {
         // Workspace skips canvas input while panning or viewing the original.
         if self.drag.is_some()
             && (!ui.is_enabled()
-                || ui.input(|i| !i.focused || i.key_down(Key::Space) || i.key_down(Key::Backslash)))
+                || ui.input(|i| !i.focused || i.key_down(Key::Space) || i.key_down(Cmd::CompareOriginal.key())))
         {
             self.cancel_stroke();
         }
@@ -60,25 +61,25 @@ impl Tools {
                     egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key
                 ))
                 };
-                if pressed(Key::Escape) && (self.drag.is_some() || self.picking) {
+                if pressed(Cmd::ToolCancel.key()) && (self.drag.is_some() || self.picking) {
                     self.cancel_stroke();
-                    return Some((Key::Escape, None));
+                    return Some((Cmd::ToolCancel.key(), None));
                 }
                 if !i.pointer.any_down() && self.drag.is_none() {
-                    if pressed(Key::Escape) {
-                        return Some((Key::Escape, Some(false)));
+                    if pressed(Cmd::ToolCancel.key()) {
+                        return Some((Cmd::ToolCancel.key(), Some(ToolDecision::Discard)));
                     }
-                    if pressed(Key::Enter) {
-                        return Some((Key::Enter, Some(true)));
+                    if pressed(Cmd::ToolApply.key()) {
+                        return Some((Cmd::ToolApply.key(), Some(ToolDecision::Apply)));
                     }
                 }
             }
             let dir = |left, right| i.num_presses(right) as f32 - i.num_presses(left) as f32;
-            let brackets = dir(Key::OpenBracket, Key::CloseBracket);
+            let brackets = dir(Cmd::BrushSmaller.key(), Cmd::BrushLarger.key());
             let shift = i.modifiers.shift;
             if tool == Tool::Liquify {
                 let pressure = dir(Key::OpenCurlyBracket, Key::CloseCurlyBracket)
-                    + if shift { brackets } else { 0. };
+                    + if shift { dir(Cmd::LessPressure.key(), Cmd::MorePressure.key()) } else { 0. };
                 self.pressure = (self.pressure + 5. * pressure).clamp(1., 100.);
                 if !shift && brackets != 0. {
                     let step = (self.size * 0.12).clamp(2.0, 120.0);

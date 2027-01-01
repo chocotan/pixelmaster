@@ -5,7 +5,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, RgbaImage};
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -167,16 +167,7 @@ fn coupled(
     )?;
     let r = recipe(100., 100.);
     let path = out.join("combined.png");
-    s.export(
-        &r,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(path)?.to_rgba8();
+    let exported = qa::export_png(s, &r, &path)?;
     let [l, t, x, y] = arm;
     let tile = s.render_region(&r, l, t, x - l, y - t, false)?;
     let expected = imageops::crop_imm(&both, l, t, x - l, y - t).to_image();
@@ -464,16 +455,7 @@ fn native(out: &Path) -> Result<()> {
     let r = recipe(100., 0.);
     let _preview = qa::preview(&mut s, &r, EDGE)?;
     let path = out.join("native.png");
-    s.export(
-        &r,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(path)?.to_rgba8();
+    let exported = qa::export_png(&mut s, &r, &path)?;
     ensure!(exported.dimensions() == size, "身体匀肤导出尺寸变动");
     // Include the arm, skin-to-dress contour, and the adjacent dress.
     let [l, t, x, y] = [100u32, 854, 350, 987].map(|v| v * size.1 / EDGE);

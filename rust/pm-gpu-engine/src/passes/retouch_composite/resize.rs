@@ -1,4 +1,5 @@
 //! Final display resize of already quantized RGBA8, using the SDK's separable area/byte bilinear contract.
+use crate::passes::compute;
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
 
@@ -68,16 +69,7 @@ impl RetouchRgba8ResizePass {
                 include_str!("../../shaders/retouch_rgba8_resize.wgsl").into(),
             ),
         });
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            })
-        };
+        let pipeline = |entry| compute::entry_pipeline(device, &module, entry, cache);
         let pass = Self {
             horizontal: pipeline("resize_horizontal"),
             vertical: pipeline("resize_vertical"),
@@ -124,18 +116,13 @@ impl RetouchRgba8ResizePass {
             binding: bindings[i],
             resource: wgpu::BindingResource::TextureView(&views[i]),
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Retouch display residual"),
-            layout: &self.project_residual.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Retouch display residual"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.project_residual);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(dst.width().div_ceil(8), dst.height().div_ceil(8), 1);
+        let bind = compute::bind_group(
+            device, &self.project_residual, Some("Retouch display residual"), &entries,
+        );
+        compute::dispatch(
+            encoder, &self.project_residual, &bind, Some("Retouch display residual"),
+            compute::groups_8x8([dst.width(), dst.height()]),
+        );
         Ok(())
     }
 
@@ -195,18 +182,13 @@ impl RetouchRgba8ResizePass {
                             w: u32,
                             h: u32| {
             let entries: Vec<_> = textures.iter().chain(&shared).cloned().collect();
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("RetouchRgba8ResizePass::bind"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &entries,
-            });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("RetouchRgba8ResizePass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            let bind = compute::bind_group(
+                device, pipeline, Some("RetouchRgba8ResizePass::bind"), &entries,
+            );
+            compute::dispatch(
+                encoder, pipeline, &bind, Some("RetouchRgba8ResizePass"),
+                compute::groups_8x8([w, h]),
+            );
         };
         if dims[2] < dims[0] || dims[3] < dims[1] {
             let scratch =

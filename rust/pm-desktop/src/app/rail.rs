@@ -1,6 +1,7 @@
+use crate::shortcuts::CommandId as Cmd;
 use super::{workspace::InspectorTab, Activity, Adjustment, Desktop, Tool};
 use crate::{
-    i18n::{is_en, tr},
+    i18n::tr,
     icons,
     layout::RAIL,
     library::widgets::Palette,
@@ -83,7 +84,7 @@ impl Desktop {
             Page::Ai => self.toggle_ai_remove(),
             Page::Manual(tool) => self.activate_tool(tool),
             Page::Panel(_) | Page::Masks => {
-                if !self.finish_exclusive_activity(true) {
+                if !self.settle_activity() {
                     return;
                 }
                 self.workspace.folded = false;
@@ -118,13 +119,13 @@ impl Desktop {
         let p = Palette::get(ctx);
         let current = self.current_page();
         let fold = if self.workspace.folded {
-            (Page::Fold, "chevrons-left", "展开", "展开属性栏 (Tab)")
+            (Page::Fold, "chevrons-left", "展开", "展开属性栏")
         } else {
             (
                 Page::Fold,
                 "chevrons-right",
                 "收起",
-                "收起属性栏，保留工具状态 (Tab)",
+                "收起属性栏",
             )
         };
         let (mod_adjust, mod_beauty, mod_crop, mod_ai, mod_manual, mod_masks) =
@@ -162,26 +163,18 @@ impl Desktop {
                 ),
             ],
             &[
-                (Page::Crop, "crop", "构图", "构图调整 (C)"),
+                (Page::Crop, "crop", "构图", "构图"),
                 (
                     Page::Ai,
                     "sparkles",
-                    if is_en() { "Remove" } else { "消除" },
-                    if is_en() {
-                        "AI Remove · Object / Passerby"
-                    } else {
-                        "智能消除 · 去杂物 / 祛路人"
-                    },
+                    tr("消除"),
+                    tr("智能消除 · 去杂物 / 祛路人"),
                 ),
                 (
                     Page::Manual(last_manual),
                     "paintbrush",
-                    if is_en() { "Retouch" } else { "修饰" },
-                    if is_en() {
-                        "Manual Retouch · Liquify / Repair / Stamp"
-                    } else {
-                        "手动修饰 · 液化 / 修复 / 图章"
-                    },
+                    tr("修饰"),
+                    tr("手动修饰 · 液化 / 修复 / 图章"),
                 ),
             ],
             &[
@@ -335,7 +328,11 @@ impl Desktop {
                                 p.accent,
                             );
                         }
-                        let tip = format!("{label_t} · {hint_t}");
+                        let tip = if page == Page::Crop {
+                            Cmd::ToggleCrop.hint(label_t)
+                        } else {
+                            format!("{label_t} · {hint_t}")
+                        };
                         if enabled {
                             if response
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -359,7 +356,7 @@ impl Desktop {
 
                 // Bottom pinned utility buttons: ? (shortcuts) and »/« (fold)
                 for (ui_idx, (page, icon, label, hint)) in [
-                    (Page::Shortcuts, "circle-help", "快捷键", "快捷键速查 (?)"),
+                    (Page::Shortcuts, "circle-help", "快捷键", "快捷键"),
                     fold,
                 ]
                 .into_iter()
@@ -429,7 +426,11 @@ impl Desktop {
                         icon,
                         fg,
                     );
-                    let tip = format!("{label_t} · {hint_t}");
+                    let tip = if page == Page::Shortcuts {
+                        Cmd::Help.hint(label_t)
+                    } else {
+                        Cmd::ToggleInspector.hint(hint_t)
+                    };
                     if enabled {
                         if response
                             .on_hover_cursor(egui::CursorIcon::PointingHand)

@@ -1,19 +1,19 @@
 //! Select visible eyes, prepare upright masks and cache the remover output for later edits.
+use super::super::affine;
 use super::sampling::{
-    resize_bicubic_rgb, rgb_to_nchw, sat8_round_even, warp_affine_bicubic_u8_rgb, Affine2x3,
+    fit_similarity, inverse, resize_bicubic_rgb, rgb_to_nchw, sat8_round_even, warp_affine_bicubic_u8_rgb, Affine2x3,
 };
 use super::{
     CancellationToken, Context, EyeCache, EyelidV2, FaceCache, Orientation, SparseSubParams,
     StageId,
 };
 use crate::masks::hlf::fill_polygon_u8;
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{ensure, Result};
 use pm_ai::eyelid_v2::{self, GENERATOR_SIZE, REMOVER_PIXELS, REMOVER_SIZE};
 use pm_ai::session::standalone::StandaloneTarget;
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::path::Path;
 
 const TEMPLATE_SHA: &str = "5d7b42206ba5c96a73c128b0bb3ed1030509d44bb224a4900695c45d6144e8ac";
 const EYE_IDS_L: [usize; 14] = [18, 19, 20, 21, 22, 23, 24, 25, 26, 0, 5, 6, 7, 8];
@@ -26,31 +26,6 @@ const EYE_CONTOUR_L: [usize; 8] = [18, 19, 20, 21, 22, 23, 24, 25];
 const EYE_CONTOUR_R: [usize; 8] = [36, 37, 38, 39, 40, 41, 42, 43];
 const BROW_L: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 const BROW_R: [usize; 9] = [9, 10, 11, 12, 13, 14, 15, 16, 17];
-
-type Points194 = [[f32; 2]; 194];
-
-fn digest_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn load_template_1024(dir: &Path) -> Result<Points194> {
-    let path = eyelid_v2::template_path(dir).context("missing eyelid_v2 1024 LM194 template")?;
-    let raw = fs::read(&path)?;
-    ensure!(
-        raw.len() == 194 * 8 && digest_hex(&raw) == TEMPLATE_SHA,
-        "eyelid_v2 requires pinned 1024 LM194 template ({})",
-        path.display()
-    );
-    let mut pts = [[0.0_f32; 2]; 194];
-    for (v, bytes) in pts.iter_mut().flatten().zip(raw.chunks_exact(4)) {
-        *v = f32::from_le_bytes(bytes.try_into().unwrap());
-    }
-    ensure!(
-        pts.iter().flatten().all(|v| v.is_finite()),
-        "eyelid_v2 non-finite template"
-    );
-    Ok(pts)
-}
 
 fn eye_rect(pts: &[[f32; 2]], ids: &[usize], w: usize, h: usize, margin: f64) -> [usize; 4] {
     let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
@@ -300,7 +275,12 @@ impl EyelidV2 {
     where
         F: FnMut([u32; 4]) -> Result<Vec<u8>>,
     {
-        let tpl = load_template_1024(dir)?;
+        let tpl = affine::load_template(
+            eyelid_v2::template_path(dir),
+            TEMPLATE_SHA,
+            "missing eyelid_v2 1024 LM194 template",
+            "eyelid_v2 requires pinned 1024 LM194 template",
+        )?;
         // Preserve the original corner ordering for both model passes. Only
         // discrete orientation is undone; straightening and warps stay applied.
         let orientation = Orientation::new((crop.quarter_turns, crop.flip_h, crop.flip_v));
@@ -348,7 +328,7 @@ impl EyelidV2 {
             if asym > 0.72 {
                 continue;
             }
-            let Ok(f_mat) = Affine2x3::fit_similarity(&pts, &tpl) else {
+            let Ok(f_mat) = fit_similarity(&pts, &tpl) else {
                 continue;
             };
             let q_pts: Vec<[f32; 2]> = pts.iter().map(|&p| f_mat.apply_f32(p)).collect();
@@ -431,8 +411,8 @@ impl EyelidV2 {
                         [0.0, 256.0 / ah_s, -256.0 * ay as f64 / ah_s],
                     ],
                 };
-                let m_mat = Affine2x3::compose(e_mat, f_mat);
-                let Ok(m_inv) = m_mat.inverse() else {
+                let m_mat = e_mat.compose(&f_mat);
+                let Ok(m_inv) = inverse(m_mat) else {
                     continue;
                 };
                 let (mut bx0, mut by0) = (f64::INFINITY, f64::INFINITY);
@@ -475,7 +455,7 @@ impl EyelidV2 {
             }
 
             // Include the footprints of both bicubic lookups in the source ROI.
-            let mut face_to_local = f_mat.inverse()?;
+            let mut face_to_local = inverse(f_mat)?;
             let [a, b, _] = face_to_local.m[0];
             let pad = (2.0 + 2.0 * (a.abs() + b.abs())).ceil() as usize;
             let (mut ul, mut ut, mut ur, mut ub) = (fw, fh, 0usize, 0usize);
@@ -552,7 +532,7 @@ impl EyelidV2 {
             };
             let mut eyes = Vec::with_capacity(pending.len());
             for (pe, dr) in pending.into_iter().zip(dr_list) {
-                let local_to_eye = Affine2x3::compose(pe.m_mat, shift_local_to_full);
+                let local_to_eye = pe.m_mat.compose(&shift_local_to_full);
                 let tile_clean_u8 =
                     generator_tile(&clean, (face_w, face_h), face_to_local, pe.aligned_rect);
                 let tile_clean_nchw = rgb_to_nchw(&tile_clean_u8);

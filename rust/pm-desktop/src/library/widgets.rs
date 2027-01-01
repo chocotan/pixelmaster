@@ -162,6 +162,7 @@ impl Palette {
         style.visuals.menu_corner_radius = style::R_MD.into();
     }
 
+    #[track_caller]
     pub fn button(
         self,
         ui: &Ui,
@@ -172,7 +173,8 @@ impl Palette {
         enabled: bool,
     ) -> Response {
         let active = enabled && ui.is_enabled();
-        let response = target(ui, r, label, active);
+        let id = crate::widgets::scoped_button_id(ui, None);
+        let response = target_with_id(ui, id, r, label, active);
         let hot = response.hovered() && active;
         let down = response.is_pointer_button_down_on() && active;
         let (bg, hot_bg, fg, stroke_color) = if !active {
@@ -249,9 +251,11 @@ impl Palette {
         response
     }
 
+    #[track_caller]
     pub fn icon_button(self, ui: &Ui, r: Rect, name: &str, title: &str) -> Response {
         let title_t = tr_str(title);
-        let response = target(ui, r, title, ui.is_enabled()).on_hover_text(title_t.as_ref());
+        let id = crate::widgets::scoped_button_id(ui, None);
+        let response = target_with_id(ui, id, r, title, ui.is_enabled()).on_hover_text(title_t.as_ref());
         let active = ui.is_enabled();
         let hot = active && response.hovered();
         let (bg, hot_bg) = if r.width() == 26. {
@@ -659,12 +663,16 @@ pub(crate) fn rect(origin: Pos2, x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 pub(crate) fn target(ui: &Ui, r: Rect, label: &str, enabled: bool) -> Response {
+    target_with_id(ui, ui.id().with(label), r, label, enabled)
+}
+
+fn target_with_id(ui: &Ui, id: Id, r: Rect, label: &str, enabled: bool) -> Response {
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let response = ui.interact(r, ui.id().with(label), sense);
+    let response = ui.interact(r, id, sense);
     let display = tr_str(label);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -707,13 +715,35 @@ pub(crate) fn text(ui: &Ui, at: Pos2, label: &str, size: f32, color: Color32) ->
     )
 }
 
-pub(crate) fn truncate(ui: &Ui, r: Rect, label: &str, font: FontId, color: Color32) {
+/// Paint a single line and report whether it was shortened. Composite controls
+/// can attach the full text to their existing response when needed.
+pub(crate) fn truncate(ui: &Ui, r: Rect, label: &str, font: FontId, color: Color32) -> bool {
     let mut job = egui::text::LayoutJob::simple_singleline(label.into(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(r.width().max(0.));
     let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
     ui.painter_at(r).galley(
         r.left_center() - vec2(0., galley.size().y / 2.),
         galley,
         color,
     );
+    elided
+}
+
+/// A standalone label exposes its full text to assistive technology even if
+/// the rendered line fits. Match egui's Label::truncate tooltip behavior.
+pub(crate) fn truncated_label(
+    ui: &Ui,
+    id: Id,
+    r: Rect,
+    label: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let elided = truncate(ui, r, label, font, color);
+    let response = ui.interact(r, id, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), label));
+    if elided {
+        response.on_hover_text(label);
+    }
 }

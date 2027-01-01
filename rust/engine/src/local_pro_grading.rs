@@ -173,12 +173,7 @@ impl LocalPointColor {
 
     /// Pack into `[sample, adjustment, widths]` (`3 x vec4f`) matching `local_pro_grading.wgsl`.
     pub fn pack_gpu(self) -> [[f32; 4]; 3] {
-        let w = self.as_point_color().words();
-        [
-            [w[0], w[1], w[2], w[6]],
-            [w[3], w[4], w[5], if self.is_neutral() { 0.0 } else { 1.0 }],
-            [w[7], w[8], w[9], 0.0],
-        ]
+        self.as_point_color().gpu_vectors(!self.is_neutral())
     }
 }
 

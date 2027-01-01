@@ -436,7 +436,7 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
             faces: 0,
         }));
     }
-    let mut slot_tables: Vec<[[f32; 4]; 64]> = Vec::new();
+    let mut slot_tables = Vec::new();
     let faces = context.faces.len().min(crate::pose::MAX_PERSONS);
     for (face_index, face) in context.faces.iter().take(faces).enumerate() {
         if active_face >= 0 && active_face as usize != face_index {
@@ -459,16 +459,12 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
         return std::ptr::null_mut();
     }
     let total_slots = slot_tables.len();
-    let mut values = vec![0.0f32; total_slots * 64 * 4];
-    for (slot_index, table) in slot_tables.iter().enumerate() {
-        for (anchor_index, row) in table.iter().enumerate() {
-            if !row.iter().all(|value| value.is_finite()) {
-                analyzer.last_error = Some(cstring("non-finite geometry anchor"));
-                return std::ptr::null_mut();
-            }
-            let offset = (slot_index * 64 + anchor_index) * 4;
-            values[offset..offset + 4].copy_from_slice(row);
-        }
+    // Arrays are contiguous in [face][row][component] order. Hand the
+    // existing allocation to the C result without a second staging copy.
+    let values = slot_tables.into_flattened().into_flattened();
+    if !values.iter().all(|value| value.is_finite()) {
+        analyzer.last_error = Some(cstring("non-finite geometry anchor"));
+        return std::ptr::null_mut();
     }
     let (pointer, len) = leak_floats(values);
     Box::into_raw(Box::new(PmGeometry {

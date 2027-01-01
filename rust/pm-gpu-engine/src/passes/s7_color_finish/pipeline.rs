@@ -1,4 +1,21 @@
 use super::*;
+
+// Both the SDR and HDR entry points use the engine's original f32 constants.
+fn match_calibration() -> std::collections::HashMap<String, f64> {
+    use pm_render_contract::color::matching as m;
+    std::collections::HashMap::from([
+        ("STATS_LIGHTNESS_GAIN".into(), m::STATS_LIGHTNESS_GAIN.into()),
+        ("LIGHTNESS_LIMIT".into(), m::LIGHTNESS_LIMIT.into()),
+        ("CHROMA_LIMIT".into(), m::CHROMA_LIMIT.into()),
+        ("SOURCE_STD_FLOOR".into(), m::SOURCE_STD_FLOOR.into()),
+        ("CHROMA_SCALE_MIN".into(), m::CHROMA_SCALE_MIN.into()),
+        ("CHROMA_SCALE_MAX".into(), m::CHROMA_SCALE_MAX.into()),
+        ("SKIN_LIGHTNESS_ATTENUATION".into(), m::SKIN_LIGHTNESS_ATTENUATION.into()),
+        ("SKIN_CHROMA_ATTENUATION".into(), m::SKIN_CHROMA_ATTENUATION.into()),
+        ("SKIN_CHROMA_CAP".into(), m::SKIN_CHROMA_CAP.into()),
+    ])
+}
+
 impl ColorPass {
     pub fn new(device: &wgpu::Device) -> Result<Self> {
         Self::build(device, false)
@@ -87,7 +104,10 @@ impl ColorPass {
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &match_calibration(),
+                ..Default::default()
+            },
             cache,
         });
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {

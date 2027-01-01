@@ -16,7 +16,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -32,39 +32,45 @@ pub(super) struct Batch {
 }
 
 #[derive(Default)]
-pub(super) struct ExportCancel {
-    cancelled: AtomicBool,
-    token: Mutex<Option<CancellationToken>>,
+pub(super) struct ExportCancel(Mutex<ExportState>);
+
+#[derive(Default)]
+enum ExportState {
+    #[default]
+    Starting,
+    Bound(CancellationToken),
+    Cancelled,
 }
 
 impl ExportCancel {
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        if let Some(token) = self
-            .token
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+        // Registration and cancellation must be ordered, but terminating an
+        // active SDK operation must never hold this queue's state lock.
+        let previous = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *state, ExportState::Cancelled)
+        };
+        if let ExportState::Bound(token) = previous {
             token.cancel();
         }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-            || self
-                .token
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
+        match &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            ExportState::Starting => false,
+            ExportState::Bound(token) => token.is_cancelled(),
+            ExportState::Cancelled => true,
+        }
     }
 
     fn bind(&self, token: CancellationToken) {
-        if self.cancelled.load(Ordering::Acquire) {
-            token.cancel();
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*state, ExportState::Cancelled) {
+            *state = ExportState::Bound(token);
+            return;
         }
-        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+        drop(state);
+        token.cancel();
     }
 }
 
@@ -87,7 +93,6 @@ impl Inputs {
         photo: &PhotoEntry,
         batch: &mut Option<Result<ModelCatalogSnapshot>>,
     ) -> Result<Self> {
-        pm_sdk::validate_retouch_availability(&photo.params)?;
         let source = source_stamp(&photo.path)?;
         let document = masks::document(photo)?;
         // Pin once per submission. A broken catalog must not reject unrelated photos.
@@ -218,7 +223,7 @@ impl Run {
             )
         };
         if let Some(error) = &self.first_error {
-            text.push_str(if is_en() { " · First error: " } else { " · 首个错误：" });
+            text.push_str(tr(" · 首个错误："));
             text.push_str(error);
         }
         text
@@ -295,11 +300,7 @@ impl Run {
                                 session = Some(created);
                             }
                             Err(err) => {
-                                session_init_err = Some(if is_en() {
-                                    format!("Failed to initialize export engine · {err:#}")
-                                } else {
-                                    format!("无法初始化导出引擎 · {err:#}")
-                                });
+                                session_init_err = Some(format!("{} · {err:#}", tr("无法初始化导出引擎")));
                             }
                         }
                     }
@@ -496,11 +497,7 @@ fn export_one(
     let dir = prefs.directory(&photo.path);
     let format = &prefs.format;
     fs::create_dir_all(&dir).with_context(|| {
-        if is_en() {
-            format!("Failed to create export folder {}", dir.display())
-        } else {
-            format!("无法创建导出目录 {}", dir.display())
-        }
+        format!("{} {}", tr("无法创建导出目录"), dir.display())
     })?;
     session.open_for_export(&photo.path)?;
     if needs_analysis {
@@ -527,11 +524,7 @@ fn export_one(
     cancel.check_stamp(&operation)?;
     // SDK 在目标的父目录中暂存编码结果，无需预先创建占位文件。
     let staging = StagingDir::new(&dir).with_context(|| {
-        if is_en() {
-            format!("Failed to create export staging folder {}", dir.display())
-        } else {
-            format!("无法创建导出暂存目录 {}", dir.display())
-        }
+        format!("{} {}", tr("无法创建导出暂存目录"), dir.display())
     })?;
     let staged = staging.0.join(".pm-pending");
     let mut export_recipe = render::recipe(photo);

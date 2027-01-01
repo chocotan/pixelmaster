@@ -3,6 +3,53 @@ use super::*;
 use crate::runtime::display::{Attempt, Attempt::Declined, Reason, Route};
 
 impl Session {
+    fn live_grading(&mut self, plan: &RenderPlan<'_>, crop: [u32; 4]) -> Result<Arc<Frame>> {
+        let view = plan.request.view;
+        let (width, height) = (plan.rect.width, plan.rect.height);
+        let params = self.grading_inputs(plan)?;
+        let key = if matches!(view, View::Full) {
+            None
+        } else {
+            let hash = crate::structured_hash::structured_hash(&params)?;
+            Some(format!(
+                "{}:{hash:016x}:{}:{}:{}:{width}x{height}",
+                plan.key, self.sync.last_curves_sig, crop[0], crop[1],
+            ))
+        };
+        if let Some(hit) = self
+            .retouch
+            .cached_live_l3
+            .as_ref()
+            .filter(|c| Some(&c.key) == key.as_ref())
+        {
+            return Ok(Arc::clone(&hit.frame));
+        }
+        let frame = run_with_renderer_retry(self, &params, |engine| match view {
+            View::Full => engine.export_rgba(&params),
+            View::Preview | View::Comparison => engine.render_preview_rgba(width, height, &params),
+            View::Region {
+                x,
+                y,
+                width,
+                height,
+            } => render_base_region(engine, x, y, width, height, &params),
+        })?;
+        self.cancel.check()?;
+        let frame = Arc::new(frame);
+        if let Some(key) = key {
+            self.retouch.cached_live_l3 = Some(CachedLiveL3 {
+                key,
+                frame: Arc::clone(&frame),
+            });
+        }
+        Ok(frame)
+    }
+
+    pub(super) fn grading_inputs(&mut self, plan: &RenderPlan<'_>) -> Result<AdjustParams> {
+        apply_curves_if_changed(self, &plan.recipe.curves, &plan.recipe.local_curves)?;
+        Ok(backend_params(self, &plan.native_p))
+    }
+
     pub(super) fn render_retouch_display(
         &mut self,
         plan: &RenderPlan<'_>,
@@ -13,11 +60,10 @@ impl Session {
             params,
             strengths,
             view,
-            interactive: stage_interactive,
+            interactive,
             caller_interactive,
             ..
         } = plan.request;
-        let interactive = stage_interactive;
         let RenderPlan {
             recipe,
             native_p,
@@ -26,237 +72,36 @@ impl Session {
             sub,
             ..
         } = *plan;
-        let (width, height) = (plan.rect.width, plan.rect.height);
         let keep_texture = (params.keep_texture / 100.0).clamp(0.0, 1.0);
         let sub_key = compose_sub_key(sub);
         let keep_tex_q = crate::retouch::keys::keep_texture_key(keep_texture);
-        // Fast interactive L3 color-drag path when AI retouch is active:
-        // Instead of rendering Halide L3 at 2048px (~47ms) + 3x 11MB clones + 16-tap exp()
-        // + downscaling 2048->1024 on CPU, cache a downscaled (base_l1, l2) pair at the
-        // requested draft target size (e.g. 1024px) and run Halide L3 + linear transfer
-        // directly at draft resolution (~5-8ms total!).
-        let draft_l3_target = if caller_interactive && has_l3 && matches!(view, View::Preview) {
-            target_extent.filter(|&(tw, th)| tw > 0 && th > 0 && tw <= width && th <= height)
-        } else {
-            None
-        };
-        if let Some((tw, th)) = draft_l3_target {
-            let (cache_key, can_gpu_now) = {
-                let cache = self.retouch.cache_mut(view).unwrap();
-                let cg = gpu_compose::can_use_gpu_composite(
-                    self.engine.as_deref(),
-                    cache,
-                    strengths,
-                    keep_texture,
-                );
-                (cache.key.clone(), cg)
-            };
-            let cur_l2_sig = (cache_key.clone(), *strengths, sub_key, keep_tex_q);
-            let draft_hit = self.retouch.draft_l1_l2_cache.as_ref().filter(|d| {
-                d.key == cache_key
-                    && &d.strengths == strengths
-                    && d.sub_key == sub_key
-                    && d.keep_tex_q == keep_tex_q
-                    && d.width == tw
-                    && d.height == th
-            }).is_some();
-            // Only populate the draft L1/L2 cache when L2 stayed constant across interactive ticks
-            // (i.e. dragging an L3 grading slider) or when GPU composite is unavailable.
-            // Dragging an L2 strength slider goes directly through the single-submission GPU
-            // compositor + cached live_l3 + GPU display resize, avoiding double CPU fit_frame_to!
-            let use_draft_path = draft_hit
-                || !can_gpu_now
-                || self.retouch.last_interactive_l2_sig.as_ref() == Some(&cur_l2_sig);
-            self.retouch.last_interactive_l2_sig = Some(cur_l2_sig);
-            if use_draft_path {
-                let (draft_base_id, draft_l2_id, draft_base, draft_l2) = {
-                    let hit = self.retouch.draft_l1_l2_cache.as_ref().filter(|d| {
-                        d.key == cache_key
-                            && &d.strengths == strengths
-                            && d.sub_key == sub_key
-                            && d.keep_tex_q == keep_tex_q
-                            && d.width == tw
-                            && d.height == th
-                    });
-                    if let Some(d) = hit {
-                        if self.diagnostics.timings.cache_status.is_empty() {
-                            self.diagnostics.timings.cache_status = "draft_l2_hit".into();
-                        }
-                        (
-                            d.base_id,
-                            d.l2_id,
-                            std::sync::Arc::clone(&d.base_rgba),
-                            std::sync::Arc::clone(&d.l2_rgba),
-                        )
-                    } else {
-                        let (bw, bh, base_id, base_full) = {
-                            let cache = self.retouch.cache_mut(view).unwrap();
-                            (cache.base.width, cache.base.height, cache.base_id, cache.base.rgba.clone())
-                        };
-                        let l2_small = self.compose_l2_and_transfer_l3_ref(
-                            view,
-                            None,
-                            None,
-                            strengths,
-                            sub,
-                            keep_texture,
-                            true,
-                            false,
-                            [0, 0, bw, bh],
-                            Some([tw, th]),
-                        )?;
-                        let (b_id, b_arc): (u64, Arc<[u8]>) = if (bw, bh) == (tw, th) {
-                            (base_id, Arc::from(base_full))
-                        } else {
-                            let b_small = fit_frame_to(
-                                Frame {
-                                    width: bw,
-                                    height: bh,
-                                    rgba: base_full,
-                                    gpu_ms: 0.0,
-                                    mip: 0,
-                                },
-                                tw,
-                                th,
-                            );
-                            (next_retouch_buffer_id(), Arc::from(b_small.rgba))
-                        };
-                        let l2_id = next_retouch_buffer_id();
-                        let l2_arc: Arc<[u8]> = Arc::from(l2_small.rgba);
-                        self.retouch.draft_l1_l2_cache = Some(DraftL1L2Cache {
-                            key: cache_key,
-                            strengths: *strengths,
-                            sub_key,
-                            keep_tex_q,
-                            width: tw,
-                            height: th,
-                            base_id: b_id,
-                            l2_id,
-                            base_rgba: Arc::clone(&b_arc),
-                            l2_rgba: Arc::clone(&l2_arc),
-                        });
-                        (b_id, l2_id, b_arc, l2_arc)
-                    }
-                };
-                apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
-                let l3_hp = backend_params(
-                    self,
-                    &crate::masks::strip_halide_vertical_stretch_if_pose(
-                        self.doc.analysis.as_deref(),
-                        &native_p,
-                    ),
-                );
-                let live_l3 = run_with_renderer_retry(self, &l3_hp, |engine| {
-                    engine.render_preview_rgba(tw, th, &l3_hp)
-                })?;
-                #[cfg(feature = "wgpu-backend")]
-                if let Some(engine) = self
-                    .engine
-                    .as_deref()
-                    .filter(|e| e.supports_gpu_retouch_composite())
-                {
-                    let rgba = engine.transfer_l3_rgba8_for_display(
-                        Some((draft_base_id, draft_l2_id)),
-                        [tw, th],
-                        &draft_base,
-                        &draft_l2,
-                        &live_l3.rgba,
-                        [live_l3.width, live_l3.height],
-                        [0, 0],
-                        true,
-                        None,
-                    )?;
-                    return Ok(Frame {
-                        width: tw,
-                        height: th,
-                        rgba,
-                        gpu_ms: self.diagnostics.timings.backend_wall_ms,
-                        mip: 0,
-                    });
-                }
-                let _ = draft_base_id;
-                let _ = draft_l2_id;
-                let mut out =
-                    transfer_l3_after_l2_slices(&draft_base, tw, th, &draft_l2, [0, 0], live_l3, false)?;
-                out.gpu_ms = self.diagnostics.timings.backend_wall_ms;
-                return Ok(out);
-            }
+        if let Some(frame) = self.try_draft_grading(plan, target_extent)? {
+            return Ok(frame);
         }
-        let (cache_origin, base_w, base_h) = {
-            let cache = match contain_region_idx {
-                Some(idx) => &self.retouch.region_caches[idx],
-                None => self.retouch.cache_mut(view).unwrap(),
-            };
-            (cache.origin, cache.base.width, cache.base.height)
-        };
+        let cache = CacheTarget {
+            view,
+            containing: contain_region_idx,
+        }
+        .get(&self.retouch)?;
+        let (cache_origin, base_w, base_h) = (cache.origin, cache.base.width, cache.base.height);
         let crop_rect = match view {
             View::Region {
                 x: ox,
                 y: oy,
                 width: w,
                 height: h,
-            } => [ox - cache_origin[0], oy - cache_origin[1], w, h],
+            } => [
+                ox.checked_sub(cache_origin[0])
+                    .context("retouch region left of cache")?,
+                oy.checked_sub(cache_origin[1])
+                    .context("retouch region above cache")?,
+                w,
+                h,
+            ],
             _ => [0, 0, base_w, base_h],
         };
-        let live_l3: Option<std::sync::Arc<Frame>> = if has_l3 {
-            apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
-            let l3_hp = backend_params(
-                self,
-                &crate::masks::strip_halide_vertical_stretch_if_pose(
-                    self.doc.analysis.as_deref(),
-                    &native_p,
-                ),
-            );
-            let cacheable_l3 = !matches!(view, View::Full);
-            let l3_key = if cacheable_l3 {
-                let hp_hash = crate::structured_hash::structured_hash(&l3_hp).unwrap_or(0);
-                Some(format!(
-                    "{}:{:016x}:{}:{}:{}:{}x{}",
-                    plan.key, hp_hash, self.sync.last_curves_sig, crop_rect[0], crop_rect[1], width, height
-                ))
-            } else {
-                None
-            };
-            if let Some(ref k) = l3_key {
-                if let Some(cached) = self.retouch.cached_live_l3.as_ref().filter(|c| &c.key == k) {
-                    Some(std::sync::Arc::clone(&cached.frame))
-                } else {
-                    let f = run_with_renderer_retry(self, &l3_hp, |engine| match view {
-                        View::Full => engine.export_rgba(&l3_hp),
-                        View::Preview | View::Comparison => {
-                            engine.render_preview_rgba(width, height, &l3_hp)
-                        }
-                        View::Region {
-                            x: ox,
-                            y: oy,
-                            width: w,
-                            height: h,
-                        } => render_base_region(engine, ox, oy, w, h, &l3_hp),
-                    })?;
-                    self.cancel.check()?;
-                    let arc = std::sync::Arc::new(f);
-                    self.retouch.cached_live_l3 = Some(CachedLiveL3 {
-                        key: k.clone(),
-                        frame: std::sync::Arc::clone(&arc),
-                    });
-                    Some(arc)
-                }
-            } else {
-                let f = run_with_renderer_retry(self, &l3_hp, |engine| match view {
-                    View::Full => engine.export_rgba(&l3_hp),
-                    View::Preview | View::Comparison => {
-                        engine.render_preview_rgba(width, height, &l3_hp)
-                    }
-                    View::Region {
-                        x: ox,
-                        y: oy,
-                        width: w,
-                        height: h,
-                    } => render_base_region(engine, ox, oy, w, h, &l3_hp),
-                })?;
-                self.cancel.check()?;
-                Some(std::sync::Arc::new(f))
-            }
+        let live_l3 = if has_l3 {
+            Some(self.live_grading(plan, crop_rect)?)
         } else {
             None
         };
@@ -274,10 +119,6 @@ impl Session {
         let display_params = if has_l3 { native_p } else { l1_p };
         let source_params =
             source_display.and_then(|_| canonical_region::display_source_params(display_params));
-        let need_l3_ref_clone =
-            source_display.is_some() && source_params.is_none() && live_l3.is_some();
-        let l3_display_reference =
-            need_l3_ref_clone.then(|| live_l3.as_ref().unwrap().rgba.clone());
         let out = pm_render_contract::span_timing::measure(
             "retouch.composeL2L3",
             "backend.total",
@@ -301,22 +142,9 @@ impl Session {
         if let Some((w, h)) = source_display {
             pm_render_contract::RenderExtent::preview(w, h)?;
             let effective_source_params = source_params.unwrap_or(display_params);
-            let hp = backend_params(
-                self,
-                &crate::masks::strip_halide_vertical_stretch_if_pose(
-                    self.doc.analysis.as_deref(),
-                    &effective_source_params,
-                ),
-            );
+            let hp = backend_params(self, &effective_source_params);
             let source_matches_l1 = source_params.is_some()
-                && !recipe_has_l3_grading(
-                    recipe,
-                    &effective_source_params,
-                    false,
-                    false,
-                    false,
-                    false,
-                )?;
+                && !recipe_has_l3_grading(recipe, &effective_source_params)?;
             let rendered_reference = if source_params.is_some() && !source_matches_l1 {
                 // Subtract the same S3-free producer used by the source display, keeping all
                 // canonical native beauty (including global HLF statistics) in the correction.
@@ -339,17 +167,21 @@ impl Session {
                 "retouch.displaySourceRender",
                 "backend.total",
                 || -> Result<Frame> {
-                    let source_key = (!interactive).then(|| {
-                        let hp_hash = crate::structured_hash::structured_hash(&hp).unwrap_or(0);
-                        format!(
-                            "{}:{:016x}:{}:{}x{}",
-                            plan.key, hp_hash, self.sync.last_curves_sig, w, h
-                        )
-                    });
+                    let source_key = if interactive {
+                        None
+                    } else {
+                        let hash = crate::structured_hash::structured_hash(&hp)?;
+                        Some(format!(
+                            "{}:{hash:016x}:{}:{w}x{h}",
+                            plan.key, self.sync.last_curves_sig
+                        ))
+                    };
                     if let Some(ref key) = source_key {
-                        if let Some(cached) = self.retouch.cached_display_source.as_ref().filter(
-                            |c| &c.key == key && (c.frame.width, c.frame.height) == (w, h),
-                        ) {
+                        if let Some(cached) =
+                            self.retouch.cached_display_source.as_ref().filter(|c| {
+                                &c.key == key && (c.frame.width, c.frame.height) == (w, h)
+                            })
+                        {
                             return Ok(Frame {
                                 width: cached.frame.width,
                                 height: cached.frame.height,
@@ -383,10 +215,13 @@ impl Session {
             let cache_ref = self.retouch.caches[view.slot()].as_ref();
             let display_reference: &[u8] = if let Some(ref buf) = rendered_reference {
                 buf.as_slice()
-            } else if let Some(ref buf) = l3_display_reference {
-                buf.as_slice()
+            } else if let Some(frame) = live_l3.as_deref().filter(|_| source_params.is_none()) {
+                &frame.rgba
             } else {
-                &cache_ref.unwrap().base.rgba
+                &cache_ref
+                    .context("missing canonical preview base")?
+                    .base
+                    .rgba
             };
             let hd_details = cache_ref
                 .map(|c| {
@@ -413,9 +248,15 @@ impl Session {
                     )
                 },
             )?;
-            if !caller_interactive && matches!(view, View::Preview) && (out.width, out.height) == (base_w, base_h) {
+            if !caller_interactive
+                && matches!(view, View::Preview)
+                && (out.width, out.height) == (base_w, base_h)
+            {
                 let full = plan.request.full;
-                let reference = display_reference.to_vec();
+                let reference = match rendered_reference {
+                    Some(pixels) => pixels,
+                    None => display_reference.to_vec(),
+                };
                 self.remember_zoom_material(recipe, params, [full.0, full.1], out, reference)?;
             }
             self.cache_interactive_warp_base(plan, &display, sub_key, keep_tex_q);
@@ -431,7 +272,7 @@ impl Session {
         &mut self,
         plan: &RenderPlan<'_>,
         frame: &Frame,
-        sub_key: [u32; 24],
+        sub_key: crate::retouch::CompositionKey,
         keep_tex_q: u32,
     ) {
         let StageRequest {
@@ -507,33 +348,22 @@ impl Session {
             return Ok(Declined(Reason::AnalysisNotReady));
         }
         if target.format() != wgpu::TextureFormat::Rgba8Unorm
-            || !target
-                .usage()
-                .contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
+            || !target.usage().contains(
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            )
         {
             return Ok(Declined(Reason::UnsupportedTarget));
         }
-        if !self.engine.as_deref().is_some_and(|e| e.supports_gpu_retouch_composite()) {
+        if !self
+            .engine
+            .as_deref()
+            .is_some_and(|e| e.supports_gpu_retouch_composite())
+        {
             return Ok(Declined(Reason::BackendUnavailable));
         }
-        let dir = self.config.retouch_models_dir.as_deref();
-        let mut eff_p = recipe.params;
-        if dir.is_some() {
-            self.prune_faceless_retouch(&mut eff_p);
-        }
-        let strengths = released_degrees(&eff_p, dir);
-        if !strengths.iter().any(|&s| s != 0.0) {
-            return Ok(Declined(Reason::NoActiveStages));
-        }
-        let l1_p = l1_params(&eff_p);
-        let sub = SparseSubParams::from_params(&eff_p);
-        let sub_key = compose_sub_key(sub);
-        let keep_tex_q = keys::keep_texture_key(eff_p.keep_texture / 100.0);
-        let Some((base_w, base_h, cached_key)) = self
-            .retouch
-            .caches[View::Preview.slot()]
+        let Some((base_w, base_h)) = self.retouch.caches[View::Preview.slot()]
             .as_ref()
-            .map(|c| (c.base.width, c.base.height, c.key.clone()))
+            .map(|c| (c.base.width, c.base.height))
         else {
             return Ok(Declined(Reason::MaterialNotReady));
         };
@@ -545,37 +375,52 @@ impl Session {
             return Ok(Declined(Reason::UnsupportedTarget));
         }
 
+        let gpu = self.cache_hub.gpu_coordinator();
+        let _foreground = self.warmup.enter_with_gpu(gpu.clone());
+        let _lease = self.cancel.enter(None)?;
+        let Some(_work) =
+            crate::runtime::work_admission::try_display(&gpu, tw, th, || self.cancel.check())?
+        else {
+            return Ok(Declined(Reason::Busy));
+        };
+        // DCP and gingiva can replace the source during prepare. Check the
+        // binding once, against the same effective inputs as settled rendering.
+        let eff_p = self.prepare_materialized_recipe(recipe, false)?;
+        let Some(cache) = self.retouch.caches[View::Preview.slot()].as_ref() else {
+            return Ok(Declined(Reason::MaterialNotReady));
+        };
+        let strengths = self.retouch_degrees(&eff_p);
+        if !strengths.iter().any(|&s| s != 0.0) {
+            return Ok(Declined(Reason::NoActiveStages));
+        }
+        let Some(dir) = self.config.retouch_models_dir.as_deref() else {
+            return Ok(Declined(Reason::MaterialNotReady));
+        };
+        let sub = SparseSubParams::from_params(&eff_p);
+        let sub_key = compose_sub_key(sub);
+        let keep_tex_q = keys::keep_texture_key(eff_p.keep_texture / 100.0);
         let scope = MaterialScope::capture(self, &eff_p)?;
         let l1_key_str = l1_cache_key(
-            &l1_p,
+            &eff_p,
             recipe.dcp_profile_path.as_deref(),
             recipe.lens_profile_override.as_deref(),
         )?;
         let req_rect = pm_render_contract::ViewportRect::new(0, 0, base_w, base_h);
         let expected_key = scope.frame(req_rect, &l1_key_str);
-        if cached_key != expected_key {
+        if cache.key != expected_key || (cache.base.width, cache.base.height) != (base_w, base_h) {
             return Ok(Declined(Reason::MaterialMismatch));
         }
 
-        let halo_pad = HALO
-            * (0..COUNT)
-                .filter(|&i| is_tiled_stage(i) && strengths[i] != 0.0)
-                .count() as u32;
         {
-            let Some(cache) = self.retouch.caches[View::Preview.slot()].as_ref() else {
-                return Ok(Declined(Reason::MaterialNotReady));
-            };
+            // Wrinkle zones use one producer. Compare each resident stage
+            // against a single metadata lookup for its shared graph.
+            let mut wrinkles = None;
             for &i in &EXEC_ORDER {
                 if strengths[i] == 0.0 {
                     continue;
                 }
-                let expected_up = feature_upstream_for_view_mode_sub(
-                    &strengths,
-                    sub,
-                    i,
-                    View::Preview,
-                    true,
-                );
+                let expected_up =
+                    feature_upstream_for_view_mode_sub(&strengths, sub, i, View::Preview, true);
                 if !cache.stages[i]
                     .as_ref()
                     .is_some_and(|s| s.quality == StageQuality::Exact && s.upstream == expected_up)
@@ -586,26 +431,40 @@ impl Session {
                     cache,
                     i,
                     req_rect,
-                    halo_pad,
+                    ROI_STAGE_HALO,
                     &expected_up,
                 ) {
                     return Ok(Declined(Reason::IncompleteCoverage));
+                }
+                let spec = &STAGE_SPECS[i];
+                let Some(previous) = self.retouch.last_model_digests[i] else {
+                    return Ok(Declined(Reason::MaterialNotReady));
+                };
+                let lookup = || {
+                    self.cache_hub
+                        .retouch_stage_digests(dir, spec.id, spec.preset, false)
+                        .ok()
+                        .flatten()
+                };
+                let current = if registry::is_wrinkle_v2_stage(i) {
+                    *wrinkles.get_or_insert_with(lookup)
+                } else {
+                    lookup()
+                };
+                if current != Some(previous) {
+                    return Ok(Declined(Reason::MaterialMismatch));
                 }
             }
         }
 
         let (base_id, l2_id, l2_arc) = {
-            let existing = self.retouch.caches[View::Preview.slot()]
-                .as_ref()
-                .and_then(|c| {
-                    c.composed_l2.as_deref().and_then(|(cs, csub, ckt, c_rgba)| {
-                        (*cs == strengths
-                            && *csub == sub_key
-                            && *ckt == keep_tex_q
-                            && c_rgba.len() == c.base.rgba.len())
-                        .then(|| (c.base_id, c.composed_l2_id, Arc::clone(c_rgba)))
-                    })
-                });
+            let existing = cache.composed_l2.as_deref().and_then(|(cs, csub, ckt, c_rgba)| {
+                (*cs == strengths
+                    && *csub == sub_key
+                    && *ckt == keep_tex_q
+                    && c_rgba.len() == cache.base.rgba.len())
+                .then(|| (cache.base_id, cache.composed_l2_id, Arc::clone(c_rgba)))
+            });
             if let Some(hit) = existing {
                 hit
             } else {
@@ -622,7 +481,9 @@ impl Session {
                     [0, 0, base_w, base_h],
                     None,
                 )?;
-                let cache = self.retouch.caches[View::Preview.slot()].as_mut().unwrap();
+                let Some(cache) = self.retouch.cache(View::Preview) else {
+                    return Ok(Declined(Reason::MaterialNotReady));
+                };
                 let (l2_id, l2_arc) = if let Some((_, _, _, c_rgba)) = cache.composed_l2.as_deref()
                 {
                     (cache.composed_l2_id, Arc::clone(c_rgba))
@@ -635,31 +496,15 @@ impl Session {
             }
         };
 
-        let gpu = self.cache_hub.gpu_coordinator();
-        let _foreground = self.warmup.enter_with_gpu(gpu.clone());
-        let _lease = self.cancel.enter(None)?;
-        let Some(_work) = crate::runtime::work_admission::try_display(
-            &gpu,
-            tw,
-            th,
-            || self.cancel.check(),
-        )?
-        else {
-            return Ok(Declined(Reason::Busy));
+        let native_p = strip_native_retouch_stages(eff_p, &strengths);
+        let l3_hp = backend_params(self, &native_p);
+        let engine = self
+            .engine
+            .as_deref()
+            .context("display renderer unavailable")?;
+        let Some(cache) = self.retouch.cache(View::Preview) else {
+            return Ok(Declined(Reason::MaterialNotReady));
         };
-        let prepared = self.prepare_materialized_recipe(recipe, false)?;
-        let native_p = strip_native_retouch_stages(prepared, &strengths);
-        let l3_hp = backend_params(
-            self,
-            &crate::masks::strip_halide_vertical_stretch_if_pose(
-                self.doc.analysis.as_deref(),
-                &native_p,
-            ),
-        );
-        let engine = self.engine.as_deref().context("display renderer unavailable")?;
-        let cache = self.retouch.caches[View::Preview.slot()]
-            .as_ref()
-            .context("preview cache missing")?;
         let result = engine.render_display_with_l3_transfer(
             target,
             &l3_hp,

@@ -1,12 +1,17 @@
-struct U {size:vec4u,ab:vec4u,cd:vec4u,canvas:vec4u,controls:vec4f}
+struct U {size:vec4u,ab:vec4u,cd:vec4u,canvas:vec4u,controls:vec4f/*@window-fields*//*@end*/}
 @group(0) @binding(0) var<storage,read> a:array<u32>;
 @group(0) @binding(6) var<storage,read_write> output_data:array<u32>;
 @group(0) @binding(7) var<uniform> u:U;
-@group(0) @binding(8) var original:texture_2d<f32>;
+@group(0) @binding(8) /*@input-texture*/var original:texture_2d<f32>;/*@end*/
+/*@pyramid-io*/
+fn original_xy(q:vec2u)->vec2i {return vec2i(q);}
+fn out_index(q:vec2u)->u32 {return (q.y*u.size.x+q.x)*2u;}
+fn read_index(q:vec2i)->u32 {return (u32(q.y)*u.ab.x+u32(q.x))*2u;}
+/*@end*/
 fn unpack(v:vec2u)->vec3i {return vec3i(bitcast<i32>(v.x<<16u)>>16,bitcast<i32>(v.x)>>16,bitcast<i32>(v.y<<16u)>>16);}
 fn pack(v:vec3i)->vec2u {let b=bitcast<vec3u>(v)&vec3u(65535u);return vec2u(b.x|(b.y<<16u),b.z);}
-fn store(q:vec2u,v:vec3i) {let i=(q.y*u.size.x+q.x)*2u;let p=pack(v);output_data[i]=p.x;output_data[i+1u]=p.y;}
-fn at(q0:vec2i)->vec3i {let q=clamp(q0,vec2i(0),vec2i(u.ab.xy)-1);let i=(u32(q.y)*u.ab.x+u32(q.x))*2u;return unpack(vec2u(a[i],a[i+1u]));}
+fn store(q:vec2u,v:vec3i) {let i=out_index(q);let p=pack(v);output_data[i]=p.x;output_data[i+1u]=p.y;}
+fn at(q0:vec2i)->vec3i {let q=clamp(q0,vec2i(0),vec2i(u.ab.xy)-1);let i=read_index(q);return unpack(vec2u(a[i],a[i+1u]));}
 fn linear_at(q:vec2i)->vec3i {
     let row=q.y+i32(q.x>=i32(u.ab.x));let col=select(max(q.x,0),0,q.x>=i32(u.ab.x));
     if row>=i32(u.ab.y) {return at(vec2i(u.ab.xy)-1);}return at(vec2i(col,row));
@@ -21,7 +26,7 @@ fn build(@builtin(global_invocation_id) id:vec3u) {
     let p=select(id.xy,id.yx,(u.size.w&4u)!=0u);
     let within=min(max(p,u.canvas.zw)-u.canvas.zw,u.canvas.xy-1u);
     let q=select(within,u.canvas.xy-1u-within,(vec2u(u.size.w)&vec2u(1,2))!=vec2u(0));
-    let c=vec3i(round(clamp(encode(textureLoad(original,vec2i(q),0).rgb),vec3f(0.),vec3f(1.))*255.));
+    /*@input-byte*/let c=vec3i(round(clamp(encode(textureLoad(original,original_xy(q),0).rgb),vec3f(0.),vec3f(1.))*255.));/*@end*/
     store(id.xy,vec3i((0x66d*c.r+0xc9a*c.g+0x273*c.b)>>6,(0xafa*c.r-0x933*c.g-0x1c6*c.b)>>6,(-0x3b3*c.r-0x746*c.g+0xafa*c.b)>>6));
 }
 @compute @workgroup_size(8,8)

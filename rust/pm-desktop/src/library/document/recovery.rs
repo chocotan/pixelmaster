@@ -26,8 +26,6 @@ struct Body {
     meta: Map<String, Value>,
     photos: Vec<Entry>,
     #[serde(default)]
-    sxb_multiplicative: bool,
-    #[serde(default)]
     blobs: BTreeMap<String, Value>,
 }
 
@@ -80,17 +78,10 @@ impl Recovery {
 }
 
 struct SnapshotReader {
-    sxb_multiplicative: bool,
     blobs: BTreeMap<String, Value>,
 }
 
 impl SnapshotReader {
-    fn migrate(&self, snapshot: &mut EditorSnapshot) {
-        if !self.sxb_multiplicative && snapshot.params.retouch_double_chin_fold == 0.0 {
-            snapshot.params.retouch_double_chin_fold = 100.0;
-        }
-    }
-
     fn restore_tools(&self, snapshot: &mut EditorSnapshot) -> Result<()> {
         let Some(state) = snapshot.tool_state.as_object_mut() else {
             return Ok(());
@@ -127,7 +118,6 @@ impl SnapshotReader {
         photo: &mut PhotoEntry,
     ) -> Result<()> {
         let snapshot = Arc::make_mut(snapshot);
-        self.migrate(snapshot);
         // Validate parameters and geometry while large tool strings are
         // still references, avoiding an extra copy for each historic edit.
         photo.restore_snapshot(snapshot);
@@ -175,7 +165,6 @@ impl SnapshotReader {
         let mut current = record
             .context(pick("缺少当前编辑", "Missing current edits"))?
             .0?;
-        self.migrate(&mut current);
         if let Err(err) = self.restore_tools(&mut current) {
             // Keep edits and all unrelated tool fields in the recovery view.
             recovery.isolate(format!("{} · current · {err:#}", photo.path.display()));
@@ -283,7 +272,6 @@ pub(super) fn decode_project_file(path: &Path) -> Result<(Project, Recovery)> {
         }
     }
     let mut reader = SnapshotReader {
-        sxb_multiplicative: data.sxb_multiplicative,
         blobs: data.blobs,
     };
     // Each shared payload is checked once, however many snapshots reference it.

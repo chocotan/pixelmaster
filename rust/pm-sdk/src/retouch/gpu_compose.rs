@@ -4,6 +4,7 @@ mod blend_policy;
 mod display_residual;
 mod execute;
 mod hd_roi;
+mod protection;
 #[cfg(feature = "wgpu-backend")]
 mod trace;
 #[cfg(feature = "wgpu-backend")]
@@ -11,7 +12,7 @@ pub(super) mod zoom;
 #[cfg(test)]
 mod tests;
 
-// Explicit imports retained for sibling `trace.rs` (`use super::*;`) and `zoom.rs`.
+// Explicit imports retained for `trace.rs` (`use super::*;`).
 #[cfg(feature = "wgpu-backend")]
 use anyhow::Result;
 #[cfg(feature = "wgpu-backend")]
@@ -35,9 +36,10 @@ pub(super) use display_residual::{
 pub(in crate::retouch) use hd_roi::{prepare_hd_rois, PreparedHdRoi};
 pub(super) use execute::{
     apply_stage_to_cpu_input, execute_gpu_composite, materialize_gpu512_stages,
-    prepare_makeup_protect_assets,
 };
+pub(super) use protection::{prepare_protection, ProtectionCache};
+#[cfg(all(test, feature = "wgpu-backend"))]
+pub(super) use protection::prepare_makeup_protect_assets;
 pub(super) use hd_roi::{
     add_hd_roi_hf_into_patch, flyaway_guide, high_res_roi_details, high_res_stage_detail,
-    FlyawayGuide, HighResRoiDetail,
 };

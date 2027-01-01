@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -70,16 +70,7 @@ fn delivery(
     recipe.params.retouch_eye_bag = 100.;
     recipe.params.retouch_aegyosal_keep = 0.;
     let path = out.join("native.png");
-    session.export(
-        &recipe,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let native = image::open(path)?.to_rgba8();
+    let native = qa::export_png(session, &recipe, &path)?;
     let scale = |v| v * native.height() / base.height();
     let [x, y, r, b] = band.map(scale);
     let (w, h) = (r - x, b - y);

@@ -1,4 +1,4 @@
-// Halide tone_color.cpp: sampled_luma/fine_luma/guide_luma/guide_base_luma.
+// Pack sampled, fine, guide and base-guide luma in that order.
 struct Params { input_origin: vec2<u32>, has_repair: u32, emit_support: u32 }
 @group(0) @binding(0) var sampled_halo: texture_2d<f32>;
 @group(0) @binding(1) var geometry_core: texture_2d<f32>;

@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{format_shader, RetouchColorSpace};
 use anyhow::{ensure, Result};
 use pm_render_contract::gpu_abi::{retouch_constants, TransferL3Flags};
@@ -54,22 +55,8 @@ impl TransferL3Pass {
             label: Some("TransferL3Pass"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("transfer_l3"),
-            layout: None,
-            module: &module,
-            entry_point: Some("transfer_l3"),
-            compilation_options: Default::default(),
-            cache,
-        });
-        let pipeline_u8 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("transfer_l3_u8"),
-            layout: None,
-            module: &module,
-            entry_point: Some("transfer_l3_u8"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::entry_pipeline(device, &module, "transfer_l3", cache);
+        let pipeline_u8 = compute::entry_pipeline(device, &module, "transfer_l3_u8", cache);
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("TransferL3Pass validation failed: {err}");
         }
@@ -171,18 +158,13 @@ impl TransferL3Pass {
                 resource: wgpu::BindingResource::TextureView(&views[3]),
             },
         ];
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("TransferL3Pass::u8::bind"),
-            layout: &self.pipeline_u8.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("TransferL3Pass::u8"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline_u8);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(out_w.div_ceil(8), out_h.div_ceil(8), 1);
+        let bind = compute::bind_group(
+            device, &self.pipeline_u8, Some("TransferL3Pass::u8::bind"), &entries,
+        );
+        compute::dispatch(
+            encoder, &self.pipeline_u8, &bind, Some("TransferL3Pass::u8"),
+            compute::groups_8x8([out_w, out_h]),
+        );
         Ok(())
     }
 
@@ -264,18 +246,13 @@ impl TransferL3Pass {
                 resource: uniform.as_entire_binding(),
             },
         ];
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("TransferL3Pass::bind"),
-            layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("TransferL3Pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(out_w.div_ceil(8), out_h.div_ceil(8), 1);
+        let bind = compute::bind_group(
+            device, &self.pipeline, Some("TransferL3Pass::bind"), &entries,
+        );
+        compute::dispatch(
+            encoder, &self.pipeline, &bind, Some("TransferL3Pass"),
+            compute::groups_8x8([out_w, out_h]),
+        );
         Ok(())
     }
 }

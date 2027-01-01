@@ -4,6 +4,7 @@ use super::{
     execute, face_field_dims, BodySupportReport, DenseWarpBuild, DenseWarpField, LiftLimits,
     LiquifyParams, PhotoAnalysis, SemanticWarpGuard, MAX_FIELD_EDGE,
 };
+use crate::warp::head_narrow;
 use anyhow::{ensure, Result};
 use pm_render_contract::geometry::{FaceSurgeryMesh, FaceSurgeryPlan};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,7 @@ mod margin;
 use limits::{ExcludedFaces, LiftComparison};
 use margin::{accepts_after, field_passes_margin, MIN_CENTER};
 
-/// `None` means no native draw. Old sessions with only 106 landmarks retain
+/// `None` means no native draw. Faces with only 106 landmarks retain
 /// their explicitly separate synthetic mesh and semantic protection.
 pub fn prepare_face_surgery(
     analysis: &PhotoAnalysis,
@@ -79,14 +80,11 @@ pub(super) fn prepare_selected(
         w > 0 && h > 0 && u64::from(w) * u64::from(h) <= (1 << 26),
         "unsupported HeadNarrow field {w}x{h}"
     );
+    let batches = batches::partition(p);
+    let mesh_faces = batches.mesh_faces(analysis, active, scales);
     let selection = active.map_or(-1, |i| i as i32);
     let degree = (p.face_small / 100.).clamp(-1., 1.);
-    let meshes = match scales {
-        Some(_) => {
-            crate::warp::head_narrow::build_selected_meshes(faces, selection, degree, size, scales)?
-        }
-        None => crate::warp::head_narrow::build_meshes(faces, selection, degree, size)?,
-    };
+    let meshes = head_narrow::build_selected_meshes(&mesh_faces, selection, degree, size, scales)?;
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut plan = FaceSurgeryPlan {
         source_size: size,
@@ -95,10 +93,9 @@ pub(super) fn prepare_selected(
         meshes,
         after: None,
     };
-    let batches = batches::partition(p);
-    let append = |before: &mut Option<Vec<f32>>, batch: &LiquifyParams| -> Result<()> {
+    let preceding_layer = |batch: &LiquifyParams| -> Result<Option<Vec<f32>>> {
         if !batch.any_active() {
-            return Ok(());
+            return Ok(None);
         }
         let field = match scales {
             Some(_) => {
@@ -109,32 +106,21 @@ pub(super) fn prepare_selected(
                     .0
             }
         };
-        if !field.is_identity() {
-            let mut layer = normalized_layer(&field, w, h);
-            if let Some(old) = before.take() {
-                compose_layer(&old, &mut layer, w, h);
-            }
-            *before = Some(layer);
-        }
-        Ok(())
+        Ok((!field.is_identity()).then(|| normalized_layer(&field, w, h)))
     };
-    for batch in batches.prefix {
-        append(&mut plan.before, &batch)?;
-    }
 
-    // Build the reference with only the three FaceLift inputs removed.
-    // Both branches share the existing prefix and the same accepted 222 meshes.
+    // Evaluate the face program on the ordinary grid for both requests.
+    // The zero-lift reference shares the same accepted HeadNarrow meshes.
     let guard = SemanticWarpGuard::from_analysis_cached(analysis, w as usize, h as usize, active);
-    let mut contour = batches.contour;
-    let has_lift = crate::warp::uv_mesh::face_slim_strengths(&contour) != (0., 0.);
+    let mut before = batches.before;
+    let has_lift = crate::warp::uv_mesh::face_slim_strengths(&before) != (0., 0.);
     let shared_guard;
     let selected_limits;
     let lift = if has_lift && guard.is_some() {
-        let mut requested = plan.before.clone();
-        append(&mut requested, &contour)?;
-        contour.face_slim = 0.;
-        contour.face_slim_left = 0.;
-        contour.face_slim_right = 0.;
+        let requested = preceding_layer(&before)?;
+        before.face_slim = 0.;
+        before.face_slim_left = 0.;
+        before.face_slim_right = 0.;
         let (fw, fh) = face_field_dims(size[0], size[1], MAX_FIELD_EDGE);
         let limits = if scales.is_some() {
             // A role subset is absent from the guard cache key. Project its
@@ -153,7 +139,7 @@ pub(super) fn prepare_selected(
     } else {
         None
     };
-    append(&mut plan.before, &contour)?;
+    plan.before = preceding_layer(&before)?;
     let mut report = BodySupportReport::default();
     if batches.post.any_active() {
         let built =
@@ -519,7 +505,7 @@ fn composed_field(plan: &FaceSurgeryPlan) -> Result<Vec<f32>> {
 }
 
 // Never modify an accepted field or a native mesh. Check every intermediate
-// texture again after projecting the legacy layer, including the final draw.
+// texture again after projecting the unguarded layer, including the final draw.
 fn reserve_mixed_area(plan: &mut FaceSurgeryPlan, slim: bool, head: bool) {
     if composed_field(plan).is_ok() {
         return;
@@ -588,7 +574,7 @@ fn project_layer(
         compose_layer(old, &mut field, w as u32, h as u32);
         field
     });
-    // Reserve 25% contraction on a legacy layer. For measured residuals use
+    // Reserve 25% contraction on an unguarded layer. For measured residuals use
     // the actual audit bounds plus a small margin for raster rounding.
     let (passes, constraints, target) = if prior.is_some() {
         (24, 5, 0.204)

@@ -115,9 +115,8 @@ pub(super) struct Cell {
     radius: f32,
 }
 
-// Each half-axis has its own endpoint and opacity. The local shapes already
-// describe the strongest edit per axis, so normalize each pair by its larger
-// endpoint. The .001 cutoff applies to the unnormalized, pre-profile strength.
+// Each half-axis has its own endpoint and opacity. The angle defines the
+// local target shape, while the slider blends its delta before projection.
 pub(super) fn cells(params: &LiquifyParams, yaw_deg: f32) -> impl Iterator<Item = Cell> {
     use Axis::*;
     [
@@ -148,17 +147,22 @@ pub(super) fn cells(params: &LiquifyParams, yaw_deg: f32) -> impl Iterator<Item 
     ]
     .into_iter()
     .filter_map(move |(axis, t, angle, neg, pos, radii)| {
-        let mut strength = (t.abs() / 100.).min(1.) * if t < 0. { neg } else { pos };
-        if !t.is_finite() || strength <= 0.001 {
+        if !t.is_finite() {
             return None;
         }
-        if matches!(axis, Pitch) && t < 0. && yaw_deg.abs() > 12. {
-            strength *= 0.63;
+        let raw = (t.abs() / 100.).min(1.) * if t < 0. { neg } else { pos };
+        let strength = if matches!(axis, Pitch) && t < 0. && yaw_deg.abs() > 12. {
+            raw * 0.63
+        } else {
+            raw
+        };
+        if strength <= 0.001 {
+            return None;
         }
         let (sin, cos) = (angle * t.signum()).sin_cos();
         Some(Cell {
             axis,
-            strength: strength / neg.max(pos),
+            strength,
             radius: radii[usize::from(t > 0.)],
             sin,
             cos,
@@ -182,8 +186,9 @@ fn depth(i: usize, local_x: f32, width: f32) -> f32 {
     (fraction - 0.10) * width
 }
 
-// A tight field-resolution mask from all 56 contour points. Use the
-// measured outline directly instead of borrowing the small-face outer ring.
+// Use the measured 56-point contour. Expanding about Q54 (the prepared
+// brow midpoint) requires separate per-direction factors. The P54 proximity
+// check and the 24 small-face anchor factors serve different purposes.
 pub(super) struct Mask {
     origin: [usize; 2],
     size: [usize; 2],

@@ -75,22 +75,6 @@ pub fn download(ctx: &GpuContext, t: &wgpu::Texture) -> Vec<[f32; 4]> {
     b.unmap();
     out
 }
-pub fn render(
-    ctx: &GpuContext,
-    pass: &MakeupPass,
-    pool: &mut TexturePool,
-    registry: &mut LutRegistry,
-    c: &Case,
-) -> Rendered {
-    render_boundary(
-        ctx,
-        pass,
-        pool,
-        registry,
-        c,
-        MakeupBoundary::LegacyLinearF16,
-    )
-}
 pub fn render_boundary(
     ctx: &GpuContext,
     pass: &MakeupPass,
@@ -244,13 +228,4 @@ pub fn render_boundary(
     }
     pool.reserve_sidecars(0).unwrap();
     result
-}
-pub fn byte(v: f32) -> u8 {
-    let v = v.clamp(0., 1.);
-    let s = if v <= 0.0031308 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1. / 2.4) - 0.055
-    };
-    (s.clamp(0., 1.) * 255.).round() as u8
 }

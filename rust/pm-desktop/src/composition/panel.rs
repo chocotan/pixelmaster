@@ -1,10 +1,11 @@
+use crate::shortcuts::CommandId as Cmd;
 use super::{Action, Auto, Composition, Guide};
 use crate::{
     adjust::slider,
     layout::INSET,
     library::widgets::{icon, target, text, truncate, Palette},
     style,
-    widgets::{button, line, Look},
+    widgets::{line, Btn, Look},
 };
 use egui::{vec2, Align2, FontId, Rect, Ui, UiBuilder};
 use pm_engine::crop::{CropAspect, CropRect, CropSettings};
@@ -82,26 +83,9 @@ fn cells<const N: usize>(r: Rect, gap: f32) -> [Rect; N] {
     })
 }
 
-fn choice(ui: &mut Ui, r: Rect, icon: &str, label: &str, hint: &str, active: bool) -> bool {
-    let resp = if icon.is_empty() {
-        let p = Palette::get(ui.ctx());
-        let resp = p.option_pill(ui, r, label, active, true);
-        if hint.is_empty() {
-            resp
-        } else {
-            resp.on_hover_text(crate::i18n::tr_str(hint).as_ref())
-        }
-    } else {
-        button(
-            ui,
-            r,
-            icon,
-            label,
-            hint,
-            if active { Look::Active } else { Look::Box },
-        )
-    };
-    resp.clicked()
+#[track_caller]
+fn choice(ui: &Ui, r: Rect, button: Btn<'_>, active: bool) -> bool {
+    button.show(ui, r, if active { Look::Active } else { Look::Box }).clicked()
 }
 
 fn section(
@@ -292,15 +276,9 @@ impl Composition {
         );
         let close =
             Rect::from_center_size(head.right_center() - vec2(INSET + 13., 0.), vec2(28., 28.));
-        if button(
-            ui,
-            close,
-            "x",
-            "",
-            "关闭构图，有改动时选择应用或放弃",
-            if busy { Look::Off } else { Look::Flat },
-        )
-        .clicked()
+        if Btn::icon("x", "关闭")
+            .show(ui, close, if busy { Look::Off } else { Look::Flat })
+            .clicked()
         {
             return Some(Action::Cancel);
         }
@@ -370,15 +348,16 @@ impl Composition {
                 for group in guides.chunks(3) {
                     let rects = cells::<3>(row(ui, 28.), 4.);
                     for (&(label, guide), rect) in group.iter().zip(rects) {
-                        let icon = if guide == Guide::None { "" } else { "grid-3x3" };
-                        if choice(
-                            ui,
-                            rect,
-                            icon,
-                            label,
-                            "按 O 循环切换构图辅助线",
-                            self.guide == guide,
-                        ) {
+                        let active = self.guide == guide;
+                        let clicked = if guide == Guide::None {
+                            Palette::get(ui.ctx()).option_pill(ui, rect, label, active, true).clicked()
+                        } else {
+                            let button = Btn::new(label)
+                                .leading("grid-3x3")
+                                .id_salt(std::mem::discriminant(&guide));
+                            choice(ui, rect, button, active)
+                        };
+                        if clicked {
                             self.guide = guide;
                         }
                     }
@@ -395,7 +374,7 @@ impl Composition {
         for group in ASPECTS.chunks(4) {
             let rects = cells::<4>(row(ui, 28.), 4.);
             for (&(label, aspect), rect) in group.iter().zip(rects) {
-                if choice(ui, rect, "", label, "", aspect_matches(current, aspect)) {
+                if p.option_pill(ui, rect, label, aspect_matches(current, aspect), true).clicked() {
                     self.aspect(aspect);
                 }
             }
@@ -516,15 +495,10 @@ impl Composition {
                 self.aspect(super::canonical_aspect(aspect));
             }
         }
-        if button(
-            ui,
-            swap,
-            "arrow-left-right",
-            "",
-            "横竖比例互换 (快捷键 X)",
-            Look::Box,
-        )
-        .clicked()
+        if Btn::icon("arrow-left-right", "横竖比例互换")
+            .hint(&Cmd::SwapRatio.hint(crate::i18n::tr("横竖比例互换")))
+            .show(ui, swap, Look::Box)
+            .clicked()
         {
             self.swap();
         }
@@ -533,7 +507,10 @@ impl Composition {
     fn rotation_controls(&mut self, ui: &mut Ui) -> bool {
         ui.spacing_mut().item_spacing.y = 10.;
         let [level, ruler] = cells::<2>(row(ui, 28.), 6.);
-        let auto = button(ui, level, "scan", "AI 水平校正", "", Look::Box).clicked();
+        let auto = Btn::new("AI 水平校正")
+            .leading("scan")
+            .show(ui, level, Look::Box)
+            .clicked();
         let label = if self.ruler {
             "拉线中…"
         } else {
@@ -542,25 +519,29 @@ impl Composition {
         if choice(
             ui,
             ruler,
-            "ruler",
-            label,
-            "沿地平线或竖直边画线拉直",
+            Btn::new(label).leading("ruler").hint("沿地平线或竖直边画线拉直"),
             self.ruler,
         ) {
             self.ruler = !self.ruler;
         }
         let [left, right, h, v] = cells::<4>(row(ui, 32.), 6.);
-        if button(ui, left, "rotate-ccw", "", "逆时针旋转 90°", Look::Box).clicked() {
+        if Btn::icon("rotate-ccw", "逆时针旋转 90°")
+            .show(ui, left, Look::Box)
+            .clicked()
+        {
             self.rotate(false);
         }
-        if button(ui, right, "rotate-cw", "", "顺时针旋转 90°", Look::Box).clicked() {
+        if Btn::icon("rotate-cw", "顺时针旋转 90°")
+            .show(ui, right, Look::Box)
+            .clicked()
+        {
             self.rotate(true);
         }
         let crop = &mut self.params.crop;
-        if choice(ui, h, "flip-horizontal-2", "", "水平翻转", crop.flip_h) {
+        if choice(ui, h, Btn::icon("flip-horizontal-2", "水平翻转"), crop.flip_h) {
             crop.flip_h = !crop.flip_h;
         }
-        if choice(ui, v, "flip-vertical-2", "", "垂直翻转", crop.flip_v) {
+        if choice(ui, v, Btn::icon("flip-vertical-2", "垂直翻转"), crop.flip_v) {
             crop.flip_v = !crop.flip_v;
         }
         let mut degrees = crop.straighten as f32;
@@ -577,22 +558,12 @@ impl Composition {
         ui.spacing_mut().item_spacing.y = 8.;
         let rects = cells::<3>(row(ui, 28.), 4.);
         let mut auto = None;
-        for (rect, (icon, label, hint, mode)) in rects.into_iter().zip([
-            ("sparkles", "AI 智能", "平衡水平与竖向透视", Auto::Both),
-            (
-                "move-vertical",
-                "竖向校正",
-                "校正建筑竖向透视",
-                Auto::Vertical,
-            ),
-            (
-                "move-horizontal",
-                "横向校正",
-                "校正横向倾斜与透视",
-                Auto::Horizontal,
-            ),
+        for (rect, (button, mode)) in rects.into_iter().zip([
+            (Btn::new("AI 智能").leading("sparkles").hint("平衡水平与竖向透视"), Auto::Both),
+            (Btn::new("竖向校正").leading("move-vertical"), Auto::Vertical),
+            (Btn::new("横向校正").leading("move-horizontal"), Auto::Horizontal),
         ]) {
-            if button(ui, rect, icon, label, hint, Look::Box).clicked() {
+            if button.id_salt(std::mem::discriminant(&mode)).show(ui, rect, Look::Box).clicked() {
                 auto = Some(mode);
             }
         }
@@ -605,9 +576,9 @@ impl Composition {
         if choice(
             ui,
             guided_btn,
-            "pen-line",
-            guided_label,
-            "在画面沿建筑竖边或地平线绘制 2–4 条引导线，自动求解透视矫正",
+            Btn::new(guided_label)
+                .leading("pen-line")
+                .hint("在画面沿建筑竖边或地平线绘制 2–4 条引导线，自动求解透视矫正"),
             self.guided_mode,
         ) {
             self.guided_mode = !self.guided_mode;
@@ -622,12 +593,9 @@ impl Composition {
             }
         }
         let has_guides = !self.guided_lines.is_empty();
-        if button(
+        if Btn::new("清除引导线").leading("rotate-ccw").show(
             ui,
             clear_btn,
-            "rotate-ccw",
-            "清除引导线",
-            "清除已绘制的 Guided Upright 引导线",
             if has_guides { Look::Box } else { Look::Off },
         )
         .clicked()

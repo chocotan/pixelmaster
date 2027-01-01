@@ -51,7 +51,6 @@ pub fn recipe(photo: &PhotoEntry) -> Recipe {
     let mut params = photo.params;
     crate::beauty::sanitize_active_face(&mut params, None);
     Recipe {
-        params,
         dcp_profile_path: photo.dcp_profile_path().map(Into::into),
         global_lut_path: photo.global_lut_path().map(Into::into),
         color_match_ref_path: photo.color_match_ref_path().map(Into::into),
@@ -59,6 +58,7 @@ pub fn recipe(photo: &PhotoEntry) -> Recipe {
         curves: photo.curves.clone(),
         local_curves: photo.local_curves.clone(),
         local_pro_grading: photo.local_pro_grading(),
+        params,
         ..Recipe::default()
     }
 }

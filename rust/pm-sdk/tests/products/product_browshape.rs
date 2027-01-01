@@ -4,7 +4,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{Rgba, RgbaImage};
 use pm_ai::warp::{build_dense_warp_field, DenseWarpField, LiquifyParams};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -147,16 +147,7 @@ fn export_mixed(out: &Path, s: &mut Session, size: [u32; 2]) -> Result<()> {
     let base = qa::preview(s, &Recipe::default(), edge)?;
     let preview = qa::preview(s, &recipe, edge)?;
     let path = out.join("DSC01881-mixed.png");
-    s.export(
-        &recipe,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(&path)?.into_rgba8();
+    let exported = qa::export_png(s, &recipe, &path)?;
     let mismatch = preview
         .pixels()
         .zip(exported.pixels())

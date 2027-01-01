@@ -9,14 +9,15 @@ pub(super) mod nose;
 pub(super) mod smile;
 
 use crate::warp::dense::EyeSymSemanticStats;
+use crate::warp::analytic::{
+    anchor_tables, ellipse_keep, eye_scale_delta, protected_weight, ROTATION_LIMIT_RAD, STRETCH_LIMIT,
+};
 use crate::warp::{
-    add2, dot, mul, sub, FaceFrame, LiquifyParams, WarpOp, NATIVE_MAX_OPS, NATIVE_OP_ANISO_SCALE,
-    eye_scale_delta, NATIVE_OP_EYE, NATIVE_OP_ROTATE, NATIVE_OP_SCALE, PROTECT_EYES, PROTECT_MOUTH,
-    PROTECT_NOSE, PROTECT_SOFT_65,
+    add2, dot, mul, sub, wire, AnalyticWarp, EyeMotion, FaceFrame, LiquifyParams, Motion, Protect,
+    WarpOp,
 };
 use crate::Face;
-pub(super) use encode::encode_native_ops_table;
-pub(super) use eyes::{EyeField, HEIGHT_Y, WIDTH_NEGATIVE_X, WIDTH_POSITIVE_X};
+pub(super) use eyes::EyeField;
 use encode::FaceMetrics;
 
 /// Collect Mode B (`EyeRefine_Liquid` / `Local_Warp`) analytic ops for inner organs
@@ -31,7 +32,6 @@ fn collect_native_ops(
     p: &LiquifyParams,
     source_width: u32,
     source_height: u32,
-    eye_sym_stats: Option<EyeSymSemanticStats>,
 ) -> Vec<WarpOp> {
     let m = FaceMetrics::new(face, frame);
     let mut ops = Vec::with_capacity(24);
@@ -60,7 +60,8 @@ fn collect_native_ops(
     nose::collect_nose_shift_ops(&m, p, &mut ops);
     mouth::collect_mouth_shift_tilt_ops(&m, p, &mut ops);
     brow::collect_brow_extended_ops(&m, p, &mut ops);
-    eyes::collect_eye_symmetry_ops(&m, p, source_width, source_height, eye_sym_stats, &mut ops);
+    // Standalone anchors do not carry semantic eye coverage.
+    eyes::collect_eye_symmetry_ops(&m, p, source_width, source_height, None, &mut ops);
 
     // 18. #58c 3D Face Reshape (Pitch / Yaw / Roll): handled by true 3D perspective Euler
     // projection on the 125-vertex Delaunay mesh (`SmallFaceField` in `dense.rs`).
@@ -71,89 +72,53 @@ fn collect_native_ops(
     ops
 }
 
-fn encode_ops_chunks(
-    ops: &[WarpOp],
-    frame: &FaceFrame,
-    source_width: u32,
-    source_height: u32,
-) -> Vec<[[f32; 4]; 64]> {
-    if ops.is_empty() {
-        return Vec::new();
-    }
-    let mut tables = Vec::with_capacity(ops.len().div_ceil(NATIVE_MAX_OPS));
-    for chunk in ops.chunks(NATIVE_MAX_OPS) {
-        tables.push(encode_native_ops_table(
-            chunk,
-            frame.ex,
-            [frame.prot_eyes, frame.prot_nose, frame.prot_mouth],
-            source_width,
-            source_height,
-        ));
-    }
-    tables
-}
-
-/// Build 64-row geometry sidecar blocks for inner organ / hair ops only (excluding contour pushes),
-/// forwarding semantic eye-symmetry statistics for wink, occlusion, and eyewear gating.
-pub(crate) fn build_organ_geometry_tables_with_eye_sym(
+/// Prepare the remaining inner-organ operations. The dense path has
+/// already resolved eye symmetry on its own set of landmarks.
+pub(super) fn prepare_organ_warp(
     face: &Face,
     p: &LiquifyParams,
     source_width: u32,
     source_height: u32,
-    eye_sym_stats: Option<EyeSymSemanticStats>,
     eye_centers: Option<[[f32; 2]; 2]>,
-) -> Vec<[[f32; 4]; 64]> {
+) -> AnalyticWarp {
     if !p.organ_active() || source_width == 0 || source_height == 0 {
-        return Vec::new();
+        return AnalyticWarp::default();
     }
     let Some(frame) = FaceFrame::from_face(face) else {
-        return Vec::new();
+        return AnalyticWarp::default();
     };
     let mut remaining = *p;
     let mut ops = eyes::take_liquid_ops(face, &frame, &mut remaining, source_width, source_height, eye_centers);
     if remaining.organ_active() {
-        let other = collect_native_ops(face, &frame, &remaining, source_width, source_height, eye_sym_stats);
+        let other = collect_native_ops(face, &frame, &remaining, source_width, source_height);
         if ops.is_empty() {
             ops = other;
         } else {
             ops.extend(other);
         }
     }
-    encode_ops_chunks(&ops, &frame, source_width, source_height)
+    AnalyticWarp::prepare(ops, &frame, [source_width as f32, source_height as f32])
 }
 
-/// Build standalone 64-row geometry sidecar blocks for `eye_sym` only (used on forward-warped
+/// Prepare `eye_sym` alone (used on forward-warped
 /// post-`sym_liquify` landmarks so `sym_liquify` + `eye_sym` never double-correct).
-pub(crate) fn build_eye_symmetry_geometry_tables(
+pub(super) fn prepare_eye_symmetry_warp(
     face: &Face,
     p: &LiquifyParams,
     source_width: u32,
     source_height: u32,
     eye_sym_stats: Option<EyeSymSemanticStats>,
-) -> Vec<[[f32; 4]; 64]> {
+) -> AnalyticWarp {
     if p.eye_sym <= 0.01 || source_width == 0 || source_height == 0 {
-        return Vec::new();
+        return AnalyticWarp::default();
     }
     let Some(frame) = FaceFrame::from_face(face) else {
-        return Vec::new();
+        return AnalyticWarp::default();
     };
     let m = FaceMetrics::new(face, &frame);
     let mut ops = Vec::with_capacity(6);
     eyes::collect_eye_symmetry_ops(&m, p, source_width, source_height, eye_sym_stats, &mut ops);
-    encode_ops_chunks(&ops, &frame, source_width, source_height)
-}
-
-/// Build 64-row geometry sidecar blocks for inner organ / hair ops only (excluding contour pushes).
-/// Used by `warp::dense` so contour reshaping runs on the smooth canonical/neural field without
-/// double-applying legacy push circles.
-#[allow(dead_code)]
-pub(crate) fn build_organ_geometry_tables(
-    face: &Face,
-    p: &LiquifyParams,
-    source_width: u32,
-    source_height: u32,
-) -> Vec<[[f32; 4]; 64]> {
-    build_organ_geometry_tables_with_eye_sym(face, p, source_width, source_height, None, None)
+    AnalyticWarp::prepare(ops, &frame, [source_width as f32, source_height as f32])
 }
 
 /// Build all 64-row geometry sidecar blocks for one face using Mode B
@@ -163,7 +128,7 @@ pub fn build_geometry_tables(
     p: &LiquifyParams,
     source_width: u32,
     source_height: u32,
-) -> Vec<[[f32; 4]; 64]> {
+) -> Vec<wire::AnchorTable> {
     if !p.any_active() || source_width == 0 || source_height == 0 {
         return Vec::new();
     }
@@ -171,8 +136,8 @@ pub fn build_geometry_tables(
         return Vec::new();
     };
     let mut ops = contour_push::collect_contour_push_ops(face, &frame, p);
-    ops.extend(collect_native_ops(face, &frame, p, source_width, source_height, None));
-    encode_ops_chunks(&ops, &frame, source_width, source_height)
+    ops.extend(collect_native_ops(face, &frame, p, source_width, source_height));
+    anchor_tables(&ops, &frame, [source_width as f32, source_height as f32])
 }
 
 /// Build the primary 64-row geometry sidecar block (`[f32; 4] x 64`) for one face.
@@ -181,11 +146,11 @@ pub fn build_geometry_table(
     p: &LiquifyParams,
     source_width: u32,
     source_height: u32,
-) -> [[f32; 4]; 64] {
+) -> wire::AnchorTable {
     build_geometry_tables(face, p, source_width, source_height)
         .into_iter()
         .next()
-        .unwrap_or([[0.0f32; 4]; 64])
+        .unwrap_or([[0.0f32; 4]; wire::ROWS_PER_FACE])
 }
 
 pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])> {
@@ -196,7 +161,7 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
         return Vec::new();
     };
     let mut ops = contour_push::collect_contour_push_ops(face, &frame, p);
-    ops.extend(collect_native_ops(face, &frame, p, 0, 0, None));
+    ops.extend(collect_native_ops(face, &frame, p, 0, 0));
     if ops.is_empty() {
         return Vec::new();
     }
@@ -204,28 +169,22 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
     let lm = &face.landmarks;
     let mut disp = [[0.0f32; 2]; 106];
 
-    let protect_keep = |pt: [f32; 2], mask: u32| -> f32 {
-        if mask == 0 {
+    let protect_keep = |pt: [f32; 2], mask: Protect| -> f32 {
+        if mask.is_empty() {
             return 1.0;
         }
         let mut raw_keep = 1.0f32;
-        for (bit, zone) in [
-            (PROTECT_EYES, frame.prot_eyes),
-            (PROTECT_NOSE, frame.prot_nose),
-            (PROTECT_MOUTH, frame.prot_mouth),
-        ] {
-            if mask & bit == 0 {
+        for (region, zone) in Protect::ZONES.into_iter().zip(frame.zones()) {
+            if !mask.contains(region) {
                 continue;
             }
             let dvec = sub(pt, [zone[0], zone[1]]);
             let lx = dot(dvec, frame.ex);
             let ly = dot(dvec, frame.ey);
             let d2 = (lx / zone[2].max(1e-3)).powi(2) + (ly / zone[3].max(1e-3)).powi(2);
-            let t = ((d2 - 0.8464) / (2.0164 - 0.8464)).clamp(0.0, 1.0);
-            raw_keep *= t * t * (3.0 - 2.0 * t);
+            raw_keep *= ellipse_keep(d2);
         }
-        let strength = if mask & PROTECT_SOFT_65 != 0 { 0.65 } else { 1.0 };
-        1.0 - strength * (1.0 - raw_keep)
+        protected_weight(mask, raw_keep)
     };
 
     for i in 0..106 {
@@ -241,36 +200,43 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
             if r2 >= 1.0 {
                 continue;
             }
-            let keep = protect_keep(shifted, op.protect_mask);
+            let keep = protect_keep(shifted, op.protect);
             let edge = 1.0 - r2;
-            if (op.kind - NATIVE_OP_SCALE).abs() < 0.5 {
-                let forward_s = op.dx_or_strength * edge * edge * keep;
-                shifted = add2(shifted, mul(dvec, forward_s));
-            } else if (op.kind - NATIVE_OP_ROTATE).abs() < 0.5 {
-                let ang = op.dx_or_strength.clamp(-0.22, 0.22) * edge * edge * keep;
-                let (sa, ca) = ang.sin_cos();
-                let rlx = lx * ca - ly * sa - lx;
-                let rly = lx * sa + ly * ca - ly;
-                shifted = add2(shifted, add2(mul(frame.ex, rlx), mul(frame.ey, rly)));
-            } else if op.kind == NATIVE_OP_EYE {
-                let r = r2.sqrt();
-                let dx = -lx * eye_scale_delta(r, op.dx_or_strength) * keep;
-                let dy = -ly * eye_scale_delta(r, op.dy) * keep;
-                shifted = add2(shifted, add2(mul(frame.ex, dx), mul(frame.ey, dy)));
-            } else if (op.kind - NATIVE_OP_ANISO_SCALE).abs() < 0.5 {
-                let w = edge * edge * keep;
-                let dlx = lx * op.dx_or_strength.clamp(-0.32, 0.32) * w;
-                let dly = ly * op.dy.clamp(-0.400000989, 0.400000989) * w;
-                shifted = add2(shifted, add2(mul(frame.ex, dlx), mul(frame.ey, dly)));
-            } else {
-                let d_local = [
-                    dot([op.dx_or_strength, op.dy], frame.ex) / op.rx.max(1e-3),
-                    dot([op.dx_or_strength, op.dy], frame.ey) / op.ry.max(1e-3),
-                ];
-                let msq = (u - d_local[0]).powi(2) + (v - d_local[1]).powi(2);
-                let factor = (edge / (msq + edge + 1e-6)).powi(2) * keep;
-                shifted = add2(shifted, mul([op.dx_or_strength, op.dy], factor));
-            }
+            let offset = match op.motion {
+                Motion::Scale(strength) => mul(dvec, strength * edge * edge * keep),
+                Motion::Rotate(radians) => {
+                    let ang = radians.clamp(-ROTATION_LIMIT_RAD, ROTATION_LIMIT_RAD) * edge * edge * keep;
+                    let (sa, ca) = ang.sin_cos();
+                    let rlx = lx * ca - ly * sa - lx;
+                    let rly = lx * sa + ly * ca - ly;
+                    add2(mul(frame.ex, rlx), mul(frame.ey, rly))
+                }
+                Motion::Eye(EyeMotion::Radial([fx, fy])) => {
+                    let r = r2.sqrt();
+                    let dx = -lx * eye_scale_delta(r, fx) * keep;
+                    let dy = -ly * eye_scale_delta(r, fy) * keep;
+                    add2(mul(frame.ex, dx), mul(frame.ey, dy))
+                }
+                // Only the dense path takes the directional 194-point eye pass.
+                Motion::Eye(EyeMotion::Directed { .. }) => continue,
+                Motion::Stretch([sx, sy]) => {
+                    let w = edge * edge * keep;
+                    let [mx, my] = STRETCH_LIMIT;
+                    let dlx = lx * sx.clamp(-mx, mx) * w;
+                    let dly = ly * sy.clamp(-my, my) * w;
+                    add2(mul(frame.ex, dlx), mul(frame.ey, dly))
+                }
+                Motion::Push(delta) => {
+                    let d_local = [
+                        dot(delta, frame.ex) / op.rx.max(1e-3),
+                        dot(delta, frame.ey) / op.ry.max(1e-3),
+                    ];
+                    let msq = (u - d_local[0]).powi(2) + (v - d_local[1]).powi(2);
+                    let factor = (edge / (msq + edge + 1e-6)).powi(2) * keep;
+                    mul(delta, factor)
+                }
+            };
+            shifted = add2(shifted, offset);
         }
         disp[i] = sub(shifted, lm[i]);
     }

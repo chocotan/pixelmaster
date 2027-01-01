@@ -10,10 +10,9 @@ pub unsafe extern "C" fn pm_engine_set_skin_texture_v1(
     handle: *mut PmEngine,
     input: *const PmSkinTextureV1,
 ) -> i32 {
-    if handle.is_null() {
+    let Some(boxed) = engine_mut(handle) else {
         return -1;
-    }
-    let boxed = engine_mut!(handle);
+    };
     let result = (|| -> anyhow::Result<()> {
         anyhow::ensure!(!input.is_null(), "missing PmSkinTextureV1");
         anyhow::ensure!((*input).size as usize == std::mem::size_of::<PmSkinTextureV1>(),
@@ -28,16 +27,7 @@ pub unsafe extern "C" fn pm_engine_set_skin_texture_v1(
         merge_json(&mut boxed.parameters, serde_json::to_value(params)?);
         Ok(())
     })();
-    match result {
-        Ok(()) => {
-            boxed.last_error = None;
-            0
-        }
-        Err(error) => {
-            store_error(boxed, error);
-            -1
-        }
-    }
+    boxed.document_status(result)
 }
 
 pub(super) unsafe fn effective_params(
@@ -75,16 +65,8 @@ impl EngineBox {
         run: impl FnOnce(&WgpuBackend, &AdjustParams) -> anyhow::Result<T>,
     ) -> Option<T> {
         let backend = &self.engine;
-        match with_overlay(&mut self.parameters, adjustments, |params| run(backend, params)) {
-            Ok(result) => {
-                self.last_error = None;
-                Some(result)
-            }
-            Err(error) => {
-                store_error(self, error);
-                None
-            }
-        }
+        let result = with_overlay(&mut self.parameters, adjustments, |params| run(backend, params));
+        self.document_result(result)
     }
 }
 

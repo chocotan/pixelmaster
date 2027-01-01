@@ -4,7 +4,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::{FineSemantic as Fine, LocalToneSemantic as Sem};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -305,16 +305,7 @@ fn inspect(out: &Path, id: &str, target: &[Rect], protected: &[Rect]) -> Result<
             json!({"equal":cutoff==base}),
         )?;
         let path = out.join("export.png");
-        s.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let png = image::open(path)?.to_rgba8();
+        let png = qa::export_png(&mut s, &recipe(100.), &path)?;
         qa::record(
             out,
             "clavicle.export",

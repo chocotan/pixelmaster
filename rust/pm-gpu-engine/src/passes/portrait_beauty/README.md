@@ -1,167 +1,91 @@
-# S3 portrait operator plugins
+# S3 portrait composition
 
-The legacy surface/moisture plugins translate the existing Halide `portrait.h`
-mathematics. HLF instead implements the reference pipeline prepared
-RGB8 numeric contract; the old Halide beauty builder is not its reference.
-The graph/pool owns every temporary texture and immutable asset buffer.
+[CompositionPlan](composition/plan.rs) describes the ordered portrait operations
+for both full-canvas rendering and [bounded export](../../export/portrait_stream/README.md).
+The graph publishes one `NodeId::PortraitBeauty` output. The plan owns the
+stage order, image lifetimes and scratch requirements. The caller owns the
+texture pool, immutable assets, masks and source data.
 
-## Implemented strategies and order
+## Order and stage boundaries
 
-| Production position | Plugin | Parameters | Dispatches | Actual physical scratch |
-|---|---|---|---:|---:|
-| Early surface/reference chain | `SurfacePass` / `SurfaceNode` | `SurfaceParams`: skin_smooth, keep_texture, neutral-gray, deoil | 8, or 12 with dilated large-image references | six RGBA8Uint images, **24 B/pixel**, plus explicit 64 KiB high-frequency LUT |
-| Post-deoil signed texture | `texture::TexturePass` / `TextureNode` | signed skin_texture | 3 | three RGBA8Uint images, **12 B/pixel** |
-| Post-texture frequency separation | `FrequencyPass` / `BeautyNode` and composition | face/body HL amount/high/low | data-dependent resize DAG, global mean restoration and one mask mix | lifetime-planned RGBA8Uint/RGBA32Uint images, exact resize coefficient buffers and a **16 MiB** spline LOW8 LUT |
-| After HLFreq, before late detail | `moisture::MoisturePass` / `MoistureNode` | independent face/body moisturizing | 29–30 | lifetime-reused packed integer buffers; exact bytes from `MoisturePlan::temporary_bytes()` |
-| Late detail after moisturizing | `clarity::ClarityPass` / `ClarityNode` | signed skin_clarity | 2 | two RGBA8Uint images, **8 B/pixel** |
+[Stage construction](composition/stages.rs) selects work from the enabled
+controls and available materials.
 
-The remaining production stages must be inserted at their exact positions; this
-table is not a claim that the complete S3 compositor exists. Each adapter uses
-`NodeId::PortraitBeauty`. A single S3 graph factory must compose the strategies
-internally; registering multiple conflicting S3 cache entries is not intended.
-`BeautyParams::unsupported()` currently belongs to the frequency-only strategy;
-its rejection of early controls prevents accidental identity output. Surface's
-`TryFrom<&BeautyParams>` similarly rejects controls owned by other strategies.
+| Step | Input and output |
+|---|---|
+| Prepare | Quantize the repaired S2 scene into gamma-sRGB bytes and project the protected mask lanes from original source coordinates. Build Fine, Coarse, Regional and Wide references from the original bytes when needed. |
+| [Correction](correction/README.md) | Use the Hessian and repair occupancy for blemishes. Under-eye correction reads the resulting bytes and coarse box reference. |
+| [Surface](surface_plan.rs) | Smooth skin and adjust neutral gray using the current bytes and original references. |
+| [Highlight reduction and unification](unification/README.md) | Reduce dominant colors over the original Regional plane. Combine highlight reduction and measured face/body tone transfer before the next byte write. |
+| [Moisture](moisture/plan.rs) | Filter the current working bytes on a five-level pyramid using separate face and body amounts. |
+| [High/low frequency separation](hlf.md) | Apply the enabled face and body controls to the moisturized bytes. |
+| [Skin texture](composition/skin_texture.rs) | Apply resolved skin materials and owner-specific controls. |
+| Exit | Decode the final bytes, restore `max(original_linear - 1, 0)` once and copy the original straight alpha. |
 
-The `glow::GlowPass` / `GlowNode` group now has 256 native comparisons across
-normal, small, HDR and flipped inputs. It includes the early surface/reference
-and deoil sequence; a full factory must not run SurfacePass and then repeat that
-group blindly. Together with the earlier operators the checked-in ledger records
-368 image comparisons and 12 bit-identical host-statistics cases. These remain
-independent component gates, not a complete S3 graph.
+[Late-stage scheduling](composition/late.rs) keeps moisturizing before frequency
+separation in both paths. Standalone operators may perform their own linear
+conversion or build references. Use the composition plan for mixed controls
+to avoid repeating those steps. [S4](../skin_tone/README.md) owns face
+brightness and color. [S6](../beauty_makeup/README.md) owns display cosmetics.
+The SDK schedules model inference and any later retouch deltas separately.
 
-`face_bright` is intentionally absent: the production S3 `bright_deg` is fixed
-to zero. Actual face brightness and color LUTs remain S4 responsibilities. Teeth,
-eyes, lips and makeup belong to S6.
+## Masks and revisions
 
-## Boundaries and resources
+`BeautyInputs.face_mask` is source-space RGBA8Unorm with face, protection,
+body and under-eye lanes. The producer includes active-face selection in the
+mask revision. S1 supplies normalized source pixel centers in the RG lanes
+of RGBA32Float source fields. Sample and protect masks before byte rounding.
+Keep source coordinates at full precision.
 
-HLF accepts linear sRGB RGBA32Float or explicitly typed RGBA16Float boundaries,
-preserving F32 when provided. Source values
-are quantized into gamma-sRGB byte attachments at the project byte boundary.
-HDR excess `max(original - 1, 0)` and the original alpha are restored at output.
-Every final fp16 store composes the shared
-`passes::precision::nearest_even_fp16` implementation; integer attachments and
-RGBA32 source-coordinate fields are not passed through this policy.
+[CompositionInputs](composition/mod.rs) binds the source, geometry, mask and
+repair revisions to the canvas. Active preparation requires repair occupancy,
+including an explicit empty lookup when there are no repairs. Body tone
+unification uses measured source statistics and revisioned person semantics.
+A computed empty per-face atlas is authoritative. Reusing raw parser pixels
+there can reintroduce background or a different person's skin. Skin texture
+materials can independently activate work, so check the complete plan before
+treating an empty portrait mask as a bypass.
 
-`BeautyInputs.face_mask` is source-space RGBA8Unorm: face/protection/body/pouch.
-The supplied view must already reflect active-face selection; the producer must
-include that selection in `mask_revision` when it changes the effective view.
-`source_fields` is full-canvas RGBA32Float, RG = S1 normalized source centers.
-Mask resampling and feature protection precede byte quantization. The producer's
-trusted `MaskCoverage::Empty` summary and default parameters produce **zero
-scratch allocations and zero dispatches**. Missing active masks/fields fail.
+## Precision and resources
 
-Plans expose dimensions, format, physical slots, lifetimes and dependency halo.
-HLF computes separate face/body prepared results from one unchanged source,
-then blends project overlap coverage exactly once. Its resize stages include the
-9M work-area cap and even+2 decomposition dimensions, integer triangular axes,
-per-channel square-window histograms and full-frame integer skin means. Exact
-binary64 spline results are CPU-generated into a packed byte LUT, rather than
-approximated with F32 spline arithmetic. All scratch and resize coefficients are
-charged by the resource plan. HLF's global dependency cannot use a local halo.
-The bounded portrait-stream executor follows the same DAG using separate original,
-work and processing domains. Histogram windows retain global coordinates; exact
-integer row records are accumulated through bounded spool reads and reduced once
-by the production `mean_finish` kernel. See [HLF contract](hlf.md).
-Other surface references reuse expired horizontal buffers. Callers must allocate
-`allocation_keys()` through the shared pool and construct logical views with
-`allocation_slot()`. `SurfacePlan::asset_bytes()` additionally charges its 64 KiB
-packed-u8 operator LUT; upload `surface_lut::high_frequency_codes()` once and
-supply its nonzero revision. Passes allocate only bounded uniform/binding objects,
-never full-frame images. Scratch is disposable after encode in stream order and
-must not be cached as another permanent graph node.
+The linear input can be RGBA16Float or RGBA32Float. Byte intermediates
+preserve the rounding boundaries between stages. Explicit F16 image writes
+use the shared nearest-even storage policy. Internal edit markers in byte
+alpha are separate from the original image alpha.
 
-No node allocates its own full-frame storage. Moisture's caller must additionally
-reserve the plan's packed-buffer total in the shared budget before creating any
-buffers; a one-byte shortfall is tested to fail without allocation. Its source
-precision is a typed `LinearRgba16` / `LinearRgba32` input contract. Padding is to
-multiples of 64, constructor parameters are exactly `[0,0,0,20,3]`, and each stored
-triplet preserves signed 16-bit wrapping inside two packed u32 words. Internal
-activity and direction codes are packed bytes. The final native `/256` mix is
-intentionally retained. The algorithm is GPU integer compute, not a CPU filter
-or a floating-point bilateral approximation.
+- The standalone surface plan maps eight logical images to six RGBA8Uint
+  allocations, totaling 24 bytes per pixel. Horizontal scratch slots become
+  the Regional and Wide references at last use. The finishing stage charges
+  a 64 KiB high-frequency code table.
+- Moisture pads to multiples of 64, preserving source-axis phase under
+  mirrors and quarter turns. Packed signed triplets use two u32 words.
+  Direction and activity codes use bytes. The final mix retains division
+  by 256. `MoisturePlan::temporary_bytes()` reports the reusable buffer slots.
+  The local radius of 191 pixels does not bound the global pyramid guide.
+  The [streaming consumer](../../export/moisture_consumer/README.md) uses
+  separate guide windows and checkpoints.
+- Frequency separation has distinct original, working and processing
+  domains. It caps decomposition work at nine megapixels and uses integer
+  triangular passes, exact resize coefficients, channel histograms and
+  global means. The packed 16 MiB LOW8 spline table comes from binary64
+  calculations. Bounded export reduces integer row records once in global
+  coordinates.
 
-The ROI contract is explicit (`canvas`, `tile_origin`, and planned halo), but the
-current implementations reject incomplete tiles. Phase 3 must schedule real
-expanded halos and preserve byte intermediates before 100 MP tiled export can
-be claimed. Whole-image allocation failures remain visible through the shared
-384 MiB budget; no fallback silently bypasses it.
+Use the plan's physical slots, uniform sizes and asset sizes when reserving
+resources. An identity plan aliases its input. Missing active dependencies,
+stale revisions and failed reservations return errors.
 
-## Native parity
+## Checks
 
-The following legacy comparisons exclude HLF. Their reference is the actual
-production `portrait::build_native_beauty` compiled
-with the existing Halide SDK, using runtime dimensions and all unrelated
-controls zero. Comparison providers and saved inputs are supplied explicitly
-through `PM_REFERENCE_FIXTURE_MAP`; private preparation tools are not included in
-the release tree. See `docs/wgpu-rust-migration-plan.md` for the TSV contract.
-
-With the existing local fixtures and selected GPU configured, the comparison is:
+Run the existing stage and composition checks from the workspace root with
 
 ```sh
-PM_GPU_INDEX=1 cargo test --manifest-path rust/Cargo.toml -p pm-gpu-engine \
-  --test portrait_surface --test portrait_clarity \
-  --test portrait_texture --test portrait_moisture -- --ignored --nocapture --test-threads=1
+cargo test --locked -p pm-gpu-engine --test portrait_composition --test portrait_surface \
+  --test portrait_correction --test portrait_unification --test portrait_moisture \
+  --test portrait_hlf --test portrait_texture --test portrait_stream
 ```
 
-Inputs, parameters, native/GPU/difference images, shader hashes and reference
-provenance live under `ml/qa/wgpu-phase2/portrait/`, with `surface/`, `clarity/`
-and `texture/` subdirectories. Gates remain **max delta <=1 LSB, PSNR >=52 dB**,
-plus bit-identical f16 alpha, bypass, physical reuse and budget refusal checks.
-These are operator gates, not full-image Product facade or performance gates.
-For moisturizing, an explicitly configured local provider calls the actual production
-`runtime::portraiture_water::apply_in_place` directly. Its 127x67, 37x19 and HDR
-fixtures cover early-return thresholds, separate/combined face/body controls,
-source-coordinate mask flips, both typed input formats, alpha preservation,
-packed-buffer reuse and budget rejection. HDR restoration is separately checked
-against the byte reference plus the original source residual (within one f16 ULP),
-rather than silently clipping it in the display comparison. Flip cases supply
-an output-projected raw mask to the CPU helper and the original mask plus S1
-normalized fields to the GPU; the GPU does not substitute output UVs. This is
-an operator integration contract, not acceptance of legacy Product crop+moisture
-mask behavior.
-
-Native image fixtures currently use 127x67 and 37x19. Larger-stride/area paths have typed
-resource/halo checks but still need native pixel and performance validation at
-large preview/export sizes; the small-fixture results must not be extrapolated.
-
-The `smooth-oil` regression at (102,5,R) was caused by actual Halide LLVM folding
-`(1/255)*(1-0.30)` before multiplication by the integer attachment. Preserving
-that F32 constant/order resolves the half-integer quantization without epsilon,
-pixel-specific treatment, relaxed thresholds or deletion of the case. The
-probe saves lowered IR/LLVM as evidence. Strict byte high-frequency encoding is
-a finite 256x256 operator LUT, not a CPU reference substitute.
-
-## Remaining and AI boundary
-
-Still unsupported in the complete product graph: Hessian/spotless blemish removal,
-pouch/dark-circle lifting, face/body color unification, ordered mixed-control S3
-composition and expanded-tile execution. Correction and unification have separate
-implementation tasks; their public module registration alone is not acceptance.
-Moisture's local filter radius reaches191, but its native next-level guide uses
-`(x & ~1, y >> 1)` and can read distant original-pyramid columns. Therefore191 is
-not a locality proof for the whole operator. The current full-canvas restriction
-remains intentional; a correct export needs global pyramid coordinates/pad and
-independent guide windows/checkpoints, not local per-tile padding or just a larger
-halo. See `ml/qa/wgpu-phase3/export/native-integration-contract.md`.
-The production runtime uses a different grouped Gaussian/rounding
-path when clarity follows moisture; that coupling still needs a dedicated byte-
-domain route. Likewise, the S3 factory must retain byte intermediates and restore
-the original HDR residual once, rather than chaining linear/HDR restorations
-between every subplugin. These combinations are not yet declared supported.
-Body unification
-must use the real host robust-median CIELAB transfer statistics/person weights;
-the host producer is independently verified, but the GPU consumer is still pending.
-Missing inputs must not be replaced by fabricated zero statistics.
-
-The SDK has a separate AI retouch runtime (`pm-sdk/src/retouch/registry.rs` and
-`render.rs`) with L1/L2/L3 ordering and cached deltas. It must remain in that
-orchestration order during the backend migration; these mathematical plugins
-must neither repeat inference nor treat absent model output as identity.
-Already prepared automatic repair patches are uploaded by
-`pm-sdk/src/pipeline.rs::upload_analysis_to_engine`, then composed with source
-RGB before the old tone pipeline's denoise/portrait stages. S3 input therefore
-has to be the correct upstream repaired/S2 result. This does **not** imply every
-SDK retouch feature is a pre-S3 patch: later L2/L3 deltas still require their
-explicit SDK composition. No AI endpoint or trained model was changed here.
+These targets cover planning, controls, shader contracts and resource
+lifetimes. GPU-only and fixture-dependent cases are ignored by default.
+Image quality, device memory and throughput require measurements on the
+intended rendering path.

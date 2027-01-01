@@ -1,3 +1,4 @@
+use crate::shortcuts::{CommandId as Cmd, ShortcutScope as Scope};
 use super::*;
 use crate::{
     filmstrip::Flag,
@@ -34,10 +35,7 @@ impl Desktop {
             let can_retry = self.workspace.preparation.can_retry();
             self.workspace.tasks.push_prepare(message, can_retry);
         }
-        let exporting = self.export.busy();
-        self.export.poll();
-        if exporting && !self.export.busy() {
-            let finished = self.export.last_finished();
+        if let Some(finished) = self.export.poll() {
             self.workspace.tasks.push_export(finished);
         }
         self.export.busy() || self.workspace.preparation.running()
@@ -126,7 +124,7 @@ impl Desktop {
                     if self.editor.failed.is_some()
                         && self.photo().is_some_and(|p| p.dcp_profile_path().is_some())
                         && ui.button(tr("清除 DCP")).clicked()
-                        && self.finish_exclusive_activity(true)
+                        && self.settle_activity()
                     {
                         self.commit(None);
                         let photo =
@@ -460,18 +458,18 @@ impl Desktop {
             && !self.editor.activity.is_composing()
             && !self.editor.is_modal_busy()
             && ctx.input(|i| {
-                if !i.focused || !i.key_down(Key::Backslash) {
+                if !i.focused || !i.key_down(Cmd::CompareOriginal.key()) {
                     return false;
                 }
                 let pressed = i.events.iter().any(|e| {
                     matches!(
                         e,
                         egui::Event::Key {
-                            key: Key::Backslash,
+                            key,
                             pressed: true,
                             repeat: false,
                             ..
-                        }
+                        } if *key == Cmd::CompareOriginal.key()
                     )
                 });
                 if pressed { !blocked } else { held }
@@ -493,7 +491,6 @@ impl Desktop {
         if blocked {
             return;
         }
-        let cmd = egui::Modifiers::COMMAND;
         let consume = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
         if !self.workspace.gallery
             && !self.workspace.folded
@@ -506,7 +503,7 @@ impl Desktop {
             && !self.editor.masks.dragging()
             && !self.editor.tool_pending
             && self.editor.masks.has_selected_component()
-            && consume(egui::Modifiers::NONE, Key::Delete)
+            && Scope::Masks.consume(ctx, Cmd::MaskDelete)
         {
             self.commit(None);
             let e = &mut self.editor;
@@ -526,25 +523,17 @@ impl Desktop {
                     }
                     Ok(false) => (),
                     Err(error) => {
-                        self.error = Some(if is_en() {
-                            format!("Failed to delete mask component · {error:#}")
-                        } else {
-                            format!("删除蒙版组件失败 · {error:#}")
-                        });
+                        self.error = Some(format!("{} · {error:#}", tr("删除蒙版组件失败")));
                     }
                 }
             }
             return;
         }
-        if consume(egui::Modifiers::NONE, Key::Questionmark)
-            || consume(egui::Modifiers::SHIFT, Key::Questionmark)
-            || consume(egui::Modifiers::SHIFT, Key::Slash)
-            || consume(egui::Modifiers::NONE, Key::F1)
-        {
+        if Scope::Global.consume(ctx, Cmd::Help) {
             self.workspace.shortcuts_help = true;
             return;
         }
-        if !self.workspace.gallery && !self.workspace.tool_exit && pressed_once(ctx, Key::Tab) {
+        if !self.workspace.gallery && !self.workspace.tool_exit && Scope::Develop.pressed_once(ctx, Cmd::ToggleInspector) {
             self.workspace.folded = !self.workspace.folded;
             if self.workspace.folded {
                 ctx.memory_mut(|m| m.close_popup());
@@ -555,7 +544,7 @@ impl Desktop {
             && !self.editor.activity.is_composing()
             && !self.editor.is_modal_busy()
             && self.photo().is_some()
-            && pressed_once(ctx, Key::Y)
+            && Scope::Develop.pressed_once(ctx, Cmd::Split)
         {
             self.editor.canvas.split = !self.editor.canvas.split;
             self.editor.changed_at = Some(Instant::now());
@@ -570,54 +559,50 @@ impl Desktop {
             );
             return;
         }
-        if !self.workspace.gallery && !editing_text && pressed_once(ctx, Key::C) {
+        if !self.workspace.gallery && !editing_text && Scope::Develop.pressed_once(ctx, Cmd::ToggleCrop) {
             self.toggle_crop();
             return;
         }
         if self.editor.activity.is_composing() {
-            if !editing_text && pressed_once(ctx, Key::Escape) {
+            if !editing_text && Scope::Crop.pressed_once(ctx, Cmd::CropCancel) {
                 self.cancel_crop_or_gesture();
                 return;
             }
-            if !editing_text && pressed_once(ctx, Key::Enter) {
+            if !editing_text && Scope::Crop.pressed_once(ctx, Cmd::CropApply) {
                 self.apply_tool(ctx);
                 return;
             }
         }
-        if consume(cmd | egui::Modifiers::SHIFT, Key::C) && self.photo().is_some() {
+        if Scope::Global.consume(ctx, Cmd::CopySettings) && self.photo().is_some() {
             self.copy_settings();
             return;
         }
-        if consume(cmd | egui::Modifiers::SHIFT, Key::V)
+        if Scope::Global.consume(ctx, Cmd::PasteSettings)
             && self.photo().is_some()
-            && self.finish_exclusive_activity(true)
+            && self.prepare_command(Cmd::PasteSettings)
         {
             self.paste_settings();
             return;
         }
-        if consume(cmd | egui::Modifiers::SHIFT, Key::S) {
+        if Scope::Global.consume(ctx, Cmd::SyncSettings) {
             if self
                 .doc
                 .as_ref()
                 .is_some_and(|d| d.project.photos.len() > 1)
             {
-                if self.finish_exclusive_activity(true) {
-                    self.workspace.open_sync();
-                } else {
-                    self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再同步"));
-                }
+                self.request_sync(Some(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再同步")));
             }
-        } else if consume(cmd, Key::S) {
+        } else if Scope::Global.consume(ctx, Cmd::Save) {
             self.workspace.deferred_commit_at = None;
             if !ctx.input(|i| i.pointer.primary_down()) {
                 self.commit(None);
             }
             self.save(ctx);
         }
-        if consume(cmd | egui::Modifiers::SHIFT, Key::Z) || consume(cmd, Key::Y) {
+        if Scope::Global.consume(ctx, Cmd::Redo) {
             self.workspace.deferred_commit_at = None;
             self.history(HistoryAction::Redo);
-        } else if consume(cmd, Key::Z) {
+        } else if Scope::Global.consume(ctx, Cmd::Undo) {
             self.workspace.deferred_commit_at = None;
             let batch_undo_matches = !self.editor.gesture
                 && self.workspace.last_batch_undo.as_ref().is_some_and(|undo| {
@@ -629,22 +614,12 @@ impl Desktop {
                 self.history(HistoryAction::Undo);
             }
         }
-        if consume(cmd | egui::Modifiers::SHIFT, Key::E) && self.photo().is_some() {
-            if self.finish_exclusive_activity(true) {
-                self.quick_export(ctx);
-            } else {
-                self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再导出"));
-            }
-        } else if consume(cmd, Key::E) && self.photo().is_some() {
-            if self.export.busy() || self.export.last_failed_count() > 0 {
-                self.export.open = true;
-            } else if self.finish_exclusive_activity(true) {
-                self.export.open = true;
-            } else {
-                self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再导出"));
-            }
+        if Scope::Global.consume(ctx, Cmd::QuickExport) && self.photo().is_some() {
+            self.quick_export(ctx);
+        } else if Scope::Global.consume(ctx, Cmd::Export) && self.photo().is_some() {
+            self.request_export(chrome::ExportEntry::Shortcut);
         }
-        if consume(cmd, Key::A) && self.editor.activity.is_adjust() {
+        if Scope::Global.consume(ctx, Cmd::SelectAll) && self.editor.activity.is_adjust() {
             if let Some(doc) = self.doc.as_ref() {
                 let n = self.strip.select_all_visible(doc);
                 if n > 0 {
@@ -658,23 +633,23 @@ impl Desktop {
             return;
         }
         if !self.workspace.gallery && !self.editor.activity.is_composing() {
-            if !editing_text && pressed_once(ctx, Key::Z) {
+            if !editing_text && Scope::Develop.pressed_once(ctx, Cmd::ToggleZoom) {
                 self.editor.canvas.toggle_100_zoom(ctx.pointer_latest_pos());
                 return;
             }
-            if consume(cmd, Key::Num0) {
+            if Scope::Develop.consume(ctx, Cmd::Fit) {
                 self.editor.canvas.fit();
-            } else if consume(cmd, Key::Num1) {
+            } else if Scope::Develop.consume(ctx, Cmd::ActualSize) {
                 self.editor.canvas.actual_size();
-            } else if consume(cmd, Key::Num2) {
+            } else if Scope::Develop.consume(ctx, Cmd::DoubleSize) {
                 self.editor.canvas.set_zoom(2.0);
-            } else if consume(cmd, Key::Plus) || consume(cmd, Key::Equals) {
+            } else if Scope::Develop.consume(ctx, Cmd::ZoomIn) {
                 self.editor.canvas.step_zoom(1.25);
-            } else if consume(cmd, Key::Minus) {
+            } else if Scope::Develop.consume(ctx, Cmd::ZoomOut) {
                 self.editor.canvas.step_zoom(0.8);
             }
         }
-        if consume(cmd, Key::O) {
+        if Scope::Global.consume(ctx, Cmd::Import) {
             self.command(ctx, Command::PickFiles);
         }
         if ctx.wants_keyboard_input() {
@@ -684,7 +659,7 @@ impl Desktop {
             && self.workspace.inspector == super::workspace::InspectorTab::Beauty
             && self.editor.activity.is_adjust()
             && self.photo().is_some_and(|p| p.params.is_relight_active())
-            && pressed_once(ctx, Key::H)
+            && Scope::Relight.pressed_once(ctx, Cmd::LightGuides)
         {
             crate::beauty::relight::toggle_gizmo(ctx);
             ctx.request_repaint();
@@ -700,15 +675,15 @@ impl Desktop {
                 return;
             }
             if !self.workspace.gallery
-                && pressed_once(ctx, Key::G)
-                && self.finish_exclusive_activity(true)
+                && Scope::Develop.pressed_once(ctx, Cmd::GalleryView)
+                && self.prepare_command(Cmd::GalleryView)
             {
                 self.workspace.gallery = true;
                 return;
             }
             if self.workspace.gallery
                 && (pressed_once(ctx, Key::Enter)
-                    || pressed_once(ctx, Key::D)
+                    || Scope::Gallery.pressed_once(ctx, Cmd::DevelopView)
                     || pressed_once(ctx, Key::Space))
             {
                 self.workspace.gallery = false;
@@ -775,12 +750,12 @@ impl Desktop {
                 return;
             }
             let flag_key = [
-                (Key::P, Flag::Picked),
-                (Key::X, Flag::Rejected),
-                (Key::U, Flag::Pending),
+                (Cmd::FlagPicked, Flag::Picked),
+                (Cmd::FlagRejected, Flag::Rejected),
+                (Cmd::FlagPending, Flag::Pending),
             ]
             .into_iter()
-            .find_map(|(k, f)| pressed_once(ctx, k).then_some(f));
+            .find_map(|(cmd, flag)| Scope::Global.pressed_once(ctx, cmd).then_some(flag));
             if let Some(flag) = flag_key {
                 let active = self.editor.index;
                 let mut notice_msg: Option<String> = None;

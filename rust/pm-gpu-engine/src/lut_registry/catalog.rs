@@ -81,6 +81,32 @@ pub const ALL_CURVES: [CurveId; 3] = [
     CurveId::EyeWhiteArea,
 ];
 impl LutId {
+    /// Skin corrections are sampled as separate 3D textures in S4. Only S6
+    /// consumes the packed RGB buffer, even for cubes of the same size.
+    pub(super) const fn is_makeup_atlas(self) -> bool {
+        use LutId::*;
+        matches!(
+            self,
+            TeethWhiten
+                | TeethBright
+                | EyePupilSat
+                | EyebrowLut
+                | EyebrowDodge
+                | EyeshadowLut
+                | EyeshadowDodge
+                | EyeLumaNeg
+                | EyeLumaPos
+                | EyeSatNeg
+                | EyeSatPos
+                | LipMaster
+                | LipDodge
+                | LipLumaNeg
+                | LipLumaPos
+                | LipSatNeg
+                | LipSatPos
+        )
+    }
+
     pub fn metadata(self) -> AssetMetadata {
         match self {
             Self::EyeLumaNeg => AssetMetadata {

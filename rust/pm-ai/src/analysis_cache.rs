@@ -184,7 +184,8 @@ pub fn publish_to_store(
                 && other.proxy_width == analysis.proxy_width && other.proxy_height == analysis.proxy_height
                 && (analysis.local_tone_bank.is_none() || other.local_tone_bank.is_some())
                 && (analysis.face_mask_rgba.is_none() || other.face_mask_rgba.is_some())
-                && analysis.fine_masks.iter().zip(other.fine_masks.iter()).all(|(a, b)| a.is_none() || b.is_some())
+                && analysis.fine_masks.planes().zip(other.fine_masks.planes())
+                    .all(|((_, a), (_, b))| a.is_none() || b.is_some())
                 && (!has_usable_masks(analysis) || has_usable_masks(&other))
         })
     })?;

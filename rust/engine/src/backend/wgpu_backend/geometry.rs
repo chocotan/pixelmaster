@@ -109,19 +109,6 @@ impl WgpuBackend {
         };
         ensure!(pm_render_contract::RenderExtent::preview(width, height).is_ok(),
             "SDR full-frame render exceeds the supported product envelope; bounded 100MP export is not supported");
-        let output = pm_gpu_engine::export::OutputContract::from_parameters(
-            &crate::HalideParameterSnapshot::new(1, *params, [])?.render_parameters())?;
-        let records: Vec<_> = wgpu_params::local_records(params)?
-            .into_iter()
-            .map(
-                |record| pm_gpu_engine::uniforms::local::LocalControlRecord {
-                    mask: u32::from(record.mask),
-                    semantic: u32::from(record.semantic),
-                    values: record.values,
-                },
-            )
-            .collect();
-        let local_color = wgpu_params::local_color_sidecars(params)?;
         let (canvas_width, canvas_height) = if let Some([cw, ch]) = canvas_override {
             ensure!(
                 pm_render_contract::RenderExtent::source(cw, ch).is_ok(),
@@ -140,14 +127,16 @@ impl WgpuBackend {
         } else {
             (width, height)
         };
-        let mut packed = wgpu_params::pack_with_geometry_for_output(
+        let (_, mut packed, portrait) = wgpu_params::pack_frame(
             params,
             source,
-            canvas_width,
-            canvas_height,
+            [canvas_width, canvas_height],
             self.engine.has_geometry_sidecar()?,
-            output.format(),
+            1,
+            pm_gpu_engine::export::ExportFormat::SdrRgba8,
         )?;
+        let records = wgpu_params::gpu_local_records(params)?;
+        let local_color = wgpu_params::local_color_sidecars(params)?;
         if let Some([x, y, w, h]) = region {
             ensure!(
                 x.checked_add(w).is_some_and(|n| n <= canvas_width)
@@ -167,7 +156,6 @@ impl WgpuBackend {
         let (effective_sidecars, lut_size) = state.effective_color_sidecars(params)?;
         BackendState::patch_color_params(&mut packed, &effective_sidecars, lut_size);
         self.engine.set_repair_strength(wgpu_params::repair_strength(params)?)?;
-        let portrait = wgpu_params::portrait::pack(params)?;
         draw(&effective_sidecars,&packed,&records,&local_color,&portrait)
     }
 }

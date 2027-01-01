@@ -49,9 +49,7 @@ fn identity(value: impl AsRef<[u8]>) -> Result<u64> {
 /// These are private content keys required by the older tile protocol, NOT accepted
 /// SDK/AI revisions. The real scoped witness remains `request.backend` throughout.
 fn render_keys(request: &ExportFileRequest<'_>, device: &pm_render_contract::GpuIdentity) -> Result<JobSnapshot> {
-    let BackendRevisionSnapshot::Wgpu { source_content, sidecars, curves, local_curves, .. } = request.backend else {
-        anyhow::bail!("bounded file export requires an actual WGPU backend witness")
-    };
+    let BackendRevisionSnapshot::Wgpu { source_content, sidecars, curves, local_curves, .. } = request.backend;
     let backend = serde_json::to_vec(request.backend)?;
     let params = serde_json::to_vec(request.params)?;
     let source = serde_json::to_vec(source_content)?;
@@ -88,7 +86,6 @@ fn render_keys(request: &ExportFileRequest<'_>, device: &pm_render_contract::Gpu
         // Tile protocol cursor, independent of the real cancellation generation (including 0).
         generation: source_content.1,
         schema_revision: pm_render_contract::RENDER_SCHEMA_REVISION,
-        aot_revision: pm_render_contract::AOT_PIPELINE_REVISION,
         ..Default::default()
     };
     revisions.sidecars.ai_mask = sidecars.ai_mask;
@@ -185,14 +182,14 @@ impl WgpuBackend {
     pub fn export_sdk_file(&self, request: ExportFileRequest<'_>) -> Result<ExportFileResult> {
         use super::wgpu_adapter::bounded_export::BoundedExportRequest;
         request.current.check()?;
-        let snapshot = render_keys(&request, self.backend_identity())?;
-        let directory = request.target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let ledger = RawExportLedger::new(request.budget, directory)?;
-        let guard = Guard { backend: request.backend, current: request.current, snapshot: &snapshot, committing: Cell::new(false) };
         if request.sdr_tiles.is_some() {
             let (width, height) = self.output_size(request.params)?;
             return export_sdr_file(request, self.backend_identity(), width, height);
         }
+        let snapshot = render_keys(&request, self.backend_identity())?;
+        let directory = request.target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let ledger = RawExportLedger::new(request.budget, directory)?;
+        let guard = Guard { backend: request.backend, current: request.current, snapshot: &snapshot, committing: Cell::new(false) };
         let result = self.export_file_with_snapshot(BoundedExportRequest {
             params: request.params, snapshot: &snapshot, current: &guard, ledger,
             // SDK RAW ReplayReader/AmountReader retains its real accepted allocation.
@@ -248,12 +245,16 @@ impl pm_gpu_engine::export::product_renderer::JobSnapshotCurrent for Current<'_>
 fn export_sdr_tiles(request: &ExportFileRequest<'_>, snapshot: &JobSnapshot, guard: &Guard<'_>,
     ledger: std::sync::Arc<RawExportLedger>, tiles: &mut dyn ExportSdrTiles, width: u32, height: u32,
     exif_tiff: Option<Vec<u8>>) -> Result<ExportFileResult> {
-    use pm_gpu_engine::export::{Halo, TilePlan, SourceDescriptor, OutputContract, ExportReport,
+    use pm_gpu_engine::export::{Halo, TilePlan, SourceDescriptor, ExportFormat, ExportReport,
         product_renderer::{TypedRaster, Reservation, JobSnapshotCurrent, ExportPoint}, portrait_checkpoint::CheckpointMemory};
     use pm_render_contract::{RenderExtent, ElementType, SourceEncoding};
     ensure!((1..=512).contains(&request.tile_edge), "bounded SDR tile edge must be 1..512");
     let current = Current(guard);
     let plan = TilePlan::new(RenderExtent::source(width, height)?, request.tile_edge, Halo::new(0)?)?;
+    // Reject invalid controls before allocating a raster or invoking SDK tile callbacks.
+    let output = crate::render_params::RecipeValidator::output(
+        snapshot.revisions.params_revision, request.params, ExportFormat::SdrRgba8,
+    )?;
     let descriptor = SourceDescriptor { extent: plan.output_extent(), identity: (snapshot.revisions.source_id,
         identity([b"sdk-sdr-tiles".as_slice(), request.sdk_material].concat())?), encoding: SourceEncoding::GammaSrgb, element_type: ElementType::U8 };
     let directory = request.target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -273,8 +274,6 @@ fn export_sdr_tiles(request: &ExportFileRequest<'_>, snapshot: &JobSnapshot, gua
     let pixels = raster.seal()?;
     drop(raster);
     let mut pixels = postprocess::finish(pixels, plan, &current, snapshot, tiles, directory)?;
-    let parameters = crate::HalideParameterSnapshot::new(snapshot.revisions.params_revision, *request.params, [])?.render_parameters();
-    let output = OutputContract::from_parameters(&parameters)?;
     let result = super::wgpu_adapter::bounded_export::encode_bounded_export_with_exif(&mut pixels, output, report, snapshot, &current, request.target, request.format, exif_tiff)?;
     Ok(ExportFileResult { width: result.width, height: result.height, bytes: result.bytes, hdr_color: None })
 }

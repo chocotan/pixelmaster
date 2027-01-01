@@ -1,6 +1,6 @@
 use super::*;
-use crate::masks::{body_support_for_params, strip_halide_vertical_stretch_if_pose, build_dense_warp_for_params, build_local_overlay_rgba_for_params,
-    effective_leg_k_for_analysis, liquify_params_from_adjust, BANK_STRIDE};
+use crate::masks::{body_support_for_params, without_fixed_stretch, build_dense_warp_for_params, build_local_overlay_rgba_for_params,
+    liquify_params_from_adjust, BANK_STRIDE};
 use crate::masks::warp::DENSE_WARP_BUILD_COUNT;
 use pm_ai::{analyzer::PhotoAnalysis, AIContext};
 
@@ -245,7 +245,7 @@ fn lens_semantic_overlays_and_feature_centers_remain_aligned() -> Result<()> {
             format: "png".into(), as_shot_wb: None, exif: Default::default(), optical: None,
         };
         engine.load_source(&image)?;
-        assert!(crate::pipeline::upload_selected_portrait(&engine, &analysis, -1., None, false)?);
+        assert!(crate::pipeline::upload_selected_portrait(&engine, &analysis, pm_render_contract::semantics::ActiveFace::All, None, false)?);
         let base = engine.render_preview_rgba(320,480,&lens)?;
         let on = engine.render_preview_rgba(320,480,&light)?;
         let mut hits = [0; 2];
@@ -383,7 +383,7 @@ fn long_legs_and_body_height_elongate_lower_body_with_positive_sign() {
     assert!(max_err < 1e-4, "identical base & live leg stretch must invert to ~0, got {max_err}");
 
     // Pose-anchored vertical stretch: when a standing COCO-17 pose is detected (hips at 0.58H,
-    // ankles at 0.90H), `DenseWarpField` takes over dynamically and Halide's hardcoded
+    // ankles at 0.90H), `DenseWarpField` takes over dynamically and the fixed
     // `[0.48, 0.92]` uniform is stripped to 0.0 (zero double-stacking!).
     let mut analysis_pose = dummy_analysis_with_face();
     let mut kps = [[0.0f32; 3]; 17];
@@ -406,9 +406,8 @@ fn long_legs_and_body_height_elongate_lower_body_with_positive_sign() {
     });
     assert!(body_support_for_params(&analysis_pose, &live_legs).unwrap().features.iter()
         .any(|s| s.feature_key == "longLegs" && s.applied));
-    let stripped = strip_halide_vertical_stretch_if_pose(Some(&analysis_pose), &live_legs);
-    assert_eq!(stripped.long_legs, 0.0, "Halide legacy band must be zeroed when pose handles stretch");
-    assert_eq!(effective_leg_k_for_analysis(&analysis_pose, &live_legs), 0.0);
+    let stripped = without_fixed_stretch(&live_legs);
+    assert_eq!(stripped.long_legs, 0.0, "Fixed stretch band must be zeroed when pose handles stretch");
 
     let wf = build_dense_warp_for_params(&analysis_pose, &live_legs).unwrap();
     assert!(!wf.is_identity(), "pose-anchored long_legs must populate DenseWarpField");

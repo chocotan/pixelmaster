@@ -4,7 +4,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -257,16 +257,7 @@ fn portrait(out: &Path, id: &str, rect: Rect, patches: &[Rect], guards: &[Rect])
         orientation(out, &mut s, &base, &full, [l, t, r, b])?;
         let rcp = recipe(100.);
         let path = out.join("export.png");
-        s.export(
-            &rcp,
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let png = image::open(path)?.to_rgba8();
+        let png = qa::export_png(&mut s, &rcp, &path)?;
         let tile = s.render_region(&rcp, l, t, r - l, b - t, false)?;
         let crop = imageops::crop_imm(&full, l, t, r - l, b - t).to_image();
         let tile_equal = tile.width == r - l && tile.height == b - t && tile.rgba == *crop.as_raw();

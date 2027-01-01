@@ -1,25 +1,19 @@
 //! Raw Hair Smooth v4.1 heads. The caller owns RGBG normalization and byte replay.
 use crate::{
     inference_cancellation::InferenceRun, model_manifest, model_paths::ModelCatalogSnapshot,
+    session::slots::{first_provider_label, ManagedOrtSession},
 };
 use anyhow::{ensure, Context, Result};
 use ort::{
     session::Session,
     value::{TensorElementType, TensorRef, ValueType},
 };
-use std::{path::Path, sync::Mutex};
+use std::path::Path;
 
-struct CachedSession {
-    stamp: [u8; 32],
-    provider: &'static str,
-    session: Session,
-    byte_zero: f32,
-}
-
-static SESSIONS: [Mutex<Option<CachedSession>>; 2] = [const { Mutex::new(None) }; 2];
+static SESSIONS: [ManagedOrtSession<f32>; 2] = [const { ManagedOrtSession::new() }; 2];
 
 pub fn provider_label() -> &'static str {
-    crate::session::slots::first_provider_label(&SESSIONS, |cached| cached.provider)
+    first_provider_label(&SESSIONS)
 }
 
 /// Run M0 (448², RGB+alpha) or M1 (384², detail+aux) in flat NCHW FP32.
@@ -44,11 +38,7 @@ pub fn infer_with_byte_zero_in(
     );
     let catalog = ModelCatalogSnapshot::capture_runtime()?;
     let path = &catalog.hair_smooth_paths(models_dir)?[stage];
-    let stamp = pm_cache::FileStamp::from_path(path)?.digest();
-    let mut slot = SESSIONS[stage]
-        .lock()
-        .map_err(|_| anyhow::anyhow!("{id}: session lock poisoned"))?;
-    if slot.as_ref().is_none_or(|c| c.stamp != stamp) {
+    let mut slot = SESSIONS[stage].acquire(path, format_args!("{id}:"), || {
         let (session, provider) = load(path, id, channels)?;
         let metadata = session.metadata()?.custom("hair_smooth_detail_zero");
         let byte_zero = match metadata.as_deref() {
@@ -56,13 +46,8 @@ pub fn infer_with_byte_zero_in(
             Some("128") if stage == 1 => 128.,
             Some(other) => anyhow::bail!("{id}: unsupported detail zero {other}"),
         };
-        *slot = Some(CachedSession {
-            stamp,
-            provider,
-            session,
-            byte_zero,
-        });
-    }
+        Ok((session, provider, byte_zero))
+    })?;
     let cached = slot.as_mut().context("missing Hair Smooth session")?;
     let value = TensorRef::from_array_view(([1, 4, side, side], input))?;
     let run = InferenceRun::new()?;
@@ -79,7 +64,7 @@ pub fn infer_with_byte_zero_in(
             && data.iter().all(|x| f64::from(x.abs()) <= 1.00001),
         "{id}: invalid t12 shape or tanh values"
     );
-    Ok((data.to_vec(), cached.byte_zero))
+    Ok((data.to_vec(), cached.metadata))
 }
 
 fn load(path: &Path, id: &str, channels: i64) -> Result<(Session, &'static str)> {

@@ -15,6 +15,7 @@ use pm_render_contract::semantics::{BankWriter, DENSE_SLOTS};
 use crate::{anatomy::goliath29, pose::PoseInstance, Face};
 
 mod channels;
+mod beard;
 mod clean;
 mod contract;
 mod executor;
@@ -191,12 +192,19 @@ impl BodyParser {
 #[derive(Debug, Clone)]
 pub struct FineMaskSlots {
     pub masks: [Option<std::sync::Arc<FineMasks>>; LOCAL_TONE_PERSON_SLOTS],
+    // Independent FaceParser overlays must not change the interleaved fine or tone bank stride.
+    pub(crate) beards: [Option<std::sync::Arc<BeardMask>>; LOCAL_TONE_PERSON_SLOTS],
     pub(crate) extra_faces: [i32; LOCAL_TONE_PERSON_SLOTS - DENSE_SLOTS],
     pub(crate) extra_previews: [Option<Vec<u8>>; LOCAL_TONE_PERSON_SLOTS - DENSE_SLOTS],
 }
 impl Default for FineMaskSlots {
     fn default() -> Self {
-        Self { masks: std::array::from_fn(|_| None), extra_faces: [-1; LOCAL_TONE_PERSON_SLOTS - DENSE_SLOTS], extra_previews: std::array::from_fn(|_| None) }
+        Self {
+            masks: std::array::from_fn(|_| None),
+            beards: std::array::from_fn(|_| None),
+            extra_faces: [-1; LOCAL_TONE_PERSON_SLOTS - DENSE_SLOTS],
+            extra_previews: std::array::from_fn(|_| None),
+        }
     }
 }
 impl std::ops::Deref for FineMaskSlots {
@@ -205,6 +213,23 @@ impl std::ops::Deref for FineMaskSlots {
 }
 
 impl FineMaskSlots {
+    /// One byte of feathered coverage per proxy pixel in this owner's half-open ROI.
+    pub fn beard(&self, slot: usize) -> Option<([u32; 4], &[u8])> {
+        let m = self.beards.get(slot)?.as_ref()?;
+        Some((m.rect, &m.data))
+    }
+
+    /// Stable plane order including absent slots for serialization and content identity.
+    pub fn planes(&self) -> impl Iterator<Item = (usize, Option<([u32; 4], &[u8])>)> {
+        self.masks.iter().map(|s| (FineSemantic::COUNT, s.as_ref().map(|m| (m.rect, m.data.as_slice()))))
+            .chain((0..self.beards.len()).map(|slot| (1, self.beard(slot))))
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.masks.iter().flatten().map(|m| m.data.capacity())
+            .chain(self.beards.iter().flatten().map(|m| m.data.capacity())).sum()
+    }
+
     /// Resolve once per owner. Face-only and historical slots have no
     /// independent hair evidence and must keep their existing fused mask.
     pub fn body_hair_owner(&self, slot: usize) -> Option<&FineMasks> {
@@ -214,6 +239,12 @@ impl FineMaskSlots {
         (stride > hair && mask.data.chunks_exact(stride).any(|p| p[hair] != 0))
             .then_some(mask)
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct BeardMask {
+    pub rect: [u32; 4],
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]

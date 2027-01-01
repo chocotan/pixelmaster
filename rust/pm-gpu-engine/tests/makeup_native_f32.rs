@@ -1,10 +1,7 @@
 #[path = "../../test-support/reference_fixture.rs"]
 mod reference_fixture;
 use pm_gpu_engine::{graph::node::RenderPassNode, passes::beauty_makeup::*};
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
 #[path = "makeup_native_f32/cases.rs"]
 mod cases;
 #[path = "makeup_native_f32/contracts.rs"]
@@ -100,7 +97,7 @@ fn actual_production_variants_validate_and_have_explicit_domains() {
     assert!(std::mem::size_of::<pm_gpu_engine::uniforms::makeup::MakeupUniform>() <= 3792);
 }
 #[test]
-#[ignore = "original production S6 StrictFloat JIT + Vulkan"]
+#[ignore = "selected GPU and saved S6 display F32 reference fixtures"]
 fn original_native_display_f32_parity() {
     use pm_gpu_engine::{lut_registry::LutRegistry, texture_pool::TexturePool, GpuContext};
     let dir = root().join("ml/qa/wgpu-phase3/s6-native-f32");
@@ -113,15 +110,6 @@ fn original_native_display_f32_parity() {
     for (i, c) in cases.iter().enumerate() {
         c.write(&dir, i);
     }
-    assert!(Command::new("python3")
-        .arg(root().join(&reference_fixture::name("local-provider/verify_s6_native_f32_reference")))
-        .arg(&dir)
-        .arg(cases.len().to_string())
-        .arg("--gpu-test-binary")
-        .arg(std::env::current_exe().unwrap())
-        .status()
-        .unwrap()
-        .success());
     let ctx = GpuContext::new().unwrap();
     let pass = MakeupPass::new_native_display_srgb_f32(&ctx).unwrap();
     let mut pool = TexturePool::new(32 * 1024 * 1024);
@@ -188,7 +176,7 @@ fn original_native_display_f32_parity() {
     }
     registry.clear(&mut pool).unwrap();
     assert_eq!(pool.allocated_bytes(), 0);
-    std::fs::write(report, format!("{{\"adapter\":\"{}\",\"provider\":\"original native S6 StrictFloat JIT; no injected boundary\",\"domain\":\"bounded native display-sRGB F32\",\"gate\":\"MaxDelta<=1; portrait PSNR>=52; neutral>=65; non-eye-red abs<=5e-5; alpha bits exact\",\"registry_limit_bytes\":8388608,\"all_active_bank_bytes\":7864320,\"cases\":[{}]}}\n",
+    std::fs::write(report, format!("{{\"adapter\":\"{}\",\"provider\":\"saved S6 display F32 reference fixtures\",\"domain\":\"bounded native display-sRGB F32\",\"gate\":\"MaxDelta<=1; portrait PSNR>=52; neutral>=65; non-eye-red abs<=5e-5; alpha bits exact\",\"registry_limit_bytes\":8388608,\"all_active_bank_bytes\":7864320,\"cases\":[{}]}}\n",
         ctx.identity.name.replace('"', "'"), records.join(","))).unwrap();
     assert!(failures.is_empty(), "native S6 F32 failures: {failures:?}");
 }

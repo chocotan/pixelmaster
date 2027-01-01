@@ -14,6 +14,21 @@ pub struct SkinTextureValues {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SkinTextureDegrees(pub [f32; 6]);
 
+impl SkinTextureDegrees {
+    /// The SDK prepares exactly the planes that can dispatch a GPU cell.
+    /// Only the two texture cells have a positive activation threshold.
+    pub fn active_degree(self, index: usize) -> Option<f32> {
+        const TEXTURE_MIN: f32 = 0.01;
+        let threshold = match index {
+            0..=3 => 0.,
+            4 | 5 => TEXTURE_MIN,
+            _ => return None,
+        };
+        let degree = self.0[index];
+        (degree > threshold).then_some(degree)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkinTexturePreset {
     #[serde(rename = "SkinTexture/00")]
@@ -45,6 +60,34 @@ impl SkinTexturePreset {
 }
 
 impl SkinTextureValues {
+    /// Apply explicit channels, including a selected channel set to zero.
+    pub fn with_channels(mut self, mask: u8, values: Self) -> Self {
+        if mask & FaceEdit::GLOSS != 0 {
+            self.gloss = values.gloss;
+        }
+        if mask & FaceEdit::TEXTURE != 0 {
+            self.texture = values.texture;
+        }
+        if mask & FaceEdit::CLARITY != 0 {
+            self.clarity = values.clarity;
+        }
+        self
+    }
+
+    /// A face override can explicitly disable a single global channel.
+    pub fn degrees_for_face(
+        self,
+        face_id: u64,
+        overrides: &SkinTextureOverrides,
+    ) -> SkinTextureDegrees {
+        overrides
+            .iter()
+            .flatten()
+            .find(|edit| edit.face_id == face_id)
+            .map_or(self, |edit| edit.resolve(self))
+            .degrees()
+    }
+
     pub fn preset(self) -> Option<SkinTexturePreset> {
         SkinTexturePreset::ALL
             .into_iter()
@@ -99,17 +142,8 @@ impl FaceEdit {
     pub const CLARITY: u8 = 4;
     pub const ALL: u8 = Self::GLOSS | Self::TEXTURE | Self::CLARITY;
 
-    pub fn resolve(self, mut global: SkinTextureValues) -> SkinTextureValues {
-        if self.mask & Self::GLOSS != 0 {
-            global.gloss = self.values.gloss;
-        }
-        if self.mask & Self::TEXTURE != 0 {
-            global.texture = self.values.texture;
-        }
-        if self.mask & Self::CLARITY != 0 {
-            global.clarity = self.values.clarity;
-        }
-        global
+    pub fn resolve(self, global: SkinTextureValues) -> SkinTextureValues {
+        global.with_channels(self.mask, self.values)
     }
 }
 

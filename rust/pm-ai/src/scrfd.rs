@@ -5,8 +5,6 @@
 use anyhow::{bail, Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
-use pm_engine::{HalideAiArtifact, HalideAiArtifactPayload};
-use pm_render_contract::{AiArtifactKind, TensorDirection, TensorModel};
 
 use crate::{
     anatomy::{
@@ -14,7 +12,6 @@ use crate::{
     },
     pose::PoseInstance,
     subject_ranking::rank_faces,
-    tensor_boundary::ModelTensorBundle,
     Face,
 };
 
@@ -231,36 +228,6 @@ pub struct ScrfdDecodeGeometry {
 }
 
 impl ScrfdDecodeGeometry {
-    pub fn halide_letterbox(source_width: u32, source_height: u32) -> Result<Self> {
-        if source_width == 0 || source_height == 0 {
-            bail!("SCRFD source extent must be non-zero");
-        }
-        let scale = (SCRFD_INPUT_EDGE as f32 / source_width as f32)
-            .min(SCRFD_INPUT_EDGE as f32 / source_height as f32);
-        let scaled_width =
-            ((source_width as f32 * scale + 0.5).floor() as u32).clamp(1, SCRFD_INPUT_EDGE);
-        let scaled_height =
-            ((source_height as f32 * scale + 0.5).floor() as u32).clamp(1, SCRFD_INPUT_EDGE);
-        let offset_x = (SCRFD_INPUT_EDGE - scaled_width) / 2;
-        let offset_y = (SCRFD_INPUT_EDGE - scaled_height) / 2;
-        let scale_x = source_width as f32 / scaled_width as f32;
-        let scale_y = source_height as f32 / scaled_height as f32;
-        Ok(Self {
-            prepared_width: SCRFD_INPUT_EDGE,
-            prepared_height: SCRFD_INPUT_EDGE,
-            source_width,
-            source_height,
-            source_from_prepared: [
-                scale_x,
-                0.0,
-                -(offset_x as f32) * scale_x,
-                0.0,
-                scale_y,
-                -(offset_y as f32) * scale_y,
-            ],
-        })
-    }
-
     fn validate(self) -> Result<Self> {
         if self.prepared_width == 0
             || self.prepared_height == 0
@@ -603,43 +570,7 @@ impl Scrfd {
     }
 }
 
-pub fn decode_halide_artifact(
-    artifact: HalideAiArtifact,
-    geometry: ScrfdDecodeGeometry,
-) -> Result<Vec<Face>> {
-    if artifact.descriptor.kind != AiArtifactKind::DetectionTensors
-        || artifact.descriptor.transaction.model != TensorModel::Scrfd
-    {
-        bail!("Halide artifact is not an SCRFD tensor result");
-    }
-    let request_id = artifact.descriptor.transaction.request_id;
-    let mapping = match artifact.payload {
-        HalideAiArtifactPayload::Tensor(mapping) => mapping,
-        HalideAiArtifactPayload::Mapping(_) => {
-            bail!("SCRFD artifact payload is not a tensor bundle")
-        }
-    };
-    let mut slots = mapping.descriptor().slots.clone();
-    slots.sort_by_key(|slot| slot.slot);
-    let bundle = ModelTensorBundle::from_mapping(mapping);
-    let tensors = slots
-        .iter()
-        .map(|slot| {
-            let view = bundle.f32(
-                TensorModel::Scrfd,
-                TensorDirection::Output,
-                request_id,
-                slot.slot,
-            )?;
-            Ok(ScrfdTensor {
-                shape: view.shape().to_vec(),
-                values: view.iter().copied().collect(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    decode_scrfd_outputs(&tensors, geometry)
-}
-
+#[cfg(test)]
 fn decode_scrfd_outputs(
     tensors: &[ScrfdTensor],
     geometry: ScrfdDecodeGeometry,

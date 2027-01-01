@@ -2,8 +2,8 @@
 
 `hlf_math.rs` is an independent scalar implementation of the recovered prepared
 RGB8 operators. `composition/hlf.rs` schedules the corresponding production WGSL
-stages. `FrequencyPass` consumes that same plan. The retired Gaussian/sparse
-bilateral shader and local Halide beauty builder are not reference outputs.
+stages. `FrequencyPass` consumes that same plan. The prepared RGB8 operators
+define the reference output.
 
 The face preset interpolates decomposition radii 3/5/13 at long edges
 384/768/2048, low radii 5/20/40, range 15, and divisors 1/2 at 768/769.
@@ -83,8 +83,12 @@ implied by CPU/source validation.
 
 The vertically stacked atlas has Face on top and Body below. Each plane
 stores coverage in R, `state318` low-frequency permission in G and a 1-based
-owner ID in B. A is reserved. All face regions run first, followed by body
-regions, each reading the previous result.
+owner ID in B. The caller leaves A reserved. When a face skin exclusion is
+published, the renderer stores the removed coverage in the internal face
+plane's A byte. The face mean uses the original R + A, while reconstruction
+and moisture use the remaining R. This keeps the brightness correction
+stable outside a protected beard. All face regions run first, followed by
+body regions, each reading the previous result.
 
 Face uses `extract_face_roi`, byte decomposition, `surface`,
 `reconstruct_byte` and `composite_face_roi`. The SDK excludes the ears and

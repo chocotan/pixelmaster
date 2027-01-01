@@ -37,7 +37,7 @@ fn neutral_gray_body_sparse_matches_cached_endpoint_and_region_rows() {
 }
 
 #[test]
-fn neutral_gray_children_remain_native_and_do_not_enable_the_model_parent() {
+fn neutral_gray_standalone_stages_receive_the_effective_lighting_once() {
     let p = AdjustParams {
         skin_smooth: 50.0,
         neutral_gray_stereoscopic: 60.0,
@@ -48,9 +48,9 @@ fn neutral_gray_children_remain_native_and_do_not_enable_the_model_parent() {
     let strengths = degrees(&p);
     assert_eq!(strengths[StageId::FaceNeutralGrayFlat.index()], 0.0);
     assert_eq!(strengths[StageId::FaceNeutralGrayStereo.index()], 0.0);
-    assert_eq!(strengths[StageId::FaceFeatureLighting.index()], 25.0);
-    assert_eq!(strengths[StageId::FaceContourLighting.index()], 30.0);
+    assert_eq!(strengths[StageId::FaceFeatureLighting.index()], 15.0);
+    assert_eq!(strengths[StageId::FaceContourLighting.index()], 18.0);
     let native = native_params(&p, None);
     assert_eq!(native.skin_smooth, 50.0);
-    assert_eq!(native.neutral_gray_stereoscopic, 60.0);
+    assert_eq!(native.neutral_gray_stereoscopic, 0.0);
 }

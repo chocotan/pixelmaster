@@ -548,6 +548,7 @@ fn installing_replacing_or_removing_a_model_invalidates_entries() {
     std::fs::write(&photo, b"photo").unwrap();
     let models = directory.join("models");
     std::fs::write(models.join(ANALYSIS_MODEL_FILES[0]), b"detector").unwrap();
+    std::fs::write(models.join(crate::face_flow::TEMPLATE_FILENAME), b"template").unwrap();
     let initial = photo_key(&photo);
     write(&initial, &sample_analysis(false));
     let mut written = vec![initial.clone()];

@@ -1,4 +1,5 @@
 //! Late S3 clarity, after moisturizing/HLFreq and before S4 skin color.
+use crate::passes::compute;
 use super::resource_plan::MaskCoverage;
 use super::BeautyInputs;
 use crate::texture_pool::TextureKey;
@@ -110,19 +111,9 @@ impl ClarityPass {
             label: Some("S3 late skin clarity"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let pipeline = |module: &wgpu::ShaderModule, entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            })
-        };
         let this = Self {
-            prepare: pipeline(&prep, "prepare"),
-            finish: pipeline(&finish, "finish"),
+            prepare: compute::entry_pipeline(device, &prep, "prepare", cache),
+            finish: compute::entry_pipeline(device, &finish, "finish", cache),
         };
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("S3 clarity pipeline validation failed: {error}");
@@ -212,33 +203,17 @@ impl ClarityPass {
                     vec![(0, input), (4, r.source), (5, r.masks), (12, output)],
                 )
             };
-            let views: Vec<_> = textures
-                .iter()
-                .map(|(i, t)| (*i, t.create_view(&Default::default())))
-                .collect();
-            let mut entries: Vec<_> = views
-                .iter()
-                .map(|(i, v)| wgpu::BindGroupEntry {
-                    binding: *i,
-                    resource: wgpu::BindingResource::TextureView(v),
-                })
-                .collect();
+            let views = compute::texture_views(&textures);
+            let mut entries: Vec<_> = compute::texture_entries(&views).collect();
             entries.push(wgpu::BindGroupEntry {
                 binding: 13,
                 resource: buffer.as_entire_binding(),
             });
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("S3 clarity"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &entries,
-            });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("S3 clarity"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(input.width().div_ceil(8), input.height().div_ceil(8), 1);
+            let bind = compute::bind_group(device, pipeline, Some("S3 clarity"), &entries);
+            compute::dispatch(
+                encoder, pipeline, &bind, Some("S3 clarity"),
+                compute::groups_8x8([input.width(), input.height()]),
+            );
         }
         Ok(())
     }

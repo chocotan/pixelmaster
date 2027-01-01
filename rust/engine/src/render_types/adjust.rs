@@ -1,6 +1,7 @@
 mod clothes;
 
 use super::*;
+use pm_render_contract::semantics::ActiveFace;
 use pm_render_contract::{FaceEdit, SkinTextureOverrides, SkinTextureValues, SkinTexturePreset};
 use crate::{crop, point_color};
 use super::serde_banks::{serde_local_adjustment_bank, serde_local_hsl_bank, serde_point_colors, serde_local_curve_active};
@@ -34,6 +35,50 @@ fn resolve_pair(master: f32, left: Option<f32>, right: Option<f32>) -> anyhow::R
 }
 
 impl AdjustParams {
+    /// Validate UI percentages before the SDK moves them into the dense warp.
+    pub fn validate_body_controls(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (-100.0..=100.0).contains(&self.long_legs)
+                && (0.0..=100.0).contains(&self.body_height),
+            "long legs must be within -100..100 and body height within 0..100"
+        );
+        anyhow::ensure!(
+            [self.right_shoulder_left, self.right_shoulder_right]
+                .into_iter()
+                .all(|v| (0.0..=100.0).contains(&v)),
+            "square shoulder sides must be within 0..100"
+        );
+        anyhow::ensure!(
+            [self.shoulder_width_left, self.shoulder_width_right]
+                .into_iter()
+                .all(|v| (-100.0..=100.0).contains(&v)),
+            "shoulder width sides must be within -100..100"
+        );
+        Ok(())
+    }
+
+    /// PixelMaster stores the style separately from the degree. Style zero is
+    /// natural, while a zero degree switches off every style.
+    /// cbindgen:ignore
+    pub const OPEN_FAN_STYLE: u8 = 1;
+    /// cbindgen:ignore
+    pub const MONOLID_STYLE: u8 = 5;
+
+    pub fn full_monolid_mode(&self) -> bool {
+        self.retouch_eyelid_style.round() == f32::from(Self::MONOLID_STYLE)
+    }
+
+    /// Preserve the stored degree when changing styles. Only the active
+    /// remover-only mode consumes a fixed degree, including in render keys.
+    pub fn effective_eyelid_degree(&self) -> f32 {
+        let degree = self.retouch_eyelid;
+        if self.full_monolid_mode() && degree > 0.0 && degree <= 100.0 {
+            100.0
+        } else {
+            degree
+        }
+    }
+
     /// Role inputs used when binding per-person masks and retouch stages.
     pub fn role_selection(&self) -> (bool, u8, [u8; 16]) {
         (self.role_beauty_enabled > 0.5, self.active_role_filter, self.face_role_overrides)
@@ -100,9 +145,14 @@ impl AdjustParams {
         Ok(())
     }
 
-    /// Keep the eight numeric recipe controls copyable; only S6 consumes normalized gains.
+    /// Old documents used both a switch (0/1) and a percentage (0/100).
+    pub fn eyelight_mirrored(&self) -> bool {
+        self.eyelight_flip == 1. || self.eyelight_flip > 50.
+    }
+
+    /// Keep physical angles and positions in the recipe. Only S6 uses normalized gains.
     pub fn eyelight_params(&self) -> anyhow::Result<pm_render_contract::eye_material::EyeMaterialParams> {
-        use pm_render_contract::eye_material::EyeMaterialParams;
+        use pm_render_contract::eye_material::{EyeMaterialParams, EyeTransform};
         anyhow::ensure!(
             self.eyelight_preset.fract() == 0. && (0.0..=12.0).contains(&self.eyelight_preset),
             "eyelightPreset must be an integer 0..12"
@@ -117,11 +167,22 @@ impl AdjustParams {
             gains: [self.eyelight_left / 100., self.eyelight_right / 100.],
             rotation: self.eyelight_rotation,
             offset: [self.eyelight_offset_x, self.eyelight_offset_y],
-            mirror: self.eyelight_flip == 1. || self.eyelight_flip > 50.,
+            mirror: self.eyelight_mirrored(),
+            side_adjustments: std::array::from_fn(|i| EyeTransform {
+                rotation: self.eyelight_rotation_sides[i],
+                offset: [self.eyelight_offset_x_sides[i], self.eyelight_offset_y_sides[i]],
+                mirror: self.eyelight_flip_sides[i],
+            }),
             ..Default::default()
         };
         params.validate().map_err(anyhow::Error::msg)?;
         Ok(params)
+    }
+
+    /// Decode the compatibility float before querying a detection or owner.
+    /// Only the old project reader translates the legacy unsigned All code.
+    pub fn face_selection(&self) -> anyhow::Result<ActiveFace> {
+        ActiveFace::try_from(self.active_face).map_err(anyhow::Error::msg)
     }
 
     pub fn skin_texture_values(&self) -> SkinTextureValues {
@@ -133,26 +194,34 @@ impl AdjustParams {
     }
 
     pub fn validate_skin_texture(&self) -> anyhow::Result<()> {
-        self.skin_texture_values().validate().map_err(anyhow::Error::msg)?;
+        self.validated_texture_target(self.skin_texture_values()).map(|_| ())
+    }
+
+    fn validated_texture_target(
+        &self,
+        values: SkinTextureValues,
+    ) -> anyhow::Result<Option<ActiveFace>> {
+        values.validate().map_err(anyhow::Error::msg)?;
         // Legacy Qt projects also store non-person selection codes outside 2.12.
-        if self.skin_texture_values() != SkinTextureValues::default()
-            || self.skin_texture_overrides.iter().any(Option::is_some)
+        if values == SkinTextureValues::default()
+            && self.skin_texture_overrides.iter().all(Option::is_none)
         {
-            pm_render_contract::semantics::ActiveFace::try_from(self.active_face)
-                .map_err(anyhow::Error::msg)?;
+            return Ok(None);
         }
+        let target = self.face_selection()?;
         pm_render_contract::validate_skin_texture_overrides(&self.skin_texture_overrides)
-            .map_err(anyhow::Error::msg)
+            .map_err(anyhow::Error::msg)?;
+        Ok(Some(target))
     }
 
     /// Old documents scoped the three global fields to the selected person.
     pub fn migrate_legacy_skin_texture(&mut self) -> anyhow::Result<()> {
-        self.validate_skin_texture()?;
         let values = self.skin_texture_values();
-        if self.active_face >= 0. && values != SkinTextureValues::default()
-            && self.skin_texture_overrides.iter().all(Option::is_none)
-        {
-            self.set_skin_texture_channels(FaceEdit::ALL, Some(values));
+        let Some(ActiveFace::Index(id)) = self.validated_texture_target(values)? else {
+            return Ok(());
+        };
+        if self.skin_texture_overrides.iter().all(Option::is_none) {
+            self.set_face_texture_channels(id, FaceEdit::ALL, Some(values));
             self.skin_glow = 0.;
             self.skin_texture = 0.;
             self.skin_clarity = 0.;
@@ -161,8 +230,9 @@ impl AdjustParams {
     }
 
     pub fn skin_texture_edit(&self) -> Option<FaceEdit> {
-        (self.active_face >= 0.).then(|| self.skin_texture_overrides.iter().flatten()
-            .find(|e| e.face_id == self.active_face as u64).copied()).flatten()
+        let ActiveFace::Index(id) = self.face_selection().ok()? else { return None };
+        self.skin_texture_overrides.iter().flatten()
+            .find(|e| e.face_id == u64::from(id)).copied()
     }
 
     pub fn selected_skin_texture(&self) -> SkinTextureValues {
@@ -176,22 +246,29 @@ impl AdjustParams {
 
     /// None restores inheritance for a face; on the global target it resets to zero.
     pub fn set_skin_texture_channels(&mut self, channels: u8, values: Option<SkinTextureValues>) {
-        let face_id = self.active_face as u64;
-        let update = FaceEdit { face_id, mask: channels, values: values.unwrap_or_default() };
-        if self.active_face == -1. {
-            let next = update.resolve(self.skin_texture_values());
-            self.skin_glow = next.gloss;
-            self.skin_texture = next.texture;
-            self.skin_clarity = next.clarity;
-            return;
+        // This infallible editor API cannot report malformed targets. Never
+        // redirect one to a truncated index or to the global controls.
+        let Ok(target) = self.face_selection() else { return };
+        match target {
+            ActiveFace::All => {
+                let next = self.skin_texture_values().with_channels(channels, values.unwrap_or_default());
+                self.skin_glow = next.gloss;
+                self.skin_texture = next.texture;
+                self.skin_clarity = next.clarity;
+            }
+            ActiveFace::Index(id) => self.set_face_texture_channels(id, channels, values),
         }
+    }
+
+    fn set_face_texture_channels(&mut self, id: u32, channels: u8, values: Option<SkinTextureValues>) {
+        let face_id = u64::from(id);
         let edits = &mut self.skin_texture_overrides;
         let index = edits.iter().position(|e| e.is_some_and(|v| v.face_id == face_id))
             .or_else(|| edits.iter().position(Option::is_none));
         // A valid target must either be present or have space in the validated bank.
         let Some(index) = index else { return };
         let mut edit = edits[index].unwrap_or(FaceEdit { face_id, ..Default::default() });
-        edit.values = update.resolve(edit.values);
+        edit.values = edit.values.with_channels(channels, values.unwrap_or_default());
         if values.is_some() {
             edit.mask |= channels;
         } else {
@@ -312,7 +389,7 @@ pub struct AdjustParams {
     pub skin_glow: f32,    // -100..100 光泽度
     #[serde(with = "pm_render_contract::serde_skin_texture_overrides")]
     pub skin_texture_overrides: SkinTextureOverrides,
-    // SDK AI retouch endpoints; independent from the legacy Halide beauty controls.
+    // SDK AI retouch endpoints; independent from the GPU beauty controls.
     pub retouch_textured_smooth: f32,
     pub retouch_neutral_gray: f32,
     pub retouch_blemish: f32,
@@ -353,6 +430,7 @@ pub struct AdjustParams {
     pub retouch_hair_remove_person: f32, // 0..100 祛碎发-人物区域权重（默认100）
     pub retouch_hair_flyaway: f32,                // 0..100 祛背景碎发（旧配方兼容）
     pub retouch_hair_smooth: f32,        // 0..100 头发柔顺
+    pub retouch_hair_remove_frizzy: f32, // 0..100 发丝调整，独立控制柔顺替换层
     pub retouch_hair_gloss: f32,         // 0..100 头发光泽
     pub retouch_hair_gray: f32,          // 0..100 祛白发
     pub retouch_hair_part: f32,          // 0..100 发缝填充
@@ -437,12 +515,15 @@ pub struct AdjustParams {
     pub slim_neck: f32,        // 0..100 瘦脖子
     pub swan_neck: f32,        // 0..100 天鹅颈
     pub right_shoulder: f32,   // 0..100 直角肩
+    /// Source-image left/right. Independent edits use zero master and two absolute values.
+    pub right_shoulder_left: f32,
+    pub right_shoulder_right: f32,
     pub slim_arm: f32,         // -100..100 瘦手臂
     pub slim_waist: f32,       // 0..100 瘦腰
     pub hips: f32,             // 0..100 美臀
     pub thigh: f32,            // 0..100 大腿
     pub calf: f32,             // 0..100 小腿
-    pub pregnant_protect: f32, // 0..100 孕肚保护
+    pub pregnant_protect: f32, // 0/1 孕肚保护（旧版 100 也视为开启）
     pub body_bg_protect: f32,  // 0..1 背景保护 (default 1.0)
     /// 8 hue sectors (red, orange, yellow, green, aqua, blue, purple, magenta)
     /// x: hue shift -100..100, y: saturation -100..100, z: luminance -100..100
@@ -480,7 +561,7 @@ pub struct AdjustParams {
     pub portrait_blur: f32,
     pub color_dispersion: f32,
     pub radial_blur: f32,
-    // ---- Track A: Skin, Eye & Makeup Halide extensions ----
+    // ---- Skin, Eye & Makeup ----
     pub skin_clarity: f32,           // 0..100 皮肤质感-清晰度
     pub skin_translucency: f32,      // 0..100 肤色透亮
     pub skin_tone_preset: f32,       // 0..8 肤色选择 (0=无, 1..8=粉白皮..冷棕古铜)
@@ -548,6 +629,8 @@ pub struct AdjustParams {
     pub chest_enlarge: f32,          // -100..100 丰胸
     pub chest_lift: f32,             // 0..100 挺胸
     pub shoulder_width: f32,         // -100..100 肩宽
+    pub shoulder_width_left: f32,
+    pub shoulder_width_right: f32,
     pub waist_len: f32,              // -100..100 腰长
     pub upper_body_len: f32,         // -100..100 上半身长
     pub long_legs_thigh: f32,        // -100..100 拉大腿
@@ -629,6 +712,12 @@ pub struct AdjustParams {
     pub eyelight_offset_x: f32,      // -100..100 水平偏移
     pub eyelight_offset_y: f32,      // -100..100 垂直偏移
     pub eyelight_flip: f32,          // 0/1 or legacy 0/100 水平翻转
+    // [left, right] deltas in material order. Missing entries in older
+    // documents default to zero/false and leave the shared pose unchanged.
+    pub eyelight_rotation_sides: [f32; 2],
+    pub eyelight_offset_x_sides: [f32; 2],
+    pub eyelight_offset_y_sides: [f32; 2],
+    pub eyelight_flip_sides: [bool; 2],
     pub skin_picker_amount: f32,     // 0..100 肤色吸管目标统一强度
     pub skin_picker_r: f32,          // 0..255 目标肤色 R
     pub skin_picker_g: f32,          // 0..255 目标肤色 G

@@ -4,16 +4,13 @@
 //!
 //! Both stages are 100% native FP32 RGB in `[0, 1]` and use `StandaloneTarget` for
 //! cross-platform CUDA / DirectML / CoreML / CPU execution and automatic VRAM shrinking.
-use crate::session::standalone::{StandaloneTarget, TargetKey};
+use crate::session::{slots::TargetSession, standalone::StandaloneTarget};
 use anyhow::{ensure, Context, Result};
 use ort::{
     session::Session,
     value::{TensorElementType, TensorRef, ValueType},
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
+use std::path::{Path, PathBuf};
 
 pub const REMOVER_SIZE: usize = 512;
 pub const REMOVER_PIXELS: usize = REMOVER_SIZE * REMOVER_SIZE;
@@ -35,16 +32,10 @@ impl Role {
     }
 }
 
-struct CachedSession {
-    stamp: [u8; 32],
-    target: TargetKey,
-    session: Session,
-}
-
-static SESSIONS: [Mutex<Option<CachedSession>>; 2] = [const { Mutex::new(None) }; 2];
+static SESSIONS: [TargetSession; 2] = [const { TargetSession::new() }; 2];
 
 pub fn provider_label(role: Role) -> &'static str {
-    crate::session::slots::provider_label(&SESSIONS[role as usize], |cached| cached.target.label())
+    SESSIONS[role as usize].provider().unwrap_or("CPU")
 }
 
 pub fn target_is_cpu(target: &StandaloneTarget) -> bool {
@@ -151,33 +142,6 @@ fn validate_io(session: &Session, role: Role) -> Result<()> {
     Ok(())
 }
 
-fn ensure_session<'a>(
-    slot: &'a mut Option<CachedSession>,
-    path: &Path,
-    role: Role,
-    target: &StandaloneTarget,
-) -> Result<&'a mut CachedSession> {
-    let stamp = pm_cache::FileStamp::from_path(path)?.digest();
-    if slot
-        .as_ref()
-        .is_none_or(|c| c.stamp != stamp || c.target != target.key)
-    {
-        *slot = None;
-        let session = target.load(path)?;
-        validate_io(&session, role)?;
-        ensure!(
-            pm_cache::FileStamp::from_path(path)?.digest() == stamp,
-            "model changed during load"
-        );
-        *slot = Some(CachedSession {
-            stamp,
-            target: target.key.clone(),
-            session,
-        });
-    }
-    slot.as_mut().context("missing eyelid_v2 session")
-}
-
 /// Run Stage 1 Remover on NCHW `[1, 3, 512, 512]` RGB in `[0, 1]`.
 /// Returns interleaved HWC `[512 * 512 * 3]` signed delta in `[-1, 1]`.
 pub fn infer_remover_on(
@@ -190,10 +154,10 @@ pub fn infer_remover_on(
         "eyelid_remover expects finite [1,3,512,512] FP32 input"
     );
     let path = model_path(models_dir, Role::Remover).context("eyelid_remover.onnx missing")?;
-    let mut slot = SESSIONS[Role::Remover as usize]
-        .lock()
-        .map_err(|_| anyhow::anyhow!("eyelid_v2 remover session lock poisoned"))?;
-    let cached = ensure_session(&mut slot, &path, Role::Remover, target)?;
+    let mut slot = SESSIONS[Role::Remover as usize].acquire_on(
+        &path, "eyelid_v2 remover", target, |session| validate_io(session, Role::Remover),
+    )?;
+    let cached = slot.as_mut().context("missing eyelid_v2 session")?;
     let value = TensorRef::from_array_view(([1, 3, REMOVER_SIZE, REMOVER_SIZE], rgb_512_nchw))?;
     let run = target.begin_run()?;
     let outputs = cached
@@ -237,10 +201,10 @@ pub fn infer_generator_on(
     );
     let path =
         model_path(models_dir, Role::Generator).context("eyelid_generator.onnx missing")?;
-    let mut slot = SESSIONS[Role::Generator as usize]
-        .lock()
-        .map_err(|_| anyhow::anyhow!("eyelid_v2 generator session lock poisoned"))?;
-    let cached = ensure_session(&mut slot, &path, Role::Generator, target)?;
+    let mut slot = SESSIONS[Role::Generator as usize].acquire_on(
+        &path, "eyelid_v2 generator", target, |session| validate_io(session, Role::Generator),
+    )?;
+    let cached = slot.as_mut().context("missing eyelid_v2 session")?;
     let rgb_val =
         TensorRef::from_array_view(([1, 3, GENERATOR_SIZE, GENERATOR_SIZE], rgb_256_nchw))?;
     let guide_val =

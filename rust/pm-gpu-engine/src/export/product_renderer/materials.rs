@@ -59,11 +59,20 @@ impl MaskBank {
         }
     }
     pub fn reader(&self, source_id:u64) -> BankReader {
-        BankReader {metadata:self.metadata,bytes:self.bytes.clone(),source_id,revision:self.revision}
+        BankReader {metadata:self.metadata,bytes:self.bytes.clone(),source_id,revision:self.revision,face_exclusion:None}
     }
 }
-pub(super) struct BankReader {pub metadata:MaskMetadata,pub bytes:Arc<[u8]>,pub source_id:u64,pub revision:u64}
+pub(super) struct BankReader {
+    pub metadata:MaskMetadata, pub bytes:Arc<[u8]>, pub source_id:u64, pub revision:u64,
+    face_exclusion: Option<Arc<[u8]>>,
+}
 impl BankReader {
+    pub fn with_face_exclusion(mut self, exclusion: Option<Arc<[u8]>>) -> Result<Self> {
+        ensure!(self.metadata.channels == 4 && exclusion.as_ref().is_none_or(|m| m.len() == self.bytes.len() / 4),
+            "invalid S3 export skin exclusion extent");
+        self.face_exclusion = exclusion;
+        Ok(self)
+    }
     fn read(&self,w:SourceWindow,out:&mut[u8])->Result<()> {
         w.validate(RenderExtent {width:self.metadata.width,height:self.metadata.height})?;
         let stride=w.extent.width as usize*self.metadata.channels as usize;
@@ -71,6 +80,9 @@ impl BankReader {
         for (y,row) in out.chunks_exact_mut(stride).enumerate() {
             let start=((w.origin[1] as usize+y)*self.metadata.width as usize+w.origin[0] as usize)*self.metadata.channels as usize;
             row.copy_from_slice(&self.bytes[start..start+stride]);
+            if let Some(mask) = &self.face_exclusion {
+                pm_render_contract::semantics::attenuate_face_skin(row, &mask[start/4..(start+stride)/4]);
+            }
         } Ok(())
     }
 }

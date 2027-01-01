@@ -4,7 +4,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -356,16 +356,7 @@ fn scene(out: &Path, sample: &Sample) -> Result<()> {
     if sample.role == "spot" {
         orientation(out, &mut s, &base, &full)?;
         let path = out.join("full.png");
-        s.export(
-            &recipe(100., 100., 100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let exported = image::open(path)?.to_rgba8();
+        let exported = qa::export_png(&mut s, &recipe(100., 100., 100.), &path)?;
         let reset = qa::preview(&mut s, &Recipe::default(), EDGE)?;
         qa::record(
             out,

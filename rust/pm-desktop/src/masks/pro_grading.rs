@@ -5,14 +5,13 @@
 
 use std::path::Path;
 
-use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Stroke, Ui};
 use pm_engine::{
     cube_lut::BUILTIN_LOCAL_LUT_PRESETS,
     local_pro_grading::{
         LocalBlendMode, LocalDetailParams, LocalLut3DRef, LocalPointColor, LocalProGradingRecord,
         MAX_LOCAL_POINT_COLORS,
     },
-    point_color::PointColor,
 };
 use rfd::FileDialog;
 
@@ -22,14 +21,6 @@ use crate::{
     i18n::{is_en, tr},
 };
 
-const fn pack_rgb([r, g, b]: [u8; 3]) -> u32 {
-    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-}
-
-const fn srgb8_color([r, g, b]: [u8; 3]) -> Color32 {
-    Color32::from_rgb(r, g, b)
-}
-
 const QUICK_SWATCH_TARGETS: [(&str, [f32; 3]); 6] = [
     ("天空蓝", [0.34, 0.62, 0.90]),
     ("绿植", [0.28, 0.62, 0.30]),
@@ -38,39 +29,6 @@ const QUICK_SWATCH_TARGETS: [(&str, [f32; 3]); 6] = [
     ("金黄", [0.88, 0.72, 0.28]),
     ("冷青", [0.24, 0.64, 0.68]),
 ];
-
-fn paint_local_point_swatch(
-    ui: &Ui,
-    center: Pos2,
-    radius: f32,
-    point: LocalPointColor,
-    border: Color32,
-) {
-    let pc = point.as_point_color();
-    let src = srgb8_color(pc.source_srgb8());
-    if point.is_neutral() {
-        ui.painter()
-            .circle(center, radius, src, Stroke::new(1.0_f32, border));
-    } else {
-        let dst = srgb8_color(pc.shifted_srgb8());
-        let left_clip = Rect::from_min_max(
-            pos2(center.x - radius - 1., center.y - radius - 1.),
-            pos2(center.x, center.y + radius + 1.),
-        );
-        let right_clip = Rect::from_min_max(
-            pos2(center.x, center.y - radius - 1.),
-            pos2(center.x + radius + 1., center.y + radius + 1.),
-        );
-        ui.painter()
-            .with_clip_rect(left_clip)
-            .circle_filled(center, radius, src);
-        ui.painter()
-            .with_clip_rect(right_clip)
-            .circle_filled(center, radius, dst);
-        ui.painter()
-            .circle_stroke(center, radius, Stroke::new(1.0_f32, border));
-    }
-}
 
 /// Render the Local Point Color (`局部点颜色`, up to 4 swatches) section for the active mask.
 pub(super) fn point_color_section(
@@ -83,11 +41,7 @@ pub(super) fn point_color_section(
     let count = entry.point_colors.len().min(MAX_LOCAL_POINT_COLORS);
 
     // Quick-add studio target swatches (one-click target creation + up to 4 swatches per mask).
-    let add_hint = if is_en() {
-        format!("Quick-Add Color Target ({count}/{MAX_LOCAL_POINT_COLORS})")
-    } else {
-        format!("快速添加目标颜色 ({count}/{MAX_LOCAL_POINT_COLORS})")
-    };
+    let add_hint = format!("{} ({count}/{MAX_LOCAL_POINT_COLORS})", tr("快速添加目标颜色"));
     let cap_row = row(ui, 16.);
     ui.painter().text(
         cap_row.left_center(),
@@ -170,11 +124,12 @@ pub(super) fn point_color_section(
         };
         ui.painter()
             .rect(r, 4, bg, (1., border), egui::StrokeKind::Inside);
-        paint_local_point_swatch(
+        adjust::points::paint_point_swatch(
             ui,
             r.left_center() + vec2(12., 0.),
             6.0,
-            entry.point_colors[i],
+            entry.point_colors[i].as_point_color(),
+            entry.point_colors[i].is_neutral(),
             swatch_border,
         );
         ui.painter().text(
@@ -197,13 +152,7 @@ pub(super) fn point_color_section(
     ui.add_space(4.);
     let bar = row(ui, 24.);
     let pt = entry.point_colors[active];
-    let readout = format!(
-        "#{} · L{:.0} C{:.0} H{:.0}°",
-        active + 1,
-        pt.lum * 100.0,
-        pt.chroma * 100.0,
-        pt.hue.rem_euclid(360.0),
-    );
+    let readout = adjust::points::sample_label(active, pt.as_point_color());
     ui.painter().text(
         bar.left_center(),
         Align2::LEFT_CENTER,
@@ -255,42 +204,9 @@ pub(super) fn point_color_section(
 
     ui.data_mut(|d| d.insert_temp(active_id, active));
     let v = &mut entry.point_colors[active];
-    let base_h = v.hue.to_radians();
-    let hue_l = v.lum.clamp(0.22, 0.86);
-    let hue_c = v.chroma.max(0.08);
-    let hue_track = [
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, hue_c, base_h - 0.5)),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, hue_c, base_h - 0.25)),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, hue_c, base_h)),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, hue_c, base_h + 0.25)),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, hue_c, base_h + 0.5)),
-    ];
-    let sat_track = [
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, 0.0, base_h)),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, hue_c * 0.5, base_h)),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, hue_c, base_h)),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, hue_c * 1.5, base_h)),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(hue_l, hue_c * 2.0, base_h)),
-    ];
-    let lum_c = v.chroma.max(0.0);
-    let lum_track = [
-        pack_rgb(PointColor::oklab_lch_to_srgb8(
-            (v.lum - 0.20).clamp(0.04, 0.96),
-            lum_c,
-            base_h,
-        )),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(
-            v.lum.clamp(0.04, 0.96),
-            lum_c,
-            base_h,
-        )),
-        pack_rgb(PointColor::oklab_lch_to_srgb8(
-            (v.lum + 0.20).clamp(0.04, 0.96),
-            lum_c,
-            base_h,
-        )),
-    ];
-
+    let [hue_track, sat_track, light] = adjust::points::tracks(v.as_point_color());
+    // Local lightness has always used three stops.
+    let lum_track = [light[0], light[2], light[4]];
     ui.add_space(4.);
     ui.push_id(("local-point-sliders", record, active), |ui| {
         changed |= adjust::beauty_slider_colored(
@@ -387,7 +303,7 @@ pub(super) fn lut3d_section(ui: &mut Ui, record: usize, lut: &mut LocalLut3DRef)
     } else {
         action_row
     };
-    if button(ui, load_rect, "folder", "加载 .cube 3D LUT", Button::New).clicked() {
+    if button(ui, load_rect, "folder", "加载 LUT…", Button::New).clicked() {
         if let Some(picked) = FileDialog::new()
             .add_filter(
                 "3D LUT (.cube / HaldCLUT .png)",

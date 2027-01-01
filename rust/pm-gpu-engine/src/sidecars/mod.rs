@@ -10,6 +10,7 @@ pub(crate) mod optical_lut;
 mod person_mask;
 pub(crate) mod portrait;
 mod portrait_pose;
+mod publisher;
 pub(crate) mod relight;
 pub(crate) mod repair;
 mod warp_engine;
@@ -36,6 +37,7 @@ pub(crate) struct LocalProGradingBindings {
     pub version: u64,
 }
 
+#[derive(Default)]
 pub(crate) struct SidecarStore {
     source: Option<(u64, u64)>,
     revision: u64,
@@ -47,9 +49,7 @@ pub(crate) struct SidecarStore {
     eye_highlight: Option<std::sync::Arc<pm_render_contract::eye_highlight::EyeHighlightBank>>,
     custom: Option<CustomProducer>,
     custom_pass: Option<crate::aux::custom_mask::CustomMaskPass>,
-    custom_rasters: Option<std::sync::Arc<[u8]>>,
-    custom_rasters_gpu: Option<wgpu::Buffer>,
-    custom_rasters_revision: u64,
+    custom_rasters: custom_document::RasterSlot,
     color: local_color::ColorStore,
     pro_grading_records: std::sync::Arc<[crate::passes::local_pro_grading::ProGradingRecordGpu]>,
     pro_grading_luts: std::sync::Arc<[[f32; 4]]>,
@@ -59,33 +59,6 @@ pub(crate) struct SidecarStore {
     relight: relight::RelightSidecarSlot,
     repair: repair::RepairStore,
 }
-impl Default for SidecarStore {
-    fn default() -> Self {
-        Self {
-            source: None,
-            revision: 0,
-            ai: MaskSlot::fallback(),
-            ai_revision: 0,
-            person: person_mask::PersonMask::default(),
-            portrait: portrait::PortraitStore::default(),
-            eyelight: None,
-            eye_highlight: None,
-            custom: None,
-            custom_pass: None,
-            custom_rasters: None,
-            custom_rasters_gpu: None,
-            custom_rasters_revision: 0,
-            color: local_color::ColorStore::default(),
-            pro_grading_records: std::sync::Arc::from([]),
-            pro_grading_luts: std::sync::Arc::from([]),
-            pro_grading_revision: 0,
-            warp: warp_runtime::WarpRuntime::default(),
-            optical: optical_lut::OpticalLutSlot::default(),
-            relight: relight::RelightSidecarSlot::default(),
-            repair: repair::RepairStore::default(),
-        }
-    }
-}
 impl SidecarStore {
     pub fn revision(&self) -> ((u64, u64), u64) {
         (self.source.unwrap_or_default(), self.revision)
@@ -94,7 +67,7 @@ impl SidecarStore {
         self.ai.bytes()
             + self.portrait.bytes()
             + self.custom.as_ref().map_or(0, CustomProducer::bytes)
-            + self.custom_rasters_gpu.as_ref().map_or(0, wgpu::Buffer::size)
+            + self.custom_rasters.bytes()
             + self.color.bytes()
             + self.optical.bytes()
             + self.relight.bytes()
@@ -103,25 +76,14 @@ impl SidecarStore {
     pub fn reset(&mut self, source: (u64, u64), pool: &mut TexturePool) -> Result<()> {
         self.trim(pool)?;
         self.warp.slot.reset(source.0, pool)?;
-        self.optical.reset();
-        self.relight.reset();
-        self.source = Some(source);
-        self.revision = 0;
-        self.ai = MaskSlot::fallback();
-        self.ai_revision = 0;
-        self.person = person_mask::PersonMask::default();
-        self.portrait = portrait::PortraitStore::default();
-        self.eyelight = None;
-        self.eye_highlight = None;
-        self.custom = None;
-        self.custom_rasters = None;
-        self.custom_rasters_gpu = None;
-        self.custom_rasters_revision = 0;
-        self.color = local_color::ColorStore::default();
-        self.pro_grading_records = std::sync::Arc::from([]);
-        self.pro_grading_luts = std::sync::Arc::from([]);
-        self.pro_grading_revision = 0;
-        self.repair = repair::RepairStore::default();
+        // Source-owned materials share a single initial state. Only the warp
+        // serial and the two device-level builders outlive a source switch.
+        *self = Self {
+            source: Some(source),
+            warp: std::mem::take(&mut self.warp),
+            custom_pass: self.custom_pass.take(),
+            ..Self::default()
+        };
         Ok(())
     }
     pub fn trim(&mut self, pool: &mut TexturePool) -> Result<()> {
@@ -131,12 +93,12 @@ impl SidecarStore {
         self.optical.trim();
         self.relight.trim();
         self.color.trim();
-        self.repair.gpu = None;
+        self.repair.trim();
         self.ai.gpu = None;
         if let Some(custom) = &mut self.custom {
             custom.trim();
         }
-        self.custom_rasters_gpu = None;
+        self.custom_rasters.trim();
         pool.reserve_sidecars(0)
     }
     fn pending_mask_bytes(&self) -> u64 {
@@ -178,16 +140,11 @@ impl SidecarStore {
             "mask exceeds adapter storage capacity"
         );
         let mut candidate = MaskSlot::candidate(metadata, bytes, custom)?;
-        let revision = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("sidecar revision exhausted"))?;
+        let revision = publisher::next_revision(self.revision, "sidecar")?;
         let ai_revision = if custom {
             self.ai_revision
         } else {
-            self.ai_revision
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("AI mask revision exhausted"))?
+            publisher::next_revision(self.ai_revision, "AI mask")?
         };
         let old = self.gpu_bytes();
         let replaced_pending = if custom {
@@ -199,45 +156,45 @@ impl SidecarStore {
         let person_bytes = if custom { 0 } else { self.person.replacement_bytes(ctx, metadata)? };
         let reclaim = reclaim_plan(pool, cache.as_deref(), old,
             required + self.pending_mask_bytes() - replaced_pending + person_bytes)?;
-        if reclaim > 0 {
-            ctx.check()?;
-            // Host publication already supports lazy residency after trim; never evict on upload failure.
-            if custom {
-                self.custom = Some(CustomProducer::Bank(candidate));
-            } else {
-                self.ai = candidate;
-                self.ai_revision = ai_revision;
-                self.person.commit(Default::default(), pool);
-            }
-            self.revision = revision;
-            pool.reserve_sidecars(self.gpu_bytes()).expect("host commit only releases residency");
-            reclaim_committed(cache, pool, reclaim);
-            return Ok(());
-        }
-        candidate.gpu = Some(upload_candidates(ctx, pool, old, &[&candidate])?.remove(0));
-        let person = if custom {
-            None
+        if reclaim == 0 {
+            candidate.gpu = Some(upload_candidates(ctx, pool, old, &[&candidate])?.remove(0));
         } else {
-            match self
-                .person
-                .candidate(ctx, pool, self.source.unwrap(), ai_revision, &candidate, &self.warp.slot)
-            {
-                Ok(person) => Some(person),
+            // Host-only acceptance releases residency. Evict only after commit.
+            ctx.check()?;
+        }
+        let replaced = if custom {
+            self.custom.as_ref().map_or(0, CustomProducer::bytes)
+        } else {
+            self.ai.bytes()
+        };
+        let mut person = if custom || reclaim > 0 {
+            Default::default()
+        } else {
+            match self.person.candidate(ctx, pool, self.source.unwrap(), ai_revision, &candidate, &self.warp.slot) {
+                Ok(person) => person,
                 Err(error) => {
                     pool.reserve_sidecars(old)?;
                     return Err(error);
                 }
             }
         };
+        let accepted = ctx.check_cancellation()
+            .and_then(|_| publisher::settle(pool, old, replaced, candidate.bytes()));
+        if let Err(error) = accepted {
+            // Pool textures are charged independently of the direct buffers.
+            person.trim(pool);
+            pool.reserve_sidecars(old)?;
+            return Err(error);
+        }
         if custom {
             self.custom = Some(CustomProducer::Bank(candidate));
         } else {
             self.ai = candidate;
             self.ai_revision = ai_revision;
-            self.person.commit(person.unwrap(), pool);
+            self.person.commit(person, pool);
         }
         self.revision = revision;
-        pool.reserve_sidecars(self.gpu_bytes())?;
+        reclaim_committed(cache, pool, reclaim);
         Ok(())
     }
     pub fn ensure_resident(
@@ -252,7 +209,7 @@ impl SidecarStore {
         );
         self.ensure_ai(ctx, pool)?;
         if self.custom.as_ref().is_some_and(CustomProducer::requires_raster_planes) {
-            self.ensure_custom_rasters(ctx, pool)?;
+            self.custom_rasters.ensure_resident(ctx, pool, self.gpu_bytes())?;
         }
         let old = self.gpu_bytes();
         if let Some(custom) = &mut self.custom {
@@ -270,12 +227,11 @@ impl SidecarStore {
                 old,
                 &self.ai,
                 self.ai_revision,
-                self.custom_rasters_gpu.as_ref(),
-                self.custom_rasters_revision,
+                self.custom_rasters.resident(),
+                self.custom_rasters.revision(),
                 pass,
             )?;
         }
-        pool.reserve_sidecars(self.gpu_bytes())?;
         Ok(())
     }
     pub(crate) fn release_mask_banks(&mut self, pool: &mut TexturePool) -> Result<()> {
@@ -283,7 +239,7 @@ impl SidecarStore {
         if let Some(custom) = &mut self.custom {
             custom.trim();
         }
-        self.custom_rasters_gpu = None;
+        self.custom_rasters.trim();
         pool.reserve_sidecars(self.gpu_bytes())
     }
     pub(crate) fn resident_ai(&self) -> Option<PackedMask<'_>> {
@@ -310,10 +266,12 @@ impl SidecarStore {
             return Ok(None);
         }
         if direct {
-            ensure!(
-                self.resident_ai().is_some(),
-                "display requires resident masks for local pro grading"
-            );
+            ensure!(self.source == Some(source), "local pro grading belongs to another source revision");
+            if self.resident_ai().is_none() || self.custom.as_ref().is_some_and(|c| {
+                !c.is_current(self.ai_revision, self.custom_rasters.revision())
+            }) {
+                return Err(crate::DisplayRoiNotResident("display requires current masks for local pro grading").into());
+            }
         } else {
             self.ensure_resident(ctx, pool, source)?;
         }

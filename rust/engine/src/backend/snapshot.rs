@@ -1,13 +1,9 @@
-//! Actual backend-scoped witnesses; no synthetic common epoch or AOT worker on wgpu.
-use pm_render_contract::RevisionSnapshot;
+//! Revisions recorded after the GPU accepts a render.
 use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "backend", rename_all = "kebab-case")]
 pub enum BackendRevisionSnapshot {
-    Halide {
-        accepted: RevisionSnapshot,
-    },
     Wgpu {
         source_content: (u64, u64, u64),
         sidecars: WgpuSidecarSnapshot,
@@ -17,7 +13,7 @@ pub enum BackendRevisionSnapshot {
         raw_amount: Option<f32>,
     },
 }
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct WgpuSidecarSnapshot {
     pub source: (u64, u64),
     pub mask_bank: u64,

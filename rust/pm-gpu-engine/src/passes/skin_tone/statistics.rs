@@ -153,17 +153,11 @@ pub fn measure_skin_mean(
             }
         }
     }
-    let fallback = samples < 16;
-    let mean = if fallback {
-        160.0
-    } else {
-        (sum / f64::from(samples)) as f32
-    };
     Ok(Some(SkinMeanMeasurement {
-        statistics: SkinToneStats::with_grey(mean.clamp(0.0, 255.0), is_grey)?,
+        statistics: SkinToneStats::from_samples(sum, samples, is_grey)?,
         active_face: mask.active_face,
         eligible_samples: samples,
-        used_legacy_fallback: fallback,
+        used_legacy_fallback: samples < SkinToneStats::MIN_SAMPLES,
     }))
 }
 fn unit(value: f32) -> f32 {
@@ -174,18 +168,8 @@ fn unit(value: f32) -> f32 {
     }
 }
 fn encode(value: f32) -> f32 {
-    let value = unit(value);
-    if value <= 0.0031308 {
-        value * 12.92
-    } else {
-        1.055 * value.powf(1.0 / 2.4) - 0.055
-    }
+    pm_render_contract::color::linear_to_srgb_unbounded(unit(value))
 }
 fn decode(value: f32) -> f32 {
-    let value = unit(value);
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
+    pm_render_contract::color::srgb_to_linear_unbounded(unit(value))
 }

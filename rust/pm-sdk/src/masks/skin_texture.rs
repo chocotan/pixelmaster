@@ -12,17 +12,22 @@ use pm_render_contract::{
 };
 use std::sync::Arc;
 
-const N: usize = 1000;
+const N: usize = pm_render_contract::SKIN_HIGHLIGHT_EDGE as usize;
 const AREA: usize = N * N;
 const ORGAN_FEATHER: usize = 8;
+const OUTLINE_FEATHER: usize = 18;
+const MIN_GLOSS_EDGE_PX: f32 = 5.;
+const SEMANTIC_HALF: u8 = 128; // First byte with coverage >= 0.5.
+const SIDE_MESH_YAW_RAD: f32 = 0.6;
 // Rim at a hand/lens overlap can be ~8 px beyond the parsing core on
 // a 250 px face. Include that gap plus one bilinear footprint on either side.
 const GLASSES_MARGIN: u32 = (N * 4 / 100) as u32;
 // At a thin wire frame the parser can still assign up to 250/255 to skin.
 // Reserve a 99% skin core when extending protection outside the lens itself.
 const SKIN_CORE: u8 = 253; // ceil(0.99 * 255)
-const WEIGHTS: [f32; 4] = [0.04, 0.01, 0.02, 0.14];
-const RADII: [usize; 4] = [68, 32, 31, 40];
+
+mod highlights;
+use highlights::{highlight_masks, resize_tone};
 
 pub(crate) fn requested(p: &AdjustParams) -> bool {
     p.skin_glow != 0.
@@ -80,28 +85,18 @@ impl crate::Session {
             return Ok(());
         }
         let global = p.skin_texture_values();
-        let legacy_selection =
-            p.skin_texture_overrides.iter().all(Option::is_none) && p.active_face >= 0.;
+        let legacy_selection = if p.skin_texture_overrides.iter().all(Option::is_none) {
+            p.face_selection()?.index()
+        } else {
+            None
+        };
         let cells = (0..count)
             .map(|i| {
-                if legacy_selection && i != p.active_face as usize {
+                if legacy_selection.is_some_and(|selected| selected != i) {
                     return [false; 6];
                 }
-                let v = p
-                    .skin_texture_overrides
-                    .iter()
-                    .flatten()
-                    .find(|e| e.face_id == i as u64)
-                    .map_or(global, |e| e.resolve(global));
-                let d = v.degrees().0;
-                [
-                    d[0] > 0.,
-                    d[1] > 0.,
-                    d[2] > 0.,
-                    d[3] > 0.,
-                    d[4] > 0.01,
-                    d[5] > 0.01,
-                ]
+                let degrees = global.degrees_for_face(i as u64, &p.skin_texture_overrides);
+                std::array::from_fn(|cell| degrees.active_degree(cell).is_some())
             })
             .collect();
         let key = Key {
@@ -173,9 +168,9 @@ fn build_skin_texture_bank(
         let (w, h) = (right - x, bottom - y);
         let rect = [x / sw, y / sh, right / sw - x / sw, bottom / sh - y / sh];
         let pose = face_pose(f)?;
-        let mesh_variant = if pose[1] < -0.6 {
+        let mesh_variant = if pose[1] < -SIDE_MESH_YAW_RAD {
             2
-        } else if pose[1] > 0.6 {
+        } else if pose[1] > SIDE_MESH_YAW_RAD {
             3
         } else {
             0
@@ -231,7 +226,7 @@ fn build_skin_texture_bank(
         let mut material = plus.then(|| vec![0; AREA]);
         let fine = a.fine_masks[slot].as_deref();
         let mut glasses = None;
-        let support = (c || plus).then(|| feather(&regions.outline, 18));
+        let support = (c || plus).then(|| feather(&regions.outline, OUTLINE_FEATHER));
         let organ = (c || plus).then(|| feather(&regions.holes, ORGAN_FEATHER));
         let address = |u: usize, start: f32, len: f32, dim: usize| {
             (((start + (u as f32 + 0.5) / N as f32 * len) * dim as f32) as usize).min(dim - 1)
@@ -248,7 +243,7 @@ fn build_skin_texture_bank(
                 let p = row + col;
                 let s = bank.slot(p, slot);
                 if fine.is_some_and(|m| {
-                    m.sample(col as u32, y as u32, FineSemantic::EyeGlasses) >= 128
+                    m.sample(col as u32, y as u32, FineSemantic::EyeGlasses) >= SEMANTIC_HALF
                 }) {
                     let mask =
                         glasses.get_or_insert_with(|| image::GrayImage::new(N as u32, N as u32));
@@ -256,15 +251,15 @@ fn build_skin_texture_bank(
                     regions.eyes[k] = 255;
                     continue;
                 }
-                if s[S::Eyes as usize] >= 128 {
+                if s[S::Eyes as usize] >= SEMANTIC_HALF {
                     regions.eyes[k] = 255;
                     continue;
                 }
                 let skin = s[S::FaceSkin as usize];
                 let head = s[S::AllFace as usize];
-                if skin.max(head) < 128
-                    || bank.background(p) >= 128
-                    || a.hat_mask.as_ref().is_some_and(|m| m[p] >= 128)
+                if skin.max(head) < SEMANTIC_HALF
+                    || bank.background(p) >= SEMANTIC_HALF
+                    || a.hat_mask.as_ref().is_some_and(|m| m[p] >= SEMANTIC_HALF)
                 {
                     continue;
                 }
@@ -280,7 +275,7 @@ fn build_skin_texture_bank(
                     S::Iris,
                 ]
                 .iter()
-                .any(|&ch| s[ch as usize] >= 128)
+                .any(|&ch| s[ch as usize] >= SEMANTIC_HALF)
                 {
                     continue;
                 }
@@ -290,8 +285,8 @@ fn build_skin_texture_bank(
                         return false;
                     }
                     let t = bank.slot(p, other);
-                    on_other_clothes |= t[S::Clothes as usize] >= 128;
-                    t[S::AllFace as usize].max(t[S::FaceSkin as usize]) >= 128
+                    on_other_clothes |= t[S::Clothes as usize] >= SEMANTIC_HALF;
+                    t[S::AllFace as usize].max(t[S::FaceSkin as usize]) >= SEMANTIC_HALF
                 }) {
                     continue;
                 }
@@ -340,23 +335,25 @@ fn build_skin_texture_bank(
         face.grid = grid.map(plane);
         face.protection = plane(allowed);
         face.mask = material.map(plane);
-        let gloss_ok = w > 5. && h > 5.;
+        let gloss_ok = w > MIN_GLOSS_EDGE_PX && h > MIN_GLOSS_EDGE_PX;
         let needs = [ga && gloss_ok, gb && gloss_ok, matte && gloss_ok, minus];
         if (ga || gb || matte) && !gloss_ok {
             eprintln!("[pm-sdk] skin texture face {i}: gloss ROI too small");
         }
         if needs.contains(&true) && parse.iter().any(|&v| v > 0) {
-            if mini.is_none() {
-                // The decoder has already applied orientation. This is the same display RGB8
-                // producer as analysis, never a graded or retouched preview.
-                let image = analysis_proxy(src)?;
-                ensure!(
-                    image.dimensions() == (a.proxy_width, a.proxy_height),
-                    "stale skin texture proxy"
-                );
-                mini = Some(image);
-            }
-            if let Some(tone) = resize_tone(mini.as_ref().unwrap(), f.bbox, sw) {
+            let image = match &mut mini {
+                Some(image) => image,
+                empty @ None => {
+                    // Use the oriented source RGB8 proxy, never graded or retouched pixels.
+                    let image = analysis_proxy(src)?;
+                    ensure!(
+                        image.dimensions() == (a.proxy_width, a.proxy_height),
+                        "stale skin texture proxy"
+                    );
+                    empty.insert(image)
+                }
+            };
+            if let Some(tone) = resize_tone(image, f.bbox, sw) {
                 face.highlights = highlight_masks(&tone, &regions, needs, &check)?;
             } else {
                 eprintln!(
@@ -409,7 +406,9 @@ fn face_pose(f: &Face) -> Result<[f32; 3]> {
 
 type Point = [i32; 2];
 struct Regions {
-    stats: Vec<u8>,
+    // The jaw polygon excludes the forehead from the histogram only.
+    histogram_support: Vec<u8>,
+    // The larger polygon includes the forehead when clipping the thresholded image.
     outline: Vec<u8>,
     holes: Vec<u8>,
     eyes: Vec<u8>,
@@ -499,10 +498,10 @@ impl Regions {
                 .all(|v| v.unsigned_abs() < 32000),
             "outlying skin texture landmarks"
         );
-        let mut stats = vec![0; AREA];
+        let mut histogram_support = vec![0; AREA];
         let mut outline = vec![0; AREA];
         let mut eyes = vec![0; AREA];
-        fill(&mut stats, &jaw);
+        fill(&mut histogram_support, &jaw);
         fill(&mut outline, &outer);
         let [left_brow, right_brow, left_eye, right_eye, mouth] = organs;
         fill(&mut eyes, &left_eye);
@@ -512,7 +511,7 @@ impl Regions {
             fill(&mut holes, &shape);
         }
         Ok(Some(Self {
-            stats,
+            histogram_support,
             outline,
             holes,
             eyes,
@@ -600,95 +599,6 @@ fn fill(dst: &mut [u8], poly: &[Point]) {
             }
         }
     }
-}
-
-fn tone_u8(i: u8) -> u8 {
-    let i = i as f32;
-    let z = i / 255.;
-    if i < 128. {
-        ((255. - 2. * i) * (z * z) + i * i / 128.) as u8
-    } else {
-        ((2. * i - 255.) * z.sqrt() + (255. - i) * i / 128.) as u8
-    }
-}
-
-fn resize_tone(
-    img: &image::RgbImage,
-    [x, y, right, bottom]: [f32; 4],
-    source_width: f32,
-) -> Option<Vec<u8>> {
-    let scale = img.width() as f32 / source_width;
-    let [x, y, r, b] = [x, y, right, bottom].map(|v| (v * scale) as u32);
-    if r <= x || b <= y || r > img.width() || b > img.height() {
-        return None;
-    }
-    let w = (r - x) as usize;
-    let h = (b - y) as usize;
-    let mut gray = Vec::with_capacity(w * h);
-    for row in y..b {
-        for col in x..r {
-            let [r, g, b] = img.get_pixel(col, row).0.map(u32::from);
-            gray.push((9798 * r + 19235 * g + 3735 * b + 16384) >> 15);
-        }
-    }
-    let axis = |size: usize| {
-        (0..N)
-            .map(|i| {
-                let f = ((i as f64 + 0.5) * size as f64 / N as f64 - 0.5) as f32;
-                let a = f.floor() as i32;
-                let t = ((f - a as f32) * 2048.).round_ties_even() as u32;
-                (a.max(0) as usize, ((a + 1) as usize).min(size - 1), t)
-            })
-            .collect::<Vec<_>>()
-    };
-    let xs = axis(w);
-    let lut: [u8; 256] = std::array::from_fn(|i| tone_u8(i as u8));
-    let mut tone = Vec::with_capacity(AREA);
-    for (y0, y1, ty) in axis(h) {
-        for &(x0, x1, tx) in &xs {
-            let sample = |j: usize| (gray[j * w + x0] * (2048 - tx) + gray[j * w + x1] * tx) >> 4;
-            let value = (((sample(y0) * (2048 - ty)) >> 16) + ((sample(y1) * ty) >> 16) + 2) >> 2;
-            tone.push(lut[value as usize]);
-        }
-    }
-    Some(tone)
-}
-
-fn highlight_masks(
-    tone: &[u8],
-    regions: &Regions,
-    needs: [bool; 4],
-    check: &impl Fn() -> Result<()>,
-) -> Result<[Option<SkinPlane>; 4]> {
-    let mut hist = [0u32; 256];
-    for (k, &z) in tone.iter().enumerate() {
-        if regions.stats[k] != 0 && regions.holes[k] == 0 {
-            hist[z as usize] += 1;
-        }
-    }
-    let mut masks: [Option<SkinPlane>; 4] = Default::default();
-    for i in 0..4 {
-        if !needs[i] {
-            continue;
-        }
-        check()?;
-        let q = (AREA as f32 * WEIGHTS[i]) as u32;
-        let mut total = 0;
-        let cutoff = (0..256)
-            .rev()
-            .find(|&z| {
-                total += hist[z];
-                total >= q
-            })
-            .unwrap_or(255) as u8;
-        let binary = tone
-            .iter()
-            .zip(&regions.outline)
-            .map(|(&v, &mask)| if v >= cutoff { mask } else { 0 })
-            .collect::<Vec<_>>();
-        masks[i] = Some(plane(feather(&binary, RADII[i])));
-    }
-    Ok(masks)
 }
 
 fn feather(data: &[u8], radius: usize) -> Vec<u8> {

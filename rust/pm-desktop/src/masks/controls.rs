@@ -136,9 +136,13 @@ impl Masks {
                 label(ui, inner, "手动选择目标颜色", 10., palette.secondary);
                 let mut child = ui.new_child(UiBuilder::new().max_rect(end(inner, 22.)));
                 child.spacing_mut().interact_size = vec2(22., 16.);
-                child
-                    .color_edit_button_srgb(&mut self.color)
-                    .on_hover_text(tr("手动选择目标颜色"));
+                child.color_edit_button_srgb(&mut self.color).widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        child.is_enabled(),
+                        tr("手动选择目标颜色"),
+                    )
+                });
                 ui.add_space(4.);
                 param_changed |= percent(ui, "颜色容差", &mut self.tolerance, 1., 25.);
                 ui.add_space(4.);

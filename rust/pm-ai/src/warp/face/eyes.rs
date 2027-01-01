@@ -4,6 +4,7 @@ mod mesh;
 mod topology;
 pub(in crate::warp) use mesh::EyeField;
 
+use pm_render_contract::math::smoothstep01;
 use super::encode::{
     feature_rotate, lr_signed, op_aniso_scale, op_push, op_rotate, op_scale, signed_gain, FaceMetrics,
     LM_CONTOUR_L_TEMPLE, LM_CONTOUR_R_TEMPLE, LM_L_BROW_HEAD, LM_L_BROW_PEAK, LM_L_EYE_BOT,
@@ -14,9 +15,13 @@ use super::encode::{
 use crate::anatomy::lm194;
 use crate::warp::dense::EyeSymSemanticStats;
 use crate::warp::{
-    add2, dot, len, mul, sub, FaceFrame, LiquifyParams, WarpOp, NATIVE_OP_EYE, PROTECT_MOUTH, PROTECT_NOSE,
-    PROTECT_SEM_BG, PROTECT_SEM_BROWS, PROTECT_SEM_GLASSES, PROTECT_SEM_HEAD,
+    add2, dot, len, mul, sub, FaceFrame, LiquifyParams, EyeAxis, EyeMotion, Motion, Protect, WarpOp,
 };
+
+const PROTECT_EYE: Protect = Protect::NOSE
+    .union(Protect::MOUTH)
+    .union(Protect::SEM_HEAD)
+    .union(Protect::SEM_GLASSES);
 
 /// Sections 8–10: `eye_dist`, `eye_size`, `eye_width`, `eye_height`, `eye_tilt`,
 /// `eye_corner_in`, `eye_corner_out`, and `eye_lid_down` (with L/R splits).
@@ -28,7 +33,7 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
     let iod = frame.iod;
     let yaw_l = frame.yaw_l;
     let yaw_r = frame.yaw_r;
-    let protect_eye = PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD | PROTECT_SEM_GLASSES;
+    let protect_eye = PROTECT_EYE;
 
     // Use the available lid clearance as the local arc gap for distance and position.
     let [left, right] = crate::warp::absolute_pair(p.eye_dist, p.eye_dist_left, p.eye_dist_right);
@@ -110,7 +115,7 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
                 (0.15 * iod).min(0.85 * gap),
                 0.14 * iod,
                 d,
-                PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_GLASSES,
+                Protect::NOSE | Protect::MOUTH | Protect::SEM_GLASSES,
             ));
         }
     }
@@ -153,12 +158,6 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
         }
     }
 }
-
-// Internal dense operations only. The public 106-point table layout stays unchanged.
-pub(in crate::warp) const WIDTH_NEGATIVE_X: f32 = 6.0;
-pub(in crate::warp) const WIDTH_POSITIVE_X: f32 = 7.0;
-
-pub(in crate::warp) const HEIGHT_Y: f32 = 8.0;
 
 /// Eye visibility is independent of the face-wide yaw attenuation. The
 /// eight lid samples count once, the anchor, two iris extrema and pupil
@@ -247,11 +246,11 @@ pub(super) fn take_liquid_ops(
     let mut ops = Vec::with_capacity(8);
     // Invert both width draws, then height and finally pupil. Within each
     // draw the right eye was rendered last, so sample it first.
-    for (kind, degrees, half) in [
-        (WIDTH_POSITIVE_X, [wl, wr], 1.0),
-        (WIDTH_NEGATIVE_X, [wl, wr], -1.0),
-        (HEIGHT_Y, [hl, hr], 0.0),
-        (NATIVE_OP_EYE, [pl, pr], 0.0),
+    for (projection, degrees, half) in [
+        (Some(EyeAxis::WidthPositive), [wl, wr], 1.0),
+        (Some(EyeAxis::WidthNegative), [wl, wr], -1.0),
+        (Some(EyeAxis::Height), [hl, hr], 0.0),
+        (None, [pl, pr], 0.0),
     ] {
         for i in [1, 0] {
             let degree = degrees[i];
@@ -265,17 +264,16 @@ pub(super) fn take_liquid_ops(
                 return Vec::new();
             }
             let shift = half * offset / short;
-            let radial = kind == NATIVE_OP_EYE;
-            let factor = degree.signum() * if radial { 0.5 } else { 0.6 };
-            ops.push(WarpOp {
-                kind,
-                center: add2(centers[i], [axis[0] * w * shift - 0.5, axis[1] * h * shift - 0.5]),
-                rx: radius,
-                ry: radius,
-                dx_or_strength: factor,
-                dy: if radial { factor } else { angle },
-                protect_mask: PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD | PROTECT_SEM_GLASSES,
-            });
+            let motion = match projection {
+                Some(axis) => EyeMotion::Directed {
+                    axis,
+                    factor: degree.signum() * 0.6,
+                    radians: angle,
+                },
+                None => EyeMotion::Radial([degree.signum() * 0.5; 2]),
+            };
+            let center = add2(centers[i], [axis[0] * w * shift - 0.5, axis[1] * h * shift - 0.5]);
+            ops.push(WarpOp::new(center, radius, radius, Motion::Eye(motion), PROTECT_EYE));
         }
     }
     p.eye_width = 0.0;
@@ -325,7 +323,7 @@ pub(super) fn collect_eye_position_ops(
                 0.42 * iod,
                 (0.32 * iod).min(0.95 * bgap),
                 mul(ey, -ep_t * 0.450000107 * gap * yaw),
-                PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD | PROTECT_SEM_GLASSES,
+                PROTECT_EYE,
             ));
         }
     }
@@ -372,24 +370,11 @@ pub(super) fn collect_eye_position_ops(
             let radius = 1.5 * d.abs() * yaw * base_r;
             if radius > 0.5 {
                 let sgn = d.signum();
-                ops.push(WarpOp {
-                    kind: NATIVE_OP_EYE,
-                    center,
-                    rx: radius,
-                    ry: radius,
-                    dx_or_strength: fx * sgn,
-                    dy: fy * sgn,
-                    protect_mask: PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD | PROTECT_SEM_GLASSES,
-                });
+                let motion = Motion::Eye(EyeMotion::Radial([fx * sgn, fy * sgn]));
+                ops.push(WarpOp::new(center, radius, radius, motion, PROTECT_EYE));
             }
         }
     }
-}
-
-#[inline]
-fn smoothstep01(t: f32) -> f32 {
-    let c = t.clamp(0.0, 1.0);
-    c * c * (3.0 - 2.0 * c)
 }
 
 /// Yaw-invariant facial horizontal & vertical axes from coplanar bilateral horizontal chords.
@@ -601,11 +586,11 @@ pub(super) fn collect_eye_symmetry_ops(
     }
 
     let iod = len(sub(re, le)).max(2.0);
-    // Drop `PROTECT_SEM_HEAD` (avoids hair-gate cliffs across bangs near eyelids); protect nose,
+    // Drop `Protect::SEM_HEAD` (avoids hair-gate cliffs across bangs near eyelids); protect nose,
     // mouth, eyebrows, pure background, and overlapping eyewear rims/lenses.
-    let mut protect_eye = PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_BROWS | PROTECT_SEM_BG;
+    let mut protect_eye = Protect::NOSE | Protect::MOUTH | Protect::SEM_BROWS | Protect::SEM_BG;
     if has_glass_overlap {
-        protect_eye |= PROTECT_SEM_GLASSES;
+        protect_eye |= Protect::SEM_GLASSES;
     }
 
     // 17a. Horizontal symmetry has its own reference, independent of the size menu.

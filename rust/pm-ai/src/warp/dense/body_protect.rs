@@ -12,6 +12,7 @@
 //!   wrist-circle fallback when that mask is unavailable.
 
 use super::body_field::gaussian_blur;
+use pm_render_contract::raster::dilate_disk;
 use crate::analyzer::PhotoAnalysis;
 use crate::body_parser::LocalToneSemantic;
 use crate::pose::PoseInstance;
@@ -244,27 +245,4 @@ pub(super) fn build_protection(
         }
     }
     Some(BodyProtection { head_hand: soft, with_background })
-}
-
-/// Binary dilation with a disk of `radius` cells (a `MORPH_ELLIPSE` with equal axes).
-fn dilate_disk(src: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
-    let mut out = vec![false; w * h];
-    let r = radius as i64;
-    let half_widths: Vec<i64> = (-r..=r).map(|dy| (((r * r - dy * dy) as f32).sqrt() + 0.5) as i64).collect();
-    for y in 0..h {
-        for x in 0..w {
-            if !src[y * w + x] {
-                continue;
-            }
-            for (k, dy) in (-r..=r).enumerate() {
-                let yy = y as i64 + dy;
-                if yy < 0 || yy >= h as i64 {
-                    continue;
-                }
-                let (x0, x1) = ((x as i64 - half_widths[k]).max(0), (x as i64 + half_widths[k]).min(w as i64 - 1));
-                out[yy as usize * w + x0 as usize..=yy as usize * w + x1 as usize].fill(true);
-            }
-        }
-    }
-    out
 }

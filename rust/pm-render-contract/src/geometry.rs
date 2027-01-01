@@ -1,5 +1,7 @@
 //! S1 lens coordinates are full-source pixel boundaries, before the dense backmap.
 
+mod affine;
+pub use affine::{Affine2x3, Similarity2D};
 mod face_surgery;
 pub use face_surgery::{FaceSurgeryMesh, FaceSurgeryPlan};
 mod subject_regions;

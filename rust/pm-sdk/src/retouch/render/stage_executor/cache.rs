@@ -44,6 +44,7 @@ impl<'a> StageCache<'a> {
         let cache = self.resident(view)?;
         let material = cache.stages[index].as_ref()?;
         let format = match &material.data {
+            #[cfg(test)]
             StageData::Full(_) => "fullRgbF32",
             StageData::Textured(_) => "nativeAligned142",
             StageData::Hyq(_) => "nativeHyq194",
@@ -134,7 +135,6 @@ impl<'a> StageCache<'a> {
         if frame.filter.is_some_and(|filter| !filter[i]) {
             if matches!(request.view, View::Region { .. })
                 && request.strengths[i] != 0.0
-                && !stage.spec.id.is_tiled()
             {
                 self.proven_noop(frame, stage)?;
             } else {
@@ -284,82 +284,7 @@ impl<'a> StageCache<'a> {
         {
             return Ok(false);
         }
-        if !stage.spec.id.is_tiled() {
-            return self.restore_feature(frame, stage);
-        }
-        if !request.interactive {
-            let ram_key = RamTiledStageKey {
-                geom_key: frame.geom_key.to_string(),
-                slot: request.view.slot(),
-                stage: i,
-                upstream: dependency_bits(&stage.upstream),
-                x: frame.rect.x,
-                y: frame.rect.y,
-                width: frame.rect.width,
-                height: frame.rect.height,
-            };
-            let resident = self.session.retouch.get_ram_tiled_stage(&ram_key);
-            let shared = resident.is_none();
-            if let Some(buf) = resident.or_else(|| shared::tiled(self.session, frame, stage)) {
-                self.hit();
-                self.invalidate(frame, stage);
-                self.publish(
-                    frame,
-                    stage,
-                    stage.upstream.clone(),
-                    StageData::Full(Pixels::Memory(buf)),
-                    None,
-                    stage.coverage,
-                    StageQuality::Exact,
-                )?;
-                stage.access.set(Some(CacheAccess::Hit));
-                self.session.retouch.touch_model(i);
-                self.session.diagnostics.stages.push(stage.record(
-                    "Cached",
-                    if shared { "shared_tiled_hit" } else { "ram_tiled_hit" },
-                    if shared { "exact_canonical_endpoint" } else { "ram_stage_lru" },
-                    Some(stage.coverage),
-                    false,
-                ));
-                return Ok(true);
-            }
-            if let Some(pixels) = self.session.try_load_persistent_tiled_stage(
-                request,
-                i,
-                stage.exec_pos,
-                frame.rect.x,
-                frame.rect.y,
-                frame.geom_key,
-                &stage.upstream,
-            )? {
-                if let Pixels::Memory(buf) = &pixels {
-                    self.session.retouch.insert_ram_tiled_stage(ram_key, std::sync::Arc::clone(buf));
-                }
-                self.hit();
-                self.invalidate(frame, stage);
-                self.publish(
-                    frame,
-                    stage,
-                    stage.upstream.clone(),
-                    StageData::Full(pixels),
-                    None,
-                    stage.coverage,
-                    StageQuality::Exact,
-                )?;
-                stage.access.set(Some(CacheAccess::Hit));
-                self.session.retouch.touch_model(i);
-                self.session.diagnostics.stages.push(stage.record(
-                    "Cached",
-                    "disk_tiled_hit",
-                    "request_cache",
-                    Some(stage.coverage),
-                    false,
-                ));
-                self.session.cancel.check()?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.restore_feature(frame, stage)
     }
 
     fn restore_feature(
@@ -465,7 +390,9 @@ impl<'a> StageCache<'a> {
                 || entry.edge == 0
                 || (activation && (entry.edge != edge
                     || entry.multihead_masks_512.is_some() != multihead
-                    || entry.high_freq_512.is_some() != multihead))
+                    // Both generations require the three masks. Only older
+                    // blemish payloads carry an extra, unused RGB detail plane.
+                    || (!multihead && entry.high_freq_512.is_some())))
                 || deltas[..index].iter().any(|previous| previous.roi_idx == entry.roi_idx)
         }) {
             return Ok(false);
@@ -770,48 +697,6 @@ impl<'a> StageCache<'a> {
         self.session.retouch.retain_partial_features(key, completed);
     }
 
-    pub(super) fn commit_tiled(
-        &mut self,
-        frame: &FrameExchange<'_>,
-        stage: &StageExchange,
-        need_rect: Option<[u32; 4]>,
-        pixels: &Pixels,
-        blocks: Vec<(TiledBlockKey, Arc<Vec<f32>>)>,
-    ) -> Result<()> {
-        if !frame.request.interactive && !self.has_local_input(frame, stage) {
-            if let Pixels::Memory(buf) = pixels {
-                if need_rect.is_none() {
-                    self.session.retouch.insert_ram_tiled_stage(
-                        RamTiledStageKey {
-                            geom_key: frame.geom_key.to_string(),
-                            slot: frame.request.view.slot(),
-                            stage: stage.index(),
-                            upstream: dependency_bits(&stage.upstream),
-                            x: frame.rect.x,
-                            y: frame.rect.y,
-                            width: frame.rect.width,
-                            height: frame.rect.height,
-                        },
-                        std::sync::Arc::clone(buf),
-                    );
-                }
-            }
-            self.session.persist_tiled_stage_if_settled(
-                &frame.request,
-                stage.index(),
-                need_rect,
-                &stage.upstream,
-                pixels,
-                &blocks,
-            )?;
-            // TiledBlockKey has no quality dimension; approximate blocks must stay local.
-            for (key, block) in blocks {
-                self.session.retouch.insert_tiled_block(key, block);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn raw_wrinkle_prefix(
         &self,
         frame: &FrameExchange<'_>,
@@ -819,7 +704,6 @@ impl<'a> StageCache<'a> {
     ) -> Option<(u64, bool)> {
         let i = stage.index();
         if !registry::is_wrinkle_v2_stage(i)
-            || stage.spec.id.is_tiled()
             || matches!(frame.request.view, View::Full)
         {
             return None;

@@ -38,6 +38,10 @@ pub struct ModelRecord {
     pub required: bool,
     pub source: ModelSource,
     pub artifact: ModelArtifact,
+    /// Required sibling files consumed by the adapter, e.g. alignment templates.
+    /// ONNX Runtime receives only `artifact.external_data` as initializers.
+    #[serde(default)]
+    pub companions: BTreeMap<String, ModelArtifact>,
     pub compliance: ModelCompliance,
 }
 
@@ -87,16 +91,20 @@ impl ModelArtifact {
             "{filename} 缺少有效的非零大小或 SHA-256，不能校验占位产物"
         );
         for (name, data) in &self.external_data {
-            anyhow::ensure!(
-                Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name)
-                    && !name.contains(['\\', ':'])
-                    && name != filename
-                    && data.external_data.is_empty(),
-                "{filename} 外部权重声明无效: {name}"
-            );
-            data.validate(name)?;
+            data.validate_sibling(filename, name)?;
         }
         Ok(())
+    }
+
+    fn validate_sibling(&self, graph: &str, name: &str) -> Result<()> {
+        anyhow::ensure!(
+            Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name)
+                && !name.contains(['\\', ':', '\0'])
+                && !name.eq_ignore_ascii_case(graph)
+                && self.external_data.is_empty(),
+            "{graph} 配套文件声明无效: {name}"
+        );
+        self.validate(name)
     }
 }
 
@@ -134,6 +142,7 @@ pub fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
         if model.artifact.placeholder() {
             anyhow::ensure!(
                 !model.required
+                    && model.companions.is_empty()
                     && model.compliance.approval == "development_only"
                     && model.compliance.commercial_use == "pending"
                     && model.compliance.redistribution == "pending",
@@ -141,7 +150,7 @@ pub fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
                 model.id
             );
         } else {
-            model.artifact.validate(&model.filename)?;
+            model.validate_artifacts()?;
         }
         anyhow::ensure!(
             filenames.insert(&model.filename),
@@ -174,7 +183,7 @@ pub fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
                     && (m.filename == model.filename || m.id == model.id)),
                 "{id}: 版本与原始契约冲突");
             ensure_not_retired(&model.filename)?;
-            model.artifact.validate(&model.filename)?;
+            model.validate_artifacts()?;
             validate_provenance(model)?;
         }
     }
@@ -229,6 +238,27 @@ fn validate_provenance(model: &ModelRecord) -> Result<()> {
 }
 
 impl ModelRecord {
+    /// Stable order for file verification and dependency identity. External
+    /// initializers keep their previous order, followed by adapter resources.
+    pub fn sibling_artifacts(&self) -> impl Iterator<Item = (&String, &ModelArtifact)> {
+        self.artifact.external_data.iter().chain(&self.companions)
+    }
+
+    fn validate_artifacts(&self) -> Result<()> {
+        self.artifact.validate(&self.filename)?;
+        let mut names = std::collections::HashSet::new();
+        for (name, _) in self.sibling_artifacts() {
+            anyhow::ensure!(
+                names.insert(name.to_ascii_lowercase()),
+                "{} 配套文件名重复: {name}", self.filename
+            );
+        }
+        for (name, resource) in &self.companions {
+            resource.validate_sibling(&self.filename, name)?;
+        }
+        Ok(())
+    }
+
     pub fn distributable(&self) -> bool {
         self.compliance.approval == "approved"
             && self.compliance.commercial_use == "allowed"
@@ -249,7 +279,7 @@ impl RetouchRelease {
                 && self.report.external_data.is_empty(),
             "精修入口 {preset} 权重或报告路径不符"
         );
-        m.artifact.validate(&m.filename)?;
+        m.validate_artifacts()?;
         self.report.validate(&self.report_filename)
     }
 
@@ -352,16 +382,6 @@ impl LocalPin {
         }
         Ok(local.pins)
     }
-
-    #[allow(dead_code)]
-    pub fn verify_artifacts(&self, model: &Path, _report: &Path) -> Result<()> {
-        verify_regular_nonempty_file(model)
-    }
-
-    #[allow(dead_code)]
-    pub fn verify(&self, _name: &str, model: &Path, report: &Path) -> Result<()> {
-        self.verify_artifacts(model, report)
-    }
 }
 
 pub(crate) fn ensure_not_retired(filename: &str) -> Result<()> {
@@ -440,6 +460,7 @@ fn artifact_dependency_digest_from_manifest(
             manifest
                 .models
                 .iter()
+                .chain(manifest.analysis_versions.values().flatten())
                 .find(|model| model.filename == filename)
                 .with_context(|| format!("模型文件未登记: {filename}"))?,
         );
@@ -457,7 +478,7 @@ fn artifact_dependency_digest_from_manifest(
         hash_dependency_field(&mut hasher, &model.filename);
         hash_dependency_field(&mut hasher, &model.artifact.sha256);
         hasher.update(model.artifact.bytes.to_be_bytes());
-        for (name, data) in &model.artifact.external_data {
+        for (name, data) in model.sibling_artifacts() {
             hash_dependency_field(&mut hasher, name);
             hash_dependency_field(&mut hasher, &data.sha256);
             hasher.update(data.bytes.to_be_bytes());
@@ -478,8 +499,8 @@ pub fn verify_model_path(filename: &str, path: impl AsRef<Path>) -> Result<()> {
     verify_file(&model, path)
 }
 
-/// Lightweight runtime check: verify the model file and declared external weights exist as
-/// non-empty regular files without computing SHA-256 over file contents.
+/// Check that the graph, external weights and adapter resources are non-empty
+/// regular files. Content verification is handled by `verify_file_integrity`.
 pub fn verify_file(model: &ModelRecord, path: impl AsRef<Path>) -> Result<()> {
     verify_file_while(model, path.as_ref(), &|| true)
 }
@@ -492,7 +513,7 @@ pub(crate) fn verify_file_while(
     anyhow::ensure!(active(), "weight verification interrupted");
     ensure_not_retired(&model.filename)?;
     verify_regular_nonempty_file(path)?;
-    for name in model.artifact.external_data.keys() {
+    for (name, _) in model.sibling_artifacts() {
         anyhow::ensure!(active(), "weight verification interrupted");
         verify_regular_nonempty_file(&path.with_file_name(name))?;
     }
@@ -523,20 +544,21 @@ pub fn cached_or_compute_file_sha256(path: &Path) -> Result<([u8; 32], pm_cache:
     Ok((stamp.digest(), stat))
 }
 
-/// Full cryptographic size + SHA-256 integrity verification for `modelctl` download and
-/// release packaging commands (never invoked on the runtime inference hot path).
+/// Full size and SHA-256 verification for downloads, packaging and revision-pinned
+/// analysis models. Unchanged files reuse the cached check.
 pub fn verify_file_integrity(model: &ModelRecord, path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     ensure_not_retired(&model.filename)?;
-    model.artifact.validate(&model.filename)?;
+    model.validate_artifacts()?;
     verify_artifact_integrity(&model.artifact, path)?;
-    for (name, data) in &model.artifact.external_data {
+    for (name, data) in model.sibling_artifacts() {
         verify_artifact_integrity(data, &path.with_file_name(name))?;
     }
     Ok(())
 }
 
-fn verify_artifact_integrity(artifact: &ModelArtifact, path: &Path) -> Result<()> {
+/// Verify a single pinned file, including a staged download before installation.
+pub fn verify_artifact_integrity(artifact: &ModelArtifact, path: &Path) -> Result<()> {
     use std::collections::HashMap;
     use std::io::Read;
     use std::sync::{Mutex, OnceLock};

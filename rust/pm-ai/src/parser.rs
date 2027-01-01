@@ -144,37 +144,6 @@ impl FaceParser {
     }
 }
 
-fn dilate_max_f32(src: &[f32], width: usize, height: usize, rad: usize) -> Vec<f32> {
-    let plane = width * height;
-    let mut horiz = vec![0.0f32; plane];
-    for y in 0..height {
-        let row = y * width;
-        for x in 0..width {
-            let x0 = x.saturating_sub(rad);
-            let x1 = (x + rad).min(width - 1);
-            let mut best = 0.0f32;
-            for xx in x0..=x1 {
-                best = best.max(src[row + xx]);
-            }
-            horiz[row + x] = best;
-        }
-    }
-    let mut out = vec![0.0f32; plane];
-    for y in 0..height {
-        let y0 = y.saturating_sub(rad);
-        let y1 = (y + rad).min(height - 1);
-        let row = y * width;
-        for x in 0..width {
-            let mut best = 0.0f32;
-            for yy in y0..=y1 {
-                best = best.max(horiz[yy * width + x]);
-            }
-            out[row + x] = best;
-        }
-    }
-    out
-}
-
 fn decode_face_parser_output(
     dims: &[usize],
     data: &[f32],
@@ -206,7 +175,12 @@ fn decode_face_parser_output(
         }
         if width > 0 && height > 0 && p_lash.iter().any(|&v| v > 1e-4) {
             let rad = (width / 256).clamp(1, 2);
-            p_lash_dil = Some(dilate_max_f32(&p_lash, width, height, rad));
+            use pm_render_contract::raster::{BoxWindow, Morphology};
+            p_lash_dil = Some(BoxWindow::centered(rad).mask_extrema(
+                Morphology::Dilate,
+                &p_lash,
+                [width, height],
+            ));
         }
         parts
     });

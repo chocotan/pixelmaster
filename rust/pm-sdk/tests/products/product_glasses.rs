@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -254,16 +254,7 @@ fn scene(out: &Path, name: &str, crop: Option<Rect>, band: Rect, guards: &[Rect]
             json!({"xywh":[x,y,width,height],"peak":peak}),
         )?;
         let path = out.join(format!("{name}_export.png"));
-        s.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let exported = image::open(path)?.to_rgba8();
+        let exported = qa::export_png(&mut s, &recipe(100.), &path)?;
         qa::record(
             out,
             &format!("glasses.{name}.export"),

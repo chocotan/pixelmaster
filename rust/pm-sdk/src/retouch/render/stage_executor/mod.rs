@@ -44,10 +44,6 @@ impl<'a> FrameExchange<'a> {
         let active = std::array::from_fn(|i| request.strengths[i] != 0.0);
         let schedule = crate::execution::RetouchSchedule::plan(&active, filter)
             .expect("built-in retouch stage dependency graph must be acyclic");
-        let halo = HALO
-            * (0..COUNT)
-                .filter(|&i| active[i] && is_tiled_stage(i))
-                .count() as u32;
         Self {
             request,
             exact_activation: [false; COUNT],
@@ -56,7 +52,7 @@ impl<'a> FrameExchange<'a> {
             sub,
             filter,
             completeness,
-            halo,
+            halo: ROI_STAGE_HALO,
             schedule,
             cross_geom_key: geom_key
                 .rsplit_once(':')
@@ -136,7 +132,7 @@ impl StageExchange {
     }
 }
 
-/// Already postprocessed in forward order by the registered ROI/tiled adapter.
+/// Already postprocessed in forward order by the registered adapter.
 /// Endpoint reuse never bypasses the current strength's downstream compose.
 struct ProcessedStage {
     data: StageData,
@@ -186,8 +182,7 @@ fn execute_with(
         let filtered_out = frame.filter.is_some_and(|filter| !filter[i]);
         let needs_proven_noop = filtered_out
             && matches!(frame.request.view, View::Region { .. })
-            && frame.request.strengths[i] != 0.0
-            && !spec.id.is_tiled();
+            && frame.request.strengths[i] != 0.0;
         // Pruned inactive stages bypass StageExchange/upstream allocation and CacheObservation locks,
         // while keeping canonical EXEC_ORDER diagnostics intact.
         if !schedule.included[i] && !needs_proven_noop && session.cancel.check().is_ok() {
@@ -282,7 +277,7 @@ fn execute_with(
                     let (tiles, active_px, max_delta_u8) = if status == "ran" || status == "cached" {
                         let cache_ref = session.retouch.cache(frame.request.view);
                         cache_ref
-                            .and_then(|c| c.stages[i].as_ref().map(|st| trace_stage_data_stats(&st.data, c, i)))
+                            .and_then(|c| c.stages[i].as_ref().map(|st| trace_stage_data_stats(&st.data, c)))
                             .unwrap_or((0, 0, 0))
                     } else {
                         (0, 0, 0)
@@ -379,7 +374,7 @@ fn finish_records(session: &mut Session, primary: Option<String>, fallbacks: u32
     session.diagnostics.contract.stage_providers = session.diagnostics.stages.clone();
 }
 
-fn trace_stage_data_stats(data: &StageData, cache: &Cache, stage_idx: usize) -> (usize, usize, u8) {
+fn trace_stage_data_stats(data: &StageData, _cache: &Cache) -> (usize, usize, u8) {
     match data {
         StageData::Sparse(patches) => {
             let mut active = 0usize;
@@ -425,30 +420,18 @@ fn trace_stage_data_stats(data: &StageData, cache: &Cache, stage_idx: usize) -> 
         StageData::JwV6(d) => d.trace_stats(),
         StageData::Wrinkles323(d) => d.trace_stats(),
         StageData::CwV6(d) => d.trace_stats(),
+        #[cfg(test)]
         StageData::Full(Pixels::Memory(ep)) => {
-            let mask_slot = StageId::from_index(stage_idx).and_then(|id| match id.spec().exec {
-                ExecKind::TiledFullFrame { mask_slot } => Some(mask_slot.index()),
-                _ => None,
-            });
-            let mask = mask_slot.and_then(|s| match cache.skin_masks[s].as_ref() {
-                Some(Pixels::Memory(m)) => Some(m.as_slice()),
-                _ => None,
-            });
             let mut active = 0usize;
             let mut max_u8 = 0u8;
-            let base = &cache.base.rgba;
+            let base = &_cache.base.rgba;
             let n = (ep.len() / 3).min(base.len() / 4);
             for p in 0..n {
-                let m = mask.map_or(1.0, |ms| ms[p]);
-                if m <= 0.0 {
-                    continue;
-                }
                 let ep_k = p * 3;
                 let b_k = p * 4;
                 let d = ((ep[ep_k] * 255.0 - f32::from(base[b_k])).abs())
                     .max((ep[ep_k + 1] * 255.0 - f32::from(base[b_k + 1])).abs())
-                    .max((ep[ep_k + 2] * 255.0 - f32::from(base[b_k + 2])).abs())
-                    * m;
+                    .max((ep[ep_k + 2] * 255.0 - f32::from(base[b_k + 2])).abs());
                 if d >= 1.0 {
                     active += 1;
                 }
@@ -459,6 +442,7 @@ fn trace_stage_data_stats(data: &StageData, cache: &Cache, stage_idx: usize) -> 
             }
             (1, active, max_u8)
         }
+        #[cfg(test)]
         StageData::Full(Pixels::Disk { .. }) => (1, 0, 0),
         StageData::Glasses(d) => d.trace_stats(),
         StageData::Textured(d) => d.trace_stats(),

@@ -1,6 +1,6 @@
 //! The hair silhouette must move on the requested side in the rendered image.
 //! Also compare drag grid nodes with the settled map around a real occluder.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as changed};
 
 use anyhow::{ensure, Context, Result};
 use image::{Rgba, RgbaImage};
@@ -17,13 +17,6 @@ fn recipe([master, left, right]: [f32; 3]) -> Recipe {
     r.params.hair_volume_left = left;
     r.params.hair_volume_right = right;
     r
-}
-
-fn changed(a: &RgbaImage, b: &RgbaImage, [x0, y0, x1, y1]: Rect) -> usize {
-    (y0..y1)
-        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-        .filter(|&p| (0..3).any(|c| a[p][c].abs_diff(b[p][c]) >= 3))
-        .count()
 }
 
 fn board(out: &Path, id: &str, a: &RgbaImage, b: &RgbaImage, [x0, y0, x1, y1]: Rect) -> Result<()> {

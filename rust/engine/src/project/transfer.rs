@@ -115,6 +115,7 @@ scalar_family!(
         retouch_hair_strand,
         retouch_hair_flyaway,
         retouch_hair_smooth,
+        retouch_hair_remove_frizzy,
         retouch_hair_gloss,
         retouch_hair_gray,
         retouch_hair_color_unify,
@@ -207,12 +208,20 @@ scalar_family!(
 pub fn count_beauty_makeup_diffs(src: &AdjustParams, base: &AdjustParams) -> usize {
     makeup_changes(src, base)
         + legacy_makeup_changes(src, base)
+        + usize::from(src.eyelight_rotation_sides != base.eyelight_rotation_sides)
+        + usize::from(src.eyelight_offset_x_sides != base.eyelight_offset_x_sides)
+        + usize::from(src.eyelight_offset_y_sides != base.eyelight_offset_y_sides)
+        + usize::from(src.eyelight_flip_sides != base.eyelight_flip_sides)
         + usize::from(src.makeup_presets != base.makeup_presets)
         + usize::from(src.hair_color_catalog != base.hair_color_catalog)
 }
 
 pub fn copy_beauty_makeup(dst: &mut AdjustParams, src: &AdjustParams) {
     copy_cosmetics(dst, src);
+    dst.eyelight_rotation_sides = src.eyelight_rotation_sides;
+    dst.eyelight_offset_x_sides = src.eyelight_offset_x_sides;
+    dst.eyelight_offset_y_sides = src.eyelight_offset_y_sides;
+    dst.eyelight_flip_sides = src.eyelight_flip_sides;
     dst.hair_color_catalog = src.hair_color_catalog;
     dst.makeup_presets = src.makeup_presets;
     if src.makeup_presets.is_some() {
@@ -356,7 +365,11 @@ scalar_family!(
         slim_neck,
         swan_neck,
         right_shoulder,
+        right_shoulder_left,
+        right_shoulder_right,
         shoulder_width,
+        shoulder_width_left,
+        shoulder_width_right,
         slim_arm,
         chest_enlarge,
         chest_lift,

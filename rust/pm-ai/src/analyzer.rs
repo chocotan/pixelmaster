@@ -39,7 +39,7 @@ type Slots = [i32; PERSON_SLOTS];
 type Previews = [Option<Vec<u8>>; PERSON_SLOTS];
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm194-ext52-v2+dfine-s-obj2coco-040+rtmpose-m-body7-simcc+body-parsing-v5-or-clean30+segnext22-protected+eye-white-iris-v1+face-smooth-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+scrfd-dark-proxy-v1+pose-head-rescue-v1+lm194-primary-v1+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v2-garment+owners50-roi1+clean30-bilinear-v1+pipeline-v65-clean-models+aux-eyelash-skin-excl-v1+fluency-hair-excl-v1+neck-ext-v3-arm-guard+fine-body-hair-owner-v1+synthetic-head-check-v1";
+    "scrfd_2.5g+lm194-ext52-v2+dfine-s-obj2coco-040+rtmpose-m-body7-simcc+body-parsing-v5-or-clean30+segnext22-protected+eye-white-iris-v1+face-smooth-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+scrfd-dark-proxy-v1+pose-head-rescue-v1+lm194-primary-v1+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v2-garment+owners50-roi1+clean30-bilinear-v1+pipeline-v65-clean-models+aux-eyelash-skin-excl-v1+fluency-hair-excl-v1+neck-ext-v3-arm-guard+fine-body-hair-owner-v1+synthetic-head-check-v1+aux-beard-roi-v1";
 
 /// Analysis material scope: base person/face/clothes parsing vs full body-shaping materials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -411,12 +411,13 @@ impl NativePhotoAnalyzer {
                     }
                 };
                 trace::event("face_coverage", || {
-                    use crate::parser::{SOFT_ALL_FACE, SOFT_FACE_SKIN};
+                    use crate::parser::{AUX_BEARD, SOFT_ALL_FACE, SOFT_FACE_SKIN};
                     let pixels = |part: usize| mask.soft_parts.iter().filter(|p| p[part] >= 128).count();
                     json!({
                         "slot":slot, "face_index":face_index, "rect":mask.rect,
                         "width":mask.width, "height":mask.height,
                         "face_px_50":pixels(SOFT_ALL_FACE), "skin_px_50":pixels(SOFT_FACE_SKIN),
+                        "beard_px_50":mask.aux_parts.as_ref().map(|parts| parts.iter().filter(|p| p[AUX_BEARD] >= 128).count()),
                     })
                 });
                 let set = instances.set_face_mask(slot, mask, body_slots[slot] == face_index);

@@ -163,8 +163,7 @@ pub fn cases() -> Vec<Case> {
         })
         .collect()
 }
-/// Deterministic tensor fixture, not a model replacement. Both GPU and real AOT
-/// consume these exact millionfold camera-RGB values for algorithm-level parity.
+/// Deterministic millionfold camera-RGB input shared by the GPU and saved stage comparisons.
 pub fn prediction(input: &[f32], kind: u32, index: usize) -> Vec<f32> {
     let mut out = vec![0.0; 3 * 1024 * 1024];
     for c in 0..3 {

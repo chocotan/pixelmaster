@@ -1,12 +1,10 @@
 use super::*;
-use crate::export::OutputContract;
-use pm_render_contract::{render_parameter_index as ix, RenderParameterBlock};
+use crate::export::{ExportFormat, OutputContract};
 fn contract(ev: f32) -> (OutputContract, NativeHdrParams) {
-    let mut block = RenderParameterBlock::default();
-    block.set(ix::HDR_ENABLED, 1.);
-    block.set(ix::EXPORT_HDR, 1.);
-    block.set(ix::HDR_MAX_EV, ev);
-    (OutputContract::from_parameters(&block).unwrap(), NativeHdrParams::new(true, ev, true, [0.; 6]).unwrap())
+    (
+        OutputContract::from_controls(ExportFormat::HdrRgba32Float, true, ev, [0.; 6]).unwrap(),
+        NativeHdrParams::new(true, ev, true, [0.; 6]).unwrap(),
+    )
 }
 fn parameters(size: [u32; 2]) -> RenderParams {
     RenderParams { geometry: crate::uniforms::geometry::GeometryParams {
@@ -110,7 +108,7 @@ fn gpu_hdr_active_whole_tile_float_and_alpha_exact() {
 fn hdr_output_and_companion_must_agree() {
     let (output, hdr) = contract(3.);
     output::validate_hdr(output, &hdr).unwrap();
-    let sdr = OutputContract::from_parameters(&Default::default()).unwrap();
+    let sdr = OutputContract::from_controls(ExportFormat::SdrRgba8, false, 0., [0.; 6]).unwrap();
     assert!(output::validate_hdr(sdr, &hdr).is_err());
     assert!(output::validate_hdr(output, &contract(1.).1).is_err());
     assert!(output::validate_hdr(output, &NativeHdrParams::new(true, 3., false, [0.; 6]).unwrap()).is_err());

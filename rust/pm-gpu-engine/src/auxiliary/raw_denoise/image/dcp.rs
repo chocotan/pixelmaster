@@ -2,7 +2,7 @@ use super::super::{finite,RawDenoisePass,RawJobKey,RawResources};
 use crate::raw_publication::dcp::DcpPass;
 use anyhow::{ensure,Result};
 impl RawDenoisePass {
-    /// Retained cleaned is pre-DCP F32 linear sRGB, after Halide-equivalent WB/camera
+    /// Retained cleaned is pre-DCP F32 linear sRGB, after WB/camera
     /// development. Apply the profile exactly once before blending with profiled original.
     pub fn blend_profiled_cleaned<'a>(
         &self,device:&wgpu::Device,queue:&wgpu::Queue,r:&'a mut RawResources,

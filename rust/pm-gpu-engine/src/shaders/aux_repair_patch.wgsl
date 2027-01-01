@@ -1,4 +1,4 @@
-// Native graph/remove.h::spot + patch. Gaussian support is exact ceil(3*sigma).
+// Spot and patch repair. Gaussian support extends to ceil(3*sigma).
 struct Params {
     extent: vec4<u32>, roi: vec4<u32>, gather: vec4<i32>, operation: vec4<u32>,
     brush: vec4<f32>, offset_eye: vec4<f32>, eye: vec4<f32>, flags: vec4<u32>,

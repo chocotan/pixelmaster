@@ -14,8 +14,6 @@ mod faults;
 mod identities;
 #[path = "profile_tests.rs"]
 mod profiles;
-#[path = "reference_tests.rs"]
-mod reference;
 #[path = "pristine_tests.rs"]
 mod pristine;
 

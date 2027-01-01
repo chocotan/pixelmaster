@@ -1,6 +1,9 @@
 //! Own pm_body_condition_inputs_v1 RGB8 + five f32 SDK/SCRFD-order points.
 //! No teacher/MNN, bbox, orientation guessing or no-face defaults. See model README.
 
+#[path = "body_input/rgb.rs"]
+mod rgb;
+
 pub const VERSION: &str = "pm_body_condition_inputs_v1";
 pub const SIZE: usize = 96;
 const TEMPLATE: [[f64; 2]; 5] = [
@@ -67,22 +70,26 @@ pub fn matrix_dest_to_source(
     }
     let (a, b) = (real / denominator, imaginary / denominator);
     let scale = (a * a + b * b).sqrt();
-    let span = 96.0 * scale - 1.0;
+    let chip_side = SIZE as f64;
+    let chip_center = chip_side * 0.5;
+    let last_pixel = chip_side - 1.0;
+    let pixel_center = 0.5 * last_pixel;
+    let span = chip_side * scale - 1.0;
     if !scale.is_finite() || scale <= 1e-12 || span.abs() <= 1e-12 {
         return Err("degenerate similarity/chip span");
     }
     let (shift_x, shift_y) = (ux - (a * tx - b * ty), uy - (b * tx + a * ty));
-    let center_x = (a * 48.0 - b * 48.0) + shift_x;
-    let center_y = (b * 48.0 + a * 48.0) + shift_y;
-    let (step, r, i) = (span / 95.0, a / scale, b / scale);
+    let center_x = (a * chip_center - b * chip_center) + shift_x;
+    let center_y = (b * chip_center + a * chip_center) + shift_y;
+    let (step, r, i) = (span / last_pixel, a / scale, b / scale);
     let (xx, xy, yx, yy) = (step * r, step * (-i), step * i, step * r);
     let chip = [
         xx as f32,
         xy as f32,
-        (center_x - (xx * 47.5 + xy * 47.5)) as f32,
+        (center_x - (xx * pixel_center + xy * pixel_center)) as f32,
         yx as f32,
         yy as f32,
-        (center_y - (yx * 47.5 + yy * 47.5)) as f32,
+        (center_y - (yx * pixel_center + yy * pixel_center)) as f32,
     ];
     let mut matrix = [0.0f32; 6];
     for (row, dimension) in [width, height].iter().enumerate() {
@@ -107,37 +114,24 @@ pub fn prepare_inputs(
     points: &[[f32; 2]; 5],
 ) -> Result<PreparedInputs, &'static str> {
     let matrix = matrix_dest_to_source(points, width, height)?;
-    let length = width
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or("source length overflow")?;
+    let length = rgb::byte_len(width, height).ok_or("source length overflow")?;
     if rgb.len() != length {
         return Err("source length must equal width*height*3");
     }
-    let m = matrix.map(|value| value as f64);
-    let mut image_u8 = vec![0u8; 3 * SIZE * SIZE];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let sx =
-                ((m[0] * (x as f64) + m[1] * (y as f64)) + m[2]).clamp(0.0, (width - 1) as f64);
-            let sy =
-                ((m[3] * (x as f64) + m[4] * (y as f64)) + m[5]).clamp(0.0, (height - 1) as f64);
-            let (ix, iy) = (sx.floor() as usize, sy.floor() as usize);
-            let (nx, ny) = ((ix + 1).min(width - 1), (iy + 1).min(height - 1));
-            let (fx, fy) = (sx - ix as f64, sy - iy as f64);
-            for c in 0..3 {
-                let at = |px, py| rgb[(py * width + px) * 3 + c] as f64;
-                let top = at(ix, iy) * (1.0 - fx) + at(nx, iy) * fx;
-                let bottom = at(ix, ny) * (1.0 - fx) + at(nx, ny) * fx;
-                image_u8[c * SIZE * SIZE + y * SIZE + x] =
-                    (top * (1.0 - fy) + bottom * fy + 0.5).floor() as u8;
-            }
-        }
-    }
-    let image = image_u8
-        .iter()
-        .map(|value| (*value as f32) * (1.0f32 / 255.0f32))
-        .collect();
+    let m = matrix.map(f64::from);
+    let pixels = rgb.as_chunks::<3>().0;
+    let image_u8 = rgb::planes(
+        [SIZE, SIZE],
+        |x, y| {
+            let (x, y) = (x as f64, y as f64);
+            [
+                (m[0] * x + m[1] * y + m[2]).clamp(0.0, (width - 1) as f64),
+                (m[3] * x + m[4] * y + m[5]).clamp(0.0, (height - 1) as f64),
+            ]
+        },
+        |x, y| pixels[(y as usize).min(height - 1) * width + (x as usize).min(width - 1)],
+    );
+    let image = image_u8.iter().map(|&value| f32::from(value) * rgb::INV_255).collect();
     Ok(PreparedInputs {
         image,
         image_u8,

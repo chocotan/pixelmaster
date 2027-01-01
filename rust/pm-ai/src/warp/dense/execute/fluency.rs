@@ -1,8 +1,10 @@
 //! 90115 is one backward displacement stage shared by all selected faces.
 //! The model already smooths the 512² vectors. Keep the raw analysis immutable.
+mod overlap;
 use super::{Face, FaceFrame, PhotoAnalysis, SemanticWarpGuard};
 use crate::body_parser::LocalToneSemantic;
 use crate::face_flow::FaceFlowField;
+use overlap::Overlap;
 use pm_render_contract::semantics::Bank;
 use std::borrow::Cow;
 
@@ -23,19 +25,35 @@ pub(super) struct Fluency<'a> {
     grid: [f32; 2],
     bank: Option<Bank<'a>>,
     proxy: [usize; 2],
+    overlap: Overlap,
 }
 
 impl<'a> Fluency<'a> {
     pub(super) fn new(
         analysis: &'a PhotoAnalysis,
         active: Option<usize>,
-        strength: f32,
+        face_fluency: f32,
         guard: Option<&'a SemanticWarpGuard>,
         guard_scale: [f32; 2],
     ) -> Self {
+        let strength = (face_fluency / 100.0).clamp(0.0, 1.0);
         let source = [analysis.source_width as f32, analysis.source_height as f32];
         let grid = [analysis.source_width, analysis.source_height].map(|v| (v / 4).max(1) as f32);
         let mut faces = Vec::new();
+        // A face excluded by the recipe can still occlude an edited face.
+        // Build the shared overlap from detections before filtering writers.
+        let overlap = if strength > 0.
+            && analysis.context.faces.len() > 1
+            && analysis
+                .face_smooth_flows
+                .iter()
+                .flatten()
+                .any(|f| f.width >= 512)
+        {
+            Overlap::prepare(&analysis.context.faces, source)
+        } else {
+            Overlap::default()
+        };
         let bank =
             if strength > 0. && (analysis.context.faces.len() > 1 || analysis.person_count > 1) {
                 analysis.bank()
@@ -59,10 +77,14 @@ impl<'a> Fluency<'a> {
                 } else {
                     Cow::Owned(flow.smoothed_residual_field())
                 };
+                // Body-only slots and missing/degenerate contours still need
+                // the original conservative instance coverage.
                 let other_slots = (0..bank.map_or(0, Bank::slots))
                     .filter(|&s| {
                         owners[s] != index as i32
                             && (owners[s] >= 0 || s < analysis.person_count as usize)
+                            && !(overlap.valid(index)
+                                && usize::try_from(owners[s]).is_ok_and(|i| overlap.valid(i)))
                     })
                     .collect();
                 faces.push(Projection {
@@ -82,11 +104,16 @@ impl<'a> Fluency<'a> {
             source,
             grid,
             bank,
+            overlap,
             proxy: [
                 analysis.proxy_width as usize,
                 analysis.proxy_height as usize,
             ],
         }
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.strength > 0.
     }
 
     pub(super) fn owns(&self, index: usize) -> bool {
@@ -99,6 +126,18 @@ impl<'a> Fluency<'a> {
 
     #[inline]
     fn neighbor_keep(&self, p: &Projection, x: f32, y: f32) -> f32 {
+        if !self.overlap.valid(p.index) {
+            return self.instance_keep(p, x, y);
+        }
+        let geometric = self.overlap.keep([x, y], self.source);
+        if p.other_slots.is_empty() {
+            return geometric;
+        }
+        geometric.min(self.instance_keep(p, x, y))
+    }
+
+    #[inline]
+    fn instance_keep(&self, p: &Projection, x: f32, y: f32) -> f32 {
         let Some(bank) = self.bank else { return 1. };
         let [pw, ph] = self.proxy;
         let u = ((x + 0.5) * pw as f32 / self.source[0] - 0.5).clamp(0.0, (pw - 1) as f32);

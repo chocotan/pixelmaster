@@ -5,14 +5,14 @@ mod exit;
 use super::*;
 use crate::{
     ai_remove::{PanelEvent, SubmitSpec},
-    i18n::{is_en, tr},
+    i18n::tr,
 };
 use pm_sdk::CancellationToken;
 
 impl Desktop {
     pub(super) fn toggle_ai_remove(&mut self) {
         if self.editor.activity.is_ai_removing() {
-            self.finish_exclusive_activity(true);
+            self.settle_activity();
             return;
         }
         if self.editor.is_modal_busy()
@@ -22,7 +22,7 @@ impl Desktop {
         {
             return;
         }
-        if !self.finish_exclusive_activity(true) {
+        if !self.settle_activity() {
             return;
         }
         self.commit(None);
@@ -43,11 +43,11 @@ impl Desktop {
         self.error = None;
     }
 
-    fn finish_ai_remove(&mut self, accept: bool) -> bool {
+    pub(super) fn finish_ai_remove(&mut self, decision: ToolDecision) -> bool {
         if !self.editor.activity.is_ai_removing() {
             return true;
         }
-        if accept && self.editor.ai_remove.is_busy() {
+        if decision == ToolDecision::Apply && self.editor.ai_remove.is_busy() {
             self.error = Some(tr("AI 消除正在处理中，请稍候或先点击「取消任务」").into());
             return false;
         }
@@ -65,7 +65,7 @@ impl Desktop {
         self.worker.reset_ai_remove_photo();
         self.worker.unload_ai_remove_models();
 
-        if !accept {
+        if decision == ToolDecision::Discard {
             if let Some(photo) = self
                 .doc
                 .as_mut()
@@ -90,11 +90,16 @@ impl Desktop {
         self.editor.ai_remove.poll_availability();
         // Restoring the photo changes the SDK repair revision, even with the inspector hidden.
         if !self.editor.restore_tools && self.editor.info.is_some() && !self.editor.tool_pending {
-            if let Some(spec) = self.editor.ai_remove.next_mask_edit() {
-                self.submit_ai_remove(ctx, spec);
-            } else if let Some(spec) = self.editor.ai_remove.next_queued_spec() {
-                self.submit_ai_remove(ctx, spec);
-            }
+            self.advance_ai_remove(ctx, None);
+        }
+    }
+
+    fn advance_ai_remove(&mut self, ctx: &egui::Context, follow_up: Option<SubmitSpec>) {
+        // An immediate continuation owns the mask before replay and later brush input.
+        let tool = &mut self.editor.ai_remove;
+        let next = follow_up.or_else(|| tool.next_mask_edit()).or_else(|| tool.next_queued_spec());
+        if let Some(spec) = next {
+            self.submit_ai_remove(ctx, spec);
         }
     }
 
@@ -106,7 +111,7 @@ impl Desktop {
                 .as_ref()
                 .is_some_and(|i| i.ai_analysis.is_some());
         self.editor.ai_remove.analysis_ready = analysis_ready;
-        self.editor.ai_remove.analysis_pending = self.editor.tools.local_masks_pending;
+        self.editor.ai_remove.analysis_pending = self.editor.analysis_pending();
         let footer_h = self.tool_footer_height();
         if let Some(ev) = self.editor.ai_remove.panel(ui, footer_h) {
             self.handle_ai_remove_event(ui.ctx(), ev);
@@ -133,17 +138,9 @@ impl Desktop {
                 self.editor.ai_remove.recheck_models(&self.worker);
             }
             PanelEvent::RequestAnalysis => {
-                if !self.editor.tools.local_masks_pending {
-                    let interest = CancellationToken::default();
-                    if let Err(err) = self.worker.analyze(self.editor.source, false, interest) {
-                        self.error = Some(if is_en() {
-                            format!("Failed to start portrait subject detection · {err:#}")
-                        } else {
-                            format!("无法启动人像主体识别 · {err:#}")
-                        });
-                    } else {
-                        self.editor.tools.local_masks_pending = true;
-                        self.editor.ai_remove.analysis_pending = true;
+                if !self.editor.analysis_pending() {
+                    if let Err(err) = self.editor.start_analysis(&self.worker, false, CancellationToken::default()) {
+                        self.error = Some(format!("{} · {err:#}", tr("无法启动人像主体识别")));
                     }
                 }
             }
@@ -268,13 +265,7 @@ impl Desktop {
                 }
             }
         }
-        if let Some(follow_up) = effect.follow_up {
-            self.submit_ai_remove(ctx, follow_up);
-        } else if let Some(next) = self.editor.ai_remove.next_mask_edit() {
-            self.submit_ai_remove(ctx, next);
-        } else if let Some(queued) = self.editor.ai_remove.next_queued_spec() {
-            self.submit_ai_remove(ctx, queued);
-        }
+        self.advance_ai_remove(ctx, effect.follow_up);
         ctx.request_repaint();
     }
 }

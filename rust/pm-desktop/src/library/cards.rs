@@ -63,6 +63,14 @@ fn empty(ui: &Ui, r: Rect, p: Palette, searching: bool) -> bool {
     false
 }
 
+fn photo_count(count: usize) -> String {
+    if is_en() {
+        format!("{count} photos")
+    } else {
+        format!("{count} 张")
+    }
+}
+
 fn format_modified(time: std::time::SystemTime) -> String {
     let secs = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let mut day = secs / 86400;
@@ -193,11 +201,7 @@ impl Library {
             let open = target(
                 ui,
                 cover,
-                &if is_en() {
-                    format!("Open project {name}")
-                } else {
-                    format!("打开项目 {name}")
-                },
+                &format!("{} {name}", tr("打开项目")),
                 readable,
             );
             if readable && open.clicked() {
@@ -235,11 +239,7 @@ impl Library {
                     ui.painter().rect_filled(cover, corners, p.gallery_well);
                     let (glyph, label, color) = match (&item.photos, result) {
                         (Err(e), _) => {
-                            open.on_hover_text(if is_en() {
-                                format!("Project file is damaged or unreadable: {e}")
-                            } else {
-                                format!("工程文件已损坏或无法读取：{e}")
-                            });
+                            open.on_hover_text(format!("{}{e}", tr("工程文件已损坏或无法读取：")));
                             ("circle-alert", "无法读取项目", p.danger)
                         }
                         (_, Some(Err(e))) => {
@@ -305,11 +305,7 @@ impl Library {
             }
             if let Ok(photos) = &item.photos {
                 let count = ui.painter().layout_no_wrap(
-                    if is_en() {
-                        format!("{} photos", photos.count)
-                    } else {
-                        format!("{} 张", photos.count)
-                    },
+                    photo_count(photos.count),
                     FontId::monospace(12.),
                     Color32::WHITE,
                 );
@@ -415,11 +411,7 @@ impl Library {
                 let open = target(
                     ui,
                     click_rect,
-                    &if is_en() {
-                        format!("Open project {name}")
-                    } else {
-                        format!("打开项目 {name}")
-                    },
+                    &format!("{} {name}", tr("打开项目")),
                     readable,
                 );
                 if readable && open.clicked() {
@@ -440,11 +432,7 @@ impl Library {
                     },
                 );
                 let sub = if let Err(e) = &item.photos {
-                    if is_en() {
-                        format!("Damaged project: {e}")
-                    } else {
-                        format!("工程损坏：{e}")
-                    }
+                    format!("{}{e}", tr("工程损坏："))
                 } else if item.cover_missing {
                     let folder = item
                         .cover_folder
@@ -476,17 +464,11 @@ impl Library {
                 );
                 if let Ok(photos) = &item.photos {
                     let count_x = width - actions_w - meta_w - 8.;
-                    let count_text = if is_en() {
-                        if item.has_autosave {
-                            format!("{} photos · Recoverable", photos.count)
-                        } else {
-                            format!("{} photos", photos.count)
-                        }
-                    } else if item.has_autosave {
-                        format!("{} 张 · 可恢复", photos.count)
-                    } else {
-                        format!("{} 张", photos.count)
-                    };
+                    let mut count_text = photo_count(photos.count);
+                    if item.has_autosave {
+                        count_text.push_str(" · ");
+                        count_text.push_str(tr("可恢复"));
+                    }
                     text(
                         ui,
                         row.min + vec2(count_x, 20.),

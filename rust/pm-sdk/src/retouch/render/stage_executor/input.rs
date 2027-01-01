@@ -48,11 +48,10 @@ impl RunningInput {
             .context("retouch cache missing during input preparation")?;
         // Native face stages also consume preceding edits. Their ROI fetch
         // adds the ordered change to the HD base.
-        let need_running = registry::needs_ordered_input(stage.index(), request.strengths)
-            && ensure_base_rgb_f32(cache);
-        let rgb = if need_running {
+        let need_running = registry::needs_ordered_input(stage.index(), request.strengths);
+        let rgb = if need_running && ensure_base_rgb_f32(cache) {
             if self.rgb.is_none() {
-                self.rgb = Some(cache.base_rgb_f32.as_ref().unwrap().clone());
+                self.rgb = Some(cache.base_rgb_f32.as_ref().context("ordered RGB base missing")?.clone());
                 self.applied_until = 0;
             }
             if let Some(buf) = self.rgb.as_mut() {
@@ -92,6 +91,22 @@ impl RunningInput {
             }
             self.rgb.as_deref()
         } else {
+            if need_running && self.applied_until < stage.input_end() {
+                // No full-frame staging buffer. Prepare native gains once,
+                // then let each consumer project just the rows it reads.
+                let stop = stage.input_end();
+                prepare_row_stages(
+                    &mut cache.stages,
+                    &EXEC_ORDER[self.applied_until..stop],
+                    request.strengths,
+                    frame.sub,
+                    cache.features.as_ref(),
+                    request.view,
+                    !request.interactive,
+                    &session.cancel,
+                )?;
+                self.applied_until = stop;
+            }
             None
         };
         let input = StageInput {

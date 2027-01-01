@@ -1,296 +1,284 @@
-# 57 阶段本地 AI 人像精修 DAG、双网协同管线与高低频肤质保护引擎
+# 本地人像精修引擎
 
-商业人像精修在面对 45MP–100MP 全画幅 RAW 原片与多人合影时，长期受困于三组核心工程矛盾：
-一是**数十项局部修图神经网络串联引发的推理延迟与显存峰值爆炸**；
-二是**传统磨皮去瑕对原生毛孔高频肌理、肤色色相及既有彩妆层次的破坏**；
-三是**单一端到端网络在复杂结构部位（衣物大折痕与织物印花、多层眼皮褶皱、镜片镀膜反光与深色瞳孔、疲态眼袋与笑眼卧蚕、大偏航角下颌线）上的频段耦合失真**。
+PixelMaster 在 SDK 中登记了 **57 个精修阶段**。一个阶段描述一项可调效果怎样获取输入、处理像素和交付结果。多个阶段可以共享一次模型预测，一个阶段也可以依次运行多个模型。下文以实际执行顺序介绍人物归属、缓存失效、保护蒙版和回贴规则。
 
-PixelMaster Studio 在 `rust/pm-sdk/src/retouch/`、`rust/pm-ai/src/` 与 `rust/pm-gpu-engine/src/shaders/` 中构建了全本地、零云端依赖的声明式 AI 人像精修与程序化美妆引擎，在消费级硬件上同时达成影楼级像素保真与微秒级滑杆响应。
+**定位问题时先看像素在哪里发生变化。** 例如，瘦脸后发束移动，应先检查几何映射和轮廓约束。发束位置没变但被磨皮抹平，应检查精修阶段的皮肤覆盖、头发排除和回贴采样。只有预览缩放或局部视口出现偏移时，再比较原图、模型和目标画布的像素中心。几何实现见[面部与全身塑形](geometric-sculpting-and-liquify.md)。
 
-> [!IMPORTANT]
-> **核心技术壁垒速览**
-> 1. **按需剪枝的 57 阶段 `DomainMask` 精修 DAG**：以 6 位语义像素域掩码与 7 区 `WarpZoneMask` 解剖形变足迹精确刻画阶段依赖；零强度节点 `O(1)` 恒等短路，互不交叠的像素域自动合并波次调度，局部五官微调绝不触发无关皮肤或发丝模型重推。
-> 2. **两级缓存边界与微秒级滑杆混合**：`StageCacheBoundary` 将几何语义准备态与有序上游像素态严格分离，仅缓存满强度（`degree = 100`）端点残差；拖动强度或子滑杆全程**零 ONNX Runtime 推理**，由 `retouch_composite.wgsl` 单次 GPU 提交完成 11 种混合策略与 L3 线性光调色传递。
-> 3. **4 人合影批调度与 `PersonRole` 分角色自适应精修**：结合 `person_role.onnx`（女/男/童/长辈）将 57 个阶段映射至 8 大功能类别乘子，对最多 4 个人物槽位实施 `B <= 4` 同尺寸 ROI 批推理与合成期分角色调制，实现儿童零磨皮零瘦脸保护、男士哑光去油零妆感及长辈自然留纹。
-> 4. **毛孔级肌理保留的 `768²` 双中性灰与多头祛瑕**：6 通道多头解耦祛斑祛痘支持痘印、色斑与原生高频毛孔三路独立合成；`768²` 平光/立体双中性灰磨皮配合 GPU 5 层定点 YCC 定向水润金字塔，在匀净肤质的同时实现零色偏骨相塑光。
-> 5. **五组高难部位双阶段 / 多视角协同神经网络与 S6 程序化美妆**：通过“折痕引导 + 纹理修复”“原褶抹除 + 曲线生成”“5 维佩戴门控 + 炫光剥离”“眼袋双头修复 + 卧蚕概率保护”与“欧拉偏航角三路下颌线 + 颈颌双网”攻克结构与微纹理解耦难题；在 `FaceDeoil` 锚点单次回滚原生彩妆后，衔接 `s6_*.wgsl` 实时渲染 72 三角形虹膜网格眼神光与姿态贴合彩妆。
+## 1. 请求、阶段与人物
 
-<p align="center">
-  <img src="assets/ch05-retouch-57stage-dag.svg" alt="57 阶段 6 组 DomainMask 精修 DAG、两级缓存边界与 S3/S6 光学美妆架构" width="960" />
-  <br />
-  <sub><i>图 5.1：57 阶段 6 组 DomainMask 精修 DAG、两级缓存边界（0 ms ORT 滑杆混合）、单锚点妆容回滚与 S3/S6 WGSL 渲染总览</i></sub>
-</p>
+### 1.1 两层调度与 57 个阶段的执行顺序
 
----
+[请求执行器](../../rust/pm-sdk/src/execution/stage.rs)用 `RenderStage` 声明基础材料的依赖和生产者。请求校验、源图、合并分析与语义视图准备完成后，渲染命令按准备、渲染、叠图、手工工具、重采样、直方图和发布的顺序推进。精修在渲染过程中运行，执行记录写入当前请求的 [`RenderExchange`](../../rust/pm-sdk/src/execution/exchange.rs)。一次请求中的分块共用这份上下文。
 
-## 1. 需求反推的 57 阶段精修 DAG、两级缓存与多人角色路由
+[精修注册表](../../rust/pm-sdk/src/retouch/registry.rs)为每个 `StageId` 登记稳定编号和 `Retouch/<名称>` 组件名。[`STAGE_SPECS`](../../rust/pm-sdk/src/retouch/registry/catalog.rs)按编号索引，[`EXEC_ORDER_IDS`](../../rust/pm-sdk/src/retouch/registry/dependencies.rs)给出模型读取上游像素的顺序。编译时检查编号连续、表项对齐，且每个阶段在执行序列中恰好出现一次。
 
-### 1.1 拓扑域隔离、六大解剖执行组与 57 阶段完整拓扑契约
+下表从 0 开始按**执行位置**列出所有阶段。分行只为便于查找。比如 `FaceBlemish` 的稳定编号是 42，执行位置是 17。
 
-[阶段定义](../../rust/pm-sdk/src/retouch/registry.rs)保留 57 个稳定的 `StageId`。编号用于索引和兼容旧数据，表中的 `#` 表示执行位置。[登记表](../../rust/pm-sdk/src/retouch/registry/catalog.rs) 按编号保存 `STAGE_SPECS`，[依赖关系](../../rust/pm-sdk/src/retouch/registry/dependencies.rs) 按 `EXEC_ORDER_IDS` 给出执行顺序。编译时检查编号连续、表项对齐，每个阶段在序列中恰好出现一次。
+| 执行位置 | 阶段，按从左到右的顺序 | 关键依赖 |
+|---|---|---|
+| 0–4 | `ClothesWrinkle` → `ArmpitFold` → `DoubleChin` → `JawlineEnhance` → `DoubleChinShadow` | 双下巴折痕和阴影分处下颌线前后，阴影还读取下颌线强度。 |
+| 5–11 | `HairColPos` → `HairColNeg` → `HairGray` → `HairFlyaway` → `HairStrand` → `HairSmooth` → `HairGloss` | 匀发色按正负号选一路。两种碎发处理共用前级输入。 |
+| 12–16 | `FaceSkinUnify` → `BodySkinUnify` → `HairPart` → `NeckWrinkles` → `StretchMarks` | 身体匀色可读取同一人物的脸部参考。 |
+| 17–19 | `FaceBlemish` → `FaceMole` → `TattooRemove` | 祛痣之后结算祛瑕组的保护。 |
+| 20–25 | `HandVeins` → `HandNeutral` → `BodyBlemish` → `BodyBlemishDeep` → `BodyNeutralGray` → `FootVeins` | 手部处理先于身体中性灰。 |
+| 26–33 | `CrowFeet` → `ForeheadWrinkles` → `FrownWrinkles` → `NasalWrinkles` → `CheekWrinkles` → `PerioralWrinkles` → `NasolabialFolds` → `MarionetteLines` | 八区共享祛纹输入，联合投影后结算本组胡型保护。 |
+| 34–39 | `EyeDarkCircles` → `EyeBag` → `EyeAegyosalRemove` → `EyelidTape` → `BeardStubble` → `BeardShadow` | 卧蚕保留调制祛眼袋。主动祛胡渣先于祛胡青。 |
+| 40–46 | `FaceTexturedSmooth` → `FaceNeutralGrayFlat` → `FaceNeutralGrayStereo` → `FaceFeatureLighting` → `FaceContourLighting` → `Plump` → `FaceDeoil` | 联合立体模型和独立光影阶段择一路。去油后结束面部保护组。 |
+| 47–51 | `EyelidEnhance` → `EyeRedness` → `EyeWhiten` → `LipWrinkles` → `MakeupRemoval` | 眼白与祛红血丝共用输入。主动卸妆位于护妆组之后。 |
+| 52–56 | `TeethRepair` → `TeethBlemish` → `TeethEdge` → `GlassesGlare` → `ClavicleEnhance` | 牙齿横带可传递前次结果。眼镜与锁骨独立判断覆盖。 |
 
-`DomainMask` 覆盖面部皮肤、身体皮肤、眼睛、牙齿、头发和服装。额外的 `FACE_TONE_REFERENCE` 表示身体肤色统一会读取脸部参考色。相交的阶段默认按顺序读取上游结果。八个去皱区域、祛红血丝与眼白、碎发与发丝分别有共享输入约定。[调度器](../../rust/pm-sdk/src/execution/plan.rs) 只为当前启用且与视口相关的阶段建立依赖图。不同执行波次描述依赖关系，具体的并发和批量大小取决于算子和设备。
+当前[强度映射](../../rust/pm-sdk/src/retouch/params.rs)保留 `EyeAegyosalRemove` 和 `EyelidTape` 的编号，两者强度恒为零。“保留卧蚕”由 `EyeBag` 的辅助分割控制。登记数量不能用来推算可操作滑杆数、模型文件数或单次推理次数。
+
+### 1.2 每个阶段共有的约定
+
+`StageSpec` 声明模型预设、区域形状、输入方向、语义域、几何影响范围、保护区、预热优先级、高清取样和 GPU 合成能力。[调度器](../../rust/pm-sdk/src/execution/plan.rs)按请求强度和视口筛选依赖，生成可并行波次。[精修执行器](../../rust/pm-sdk/src/retouch/render/stage_executor/mod.rs)仍按登记的执行顺序处理阶段。同一波次只说明依赖已满足，实际并发和批大小由算子及设备决定。
+
+`DomainMask` 包含面部皮肤、身体皮肤、眼睛、牙齿、头发和衣物六个像素域，另有 `FACE_TONE_REFERENCE` 表示脸部参考色依赖。相交阶段通常读取更早的结果。祛纹八区、两路碎发、祛红血丝与亮眼分别从各自组的同一输入估计修正。`WarpZoneMask` 记录画幅、眼、鼻、嘴、下颌脸颊、身体、头发七类几何变化。缓存失效按目标和保护区影响范围的并集计算。
+
+每个阶段用 `StageMaterialContract` 列出依赖、读取的材料和产物。精修阶段统一交付 `protectedRetouchDelta`，实际载荷可以是稀疏裁片、GPU 图集或带专用投影的阶段数据。[执行记录](../../rust/pm-sdk/src/execution/exchange.rs)中的 `Ready` 需要绑定具体产物及缓存访问结果。零强度和本次不需要的阶段记录为 `Identity`，失败或取消记录为 `Failed`。局部视口内确认无贡献的 `ProvenNoOp` 只对已验证的矩形和依赖范围有效，不能据此跳过整图处理。
 
 ```mermaid
-flowchart LR
-    subgraph PrepStage["第一级准备边界 GeometryAndSemantics"]
-        L1["L1 几何基准帧 + 194/142 关键点 + 4 人语义槽位"] --> Align["11 份 SHA-256 锁定模板 Umeyama 配准"]
-        Align --> Mask["7 区 WarpZoneMask 隔离 + 18 路原生 HD ROI 取样"]
-    end
-
-    subgraph ExecStage["第二级像素边界 OrderedUpstreamPixels"]
-        Pool["进程共享 RetouchModelPool (SHA-256 / 显存租约)"] --> Wave["57 阶段 DomainMask 波次级联 (B<=4 批推理)"]
-        Mask --> Wave
-        Wave --> Endpoint["满强度 (degree=100) 端点残差缓存 (剥离自身强度)"]
-    end
-
-    subgraph GpuStage["单次提交 GPU 合成管线 retouch_composite.wgsl"]
-        Endpoint --> Patch["composite_patch 11 模式混合 + PersonRole 乘子"]
-        Patch --> Makeup["#46 FaceDeoil 锚点单次 L1 原生彩妆回滚"]
-        Makeup --> Tex["keep_texture 自适应步长毛孔回注 + transfer_l3"]
-    end
+flowchart TD
+    A["固定请求、人物选择、几何和可用模型"] --> B["准备区域与语义蒙版"]
+    B --> C{"缓存质量、上游和覆盖均匹配？"}
+    C -->|是| G["绑定当前阶段材料"]
+    C -->|否| D["按需重放已完成的上游像素"]
+    D --> E["裁切、配准、推理和输出保护"]
+    E --> F["核对取消状态并提交材料"]
+    F --> G
+    G --> H["应用强度和子项，投影到目标画布"]
+    H --> I["在组边界按蒙版恢复入口像素"]
 ```
 
-57 个精修阶段在 `EXEC_ORDER_IDS` 中按人像空间遮挡、频段尺度与妆容回滚时序划分为六大有序功能组，其完整拓扑契约如下表所示：
+[`StageRoutes`](../../rust/pm-sdk/src/retouch/request.rs)固定一次请求使用的模型和适配器。通用端点使用[模型池](../../rust/pm-sdk/src/retouch/model_pool.rs)，专用阶段可以管理自己的会话，独立执行的阶段可接受 SDK 选定的设备。牙齿与眼镜还要检查取得的模型是否支持横带输入。显式请求所需的模型、模板或外部权重不符合接口要求时，预检或加载会报告错误。`allow_gpu_fallback` 表示该功能存在着色器处理路径，不能据此忽略损坏的模型或推理失败。
 
-| 执行序与功能组 | 组内完整有序 `StageId` 清单（共 57 阶段） | `DomainMask` 域位 | 缓存边界与合成路径 | ROI 分辨率与 `native_hd_roi` 策略 | 零掩码直通与解剖保护不变量 |
-|---|---|---|---|---|---|
-| **G1 `[0..12]`**<br>全身衣物、颈颌轮廓与发丝组（12） | `#0 ClothesWrinkle` → `#1 ArmpitFold` → `#2 DoubleChin` → `#3 JawlineEnhance` → `#4 DoubleChinShadow` → `#5 HairColPos` → `#6 HairColNeg` → `#7 HairGray` → `#8 HairFlyaway` → `#9 HairStrand` → `#10 HairSmooth` → `#11 HairGloss` | `CLOTHES`、`BODY_SKIN`、`FACE_SKIN \| BODY_SKIN`、`HAIR` | 准备态缓存 ROI/配准；`#0/#2/#3/#4/#10` 显式 `disable_gpu512()` 走原生字节域，其余驻留 `Gpu512` 图集 | `#8 HairFlyaway`、`#9 HairStrand` 启用 `native_hd_roi`（`512²` 原生 L1 高清裁片 + 预热优先级 `0/1`）；`#10` 串联 `448²→384²`；`#2/#4` 为 `576×384` | `mask == 0` 逐比特直通；衣物去褶跨槽位否决脸/发/皮；`HairStrandRefiner` `2..4 px` 腐蚀保护 `>= 9 px` 实心刘海；`FuruRefiner` 约束副乳过渡 |
-| **G2 `[12..20]`**<br>脸体肤色统一与深层祛瑕组（8） | `#12 FaceSkinUnify` → `#13 BodySkinUnify` → `#14 HairPart` → `#15 NeckWrinkles` → `#16 StretchMarks` → `#17 FaceBlemish` → `#18 FaceMole` → `#19 TattooRemove` | `FACE_SKIN`、`BODY_SKIN`、`HAIR` | `#19 TattooRemove` 声明 `disable_gpu512()`；`#15 NeckWrinkles` 以 `StageData::JwV6` 走原生字节合成；`#13` 支持 `allow_gpu_fallback` | `#17 FaceBlemish`（`512²` 6ch）与 `#18 FaceMole`（`768²`）启用 `native_hd_roi`；`#15` 旋正 `1536×1280` 颈部画布（`768×640` 粗网 + 稀疏 `128²` 细网） | 磨皮前先剥离离散色斑、深痣与纹身；`#17` 滚转睫毛椭圆护栏防误擦下睫毛；`#18` 软椭圆硬排除鼻孔/鼻中隔/眼核/唇内暗腔 |
-| **G3 `[20..26]`**<br>手足与躯干肤质组（6） | `#20 HandVeins` → `#21 HandNeutral` → `#22 BodyBlemish` → `#23 BodyBlemishDeep` → `#24 BodyNeutralGray` → `#25 FootVeins` | `BODY_SKIN` | `#25 FootVeins` 显式 `disable_gpu512()` 走原生分辨率门控；`#20..24` 驻留 `Gpu512`（`#24` 走 `MODE_BODY_NEUTRAL_GRAY_SAT`） | `#20 HandVeins`、`#21 HandNeutral`、`#22 BodyBlemish`、`#25 FootVeins` 共 4 阶段启用 `native_hd_roi`（`512²`）；`#24` 为 `768²` 双头网 | 手部中性灰排在身体中性灰前以消除腕部接缝；`#24` 单次软掩码条件化仅在 `mask <= 0` 硬门控；`#25` 原生级排除鞋履与跨人归属 |
-| **G4 `[26..40]`**<br>面部八分区去皱、眼周与胡须组（14） | `#26 CrowFeet` → `#27 ForeheadWrinkles` → `#28 FrownWrinkles` → `#29 NasalWrinkles` → `#30 CheekWrinkles` → `#31 PerioralWrinkles` → `#32 NasolabialFolds` → `#33 MarionetteLines` → `#34 EyeDarkCircles` → `#35 EyeBag` → `#36 EyeAegyosalRemove` → `#37 EyelidTape` → `#38 BeardStubble` → `#39 BeardShadow` | `FACE_SKIN`、`FACE_SKIN \| EYE`（`#37`） | `#26..33` 共用 4 槽位 `SharedFaceRun`（单次推理，8 路分区零重推）；原生 `Wrinkles323`/`Hyq`/`Qyd` 走字节域精确投影；`#34` 支持 `allow_gpu_fallback` | `#34 EyeDarkCircles` 与 `#35 EyeBag` 启用 `native_hd_roi`（`384` ROI / `1536²` 与 `1024²` LM194 配准）；8 去皱共享 `1536²→1024²` 配准画布 | `t126` 双侧鼻孔打孔防暗腔坍塌；嘴周纹硬排除红唇与口腔；`#35` 融合 `eye_aegyosal_seg`（`r=25` 平滑）保护卧蚕；`#38/#39` 支持 `MODE_QHQ_PROTECT` 保胡须 |
-| **G5 `[40..47]`**<br>面部质感、双中性灰与去油光组（7） | `#40 FaceTexturedSmooth` → `#41 FaceNeutralGrayFlat` → `#42 FaceNeutralGrayStereo` → `#43 FaceFeatureLighting` → `#44 FaceContourLighting` → `#45 Plump` → `#46 FaceDeoil` **（★ 妆容回滚锚点）** | `FACE_SKIN` | `#40/#41/#42` 声明 `disable_gpu512()` 并在 `127` 中性字节域重放；`#41/#42/#46` 支持 `allow_gpu_fallback`；**`#46` 完成后插入唯一一次 `MAKEUP_PROTECT_ANCHOR` 回滚** | `#46 FaceDeoil` 启用 `native_hd_roi`（142 点 `512×640` / 大脸 `1024×1280` 超采样）；`#40` 为 `288×384 ⊂ 320×384`；`#41/#42` 为 `768²` | `#40..42` 严格限定纯 `FaceSkin`（硬排除 `NeckSkin` 与五官）；双中性灰执行 BT.601 保色相正交分解与直流归零；锚点一次性无损恢复眼影与腮红 |
-| **G6 `[47..57]`**<br>后置美眼美唇与齿镜锁骨豁免组（10） | `#47 EyelidEnhance` → `#48 EyeRedness` → `#49 EyeWhiten` → `#50 LipWrinkles` → `#51 MakeupRemoval` → `#52 TeethRepair` → `#53 TeethBlemish` → `#54 TeethEdge` → `#55 GlassesGlare` → `#56 ClavicleEnhance` | `EYE`、`FACE_SKIN`（`#50`）、`FACE_SKIN \| EYE`（`#51/#55`）、`TEETH`、`BODY_SKIN`（`#56`） | 置于妆容回滚锚点之后免遭擦除；`#47/#55` 显式 `disable_gpu512()`，连同原生 `CwV6`/`Teeth` 走原生字节域；`#49` 支持 `allow_gpu_fallback` | `#47..50` 及 `#52..54` 共 **7 阶段**启用 `native_hd_roi`（眼部 `256²`、唇齿 `512` / 64 倍数动态横带）；`#55` 为 `256²` 门控 + `768×384` 眼带 | `#47` 巩膜/虹膜/眉毛硬归零；牙齿三网双端校验 `Teeth + OralCavity >= 0.5` 防染唇；`#55` 裸脸/墨镜短路 + 暗瞳 `< 0.22` 禁变暗；`#56` 胸颈裸肤 `< 2%` 自动跳过 |
+[区域策略](../../rust/pm-sdk/src/retouch/registry/roi.rs)分别决定普通合成、重叠归一化和高清补偿如何使用蒙版。模型已经接受软蒙版的阶段可以只检查输出是否在允许区内。多块碎发修复按累计羽化权重归一，其他需要归一化的裁片按覆盖处理。高清补偿读取模型原始蒙版，另有自己的处理顺序。这样可避免同一软边在输入、回贴和补偿中被无意重复削弱。
 
-`rust/pm-sdk/src/retouch/render/stage_executor/mod.rs` 在执行器内划定严格的两级缓存边界（`StageCacheBoundary`）：
+### 1.3 人物选择、角色与蒙版归属
 
-- **第一级准备态边界（`GeometryAndSemantics`）**：仅绑定源图几何与 `PhotoAnalysis` 版本，缓存各人物槽位 ROI 坐标、语义支持域与基于 142/194 关键点的二维闭合 Umeyama 相似变换矩阵。变换目标由 `scripts/fetch-release-models.py`（`COMPANION_PINS`）锁定字节长度与 SHA-256 的 **11 份配准模板**（10 份位于 `models/retouch/`，1 份轮廓流模板位于 `models/custom/`）驱动：
-  - **9 份 194 点二进制模板（`194 × 8 = 1552 B`）**：`face_neutral_gray.template.bin`（`768²`）、`face_wrinkles.template.bin`（`1536²`）、`eye_dark_circles.template.bin`（`1536²`）、`eyelid_gen.template.bin`（`1024²`）、`eye_bag.template.bin`（`1024²`）、`lip_wrinkles.template.bin`（`1152×1536`）、`jawline_enhance.template.bin`（`1536²`）、`double_chin.template.bin`（`1536²`）及 `models/custom/face_fluency_flow.template.bin`（`512²`）；
-  - **2 份 142 点专有模板**：`face_deoil.template.bin`（`142 × 8 = 1136 B`，`1024×1280` 宽×高规范网格）与 `face_textured_smooth.template.json`（`9000 B`，`288×384` 有效区居中左右各补 16 列零边嵌入 `[1,4,384,320]` 张量）。
-  - **形变范围与原尺寸取样**。每个阶段记录画幅、眼、鼻、嘴、下颌脸颊、身体和头发七种几何影响。缓存复用同时考虑目标区域和保护区的形变。18 个阶段登记了 `supports_native_hd_roi`。预览比源图小时，对于小于模型输入的裁片，可从原尺寸基准帧取样，保留细小瑕疵和发丝。
-- **第二级像素依赖（`OrderedUpstreamPixels`）**。可复用的模型输出与本阶段合成强度分开存放。连续编辑时，[输入准备](../../rust/pm-sdk/src/retouch/render/stage_executor/input.rs)按顺序合成所需的上游像素。大图按 [`stage_input_ordered`](../../rust/pm-sdk/src/retouch/stages/tiled.rs) 逐行处理。共享或持久化缓存还要校验实际模型、伴随模板和活跃上游生产者，避免模型更新后使用旧结果。交互近似只供拖动时显示。
+[语义库](../../rust/pm-render-contract/src/semantics.rs)每个人物槽有 17 个基础通道。稠密布局为 4 槽共 68 通道，稀疏布局用人物矩形存储，逻辑上限为 50 槽。实际处理按 `bank.slots()` 遍历。`slot_faces` 将语义槽映射到检测人脸，二者的序号可能不同。手工角色覆盖表有 16 项，按检测人脸索引。另一个独立限制来自[通用裁片推理](../../rust/pm-sdk/src/retouch/features/delta/inference.rs)，同批最多 4 个区域，偏好 CUDA 的端点一次准备 1 个区域。专用网络按各自的输入形状决定批大小。
 
-### 1.2 “功能滑杆 ≠ 权重文件 ≠ ORT 会话 ≠ 推理节点”的四层解耦
+[角色解析](../../rust/pm-ai/src/person_role.rs)优先使用有效手工覆盖，其次使用 `person_role.onnx` 的预测，缺失预测时按 `Female` 处理。可选模型读取 `face_rgb [1,3,128,128]`，输出 `role_logits`，也可带 `age_norm`。全员或指定角色筛选与当前选脸共同限定目标。关闭智能角色保护时，已选人物的倍率为 1。没有关联人脸的身体或服装槽，只有全员且未指定单脸时才取得通用倍率。
 
-为避免 UI 控件数量膨胀导致显存失控，精修子系统在控制层、资产层、会话层与调度层实现四重正交解耦：
+下表是[精修阶段分类](../../rust/pm-sdk/src/retouch/role_routing.rs)对应的智能保护倍率。表中计数包含保留编号。专用阶段可能把倍率用于准入、残差或通道增益，具体位置见后文。
 
-| 解耦层级 | 核心载体 | 架构映射关系与运行时收益 |
-|---|---|---|
-| **功能滑杆层** | `AdjustParams` / `SparseSubParams` | 多滑杆扇入同一推理产物（痘印/色斑/肌理三滑杆共用 `face_blemish`；8 去皱滑杆与左右法令纹共用单次 `face_wrinkles` 推理；五官/轮廓立体滑杆共用 `Stereo768`）；双向发色滑杆按符号单侧激活 `HairColPos` 或 `HairColNeg`，零值双侧零开销 |
-| **权重资产层** | `RETOUCH_COMPANIONS` / `REPORTLESS_RETOUCH` | 单一功能可编排多张协同 `.onnx` 与模板（13 组伴生映射 + 7 项 `ACTIVE_RETOUCH_CUSTOM`）；6 类原生 1:1 预设（共 9 张模型权重）列入 `REPORTLESS_RETOUCH`，由 `COMPANION_PINS` 直接校验字节大小与 SHA-256，免除历史 `.onnx.export.json` 侧车文件 |
-| **ORT 会话层** | `RetouchModelPool`（`model_pool.rs`） | 进程级单例池按 `(preset, graph_sha256, ext_sha256, provider, device_uuid, tiling)` 复用会话；`ForegroundLease` 原子递增代数，前台交互瞬间抢占后台 `pm-retouch-prewarm` 预热线程并联动 `GlobalGpuBudgetCoordinator` 回收显存 |
-| **推理调度层** | `prepare_masked_batch` / `role_routing.rs` | 跨最多 4 人物槽位或双侧对称器官合并同尺寸 ROI 为 `B <= 4` 批张量推理（CUDA OOM 时同卡自动降级 `B = 1` 逐项执行，严禁静默退化 CPU）；`RoleBeautyPolicy` 在合成期按角色动态缩放各人物槽位强度 |
+| 类别 | 阶段数和范围 | 女士 | 男士 | 儿童 | 长辈 |
+|---|---|---:|---:|---:|---:|
+| `SkinSmooth` | 7，质感、平光与联合立体中性灰、脸体匀色、身体和手部中性灰 | 1 | 0.45 | 0 | 0.25 |
+| `Blemish` | 8，脸部祛瑕与痣、身体两路祛瑕、妊娠纹、手足青筋、纹身 | 1 | 0.85 | 0.25 | 0.45 |
+| `Wrinkles` | 12，八区祛纹、颈纹、唇纹、双下巴两阶段 | 1 | 0.55 | 0 | 0.35 |
+| `EyeCare` | 6，黑眼圈、眼袋、祛红血丝、亮眼及两个保留编号 | 1 | 0.75 | 0.20 | 0.40 |
+| `Deoil` | 1，面部去油 | 1 | 1 | 0.30 | 0.70 |
+| `Reshape` | 3，下颌线、腋下褶皱、锁骨 | 1 | 0.25 | 0 | 0.15 |
+| `Makeup` | 5，独立五官光影、独立轮廓光影、饱满、眼皮、卸妆 | 1 | 0 | 0 | 0.20 |
+| `HairAndClothes` | 15，头发八阶段、祛须两阶段、牙齿三阶段、衣服、眼镜 | 1 | 1 | 1 | 1 |
 
-### 1.3 `PersonRole` 分角色自适应精修路由与 4 人合影批调度
-
-在家庭合照、婚礼合影与商业群像中，对不同性别与年龄段人物施加同质化磨皮或轮廓重塑会造成严重的审美失真（如儿童失去婴儿肥与原生细腻毛孔、男士出现脂粉感或过度瘦脸、长辈特征皱纹被抹成塑胶脸）。`rust/pm-ai/src/person_role.rs` 与 `rust/pm-sdk/src/retouch/role_routing.rs` 构建了与缓存体系深度解耦的分角色自适应路由机制：
-
-- **轻量化头肩角色与连续年龄分类（`person_role.onnx`）**：作为 `body_parser.onnx` 的固定伴生模型（`3,328,315 B`，约 `3.17 MiB`），`crop_face_role_nchw` 将 SCRFD 人脸框外扩 `1.65 × max(bw, bh)` 并下移 `+0.06 × base` 纳入发型、下颌、颈部与上肩上下文，双线性采样为 `face_rgb [1,3,128,128]`（FP32 `[0, 1]`），单次 CPU 推理（约 `0.8 ms/人`）输出 4 类角色概率 `role_logits [1,4]`（`Female` 女士 / `Male` 男士 / `Child` 儿童 / `Elder` 长辈）及归一化年龄 `age_norm [1,1]`（映射为 `1..99` 岁）。预测结果按人脸几何指纹 `faces_geometry_key` 存入进程级旁路表，兼容磁盘历史分析缓存且支持手动覆盖 `face_role_overrides: [u8; 16]` 与角色筛选标签页 `RoleTargetFilter`（`All` / `Only(Role)`）。
-- **57 阶段 8 类别分角色调制矩阵（`RoleBeautyProfile`）**：`stage_category` 将全部 57 个 `StageId` 完备划分为 8 个语义美颜类别，开启智能角色保护（`role_beauty_enabled`）时按以下乘子自动调制每人各阶段有效强度：
-
-| 美颜功能类别（`RoleBeautyCategory`） | 覆盖阶段数与代表 `StageId`（合计 57 阶段） | 女士 `FEMALE` | 男士 `MALE` | 儿童 `CHILD` | 长辈 `ELDER` | 分角色人像美学与解剖保护意图 |
-|---|---|---|---|---|---|---|
-| `SkinSmooth`（肤质磨皮与匀色） | **7**：`FaceTexturedSmooth`、`FaceNeutralGray{Flat,Stereo}`、`{Face,Body}SkinUnify`、`{Body,Hand}Neutral` | `1.00×` | `0.45×` | **`0.00×`** | `0.25×` | **儿童 `0.00×` 绝对保留原生毛孔与绒毛质感**；男士保留粗犷肤理；长辈轻度匀净忌假面感 |
-| `Blemish`（表皮与躯干祛瑕） | **8**：`FaceBlemish`、`FaceMole`、`BodyBlemish{,Deep}`、`StretchMarks`、`{Hand,Foot}Veins`、`TattooRemove` | `1.00×` | `0.85×` | `0.25×` | `0.45×` | 男士高比例清理痘印；儿童仅微幅淡化偶发抓痕蚊虫印；长辈保留岁月质感不强擦老年斑 |
-| `Wrinkles`（面颈唇去皱与双下巴） | **12**：8 面部去皱分区、`LipWrinkles`、`NeckWrinkles`、`DoubleChin{,Shadow}` | `1.00×` | `0.55×` | **`0.00×`** | `0.35×` | 儿童零去皱防破坏笑肌卧蚕凹陷；男士与长辈按 `0.55×` / `0.35×` 柔和减浅沟壑、保留神态骨相 |
-| `EyeCare`（眼周焕亮与护眼） | **6**：`EyeRedness`、`EyeDarkCircles`、`EyeBag`、`EyeAegyosalRemove`、`EyeWhiten`、`EyelidTape` | `1.00×` | `0.75×` | `0.20×` | `0.40×` | 适度改善男士与长辈熬夜疲态，避免长辈眼袋被 `100%` 抹平导致下睑悬浮失真 |
-| `Deoil`（面部高光去油） | **1**：`FaceDeoil` | `1.00×` | **`1.00×`** | `0.30×` | `0.70×` | **男士保持 `1.00×` 满幅去油**，精准压制 T 区与额头油光，塑造干净哑光肤感 |
-| `Reshape`（颌骨腋窝锁骨轮廓） | **3**：`JawlineEnhance`、`ArmpitFold`、`ClavicleEnhance`（并同步约束 L1 瘦脸大眼形变） | `1.00×` | `0.25×` | **`0.00×`** | `0.15×` | **儿童 `0.00×` 严禁削改面部婴儿肥与颌骨比例**；男士/长辈仅微幅收紧轮廓线 |
-| `Makeup`（立体光影与妆感） | **5**：`Face{Feature,Contour}Lighting`、`Plump`、`EyelidEnhance`、`MakeupRemoval`（及 S6 彩妆） | `1.00×` | **`0.00×`** | **`0.00×`** | `0.20×` | **男士与儿童强制关闭腮红唇彩、双眼皮生成与膨润高光**，彻底杜绝合影串妆 |
-| `HairAndClothes`（发丝齿镜与服装） | **15**：8 发丝阶段、`Beard{Stubble,Shadow}`、`Teeth{Repair,Blemish,Edge}`、`ClothesWrinkle`、`GlassesGlare` | `1.00×` | `1.00×` | `1.00×` | `1.00×` | 碎发清理、服装平褶、镜片去反光与牙齿整洁属全年龄通用仪容整饰，四类角色均满幅生效 |
-
-- **4 人槽位批推理、缓存复用与器官零串扰**：在最多 4 个主体人物槽位（`PM_PERSON_SLOTS = 4`）同时在线的合影中，当某角色在当前阶段乘子 `role_scale <= 1e-4`（如儿童在 `SkinSmooth`/`Wrinkles` 阶段或未被 `RoleTargetFilter` 选中的人物）时，准备器直接跳过该槽位 ROI 提取以节省算力；对其余活跃槽位，通用 `512²`/`768²` 阶段通过 `prepare_masked_batch` 合并为单次 `B <= 4` GPU 批推理并缓存**未缩放满强度残差**，而在 `gpu_compose/execute.rs` 的 `plan_gpu512_stage`（以及 `SkinDbStage`、`Qyd`、`QygV21`、`Jawline` 等原生阶段 `apply`）中按槽位即时乘算 `eff_degree = degree * role_scale`（同步缩放 `sxb_master`、`flw_left/right`、`sypt_left/right` 子滑杆）。同时，每个槽位构建皮肤支持域时都会遍历全部 `0..slot_count()` 人物的 `Eyes / Brows / Lips / Teeth / Hair / Clothes` 语义掩码执行**跨槽位一票否决**，结合 FNV-1a 64 位策略摘要 `role_policy_key`，确保切换角色过滤标签或手动改判人物角色时**零 ORT 重推、零跨人边缘溢色**。
-
----
+要区分**编辑目标**和**遮挡者**。选中某张脸后，另一个人的手、头发或衣物仍可能覆盖目标。各阶段从目标槽位读取允许编辑的范围，并按需检查其他槽位。角色与单脸筛选改变可用区域，可能导致重新准备蒙版或推理。
 
 ### 1.4 如何新增和维护一个精修阶段
 
-先确认新的调节项由谁处理。只改变已有模型的混合比例时，沿用该阶段的输出和合成参数。需要独立推理或独立失效的功能才分配新的阶段编号。纯几何、局部调色和 GPU 叠加效果仍走各自的执行路径。
+先判断调节项改变的是模型输入、缓存材料，还是现有结果的合成强度。只有需要独立执行和失效的效果才分配新的阶段编号。纯几何、局部调色和 GPU 叠加效果沿用各自管线。
 
-| 需要回答的问题 | 修改位置 | 核对要点 |
+| 维护任务 | 实现入口 | 核对要点 |
 |---|---|---|
-| 哪些滑杆会激活这个效果 | [参数与强度](../../rust/pm-sdk/src/retouch/params.rs) 和 [分析需求](../../rust/pm-sdk/src/session/analysis/requirements.rs) | 检查零档、负档、左右分侧、单人覆盖、首次编辑和直接导出。被动子参数不能单独启动主效果。 |
-| 模型读取哪些像素 | [登记表](../../rust/pm-sdk/src/retouch/registry/catalog.rs) 和 [依赖关系](../../rust/pm-sdk/src/retouch/registry/dependencies.rs) | 在编号末尾追加新 ID，单独确定执行位置。声明像素域、区域尺寸、重叠归一化、原图方向、高清裁片和保护范围。共享输入的阶段要核对停止位置。 |
-| 需要哪些模型、模板和设备 | [请求策略](../../rust/pm-sdk/src/retouch/request.rs)、[执行器](../../rust/pm-sdk/src/retouch/render/stage_executor/process.rs) 和 [模型标识](../../rust/pm-sdk/src/cache_hub.rs) | 让预热与实际推理按同一模型合同选路。普通裁片检测为空时可跳过加载，自行定位的专用算子仍需执行。主图、附加权重和模板都要参与缓存身份计算。 |
-| 模型能看到和修改哪些位置 | [区域采样](../../rust/pm-sdk/src/retouch/features/rois/semantic_sample.rs)、[蒙版策略](../../rust/pm-sdk/src/retouch/features/mask_cache/modes.rs) 和 [遮挡保护](../../rust/pm-sdk/src/retouch/features/occlusion.rs) | 分别选择模型输入及最终回贴的保护方式。明确读取当前人物还是合并所有人物，区分标签不存在、空蒙版和不可用的分析。 |
-| 成片如何合成 | [原生投影](../../rust/pm-sdk/src/retouch/render/native.rs)、[强度与条带](../../rust/pm-sdk/src/retouch/stages/projection.rs) 和 [GPU 混合](../../rust/pm-sdk/src/retouch/gpu_compose/blend_policy.rs) | 先应用强度，再投影到目标画布。只有每个活跃阶段都能直接投影时，才能跳过通用合成。混合配方、原尺寸局部与导出都要验证。 |
+| 定义控制项 | [默认值](../../rust/engine/src/render_types/defaults.rs)、[联动](../../rust/engine/src/render_types/linkage.rs)、[强度校验](../../rust/pm-sdk/src/retouch/validation.rs)、[分析需求](../../rust/pm-sdk/src/session/analysis/requirements.rs) | 区分未提供、显式零和初值。核对主项、左右分侧、单人编辑及直接导出。 |
+| 注册阶段 | [登记表](../../rust/pm-sdk/src/retouch/registry/catalog.rs)、[顺序与依赖](../../rust/pm-sdk/src/retouch/registry/dependencies.rs)、[角色映射](../../rust/pm-sdk/src/retouch/role_routing.rs) | 在稳定编号末尾追加 ID，再确定执行位置、读写域、共享输入截止位置、重叠和保护规则。 |
+| 取得输入与模型 | [执行路由](../../rust/pm-sdk/src/retouch/request.rs)、[处理入口](../../rust/pm-sdk/src/retouch/render/stage_executor/process.rs)、[模型标识](../../rust/pm-sdk/src/retouch/render/plan.rs) | 核对张量名、通道、精度、方向、模板与输出单位。专用适配器可能自行定位，不能统一按方形 ROI 是否为空跳过。 |
+| 约束修改范围 | [语义采样](../../rust/pm-sdk/src/retouch/features/rois/semantic_sample.rs)、[蒙版模式](../../rust/pm-sdk/src/retouch/features/mask_cache/modes.rs)、[遮挡](../../rust/pm-sdk/src/retouch/features/occlusion.rs) | 分开描述模型可见范围、允许回贴范围和组保护。区分无标签、空蒙版与无效分析。 |
+| 接入合成与缓存 | [阶段材料](../../rust/pm-sdk/src/retouch/pixels.rs)、[子参数](../../rust/pm-sdk/src/retouch/params/components.rs)、[依赖键](../../rust/pm-sdk/src/retouch/keys.rs)、[回贴](../../rust/pm-sdk/src/retouch/stages/projection.rs)、[GPU 策略](../../rust/pm-sdk/src/retouch/gpu_compose/blend_policy.rs) | 覆盖首次计算、缓存恢复、条带输入、最终成片及高清差量。会改变下游像素的子项须进入相应依赖键。 |
 
-**坐标与保护区**。物理方向由 [`Orientation`](../../rust/pm-render-contract/src/orientation.rs) 表示。宽高参数始终使用画布尺寸。整数像素镜像用 `w - 1 - x`，半开矩形的边界用 `w - x`，位移向量只换轴和变号。输入 RGB、语义通道和保护蒙版一起转正，推理输出按相反方向回贴。模型专用仿射、插值和舍入留在算子中。
+## 2. 滑杆如何变成实际强度
 
-例如，手指贴脸时，瘦脸要保持下颌曲线连续，允许邻近手指随轮廓移动。去油光、肤色处理等像素编辑则要避免修改手指和镜框。验收时前者检查折角、反向折线和背景直线，后者检查目标区响应与保护区残差。两者使用各自的判定标准。
+新旧配方都按当前规则解释。[工程与配方的文件版本](processing-versions.md)描述可保存的字段，不能切换算法。[参数定义](../../rust/engine/src/render_types/adjust.rs)保留用户输入，[联动函数](../../rust/engine/src/render_types/linkage.rs)计算有效值，SDK 再按模型合同选择执行阶段。参数初值以 [`AdjustParams` 默认值](../../rust/engine/src/render_types/defaults.rs)为准。以下乘积都按百分数计算，`P(M,C) = clamp(M,0,100) × clamp(C,0,100) / 100`，显式填写的零有效。
 
-**缓存与复验**。同一配方至少比较冷启动、连续微调后和切图返回后的结果。去皱区域可以共享主干推理，但各自的原始裁片和保护范围必须和当前输入对应。模型或模板变化时，预览、局部、跨工作线程和磁盘缓存都要按依赖失效。被取消的处理不能作为完整结果复用。
-
-通过[统一自动验收](automated-acceptance.md)选择对应产品组。保留独立标注、原始像素测量、效果图和差图。UI 可拖动、数值发生变化、画面符合要求、模型通过专项验收分别记录。
-
-## 2. 像素级微瑕祛除与高低频肤质/水润光影引擎
-
-### 2.1 多头解耦祛斑祛痘、紧致解剖护栏祛痣去油与统一 8 分区去皱
-
-像素级微瑕修复依托全分辨率 `in_RGB` 浅层跳跃连接与掩码零区精确直通（`mask == 0` 处逐比特恒等），并在推理后叠加头部滚转感知的解剖硬护栏：
-
-- **6 通道多头解耦祛斑祛痘（`face_blemish`）**：`rust/pm-ai/src/retouch_endpoint/inference.rs` 的 `prepare_multihead_6ch` 输入 `rgb_mask [1,4,512,512]`，单次推理输出 `[1,6,512,512]`（3 通道修复 RGB + 综合瑕疵 $b_m$、痘印 $a_m$、色斑 $f_m$ 三通道概率图）。在 `retouch_composite.wgsl` 的 `MODE_BLEMISH_MULTIHEAD` 中，按痘印强度 $a_{\text{val}}$、色斑强度 $f_{\text{val}}$ 与肌理回注强度 $t_{\text{val}}$ 动态解耦合成：
-
-$$p_{\text{raw}} = \operatorname{clamp}\!\big(\max(a_m a_{\text{val}},\, f_m f_{\text{val}}) + \max(b_m - \max(a_m, f_m),\, 0)\cdot a_{\text{val}} f_{\text{val}},\, 0,\, 1\big)$$
-
-  合成器对 $p_{\text{raw}}$ 施加 `0.12..0.26` 三次 `smoothstep` 死区门控消除平坦皮肤微噪，并以 `0.45 * t_val * alpha` 注入原生高频毛孔层 `high_freq_tex`；全局 `keep_texture` 核进一步按画布长边自适应缩放 `5×5` 采样步长 `max(round(max_dim / 2048), 1)`，确保 4K/45MP 导出与预览尺度的毛孔颗粒度 1:1 对齐。同时，`guards/anatomy.rs` 的 `rasterize_eyelash_rim_protection` 随眼轴滚转角构建上下睫毛保护椭圆，防止浓密下睫毛根部被误判为斑点，同时留出眼下泪痣编辑空间。
-- **原生高清祛痣（`face_mole`）与自适应超采样去油光（`face_deoil`）**：
-  - `face_mole` 启用 `768²` 原生高清 ROI，叠加 `rasterize_strict_mole_landmark_protection` 对两侧鼻孔、鼻中隔、鼻根、眼核及唇内施加紧致软椭圆排除，实现深色解剖暗腔零误擦与唇角痣/泪痣满幅消除；
-  - `rust/pm-ai/src/qyg_v21.rs` 与 `features/qyg_v21.rs` 基于 142 点 `face_deoil.template.bin`（`1024×1280` 宽×高网格）配准至 `512×640` 宽×高（即 NCHW `rgb_skin [1,4,640,512]`；当人脸关键点跨度 `> 512 px` 时自动升采样至 `1024×1280` 宽×高投影再 `2×2` 均值下采样防混叠），直接预测有符号高光残差 `signed_residual [1,3,640,512]`，配合 `attenuate_qyg_v21_paint_gap_residual` 与 `DeoilSpecularGuardRefiner` 避免水光妆与鼻尖高光出现灰暗断层。
-- **统一 8 分区面部去皱（`face_wrinkles`）**：`rust/pm-ai/src/wrinkles_323.rs` 与 `features/wrinkles_323.rs` 通过 194 点 Umeyama 变换将人脸映射至 `1536²` 规范空间，构造双侧鼻孔打孔的 `t126 [1,4,1024,1024]`（`[-1, 1]`），单次前向推理缓存至 4 槽位 LRU `SharedFaceRun`，同时产出全局皱纹门控 `t33 [1,1,1024,1024]`、9 通道区域概率平面 `t67 [1,9,1024,1024]` 与无皱 RGB `t427 [1,3,1024,1024]`：
-
-| 分区阶段（`StageId`） | 内部选择器 | `t67` 概率平面与 194 点几何围栏 | `wrinkle_gain` 响应与分侧能力 |
-|---|---|---|---|
-| `ForeheadWrinkles`（抬头纹） | `select_ttw` | `c2 - c1`（眉心上方至发际线 `p[190]`，扣除眉间带，`21×21` 反射盒式羽化） | 线性增益（`linear = true`） |
-| `FrownWrinkles`（川字纹） | `select_czw` | `c1`（双眉内侧 `p[2]..p[11]` 与印堂至鼻根 `p[193]..p[55]` 矩形平滑窗） | 线性增益（`linear = true`） |
-| `CrowFeet`（鱼尾纹） | `select_yzw` | `max(c5 - dilate31(c4), c7)`（眼尾外侧双翼，经 `51×51` 膨胀与 `21×21` 柔化） | 平方平滑曲线（低档保笑意） |
-| `NasalWrinkles`（鼻背纹） | `select_bbw` | 鼻梁中上段横纹平面 + 内眼角与鼻翼边界裁剪 | 平方平滑曲线 |
-| `CheekWrinkles`（脸颊纹） | `select_ljw` | 双侧颧颊中频细纹平面 + 眼眶下缘与法令纹外侧解剖隔离 | 平方平滑曲线 |
-| `MarionetteLines`（木偶纹） | `select_mow` | 口角外下方至下颌缘双最大 8-连通域提取 | 线性增益（`linear = true`） |
-| `PerioralWrinkles`（嘴周纹） | `select_zzw` | 环唇皮肤细纹带（硬排除红唇 `Lips` 与口腔核心） | 平方平滑曲线 |
-| `NasolabialFolds`（法令纹） | `select_flw` | 鼻翼基底至嘴角沟壑双连通域；沿鼻梁—人中—颏尖 10 点中轴线划分左右权重 | 平方平滑曲线 + `flw_left` / `flw_right` 左右分调 |
-
-### 2.2 双通道 `768²` 中性灰磨皮、质感磨皮与 `3×3` 色彩仿射肤色统一
-
-针对匀净光影与保留骨相立体感之间的冲突，系统将肤质平滑与色彩统一拆分为互补专网：
-
-- **双通道 `768²` 中性灰磨皮（`face_neutral_gray_flat` + `stereo`）**：`rust/pm-ai/src/skin_db.rs` 与 `features/skin_db.rs` 在 194 点配准的 `768×768` 空间运行两张纯 FP32 模型。为彻底杜绝磨皮或加深减淡（Dodge & Burn）引发肤色青灰或偏红，两路均通过保色相正交分解将有符号 RGB 残差 $\mathbf{d}$ 拆解为与源像素 $\mathbf{s}$ 等色度比的 BT.601 亮度主分量 $\mathbf{d}_{\text{prop}}$ 及受限零亮度色度残差：
-
-$$\Delta Y = \langle \mathbf{w}_{601},\, \mathbf{d} \rangle, \qquad \mathbf{r} = \operatorname{clamp}\!\left(\frac{\mathbf{s}}{\max(Y_0, 8)},\, r_{\min},\, r_{\max}\right), \qquad \mathbf{d}_{\text{prop}} = \Delta Y \cdot \frac{\mathbf{r}}{\langle \mathbf{w}_{601},\, \mathbf{r} \rangle}$$
-
-  - **平光柔化网（`Flat768`，`t364 [1,3,768,768] -> t277 [1,4,768,768]`）**：对 `0..+3 u8` 微幅提亮分量施加三次 `smoothstep` 软趾部（及 `>= +6 u8` 柔滚降）以根除整脸泛白雾感，并由 `guard_neutral_gray_chroma`（$[r_{\min}, r_{\max}] = [0.75, 1.30]$）强压制红通道跌落引发的青冷偏色，同时保留温和红斑匀色能力；
-  - **立体塑光网（`Stereo768`，`t111 [1,3,768,768] -> t459 [1,5,768,768]`）**：同步输出 RGB 残差、**五官立体权重（`wg`）**与**轮廓立体权重（`lk`）**，按鼻尖 `p[54]` 至左右颌角 `p[109]/p[141]` 距离比动态切换正侧脸塑光增益，经 `guard_stereo_chroma`（$[r_{\min}, r_{\max}] = [0.78, 1.26]$，色度残差衰减与幅值上限 `0.15`）严格锁定原生肤色色相，再执行 `neutralize_stereo_dc` 消除全脸加权平均亮度直流偏移，使鼻梁提亮与下颌收影保持总曝光恒定。
-- **质感磨皮与身体/手部中性灰**：
-  - `face_textured_smooth`（`features/textured.rs`）通过 142 点 JSON 模板配准至 `288×384`（左右各补 16 列黑边构成固定 `[1,4,384,320]` NCHW 张量），按缩放比自动执行 $2^k$ 金字塔盒式抗混叠下采样，在 `127` 中性字节域重放残差并严格限定于纯 `FaceSkin`（严禁溢入 `NeckSkin`）；
-  - `body_neutral_gray`（`768²` 双头 `alpha + pred_rgb` 经 `3×3` 反射均值池化）遵循 `neutral_gray.rs` 的单次软掩码条件化合同——软边缘已由网络内部吸收，外部仅在 `mask <= 0` 处硬门控（`degree_ratio`），配合 `hand_neutral` 实现躯干、四肢与手部过渡带零衰减衔接。
-- **参考条件化局部 `3×3` 色彩仿射身体肤色统一（`body_skin_unify`）**：`inference.rs` 的 `prepare_masked_with_ref` 与 `tensor.rs` 的 `decode_body_skin_unify_affine9` 同时喂入同槽位人物的 `(body_rgb, body_mask, ref_rgb, ref_mask)` 四路张量（以面部皮肤作为参考色锚点；无脸画面自动透明回退至 GPU 着色器），预测逐像素 `3×3` 色彩矩阵 `affine9 [1,9,H,W]` 与软门控 `alpha_raw [1,1,H,W]`：
-
-$$\alpha(x,y) = \operatorname{clamp}\!\left(\frac{\alpha_{\text{raw}}(x,y) + 1}{2},\, 0,\, 1\right), \qquad \mathbf{c}_{\text{out}}(x,y) = \operatorname{clamp}\!\big(\mathbf{c}_{\text{src}}(x,y) + \alpha(x,y)\cdot \mathbf{A}_{3\times 3}(x,y)\,\mathbf{c}_{\text{src}}(x,y),\, 0,\, 1\big)$$
-
-  该参数化仿射场仅对局部色彩空间施以平滑线性旋转与缩放，在消除颈胸与手臂晒痕色差的同时对高频毛孔纹理实现绝对零涂抹。
-
-### 2.3 GPU 高低频肤质、5 层定点水润金字塔与 Oklab 肤色着色器（S3 / S4）
-
-当无须重跑神经网络或需叠加物理光学肤感时，`rust/pm-gpu-engine/src/shaders/` 中的 S3/S4 计算着色器直接在线性/定点工作域执行高吞吐渲染：
-
-| 着色器模块 | 核心 Compute Entry | 关键算法与跨尺度数值一致性设计 |
+| 控制 | 规则 | 可核对的例子 |
 |---|---|---|
-| `s3_hlfreq.wgsl` | `surface_joint_rgb_1d` / `mean_rows` / `mean_finish` / `reconstruct_face_roi` | 双趟可分离联合 RGB 均方根保边滤波（`O(r)` 零彩边）；`mean64` 64 位无损整数行均值归约保留精确小数亮度差（消除 45MP 导出 `±1 u8` 直流跳变）；大梯度高频自适应阻尼防振铃光晕，脸体交界单次归一化融合 |
-| `s3_skin_texture.wgsl` | `skin_sharp` / `gray_curve` / `project_overlay` | 面部 ROI 非锐化微肌理增强、灰度质感曲线映射，以及基于双三角形重心坐标投影（`projected_uv`）的柔光肤质材质贴合 |
-| `s3_moisture_pyramid.wgsl` + `masks` / `filter` / `up` | `build` / `down` / `init` / `direction` / `majority` / `directed` / `up` / `finish` | 构建 5 层 16 位有符号定点 YCC 金字塔；按亮度/色度纹理阈值生成多尺度掩码，经 8 方向最小代价梯度估计与 `5×5` 多数投票执行沿肤纹走向的定向平滑；重建后按源 RGB 等色度比（`[0.78, 1.26]`）回注亮度增量 `dy` 并保留 `> 1.0` HDR 线性高光余量 |
-| `s3_unification.wgsl` | `dominant_rows` / `dominant_finish` / `unify` | 在 CIE Lab 空间对 `12×12` 网格统计排除高光/红斑干扰的鲁棒主肤色，平滑对齐脸颈体低频色调后精确加回原生高频毛孔层 |
-| `s4_skin_tone.wgsl` | `main` / `curves_only` | 串联美白、红润、色温、色调四组 3D LUT（牙齿与保护区自动豁免）、ProPhoto RGB 宽色域透亮感曲线，以及带 6–7 步二分法色域防溢出的 Oklab 双向肤色明度调节（高光软上限 `<= 251.7/255`） |
+| 祛胡须 | 总量默认 0。胡青、胡渣各默认 100，分别取 `P(总量,子项)`。 | 总量 50、胡青 100、胡渣 0，只启用 50 的胡青。 |
+| 胡型保护 | `retouch_beard_protect > 0.5` 开启。只约束受保护的皮肤编辑，不降低主动祛须强度。 | 只开祛胡渣时，切换护须不改变祛胡渣的权重。 |
+| 双下巴 | 总量默认 0，折痕、阴影默认 90、80，分别取乘积。双网分别运行，单端点在合成时使用两个乘积。 | 总量 50 对应折痕 45、阴影 40。总量为零时两路均关闭。 |
+| 立体中性灰 | 总量默认 0，五官、轮廓默认 80、80。总量 ≤ 1 或两个子项都 ≤ 1 时关闭。激活后五官取乘积，轮廓取 `max(P(总量,轮廓),10)`。 | 总量为 60 时，默认两路均为 48。将轮廓调到 0，五官仍为 48，轮廓为 10。 |
+| 法令纹 | 左右侧分别取 `max(总量,同侧值)`，再转为祛纹增益。登记强度取三者最大值。 | 总量 40、左 60、右 0，两侧分别以 60 和 40 进入曲线。 |
+| 单眼皮 | 款式取整为 5 且强度在 `(0,100]` 时，有效强度固定为 100。零档关闭。 | 25、50、100 对已通过准入的眼睛使用同一擦除强度。切回其他款式仍读取原来的滑杆值。 |
+| 发丝柔顺 | 主项默认 0，发丝调整默认 100。主项决定启用和细节层，发丝调整控制替换层。两项归一化值均小于 0.001 时跳过。 | 主项为零时，单独改变发丝调整不会启动柔顺。主项有效且替换为零时，仍可保留细节层。 |
 
----
+[`SparseSubParams`](../../rust/pm-sdk/src/retouch/params/components.rs)把生效的子项传给合成和缓存。不能仅比较阶段总量。例如，左右法令纹互换、立体两通道互换或发丝替换量改变，阶段最大强度可能不变，下游模型看到的像素却会变化。单眼皮模式下隐藏的褶线几何参数在计算键中归一到 50，编辑值仍保留。
 
-## 3. 五组高难部位双阶段 / 多视角协同神经网络
+## 3. 从蒙版到成片
 
-针对大视野结构理解与高频纹理保真矛盾突出的五类高难部位，引擎采用多网串联与几何路由协同架构：
+### 3.1 坐标、采样和允许修改的区域
 
-<p align="center">
-  <img src="assets/ch05-dual-stage-coop.svg" alt="五组高难部位双阶段与多视角协同神经网络管线蓝图" width="960" />
-  <br />
-  <sub><i>图 5.2：五组高难部位双阶段 / 多视角协同管线对比（服装去褶金字塔、AI 双眼皮、眼镜门控祛反光、祛眼袋保卧蚕、偏航角下颌与颈颌双网）</i></sub>
-</p>
+[`SemanticPoint`](../../rust/pm-sdk/src/retouch/features/rois/semantic_sample.rs)以包含视口原点的画布像素为输入，沿几何映射回到源图，再换算到分析代理图的像素中心。同一点的基础语义、精细标签和其他人物共用四个采样邻点。各效果仍需明确先对邻点做分类排除，还是先插值后判断置信度。两种顺序在头发、手指和镜框等细边处会得到不同结果。
 
-| 协同管线 | 阶段一（门控 / 引导 / 粗塑） | 阶段二（条件修复 / 保护 / 精修） | 核心解耦机制与安全护栏 |
-|---|---|---|---|
-| **服装去褶金字塔** | `clothes_wrinkle_guide.onnx`（256 对齐动态输入 `t12` → 三通道折痕引导 `t52/t78/t92`） | `clothes_wrinkle_repair.onnx`（512 对齐原图 `t26` + `1/8` 引导 `t98` → 修复图 `t109`） | 先面积滤波逆缩放再求 `i16` 字节差值；高斯金字塔低/高频分解独立控制粗折痕与细皱，支持上下装四滑杆分控，完整保留纽扣、织物纹与印花 |
-| **AI 双眼皮生成** | `eyelid_remover.onnx`（`rgb [1,3,512,512]` → 抹除原生杂乱多层眼皮褶皱，缓存 `256²` 干净底图） | `eyelid_generator.onnx`（`rgb [1,3,256,256]` + `3 px` 四次多项式引导曲线 `guide [1,1,256,256]` → 褶皱残差） | 眼轴旋正与观察者右眼水平镜像规范化（原生双阶段按 `u_ml` 内外眦对称映射）；6 款式参数化弧线 + 上睑亮度自适应增益；切换款式免重跑第一阶段，巩膜/虹膜/眉毛硬归零 |
-| **佩戴门控眼镜祛反光** | `glasses_gate.onnx`（`face [1,3,256,256]` → 5 维佩戴概率 `scores [1,5]`） | `glasses_glare.onnx`（NCHW `band [1,3,384,768]`，即 `768×384` 双眼横带 → `1ch` 掩码 + `3ch` 去炫光色） | 仅透明镜片（`CLEAR`）放行，裸脸与墨镜绝对零触发；`apply_yjfg_target_pupil_gate` 对亮度 `< 0.22` 的瞳孔核心强制禁止负向压暗 |
-| **祛眼袋与保卧蚕** | `eye_bag.onnx`（`B=1/2` 批量 `t39 [B,3,384,512]` → 修复色 `t41` + 眼袋概率 `t15`） | `eye_aegyosal_seg.onnx`（`t126 [1,3,128,384]`，即 `384×128` 双眼中带 → 连续卧蚕概率图 `t28`） | 卧蚕概率经半径 25 平滑后按 $1 - \text{wocan\_keep} \cdot W$ 动态衰减眼袋混合权重，消除泪沟阴影而不削平笑眼卧蚕 |
-| **多视角下颌线与颈颌双网** | 正脸 `jawline_front`（`[1,3,512,768]`）/ 侧脸 `jawline_side`（`[1,3,768,512]`）；前置 `double_chin_fold`（`[1,5,384,576]`）；`neck_wrinkles_coarse`（`[1,3,640,768]`） | 侧脸串联 `jawline_side_hd`（`[1,3,768,512]`）；后置 `double_chin_shadow`；`neck_wrinkles_detail`（稀疏 `[B,3,128,128]` 批推理） | 按 `|yaw| > 0.22` 自动分流正侧脸下颌网；双下巴折痕抹除与颌下阴影重塑前后夹持下颌线阶段；颈纹按 `12×10` 路由热图 `t18 > 0.01` 稀疏批调度 |
+[`Orientation`](../../rust/pm-render-contract/src/orientation.rs)区分像素中心和半开矩形边界。镜像时，像素索引用 `w - 1 - x`，矩形边界用 `w - x`。需要正向输入的裁片连同 RGB 和辅助平面一起转正，回贴时恢复画布方向。裁剪、拉直和形变仍包含在几何映射中。
 
-### 3.1 五组协同管线关键机制拆解
+| 共用实现 | 使用范围和必须保留的差异 |
+|---|---|
+| [模板读取](../../rust/pm-ai/src/model_paths/landmarks.rs)与[画布映射](../../rust/pm-sdk/src/retouch/features/affine/template.rs) | 194 点模板先校验字节数与 SHA-256，再按小端 `f32` 解码并检查有限值。代理坐标在无形变时仍可能需要按原图比例缩放。去油的 142 点二进制模板和质感磨皮的 JSON 点集分别解析。 |
+| [拟合](../../rust/pm-sdk/src/retouch/features/affine/landmarks.rs)与[仿射类型](../../rust/pm-render-contract/src/geometry/affine.rs) | 黑眼圈和下颌线保留原生 `f32` 全脸定位及裁片内二次拟合。眼袋与眼皮共用逐点累加方差的 `f64` 拟合。唇纹和面部祛纹处理横轴反射。保留各自的退化阈值、反射轴和运算顺序。 |
+| [定点采样](../../rust/pm-sdk/src/retouch/features/affine/grid.rs)、[连续采样](../../rust/pm-sdk/src/retouch/features/affine/continuous.rs)与[缩放](../../rust/pm-sdk/src/retouch/features/resize.rs) | 定点路径分别舍入行列贡献到 1/1024 像素，双线性权重取 1/32 网格。眼袋检查相加后的坐标，黑眼圈和下颌线分别约束行列贡献。颈纹裁片与去油浮点残差保留连续坐标。上眼皮另用[双三次采样](../../rust/pm-sdk/src/retouch/features/eyelid_v2/sampling.rs)。 |
 
-#### 3.1.1 双阶段服装去褶金字塔（`rust/pm-ai/src/clothes_wrinkle.rs` & `cascade.rs`、`features/clothes.rs`）
+模型输入蒙版、输出允许区和最终保护层各有职责。以[面部中性灰](../../rust/pm-sdk/src/retouch/features/skin_db.rs)为例，使用当前槽的脸部皮肤，遍历全部槽排除眼眉、头发、衣物、唇齿、颈部、手臂和眼镜，向内羽化后的覆盖不超过原始蒙版。立体两路对 `EyeGlasses > 0.1` 的位置直接否决。[饱满](../../rust/pm-sdk/src/retouch/features/rois/plump.rs)则在整张分析图的 194 点外轮廓内判断可见皮肤是否达到 20%，避免把局部视口内恰好可见的一小块皮肤当成整张脸。
 
-连通域扫描先定位衣物主体有效框（宽高比 `> 2:1` 时自动左右二分切块以维持引导分辨率），`guide` 网络提取结构折痕（其中中间通道 `t78` 恒零校验，`t52/t92` 编码主次折痕响应）并投影至全图 `1/8` 网格；`repair` 网络在 `1024` 尺度联合 `512` 对齐原图 `t26` 与 `64` 对齐的 `1/8` 条件图 `t98` 生成无褶图像 `t109`。为杜绝插值抹平织物纱线，`repair_roi` 先将网络输入与预测分别按面积滤波逆缩放回原图尺寸后再求 `i16` 字节差值 $\Delta_{\text{full}}$；最终在 `compose` 中利用高斯金字塔低频差 $\Delta_{\text{low}}$ 实施整数频段合成：
+[身体区域](../../rust/pm-sdk/src/retouch/features/rois/semantic_sample/body.rs)按部位使用不同排除规则。足部先按左右脚及小腿证据确定侧别，再排除鞋袜、衣物和其他人物。妊娠纹、锁骨、足部及纹身都禁用直接从模型网格混合的 `Gpu512` 路径，保留目标像素上的归属检查。
 
-$$c_{\text{out}} = \operatorname{round\_even}\!\left(\frac{255\, c_{\text{src}} + w_{\text{coarse}}\,\Delta_{\text{low}} + w_{\text{detail}}\,(\Delta_{\text{full}} - \Delta_{\text{low}})}{255}\right)$$
+### 3.2 妆容和胡型保护按组恢复
 
-当粗细权重相等时低频项在代数上精确抵消；结合 `FineSemantic::{UpperCloth, LowerCloth}` 实现上装与下装四滑杆独立分控，并对任何遮挡人物的皮肤、面部与头发像素执行跨槽位一票否决。
+[`GroupRestore`](../../rust/pm-sdk/src/retouch/makeup_protect/groups.rs)在有贡献的受保护阶段开始前保存该组的输入。前面没有生效阶段时可直接使用基底。有前级修改时保存当前 RGB。即使末项滑杆为零，也要经过对应边界。两个保护层同时结算时，先恢复妆容，再恢复胡型。
 
-#### 3.1.2 双阶段 AI 双眼皮（`rust/pm-ai/src/eyelid_v2.rs`、`features/eyelid_v2.rs` & `rois/face_eye.rs`）
-
-前置几何门控自动跳过极端侧脸（`|yaw| > 55°` 或鼻颌双侧不对称度 `> 0.72`）与遮挡闭眼（轮廓可见度 `< 0.50`）。在单眼 ROI 端点通路中，`rois/face_eye.rs` 由 `eye_axis_in_output` 旋正眼轴并对观察者右眼执行 `is_viewer_right_eye` 水平镜像规范化后再逆翻转残差；在 `1024²` LM194 配准原生双阶段通路（`features/eyelid_v2.rs`）中，第一阶段 `eyelid_remover` 在 `512²` 空间抹除原生杂乱多层褶皱并按人脸缓存干净 `256²` 上睑瓦片 `tile_clean`，第二阶段通过内外眦归一化参数 `u_ml` 对左右眼对称拟合带 Tikhonov 正则的四次多项式 `3 px` 引导线。用户在平扇、开扇、平行、欧式、新月、单眼皮 6 种款式及宽度/长度/内外眼角高度滑杆间切换时，免重跑第一阶段，仅在内存即时重算 `guide` 并运行轻量 `256²` `eyelid_generator`，依据上睑中位高光亮度 `v_luma` 自适应标定引导幅度与输出增益，并通过语义掩码与眼球轮廓多边形双重归零确保巩膜、虹膜与眉毛 `100%` 零侵入。
-
-#### 3.1.3 佩戴门控眼镜祛反光（`retouch_endpoint/glasses.rs`、`features/glasses.rs`、`refiners/face_eyes.rs`）
-
-`RetouchEndpointModel` 在同一模型池槽位内共管分类器 `glasses_gate.onnx`，对 `256²` 对齐人脸预测 5 维佩戴概率分布 `scores [1,5]`，仅当最高概率类别为透明镜片（`CLEAR`，索引 `0`）时才裁剪 `768×384` 宽×高双眼横带执行 `glasses_glare.onnx`（NCHW `[1,3,384,768]`），墨镜（`SUNGLASS`）与裸脸（`NONE`）直接短路退出，实现无眼镜裸脸绝对零误触发。为防止去炫光负残差在跨尺度重采样后压暗深色瞳孔，系统在 ROI 空间（`GlassesGlareRefiner`）与目标画布投影/回贴入口（`features/glasses.rs::protected` 与 `apply_yjfg_target_pupil_gate`）实施双重暗瞳硬护栏：凡位于虹膜掩码（`iris > 0.10` 或 LM194 虹膜凸包）或瞳孔核心圆（`0.62 * eye_radius`）且原图亮度 `< 0.22` 的非彩色暗部像素，一切负向变暗残差强制清零；同时保护高亮度天然白色眼神光（`max - min <= 24` 且 `min >= 180`），仅精准剥离绿/紫 AR 镀膜反射炫光。
-
-#### 3.1.4 祛眼袋与卧蚕保护双模型（`retouch_endpoint/qyd.rs`、`features/qyd.rs`）
-
-在 `1024²` 194 点配准画布上将左右眼下窗（各 `512×384` 宽×高）打包为单次 `infer_qyd` 批推理（`t39 [B,3,384,512]` → 概率掩码 `t15` + 修复色 `t41`，含 `4 px` 有效包围盒紧致裁剪与上下 `30 px` / 左右 `50 px` 斜坡羽化），同时在 `384×128` 宽×高双眼中带独立运行 `infer_wocan_seg`（`t126 [1,3,128,384] -> t28`）获取连续卧蚕概率图 $W$（经半径 25 盒式平滑）。合成时按 $\alpha = m \cdot g \cdot (1 - \text{wocan\_keep} \cdot W) \cdot q \cdot s_{\text{role}}$ 动态衰减卧蚕隆起带上的眼袋混合权重，彻底消除泪沟与眼袋阴影而不损失笑眼立体感。
-
-#### 3.1.5 多视角下颌线与颈颌双网（`jawline.rs`、`sxb_v2.rs`、`jw_v6.rs`）
-
-- **偏航角三路下颌线**：`features/jawline/geometry.rs` 在 `1536²` 配准空间计算鼻尖 `p[57]` 相对双眼外角 `p[18]..p[36]` 连线的归一化偏航比 `yaw`：正脸（`|yaw| <= 0.22`）裁剪下半脸运行 `768×512` 宽×高（NCHW `[1,3,512,768]`）`jawline_front`；侧脸（`|yaw| > 0.22`，`yaw > 0` 朝右时先水平镜像对齐）裁剪侧颌区至 `512×768` 宽×高（NCHW `[1,3,768,512]`），依次串联 `jawline_side` 粗塑与带鼻根半高 `k = trunc(0.5 * y_54)` 处 `30 px` 顶部渐隐的 `jawline_side_hd` 高清精修；
-- **前后夹持双下巴双网**：拆分为 `JawlineEnhance` 前置的 `DoubleChin`（`double_chin_fold.onnx` 抹除皮下折痕）与后置的 `DoubleChinShadow`（`double_chin_shadow.onnx` 重塑紧致颌下阴影），其 `[1,5,384,576]` 输入的第 4 通道通过 Felzenszwalb 精确二维欧氏距离变换编码未编辑下巴核心距离场；
-- **稀疏路由颈纹双网**：`jw_v6` 在下移 `+0.18 * fh` 的旋正 `1536×1280` 颈部画布上先以 `768×640` 宽×高（NCHW `[1,3,640,768]` + `[1,1,640,768]`）运行 `neck_wrinkles_coarse` 获取低频残差与 `12×10` 路由热图 `t18 [1,1,10,12]`，仅筛选 `t18 > 0.01` 的活跃 `128×128` 高清瓦片（连同 `64×64` 注意力子块 `t2`）打包为单次动态 Batch 调用 `neck_wrinkles_detail`（权重仅 `269,768 B` ≈ `269.8 KB`），兼顾深颈纹彻底抚平与低算力开销。
-
-### 3.2 唇齿、发丝与手足躯干专项能力矩阵
-
-| 部位域 | 专项阶段与模型标识 | 几何配准、链式协同与解剖保护护栏 |
+| 执行位置 | 妆容层 | 胡型层 |
 |---|---|---|
-| **唇部与牙齿** | `lip_wrinkles`（`cw_v6.rs`）、`teeth_repair`、`teeth_blemish`、`teeth_edge`（`teeth.rs`） | 去唇纹经 `1152×1536` 模板配准后按唇高自适应 `512×384` 或 `512×512` 宽×高画幅（NCHW `t6 [1,3,H,512]`）；AI 补牙设 `>= 12` 代理像素闭口守卫；去牙渍与牙齿齐整采用 64 倍数动态 `RGB8` 横带链式传递，源与目标双端校验 `Teeth + OralCavity >= 0.5` 且唇/皮肤 `< 0.5` 严防染唇 |
-| **发丝八阶段精修** | `hair_smooth_{coarse,detail}`、`hair_flyaway`、`hair_strand`、`hair_gray`、`hair_part`、`hair_gloss`、`hair_col_{pos,neg}` | 发丝柔顺串联 `448²` 粗网与 `384²` 细节网（读取模型元数据自适应 `hair_smooth_detail_zero` 零点 `127.5` / `128`）；人物表面碎发 `HairStrandRefiner` 对头发掩码做 `2..4 px` 形态学腐蚀，仅清除横跨脸颈衣物的 `1–7 px` 游离碎发，确保 `>= 9 px` 实心刘海零模糊 |
-| **手足与躯干** | `hand_veins`、`hand_neutral`、`foot_veins`、`stretch_marks`、`tattoo_remove`、`clavicle_enhance`、`armpit_fold`、`body_blemish{,_deep}`、`plump`、`makeup_removal` | `foot_veins` 与 `tattoo_remove` 显式禁用 `Gpu512` 以保留原生分辨率鞋履排除、人物归属门控与纹身边缘锐度；`clavicle_enhance` 优先锚定 COCO 肩部关键点 `kps[5..=6]` 且裸露胸颈皮肤 `< 2%` 自动跳过；`armpit_fold` 由 `FuruRefiner` 约束腋下副乳过渡 |
+| 17–18，祛斑祛痘至祛痣 | 祛痣后结束本组 | 祛痣后结束本组 |
+| 26–33，面部祛纹 | 面部组从首个活跃且涉及脸部皮肤的阶段开始 | 木偶纹后结束祛纹组 |
+| 34–39，眼周和主动祛须 | 延续面部组，只有涉及 `FACE_SKIN` 的阶段能发起本组 | 此段不发起护须恢复，保留主动祛须 |
+| 40–46，质感磨皮至去油 | 在 `FaceDeoil` 边界结束面部组 | 重新保存入口，在 `FaceDeoil` 边界结束 |
+| 47 及以后 | 后置眼唇、卸妆等阶段在上述恢复后执行 | 不再恢复前级胡型 |
 
----
+例如，同时开启祛纹、祛须和磨皮时，祛纹组先恢复胡须区域。主动祛须随后生效。磨皮组重新记录此时的画面，恢复时保留已经完成的祛须。如果所有组始终恢复到未编辑的源图，后面的磨皮会把刚去掉的胡须带回来。
 
-## 4. 全局妆容保护回滚与 GPU 程序化美妆/眼神光管线（S6）
+[妆容保护](../../rust/pm-sdk/src/retouch/makeup_protect.rs)在能读取解码图像时结合局部颜色、皮肤和关键点构造保护场，缺少解码图像时使用语义代理。[胡须裁片](../../rust/pm-ai/src/body_parser/beard.rs)取人脸解析的独立 `AUX_BEARD` 输出，保留达到 128 的字节覆盖，做半径 3 的三角模糊，再按最大连通区域定位。裁片两边至少各 5 像素。[护须选择](../../rust/pm-sdk/src/retouch/makeup_protect/beard.rs)仅合并有效且被选中的人物，重叠位置取最大值。纯 22 类解析、未匹配到人物或没有可靠胡须信号时不补画蒙版，远景细胡渣可能得不到保护。
 
-### 4.1 组边界一次性 `MaskBlend` 妆容回滚与 L3 线性光调色传递
+CPU 按字节混合。将保护覆盖乘 255 后四舍五入为权重 `m`，其中 255 映射为 256。设入口色为 `b`，组末色为 `p`，每通道写入 `((256 - m) × p + m × b) >> 8`。零权重或两者量化后相同的像素跳过，保留 alpha。[GPU 路径](../../rust/pm-sdk/src/retouch/gpu_compose/protection.rs)在图集中分别保存两层蒙版，按需插入快照与恢复操作。[高清残差](../../rust/pm-sdk/src/retouch/gpu_compose/hd_roi.rs)也按对应保护层衰减。底层 `QhqProtect` 需要显式辅助平面和权重，配方中的胡型保护不会设置该混合权重。
 
-若在十余个面部祛瑕、去皱与磨皮阶段内部逐一乘算 `(1 - makeup_mask)`，不仅会导致半透明腮红与眼影下方的皮肤瑕疵无法被清理，更会在多阶段级联中对彩妆边缘造成重复乘法衰减。`rust/pm-sdk/src/retouch/makeup_protect.rs` 与 `gpu_compose/execute.rs` 采用**组边界单次回滚架构**：
+### 3.3 上游像素、缓存和条带回放
+
+[执行器](../../rust/pm-sdk/src/retouch/render/stage_executor/mod.rs)将请求保存为 `FrameExchange`，为各阶段绑定 `StageExchange`。准备边界 `GeometryAndSemantics` 负责几何和语义。处理边界 `OrderedUpstreamPixels` 还要验证有序上游的实际内容。[输入准备](../../rust/pm-sdk/src/retouch/render/stage_executor/input.rs)按需将基底推进到当前模型所需的前缀。已执行的组保护也进入下游输入。
+
+- [缓存查找](../../rust/pm-sdk/src/retouch/render/stage_executor/cache.rs)检查上游、质量、请求矩形和采样边缘。模型或伴随文件变更会使依赖其输出的阶段失效。临时回退的材料限当前视图使用。[持久化请求缓存](../../rust/pm-sdk/src/retouch/request_cache.rs)只接收符合条件的精确静止预览材料。拖动期间的近似结果不能充当精确导出结果。
+- 更改强度通常可以复用当前模型的原始输出，再重算合成。上游像素改变、角色或保护范围变化、生成器引导变化，都可能要求重新推理。首次交互启用祛斑时，[渲染计划](../../rust/pm-sdk/src/retouch/render/plan.rs)会为它和必要的活动前缀选择精确处理。
+- [高清裁片](../../rust/pm-sdk/src/retouch/render/stage_executor/process/hd_inputs.rs)用于符合条件的缩小预览和比较视图。当普通裁片小于模型输入，且原尺寸取样能提供更多像素时，可读原尺寸 L1 局部，或复用同一位置已有的更高分辨率输入。声明支持高清裁片不代表每次都读取原尺寸。
+- 当完整 RGB 浮点缓冲超过 [256 MiB 暂存预算](../../rust/pm-sdk/src/retouch/mod.rs)时，[`stage_input_ordered`](../../rust/pm-sdk/src/retouch/stages/rows.rs)从现有 RGBA 基底取请求行，只重放模型所需前缀。最终 CPU 合成由 [`compose_sized_with_view`](../../rust/pm-sdk/src/retouch/stages.rs)分成每条最多 64 行。两者共用 `OrderedRows::replay`，先在循环外应用原生强度，再按行投影并处理组边界。`left` 相对缓存帧，`RgbStrip.origin` 包含画布偏移。未转换为 CPU 可用材料的 `Gpu512` 会报错。
+
+[`NativePatches`](../../rust/pm-sdk/src/retouch/features/native_patches.rs)为黑眼圈、眼袋、质感磨皮、下颌线、双下巴、颈纹、中性灰和去油提供统一的原生矩形及有符号 RGB 差量接口。整帧和浮点条带读取同一批已应用强度的差量。祛纹、唇纹、眼皮及牙齿等保留专门的采样或重叠处理。
+
+[直接投影](../../rust/pm-sdk/src/retouch/render/native.rs)按单独的混合顺序执行，要求每个活跃阶段都能投影到请求表面。混用普通方形裁片、视口内启用衣物金字塔、开启妆容保护、需要实时调色，或存在胡须覆盖且启用了相关皮肤编辑时，均退出该路径。其他配方由[合成入口](../../rust/pm-sdk/src/retouch/render/compose.rs)根据材料及设备能力选择 GPU 或 CPU。运行时选路不会改变配方含义。
+
+## 4. 模型与回贴合同
+
+本节的图像尺寸按宽 × 高书写，张量形状按 `[批次,通道,高,宽]` 书写。一个模型输出可以是目标颜色、带符号差量、控制图或概率。适配器必须先确认各平面的单位和含义，才能选择合成方式。
+
+### 4.1 祛斑祛痘、祛痣与去油
+
+[祛斑祛痘端点](../../rust/pm-ai/src/retouch_endpoint/inference.rs)接受 `rgb_mask [1,4,H,W]`，返回 `repair_and_masks [1,6,H,W]`。登记裁片为 512²。前三通道是修复 RGB，后三通道依次为综合瑕疵、痘印和色斑置信度。端点解码时按皮肤覆盖与允许编辑比例限制各置信度，完全受保护的位置保留输入色。[适配器](../../rust/pm-sdk/src/retouch/features/delta/inference/blemish.rs)把两个输出恢复到画布方向，计算 `Δ = 修复色 − 输入色`。置信度此时尚未乘角色倍率。
+
+[稀疏合成](../../rust/pm-sdk/src/retouch/stages/sparse.rs)、[高清补偿](../../rust/pm-sdk/src/retouch/gpu_compose/hd_roi.rs)和 [WGSL 合成](../../rust/pm-gpu-engine/src/shaders/retouch_composite.wgsl)共用以下分量定义。`B、A、F` 为解码后的三个置信度，`a、f` 为归一化的祛痘、祛斑子项，`s` 为皮肤蒙版，`d` 为归一化主强度。
+
+```text
+C(x) = clamp(x, 0, 1) × smoothstep(0.12, 0.26, clamp(x, 0, 1))
+全部 = C(max(B, A, F))
+色斑 = C(F)
+覆盖 = ((全部 − 色斑) × a + 色斑 × f) × smoothstep(0.04, 0.45, s)
+```
+
+先校准置信度，再给两部分分配强度。两子项均为 1 时，括号内恰好等于“全部”。[CPU 裁片](../../rust/pm-sdk/src/retouch/features/delta/blemish.rs)将角色倍率乘在 `Δ` 上，GPU 原始图集与高清补偿将它乘在 `d` 上。强度与覆盖相乘后限幅，再按适用的边缘策略合成，同一路径只应用一次角色倍率。
+
+[材料生成](../../rust/pm-sdk/src/retouch/features/delta/inference/output.rs)已移除祛斑专用高频图的计算，`high_freq_512` 为 `None`。即使读到带旧细节平面的缓存，[上传策略](../../rust/pm-sdk/src/retouch/gpu_compose/blend_policy.rs)也因该纹理权重为零而省去上传。底层接口仍能表示这个可选平面。中性灰的 `keep_texture`、S3 高低频和放大时补偿原生裁片细节是独立处理。
+
+[祛痣](../../rust/pm-sdk/src/retouch/guards/anatomy.rs)采用 768² 区域，额外保护鼻孔、眼部和唇内暗区。祛斑使用[睫毛边缘与遮挡判断](../../rust/pm-sdk/src/retouch/features/rois/semantic_sample/face.rs)。[去油](../../rust/pm-sdk/src/retouch/features/qyg_v21.rs)通过 142 点模板对齐，模型读 `rgb_skin [1,4,640,512]`，写 `signed_residual [1,3,640,512]`。关键点最大跨度超过 512 像素时先对齐到 1024×1280，再做 2×2 均值下采样。门槛作用于皮肤覆盖。回贴时从归一化输入色中**减去**有效强度、皮肤覆盖与残差的乘积，再限幅到 `[0,1]`。
+
+### 4.2 八区祛纹共用预测，重叠区只回贴一次
+
+[原生祛纹](../../rust/pm-sdk/src/retouch/features/wrinkles_323/detect.rs)使用 194 点配准到 1536²，缩放到 1024² 后把 RGB 与支持蒙版编码为 `[-1,1]` 的四通道 `t126`。[模型](../../rust/pm-ai/src/wrinkles_323.rs)输出全局门控 `t33`、九通道区域概率 `t67` 和修复 RGB `t427`。保留的有符号残差是同网格上的 `t427 − 输入 RGB`，单位为 RGB 字节值。
+
+| 调节区 | [原始选择器](../../rust/pm-sdk/src/retouch/features/wrinkles_323/selectors.rs)读取的 `t67` 通道，从 0 开始 | [强度曲线](../../rust/pm-sdk/src/retouch/features/wrinkles_323.rs) |
+|---|---|---|
+| 抬头纹、川字纹 | 分别为 1/2、1 | 线性 |
+| 鱼尾纹、鼻背纹 | 分别为 4/5/7、1/4/8 | 平方后平滑 |
+| 脸颊纹、嘴周纹 | 分别为 4/6、0 | 平方后平滑 |
+| 木偶纹 | 0/3/6 | 线性 |
+| 法令纹 | 4/6，共用选择器，再按对齐的十点中线分左右 | 两侧分别平方后平滑 |
+
+令 `x` 为归一化强度，`x ≤ 0.001` 时增益为零。线性区取 `x`。其他区域先取 `s = x²`，`s ≤ 0.001` 仍为零。在 `0.4 < s < 0.8` 内取 `0.4 + 0.4 × smoothstep(0.4,0.8,s)`，其余取 `s`。
+
+[重叠处理](../../rust/pm-sdk/src/retouch/features/wrinkles_323/overlap.rs)对额头与眉间、脸颊与法令纹及木偶纹分别整合候选证据，再按相对解剖归属限制范围。法令纹拆成左右两张权重图，因此八个阶段对应九张可调选择图。每张图已含网络门控。按像素取 `max(区域增益 × 选择图)`，再乘公共器官允许区，限幅并量化为 `u16` 蒙版。投影到原生区域时继续检查眼周和皮肤保护，之后对校正量应用人物倍率。
+
+[共享材料](../../rust/pm-sdk/src/retouch/features/wrinkles_323/material.rs)按输入签名、模型标识和完整画幅复用预测，按九个有效增益缓存完成的联合投影。各活跃阶段保留独立的依赖、取消和覆盖记录，执行序中第一个有效区域负责输出。[跨请求缓存](../../rust/pm-sdk/src/retouch/features/wrinkles_323/cache.rs)另外核对原生裁片、拟合与关键点，模型输入缓存检查完整 RGB 和支持平面。单区满强度诊断不能代替联合成片的差图。
+
+### 4.3 磨皮与匀色
+
+| 管线 | 输入、输出和混合位置 |
+|---|---|
+| [质感磨皮](../../rust/pm-sdk/src/retouch/features/textured.rs) | 从 194 点中取前 142 点，对齐到 288×384 有效区，左右各补 16 列，模型输入输出均为 `[1,4,384,320]`。按缩放比选择降采样层级，回贴时以 127 为中性字节。 |
+| [平光中性灰](../../rust/pm-ai/src/skin_db.rs) | `Flat768` 读 `t364 [1,3,768,768]`，写 `t277 [1,4,768,768]`。可用时将 `skin_smooth` 和 `retouch_neutral_gray` 按 `100 − (100 − a)(100 − b)/100` 合并。角色缩放后归一化强度 ≤ 0.01 时跳过。强度曲线在对齐网格上执行，随后回到原生图做语义与色度保护。 |
+| [立体中性灰](../../rust/pm-sdk/src/retouch/features/skin_db.rs) | `Stereo768` 读 `t111 [1,3,768,768]`，写 `t459 [1,5,768,768]`。RGB 残差配五官和轮廓两个权重。分路做色度限制与亮度直流校正，缓存以 127 为中性点的两幅控制图。合成时各自用归一化有效增益除以已编码的 `STEREO_SOLO = 0.8`，再乘角色和皮肤覆盖。联合模型不可用时，按有效百分数请求两个独立光影端点，角色分类见第 1.3 节。 |
+| [身体中性灰](../../rust/pm-sdk/src/retouch/neutral_gray.rs) | 模型已经使用软蒙版。`mask ≤ 0` 或强度为零时跳过，其他位置直接取归一化强度，不再乘同一张软蒙版。 |
+| [身体肤色统一](../../rust/pm-ai/src/retouch_endpoint/tensor.rs) | 同一人物的身体 RGB、身体蒙版、面部参考 RGB 和参考蒙版组成四路输入。`affine9` 给出逐像素 3×3 矩阵 `A`，`α = clamp((alpha_raw + 1)/2,0,1)`。有效位置取 `clamp(src + α × (A × src),0,1)`。分析确认没有关联人脸参考时，停用该模型阶段，保留原生身体匀色路径。 |
+
+### 4.4 发丝柔顺的替换层与细节层
+
+[发丝柔顺](../../rust/pm-sdk/src/retouch/features/hair_smooth.rs)按人物定位，检查头发与人体覆盖，排除皮肤、衣物和帽子。若存在可靠的人脸锚点，还会排除脱离头部的发区和遮挡。`M0` 在 448² 上预测候选 RGB 与 alpha，`M1` 在 384² 上读取按完整替换量生成的中间图和引导图。调节主项、发丝调整时，合成器使用已缓存的两级结果。
+
+设 `S` 为归一化柔顺主项，`F` 为归一化发丝调整，`m` 为引导覆盖，`A` 为粗网归一化 alpha，`D` 为细节字节，`Z` 为[模型元数据](../../rust/pm-ai/src/hair_smooth.rs)指定的细节零点。未标记的模型使用 127.5，细节模型显式标记 `128` 时使用 128。只有原生支持字节为 255、引导非零且主项有效时才写入。
+
+```text
+替换权重 = A × F × m
+基础色   = 输入色 × (1 − 替换权重) + M0 候选色 × 替换权重
+细节     = (D − Z) × 4 × (m × S × 0.8)
+输出色   = clamp(round_ties_even(基础色 + 细节), 0, 255)
+```
+
+`F` 只参与最终替换，不改变 `M1` 的输入。改变它会更新合成键以及后续发丝阶段的输入依赖。背景碎发与人物碎发另有独立端点，分别用同一个祛碎发总量乘以背景或人物子项，归一化乘积低于 0.001 时置零，再与对应的独立编辑按 `screen_percent` 合并。
+
+### 4.5 眼部、口部、颈颌和服装的专用路径
+
+| 功能 | 模型和区域合同 | 保护与回贴 |
+|---|---|---|
+| [眼皮](../../rust/pm-sdk/src/retouch/features/eyelid_v2.rs) | [准备阶段](../../rust/pm-sdk/src/retouch/features/eyelid_v2/prepare.rs)核对姿态、眼裂和可见度，用[512² 擦除模型](../../rust/pm-ai/src/eyelid_v2.rs)处理既有褶线，缓存 256² 干净眼部图。 | 单眼皮只使用蒙版内完整擦除量，角色倍率为零或眼睛不合格时跳过。其他款式读 256² RGB 和单通道引导图，改变褶线时可重新调用生成器。缺少擦除模型和模板时不能用旧生成器代替单眼皮。 |
+| [黑眼圈](../../rust/pm-sdk/src/retouch/features/hyq.rs) | 安装配套的 1536² 模板时，按眼睛分别提取 384² 输入。[双输出端点](../../rust/pm-ai/src/retouch_endpoint/hyq.rs)读取 `t57`，返回修复色 `t9` 和不透明度 `t69`。 | 每眼计算 `(修复色 − 输入色) × 不透明度`，再应用角色、强度和原生保护。普通带蒙版的端点另行选路。 |
+| [眼袋与卧蚕](../../rust/pm-sdk/src/retouch/features/qyd.rs) | 在 1024² 配准图上，`t39 [B,3,384,512]` 输入一或两只眼睛，`t15` 给出蒙版，`t41` 给出修复色。另取 384×128 横带运行[卧蚕分割](../../rust/pm-ai/src/retouch_endpoint/qyd.rs)。 | 卧蚕概率 `W` 平滑后，在配准图上取 `clamp(mask_gate × (1 − keep × W) × 有效强度,0,1)` 再逆投影。多张脸重叠时按检测顺序叠加。 |
+| [眼镜祛反光](../../rust/pm-sdk/src/retouch/features/glasses.rs) | 若模型带佩戴分类器，对 256² 脸部图做五类判断，只有 `CLEAR` 进入修复。独立拟合的 768×384 横带使用[单通道和 RGB 双输出](../../rust/pm-ai/src/retouch_endpoint/glasses.rs)。 | 先检查镜框边缘，再在目标画布保护暗瞳和中性白色眼神光。着色反光和无彩暗部有不同判定。 |
+| [唇纹](../../rust/pm-sdk/src/retouch/features/cw_v6.rs) | 194 点对齐到 1152×1536 模板，按嘴部高度选择 512×384 或 512×512 输入，[三通道输入与四通道输出](../../rust/pm-ai/src/cw_v6.rs)分别为 `t6` 和 `t33`。灰度 5×5 闭运算用于唇区包络。 | 保护头发、牙齿和口腔。[帧与条带](../../rust/pm-sdk/src/retouch/features/cw_v6/projection.rs)共用面积及双线性采样。[整幅源图预览](../../rust/pm-sdk/src/retouch/features/cw_v6/source_mip.rs)另保留奇数边缘重复、镜像轴和线性光差量。 |
+| [牙齿](../../rust/pm-sdk/src/retouch/features/teeth.rs) | 适用的模型使用旋正横带。可见牙齿样本换算到分析代理图后，面积不足一个像素则跳过横带。 | 要求同槽 `Teeth + OralCavity ≥ 0.5`，同时检查各槽的唇、脸部皮肤、眼眉和背景。牙齿齐整可读取祛牙渍后的横带。 |
+| [双下巴](../../rust/pm-sdk/src/retouch/features/sxb_v2.rs) | 双网读 `[1,5,384,576]`，写三通道有符号差量。RGB 以外两路分别是下巴核心距离构造的区域图和允许图。距离采用 5×5 模板近似。 | 先祛折痕，再处理下颌线，最后处理阴影。正面偏航比绝对值 ≤ 0.22 且角色调整后的下颌线强度 > 30 时，阴影倍率再乘 0.6。已合并的阴影输出统一缩放。 |
+| [下颌线](../../rust/pm-sdk/src/retouch/features/jawline.rs) | [1536² 配准](../../rust/pm-sdk/src/retouch/features/jawline/geometry.rs)后，偏航比绝对值 ≤ 0.22 取 768×512 正面窗。侧面取 512×768 窗，按侧别镜像。 | 侧面先运行粗网，再用校正图运行高清网。逐级回贴时限制在允许的颌缘和皮肤区域。 |
+| [颈纹](../../rust/pm-sdk/src/retouch/features/jw_v6.rs) | [对齐](../../rust/pm-sdk/src/retouch/features/jw_v6/alignment.rs)在下移 0.18 个脸高的 384² 视图定位颈部，二值开运算保留偶数核锚点。1536×1280 画布缩到 768×640 运行粗网。 | [颈部蒙版](../../rust/pm-sdk/src/retouch/features/jw_v6/alignment/masks.rs)区分颈部支持和输出保护，越界分别取黑和白。低分辨率差量先乘注意力再放大。12×10 路由图中 `t18 > 0.01` 的 128² 瓦片进入细网。 |
+| [衣物去褶](../../rust/pm-sdk/src/retouch/features/clothes.rs) | 用全部衣物定位。[引导网](../../rust/pm-ai/src/clothes_wrinkle.rs)读取 `t12`，生成 `t52/t78/t92`。修复网读取 `t26` 和 1/8 尺度的 `t98`，输出 `t109`。选人及上下装粗细权重在混合时生效。 | [频段合成](../../rust/pm-ai/src/clothes_wrinkle/cascade.rs)分别加权低频差和剩余细节差。粗细相等时低频项抵消，无需另建低频金字塔。 |
+
+## 5. GPU 人像处理与调色
+
+SDK 中的 L1、L2、L3 描述基底、精修结果和实时调色之间的关系。GPU 的 S1 至 S6 指计算图中的处理顺序。两套编号不能直接对应。[GPU 执行入口](../../rust/pm-gpu-engine/src/core/execute.rs)在几何和降噪之后、S3 之前接入可以直接合成的精修材料。SDK 复用已合成的 L2 时，还可以通过[线性光调色传递](../../rust/pm-sdk/src/retouch/l3_transfer.rs)把实时调色作用于精修结果。该路径对 `(L3 + ε) / (L1 + ε)` 设置上限，大幅修正区域在满足条件时参考邻域增益。
+
+### 5.1 S3 先水润，再高低频
+
+[S3 计划](../../rust/pm-gpu-engine/src/passes/portrait_beauty/composition/stages.rs)按激活项组织局部修复、表面与中性灰、去油与匀色，再执行[水润和高低频](../../rust/pm-gpu-engine/src/passes/portrait_beauty/composition/late.rs)，最后叠加肤质材质。已经由 SDK 模型处理的参数会在交给原生渲染器前剥离，以免同一效果重复处理。
 
 ```mermaid
 flowchart LR
-    SkinWindow["受保护面部肤质窗口 (#17..#18 祛痘祛痣 + #26..#46 去皱/磨皮/立体光/丰盈/FaceDeoil)"] --> Anchor["MAKEUP_PROTECT_ANCHOR 单次 MODE_LERP_ENDPOINT 回滚 L1 原生彩妆"]
-    Anchor --> PostExempt["后置豁免组 (#47..#56 AI双眼皮 / 去红血丝 / 亮眼 / 去唇纹 / AI卸妆 / 牙齿 / 眼镜 / 锁骨)"]
+    A["当前工作图"] --> B["水润金字塔"]
+    B --> C["面部高低频"]
+    C --> D["身体高低频"]
+    D --> E["肤质材质"]
+    E --> F["返回线性工作图"]
 ```
 
-- **语义与关键点混合保护场（`build_makeup_protect_proxy`）**：提取各人物槽位的 `FACE_PROTECTION` 语义通道（眼线、睫毛膏、眉毛、眼部、嘴唇与唇线）并执行 `3 px` 膨胀；随后在双眼正上方（`cy = ey - 0.58 * er`）叠加高斯衰减眼影光晕（**严格截断于眼部水平中线 `ey` 之上**，绝不下溢抑制眼下 `EyeDarkCircles` 与 `EyeBag`），并在眼轴下方 `0.68 * inter_eye` 外侧颧骨处叠加腮红椭圆（避开泪沟黑眼圈带）。
-- **单次提交 11 模式 GPU 合成与锚点回滚**：`retouch_composite.wgsl` 的 `composite_patch` 内置 **11 种混合模式**（`MODE_STANDARD`、`MODE_BLEMISH_MULTIHEAD`、`MODE_BODY_MASK_080`、`MODE_BODY_NEUTRAL_GRAY_SAT`、`MODE_WOCAN_KEEP`、`MODE_SXB`、`MODE_FLW_LEFT_RIGHT`、`MODE_QHQ_PROTECT`、`MODE_CLOTHES_TOP_BOTTOM`、`MODE_LERP_ENDPOINT` 与 `MODE_MASK_SUPPORT_ONLY`）。仅当受保护窗口（`is_makeup_protected_stage`）存在活跃编辑且 `EXEC_ORDER` 抵达锚点 `#46 StageId::FaceDeoil` 时，`build_gpu_ops` 才插入**唯一一次** `lerp_endpoint_op` 将 L1 原始彩妆无损混合回精修画面；而纯眼部调整不误触发合成眼睑代理，后置主动美眼、去唇纹与 AI 卸妆阶段亦绝不被回滚擦除。
+- [水润](../../rust/pm-gpu-engine/src/passes/portrait_beauty/moisture/plan.rs)构造五层定点金字塔，按 64 像素边界处理补齐与相位。镜像、整 90° 旋转时按源图方向组织采样，任意拉直角度沿显示方向。整帧处理与[分块输出](../../rust/pm-gpu-engine/src/export/moisture_consumer/shader.rs)共用[方向滤波核](../../rust/pm-gpu-engine/src/shaders/s3_moisture_filter.wgsl)，按层级和局部证据选择方向与采样点，顶层最多读取 10 个邻点。画幅超过 2560 像素不会另行放大滤波步长。
+- [高低频](../../rust/pm-gpu-engine/src/passes/portrait_beauty/composition/hlf.rs)读取水润后的字节图。逐人区域路径先处理脸部，再处理身体。面部和身体各有总量、高频、低频三个控制，细分项默认 50。[分块路径](../../rust/pm-gpu-engine/src/export/portrait_stream/hlf.rs)按完整工作域计算缩放坐标和行统计，不能让每个输出块自行估计均值。
+- [面部高低频的角色保护](../../rust/pm-sdk/src/masks/hlf.rs)按检测人脸解析 `SkinSmooth` 倍率，排除未选中或倍率为零的目标。图集用蓝通道的高位区分只参与保护的区域，避免写成表示通配的零。这里判断的是能否参与，不把非零角色倍率再当成逐像素权重。没有可靠归属可表达局部筛选时，[本次渲染](../../rust/pm-sdk/src/session/recipe.rs)会关闭面部高低频主项，保留原配方。
+- 胡型保护只衰减 S3 面部皮肤覆盖。[常驻蒙版](../../rust/pm-gpu-engine/src/sidecars/portrait/beauty.rs)和[导出窗口](../../rust/pm-gpu-engine/src/export/product_renderer/materials.rs)使用同一字节计算，`R′ = floor((R × (255 − 护须值) + 127) / 255)`。[内部脸体图集](../../rust/pm-gpu-engine/src/sidecars/portrait.rs)的面部平面用 A 暂存扣减量，统计时使用原覆盖 `R′ + A`，重建只使用剩余覆盖。身体平面和 S4 统计使用各自的原始输入。水润已改变后一级的图像，组合输出仍需检查保护区外的变化。
 
-> [!TIP]
-> **L1 / L2 / L3 零重推实时调色传递（`transfer_l3`）**：当精修（L2）与全局/局部调色（L3）同时开启时，`retouch_composite.wgsl` 的 `eval_transfer_l3` 在线性空间计算调色增益比 `(l3 + eps) / (l1 + eps)`，对大变动精修区（如祛深痣或碎发消除）启用双环 16 邻域干净像素加权平滑（`use_clean_nb`）防止伪影放大，并完整保留 `> 1.0` HDR 高光余量，使曝光、白平衡与曲线拖动全程免重跑任何 AI 阶段。
+### 5.2 S4 的源图统计与逐人透亮感
 
-### 4.2 S6 实时 GPU 程序化美妆、双环去红血丝与三角网格眼神光
+[人像统计](../../rust/pm-gpu-engine/src/passes/portrait_beauty/statistics/measure.rs)从[源图缩小层](../../rust/pm-gpu-engine/src/sidecars/portrait/analysis.rs)取样，宽高均不超过 512。统计键包括图像与分析修订、蒙版、语义、选脸及降噪来源。S1 几何或 S3 磨皮后的画面不用于重新估算源图亮度。
 
-在 L2 AI 精修层之上，核心渲染计算图的 S6 阶段（`rust/pm-gpu-engine/src/shaders/{s6_eyes.wgsl, s6_eyelight.wgsl, s6_cosmetics.wgsl}`）以零推理延迟实时执行光学级美妆渲染：
+1. **全局样本**按像素中心最近邻读取源图蒙版。脸颈覆盖 `f`、身体覆盖 `b`、保护 `p` 归一化后，只有 `max(f × (1 − p), b × (1 − p)) > 0.5` 的像素入样。统计的是 gamma sRGB 字节尺度下的 HSV 明度 `V = max(R,G,B)`，以 `f64` 累加并转为 `f32` 均值。[有效样本少于 16](../../rust/pm-gpu-engine/src/uniforms/skin.rs)时均值回退到 160。没有可用皮肤蒙版时直接跳过肤色处理。
+2. **逐人归属**仅在全员模式、语义库与全局蒙版同尺寸时启用。[归属计算](../../rust/pm-gpu-engine/src/passes/portrait_beauty/statistics/skin_owners.rs)从上述全局合格样本中找脸、颈或身体覆盖大于 127 的唯一槽位。多人同时覆盖只计入全局。每个槽位至少需要 16 个有效脸部样本，才能采用自己的脸颈和身体合计均值。至少两人达标才生成逐人表，其余槽位使用全局值。
+3. **着色器读取**时使用 S1 提供的源图位置，双线性读取覆盖。[逐人表](../../rust/pm-gpu-engine/src/passes/skin_tone/gpu.rs)只改变透亮感调色中的明度分量。最强归属 ≤ 0.5 或第二强归属 ≥ 0.5 时，使用全局明度。其余边界按 `2 × min(最强归属, 1 − 第二强归属) − 1` 向该人物的明度过渡。预设色板和全局皮肤覆盖保持原规则。
 
-- **分槽位亮眼与双环鲁棒去红血丝（`s6_eyes.wgsl`）**：`eye_roi` 采样每只眼睛专属的 `200×200` `RGBA8` 局部权重图（`R`=眼神光、`G`=眼裂羽化、`B`=瞳孔圆盘、`A`=门控），严格绑定人物槽位 `owner` 杜绝多人合影跨人串扰，并对窄小眼裂自动补偿边缘对比度；`brighten` 对巩膜与虹膜分别施加提亮曲线、自适应半径非锐化掩模（USM）与瞳孔 3D 饱和度 LUT；`remove_red` 在纯巩膜区（`iris < 0.35`）通过内外双环 16 采样点统计干净巩膜参考色 `ref_rgb`，精准压制突兀血丝（`vein_red`）并保留自然暖白底色。
-- **72 三角形虹膜网格眼神光（`s6_eyelight.wgsl`）**：`eyelight` 核先通过 24 顶点眼裂多边形奇偶射线包含测试（`lid_mask`）实现眼裂外硬归零与上睑遮挡自然裁切，再遍历 49 顶点、72 三角形的 `IrisMesh` 计算重心坐标 UV，依据屏幕空间偏导自适应选择 Mipmap `lod`（`0..10`），在着色器内按需即时重建旋转、水平镜像与双线性采样（零全图变形中间纹理分配），将眼神光贴合于眼球曲面。
-- **4 人物姿态投影修容与五官彩妆（`s6_cosmetics.wgsl`）**：利用每槽位 `2×3` 姿态仿射矩阵 `pose_at` 将画布坐标投射至 `128×128` 多层修容/眼影图集，以 `softlight` 柔光公式渲染高光阴影修容与眼窝立体感；按序串联眼妆、眉妆与唇妆 3D LUT（唇部掩码显式扣除 `PM_SEM_TEETH` 与 `PM_SEM_ORAL_CAVITY` 防口红染牙），以及带暗部口腔阴影守卫（`luma` `0.12..0.24`）与高光防过曝守卫（`0.90..0.99`）的实时牙齿美白提亮；零贡献像素精确原样写回源纹理，维持场景线性精度零损耗。
+[`s4_skin_tone.wgsl`](../../rust/pm-gpu-engine/src/shaders/s4_skin_tone.wgsl)依次处理透亮感、美白、红润、色温、色调、肤色预设和有符号明度。全图灰度判定另用[至多 32×32 的网格](../../rust/pm-gpu-engine/src/passes/skin_tone/statistics.rs)检查每格平均 RGB 的最大通道差是否均 ≤ 10。S3 匀色所需的脸体 Lab 中位数另行统计，保留独立的器官排除和样本门槛。
 
----
+### 5.3 S6 眼部与彩妆
 
-## 5. 工程权衡与安全护栏汇总
+[亮眼](../../rust/pm-gpu-engine/src/shaders/s6_eyes.wgsl)按眼部区域和人物归属选择眼裂、虹膜及眼神光权重。[眼神光](../../rust/pm-gpu-engine/src/shaders/s6_eyelight.wgsl)用 24 点眼裂边界裁切，再在 49 顶点、72 三角形的虹膜网格上按重心坐标采样。[彩妆](../../rust/pm-gpu-engine/src/shaders/s6_cosmetics.wgsl)使用当前人物的姿态、语义和妆容参数。这里新增的眼妆、唇妆和眼神光，与第 3.2 节保留原有妆容的组恢复分别处理。
 
-| 工程维度 | 架构选择 | 解决的核心隐患与安全护栏 |
-|---|---|---|
-| **滑杆交互 vs. 显存预算** | 缓存满强度（`degree = 100`）端点残差，剥离自身强度出缓存键 | 拖动 57 路强度、子滑杆或切换 `PersonRole` 筛选全程零 ORT 推理，由 `retouch_composite.wgsl` 微秒级混合 |
-| **多阶段级联 vs. 局部塑形** | 6 位 `DomainMask` 拓扑波次 + 7 区 `WarpZoneMask` 解剖足迹 | 异域阶段并发折叠且失效隔离；局部五官微调不触发非交叠域模型重推；拖动液化走 `<= 20 ms` 相对网格变形快径 |
-| **多人合影 vs. 分角色审美** | `person_role.onnx` 4 角色分类 + 8 类 `RoleBeautyProfile` 乘子 + `B <= 4` 批推理 | 儿童 `0.00×` 磨皮/去皱/瘦脸/美妆保留原生肌理；男士 `1.00×` 满幅去油与零妆感；长辈 `0.35×` 自然留纹；跨槽位器官一票否决防溢色 |
-| **软掩码过渡带保真** | 网络输入端保留完整自然背景上下文，仅单次软掩码条件化 | 严禁网络内外二次乘算软掩码（`neutral_gray::degree_ratio` / `MODE_MASK_SUPPORT_ONLY`），仅在 `mask <= 0` 处逐比特直通 |
-| **误触发与暗部解剖保护** | 前置分类门控 + 目标分辨率亮度/地标双重硬否决 | `glasses_gate` 保证裸脸与墨镜绝对零触发；`apply_yjfg_target_pupil_gate` 防 `< 0.22` 深色瞳孔压暗；祛痣/双眼皮硬排除鼻孔、巩膜与睫毛根 |
-| **磨皮去瑕 vs. 彩妆留存** | `MAKEUP_PROTECT_ANCHOR`（`#46 FaceDeoil`）组边界一次性回滚 | 消除逐阶段乘算导致的彩妆重复衰减；眼影光晕严格截断于眼轴中线之上，保护腮红/眼影同时不削弱祛黑眼圈、祛眼袋与后置美眼 |
-| **预览吞吐 vs. 原生配准精度** | 常规 `512²` 阶段走 `Gpu512` 图集直合；12 项 `disable_gpu512()` 与原生 `StageData` 走字节域 | 服装去褶、双下巴双网、下颌线、发丝柔顺、祛纹身、足部青筋、质感磨皮、双中性灰、双眼皮与眼镜祛反光禁用 `Gpu512`（连同 `JwV6`/`Qyd`/`Wrinkles323`/`CwV6`/`Teeth` 原生字节投影），确保 Umeyama 配准与鞋履/解剖门控零退化 |
-| **无脸退化与着色器兜底** | `RetouchStageCapability::allow_gpu_fallback` + `prune_faceless_retouch` | 无脸背影照自动剪枝纯面部阶段；`BodySkinUnify`、`FaceDeoil`、`EyeWhiten`、`EyeDarkCircles` 与双中性灰共 6 个阶段支持透明切换至 S3/S6 原生 WGSL 通路 |
+## 6. 联调和排查
 
-> [!NOTE]
-> **确定性审计与可追溯追踪（`portrait_trace` & `StageExecutionRecord`）**：每次精修请求都会为全部 57 个阶段生成 `StageExecutionRecord`（记录实际执行提供者 `Cuda` / `CoreML` / `DirectML` / `Cpu` / `Cached` / `Identity`、拓扑波次号及局部/全局覆盖范围 `StageCoverage`），确保预览、分块导出与回归评估具备逐阶段可核验的执行合同。
+| 现象 | 优先检查 |
+|---|---|
+| 瘦脸后头发被带动，或手指贴脸时折弯 | 对比几何基底、头发和肢体保护区的位移。单独关闭精修，确认变化是否已经发生在采样坐标上。 |
+| 只选一人，另一人被磨皮或改色 | 检查检测 ID 与语义槽映射、角色覆盖、跨人遮挡、图集归属和 S4 全局回退。注意主动编辑对象与统计样本的选择条件可能不同。 |
+| 护须开启后祛须被撤销 | 检查祛纹组是否在木偶纹后结算，后续磨皮组是否在主动祛须后重新保存入口。再看解析器是否实际提供了胡须裁片。 |
+| 子项调整后画面没变，切图回来却改变 | 先核对主项、激活阈值和有效通道，再查 `StageExecutionRecord` 的执行提供者、缓存结果、波次与覆盖范围，以及 `StageTrace` 记录的依赖材料。 |
+| 局部视口出现细边偏移或分块接缝 | 比较裁片原点、半开边界、镜像和预览缩放相位。核对上游行回放与最终条带使用同一组入口，高清补偿与基础层使用相同保护范围。 |
 
----
+通过[统一自动验收](automated-acceptance.md)选择相应检查组。核对同一图像的冷启动、连续微调和切图返回，再比较静止预览、局部视口和目标尺寸输出。分别记录控件是否注册、参数是否生效、原始像素及目视结果、模型专项验收。执行记录能解释阶段是否运行，成片质量还需目标区与保护区的同图对照。
 
-## 6. 延伸阅读
-
-- [工作区原生架构与多级缓存总览](architecture.md)
-- [多人语义解析、角色路由与蒙版系统](multi-person-and-masking.md)
-- [场景线性 GPU 渲染管线与受限显存分块导出](gpu-rendering-and-export.md)
-- [面部与全身几何液化塑形引擎](geometric-sculpting-and-liquify.md)
-- [跨进程缓存、显存分级治理与离线智能选片](caching-vram-and-culling.md)
-- [模型训练算法、架构与工程方法论](model-training.md)
-- [模型训练入口、公开数据指引与逐模型说明](../../ml/README.md)
+另见[整体架构](architecture.md)、[多人语义与蒙版](multi-person-and-masking.md)、[GPU 渲染与分块导出](gpu-rendering-and-export.md)及[缓存与显存](caching-vram-and-culling.md)。

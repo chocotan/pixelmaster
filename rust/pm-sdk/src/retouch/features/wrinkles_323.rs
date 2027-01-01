@@ -1,21 +1,22 @@
-//! Eight facial wrinkle controls share one inference per face. The left and
-//! right nasolabial folds use separate planes of the same nine-way partition.
-//! Detection prepares fixed-point corrections, and strength changes only
-//! reweight those corrections before projection.
+//! Eight facial wrinkle controls share one prediction per face. Combine the
+//! overlapping soft selectors on the aligned grid and project the result once.
 
 mod alignment;
 mod cache;
 mod detect;
 mod filters;
+mod material;
+mod overlap;
 mod partition;
 mod projection;
 mod selectors;
 
 use crate::retouch::params::SparseSubParams;
 use crate::retouch::registry::StageId;
+#[cfg(test)]
 use crate::CancellationToken;
-use anyhow::Result;
 pub(crate) use cache::clear_shared_cache;
+pub(in crate::retouch) use material::WrinkleMaterial;
 use rayon::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
@@ -54,6 +55,8 @@ macro_rules! define_zones {
         pub(in crate::retouch) enum Wrinkle323Zone { $($zone),+ }
 
         impl Wrinkle323Zone {
+            const ALL: &'static [Self] = &[$(Self::$zone),+];
+
             pub(in crate::retouch) const fn from_stage_id(id: StageId) -> Option<Self> {
                 match id {
                     $(StageId::$stage => Some(Self::$zone),)+
@@ -120,23 +123,24 @@ fn wrinkle_gain(strength: f32, linear: bool) -> f32 {
     s
 }
 
+/// Completed source and output bytes used by frame and strip projection.
 struct FaceWrinkle323 {
     rect: [u32; 4],
-    role_scale: f32,
-    // Shared only between zones of this exact native request.
     roi_src: Arc<Vec<u8>>,
-    /// Primary `1/16 u8` fixed-point delta (for `Flw`, this is `flw_left`).
-    delta_q16: Vec<i16>,
-    /// Right-side `1/16 u8` fixed-point delta (populated only for `Wrinkle323Zone::Flw`).
-    delta_right_q16: Option<Vec<i16>>,
     out_roi: Vec<u8>,
 }
 
 pub(in crate::retouch) struct Wrinkles323Stage {
-    zone: Wrinkle323Zone,
     faces: Vec<FaceWrinkle323>,
     full: [u32; 2],
-    applied_key: Option<(u32, u32)>,
+}
+
+fn write_correction(out: &mut [u8], source: &[u8], delta_q16: &[i16], gain: f32) {
+    let scale = gain * (1.0_f32 / 16.0_f32);
+    out.par_iter_mut().enumerate().for_each(|(i, dst)| {
+        let d = f32::from(delta_q16[i]) * scale;
+        *dst = (f32::from(source[i]) + d).round().clamp(0.0, 255.0) as u8;
+    });
 }
 
 impl Wrinkles323Stage {
@@ -146,89 +150,6 @@ impl Wrinkles323Stage {
 
     pub(in crate::retouch) fn full_extent(&self) -> [u32; 2] {
         self.full
-    }
-
-    // Conservative accounting: each stage may outlive every other reference.
-    pub(in crate::retouch) fn bytes(&self) -> u64 {
-        self.faces
-            .iter()
-            .map(|f| {
-                (f.roi_src.len()
-                    + f.out_roi.len()
-                    + f.delta_q16.len() * 2
-                    + f.delta_right_q16.as_ref().map_or(0, |v| v.len() * 2)) as u64
-            })
-            .sum()
-    }
-
-    pub(in crate::retouch) fn trace_stats(&self) -> (usize, usize, u8) {
-        let mut active_px = 0usize;
-        let mut max_u8 = 0u8;
-        let mut observe = |q16: i16| {
-            let u = ((i32::from(q16) + 8) >> 4).min(255) as u8;
-            active_px += usize::from(u != 0);
-            max_u8 = max_u8.max(u);
-        };
-        for f in &self.faces {
-            if let Some(dr) = f.delta_right_q16.as_deref() {
-                for (l, r) in f.delta_q16.chunks_exact(3).zip(dr.chunks_exact(3)) {
-                    let q16 = l[0]
-                        .saturating_add(r[0])
-                        .abs()
-                        .max(l[1].saturating_add(r[1]).abs())
-                        .max(l[2].saturating_add(r[2]).abs());
-                    observe(q16);
-                }
-            } else {
-                for d in f.delta_q16.chunks_exact(3) {
-                    let q16 = d[0].abs().max(d[1].abs()).max(d[2].abs());
-                    observe(q16);
-                }
-            }
-        }
-        (self.faces.len(), active_px, max_u8)
-    }
-
-    pub(in crate::retouch) fn apply(
-        &mut self,
-        degree: f32,
-        sub: SparseSubParams,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let (gain_a, gain_b) = self.zone.gains(degree, sub);
-        let key = (gain_a.to_bits(), gain_b.to_bits());
-        if self.applied_key == Some(key) {
-            return Ok(());
-        }
-        // Cancellation between two faces leaves a partially updated output.
-        // Do not let a return to the previous gains reuse that partial frame.
-        self.applied_key = None;
-        let inv16 = 1.0_f32 / 16.0_f32;
-        for f in &mut self.faces {
-            cancel.check()?;
-            let fa = gain_a * f.role_scale;
-            let fb = gain_b * f.role_scale;
-            if fa <= 1e-6 && fb <= 1e-6 {
-                f.out_roi.copy_from_slice(&f.roi_src);
-                continue;
-            }
-            if let Some(dr) = f.delta_right_q16.as_deref() {
-                let ga = fa * inv16;
-                let gb = fb * inv16;
-                f.out_roi.par_iter_mut().enumerate().for_each(|(i, dst)| {
-                    let d = f32::from(f.delta_q16[i]) * ga + f32::from(dr[i]) * gb;
-                    *dst = (f32::from(f.roi_src[i]) + d).round().clamp(0.0, 255.0) as u8;
-                });
-            } else {
-                let ga = fa * inv16;
-                f.out_roi.par_iter_mut().enumerate().for_each(|(i, dst)| {
-                    let d = f32::from(f.delta_q16[i]) * ga;
-                    *dst = (f32::from(f.roi_src[i]) + d).round().clamp(0.0, 255.0) as u8;
-                });
-            }
-        }
-        self.applied_key = Some(key);
-        Ok(())
     }
 }
 
@@ -430,17 +351,12 @@ mod tests {
             }
         }
         let stage = Wrinkles323Stage {
-            zone: Wrinkle323Zone::Flw,
             faces: vec![FaceWrinkle323 {
                 rect: [0, 0, 64, 64],
-                role_scale: 1.0,
                 roi_src: Arc::new(roi_src),
-                delta_q16: Vec::new(),
-                delta_right_q16: None,
                 out_roi,
             }],
             full,
-            applied_key: None,
         };
 
         // Test `project` (u8 RGBA Frame) at 2× downscale.

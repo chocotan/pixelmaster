@@ -1,4 +1,4 @@
-use super::{buffers, SidecarStore};
+use super::{buffers, publisher, SidecarStore};
 use crate::{
     graph::node::fingerprint,
     texture_pool::TexturePool,
@@ -17,10 +17,9 @@ use std::sync::Arc;
 pub(super) struct ColorStore {
     host: Option<Arc<[u8]>>,
     curves: Option<wgpu::Buffer>,
-    data: Option<wgpu::Buffer>,
+    data: Option<(u64, wgpu::Buffer)>,
+    // Zero denotes the lazy identity table, even after an HSL or skin-only upload.
     pub(super) revision: u64,
-    pub(super) data_key: Option<u64>,
-    explicit_curves: bool,
     active_curves: [u64; 3],
 }
 impl ColorStore {
@@ -35,19 +34,23 @@ impl ColorStore {
         Self {
             host: self.host.clone(),
             revision: self.revision,
-            explicit_curves: self.explicit_curves,
             active_curves: self.active_curves,
             ..Default::default()
         }
     }
     pub(super) fn retained_host_bytes(&self)->u64 {self.host.as_ref().map_or(0,|h|h.len()as u64)}
+    pub(super) fn data_key(&self) -> Option<u64> {
+        self.data.as_ref().map(|(key, _)| *key)
+    }
+    fn data_bytes(&self) -> u64 {
+        self.data.as_ref().map_or(0, |(_, buffer)| buffer.size())
+    }
     pub fn bytes(&self) -> u64 {
-        self.curves.as_ref().map_or(0, wgpu::Buffer::size) + self.data.as_ref().map_or(0, wgpu::Buffer::size)
+        self.curves.as_ref().map_or(0, wgpu::Buffer::size) + self.data_bytes()
     }
     pub fn trim(&mut self) {
         self.curves = None;
         self.data = None;
-        self.data_key = None;
     }
 }
 #[cfg(test)]
@@ -58,13 +61,8 @@ impl SidecarStore {
     pub fn replace_local_curves(&mut self, ctx: &GpuContext, pool: &mut TexturePool, lut: &[[f32; 4]]) -> Result<()> {
         ensure!(self.source.is_some(), "local curves require a loaded source");
         validate_local_curves(lut)?;
-        let revision = self
-            .color
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("local curve revision exhausted"))?;
+        let revision = publisher::next_revision(self.color.revision, "local curve")?;
         let host: Arc<[u8]> = Arc::from(bytemuck::cast_slice(lut));
-        let buffer = buffers::upload(ctx, pool, self.gpu_bytes(), &host, "record-major local curve LUT")?;
         // Activity is a property of the entire canonical curve, not of the current pixel.
         const _: () = assert!(LOCAL_COLOR_RECORDS <= 3 * (u64::BITS as usize));
         let mut active_curves = [0u64; 3];
@@ -76,12 +74,51 @@ impl SidecarStore {
                 active_curves[slot / 64] |= 1u64 << (slot % 64);
             }
         }
+        let old = self.gpu_bytes();
+        let buffer = buffers::upload(ctx, pool, old, &host, "record-major local curve LUT")?;
+        let replaced = self.color.curves.as_ref().map_or(0, wgpu::Buffer::size);
+        publisher::settle(pool, old, replaced, buffer.size())?;
         self.color.host = Some(host);
         self.color.curves = Some(buffer);
         self.color.active_curves = active_curves;
         self.color.revision = revision;
-        self.color.explicit_curves = true;
-        pool.reserve_sidecars(self.gpu_bytes())?;
+        Ok(())
+    }
+
+    /// The data buffer is derived from the records and has no persistent host.
+    /// A cold identity curve must not become visible if that second upload fails.
+    fn ensure_local_buffers(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        data: Option<(u64, &[u8])>,
+    ) -> Result<()> {
+        let old = self.gpu_bytes();
+        let curves = if self.color.curves.is_none() {
+            let host = self.color.host.clone()
+                .unwrap_or_else(|| Arc::from(bytemuck::cast_slice(&identity_curves())));
+            let buffer = buffers::upload(ctx, pool, old, &host, "source local curves residency")?;
+            Some((host, buffer))
+        } else {
+            None
+        };
+        if let Some((key, bytes)) = data.filter(|(key, _)| Some(*key) != self.color.data_key()) {
+            let staged = curves.as_ref().map_or(0, |(_, buffer)| buffer.size());
+            let buffer = match buffers::upload(ctx, pool, old + staged, bytes, "typed local HSL and color records") {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    drop(curves);
+                    pool.reserve_sidecars(old)?;
+                    return Err(error);
+                }
+            };
+            publisher::settle(pool, old, self.color.data_bytes(), staged + buffer.size())?;
+            self.color.data = Some((key, buffer));
+        }
+        if let Some((host, curves)) = curves {
+            self.color.host = Some(host);
+            self.color.curves = Some(curves);
+        }
         Ok(())
     }
     pub(crate) fn packed_local_color(
@@ -109,28 +146,13 @@ impl SidecarStore {
     ) -> Result<Option<LocalColorBindings>> {
         sidecars.validate()?;
         crate::uniforms::local::validate_records(records)?;
-        if records.is_empty() || (!self.color.explicit_curves && sidecars.hsl.iter().flatten().all(|v| *v == 0.)) {
+        if records.is_empty() || (self.color.revision == 0 && sidecars.hsl.iter().flatten().all(|v| *v == 0.)) {
             return Ok(None);
         }
         self.ensure_resident(ctx, pool, source)?;
-        if self.color.curves.is_none() {
-            let host = self
-                .color
-                .host
-                .clone()
-                .unwrap_or_else(|| Arc::from(bytemuck::cast_slice(&identity_curves())));
-            let curves = buffers::upload(ctx, pool, self.gpu_bytes(), &host, "source local curves residency")?;
-            self.color.curves = Some(curves);
-            self.color.host = Some(host);
-        }
         let bytes = self.packed_local_color(records, sidecars)?;
         let key = fingerprint(&bytes);
-        if self.color.data_key != Some(key) || self.color.data.is_none() {
-            let buffer = buffers::upload(ctx, pool, self.gpu_bytes(), &bytes, "typed local HSL and color records")?;
-            self.color.data = Some(buffer);
-            self.color.data_key = Some(key);
-            pool.reserve_sidecars(self.gpu_bytes())?;
-        }
+        self.ensure_local_buffers(ctx, pool, Some((key, &bytes)))?;
         let (ai, custom) = self.masks();
         let fallback = custom.unwrap_or(ai);
         let ai_metadata = [
@@ -145,7 +167,7 @@ impl SidecarStore {
         let version = fingerprint(&(source, self.revision(), self.color.revision, key));
         Ok(Some(LocalColorBindings {
             curves: self.color.curves.as_ref().unwrap().clone(),
-            data: self.color.data.as_ref().unwrap().clone(),
+            data: self.color.data.as_ref().unwrap().1.clone(),
             ai: ai.buffer.clone(),
             custom: fallback.buffer.clone(),
             ai_metadata,
@@ -168,26 +190,11 @@ impl SidecarStore {
         }
         ensure!(self.source == Some(source), "skin mask belongs to another source");
         self.ensure_ai(ctx, pool)?;
-        if self.color.curves.is_none() {
-            let host = self
-                .color
-                .host
-                .clone()
-                .unwrap_or_else(|| Arc::from(bytemuck::cast_slice(&identity_curves())));
-            let curves =
-                buffers::upload(ctx, pool, self.gpu_bytes(), &host, "source local curves residency")?;
-            self.color.curves = Some(curves);
-            self.color.host = Some(host);
-        }
-        if self.color.data.is_none() {
-            let empty_sidecars = LocalColorSidecars::default();
-            let bytes = self.packed_local_color(&[], &empty_sidecars)?;
-            let key = fingerprint(&bytes);
-            let buffer = buffers::upload(ctx, pool, self.gpu_bytes(), &bytes, "skin mask binding data")?;
-            self.color.data = Some(buffer);
-            self.color.data_key = Some(key);
-            pool.reserve_sidecars(self.gpu_bytes())?;
-        }
+        let empty = self.color.data.is_none()
+            .then(|| self.packed_local_color(&[], &LocalColorSidecars::default()))
+            .transpose()?;
+        let data = empty.as_ref().map(|bytes| (fingerprint(bytes), bytes.as_slice()));
+        self.ensure_local_buffers(ctx, pool, data)?;
         self.resident_ai_skin_mask_bindings(source)
     }
 
@@ -201,7 +208,7 @@ impl SidecarStore {
             return Ok(None);
         }
         ensure!(self.source == Some(source), "skin mask belongs to another source");
-        let (Some(ai), Some(curves), Some(data)) =
+        let (Some(ai), Some(curves), Some((_, data))) =
             (self.resident_ai(), &self.color.curves, &self.color.data)
         else {
             return Err(crate::DisplayRoiNotResident("color match needs resident skin masks").into());

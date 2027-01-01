@@ -20,19 +20,11 @@ struct Input<'a> {
     euler: Option<[f32; 3]>,
     center: Point,
     scale: f32,
+    gain: f32,
 }
 
-pub(super) fn build_meshes(
-    faces: &[crate::Face],
-    active_face: i32,
-    degree: f32,
-    size: [u32; 2],
-) -> Result<Vec<FaceSurgeryMesh>> {
-    build_selected_meshes(faces, active_face, degree, size, None)
-}
-
-/// Keep all landmarks for overlap and nearest-neighbour attenuation. Role
-/// filtering only controls which meshes write and their actual strength.
+/// Check overlap against every detection. Only selected faces contribute
+/// to the strength attenuation used for a multi-face edit.
 pub(super) fn build_selected_meshes(
     faces: &[crate::Face],
     active_face: i32,
@@ -85,34 +77,36 @@ pub(super) fn build_selected_meshes(
             "222 face {index}: invalid bbox {:?}",
             face.bbox
         );
+        let gain = if active_face != -1 && active_face as usize != index {
+            0.0
+        } else if let Some(scales) = scales {
+            scales
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map_or(0., |&(_, gain)| gain)
+        } else {
+            1.0
+        };
         all.push(Input {
             index,
             pixels,
             euler: face.pose_euler,
             center,
             scale: bw.max(bh),
+            gain,
         });
     }
     let mut meshes = Vec::new();
     for face in &all {
-        if active_face != -1 && active_face as usize != face.index {
+        if face.gain == 0.0 {
             continue;
         }
-        let degree = match scales {
-            Some(scales) => {
-                let Some((_, scale)) = scales.iter().find(|(i, _)| *i == face.index) else {
-                    continue;
-                };
-                degree * *scale
-            }
-            None => degree,
-        };
         let factor = if active_face == -1 {
             nearest_factor(face, &all)?
         } else {
             1.0
         };
-        let effective = degree * factor;
+        let effective = degree * face.gain * factor;
         if effective != 0.0 {
             if let Some(mesh) = build_one(face, &all, effective, size)
                 .with_context(|| format!("222 face {}", face.index))?
@@ -133,7 +127,7 @@ fn nearest_factor(face: &Input<'_>, all: &[Input<'_>]) -> Result<f32> {
     let mut nearest = f32::INFINITY;
     let mut scale = 0.0;
     for other in all {
-        if other.index == face.index {
+        if other.index == face.index || other.gain == 0. {
             continue;
         }
         let d = distance(face.center, other.center);
@@ -146,6 +140,9 @@ fn nearest_factor(face: &Input<'_>, all: &[Input<'_>]) -> Result<f32> {
             nearest = d;
             scale = other.scale;
         }
+    }
+    if nearest.is_infinite() {
+        return Ok(1.0);
     }
     ensure!(
         (face.scale + scale).is_finite(),

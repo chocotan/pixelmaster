@@ -1,6 +1,6 @@
 // S3 surface chain: original-byte references -> band-pass neutral-gray Dodge & Burn
 // skin_smooth (pure FaceSkin) -> neutral-gray soft light -> linear-light deoil.
-struct Params { size:vec4u, effects:vec4f, blur:vec4u, bank:vec4u }
+struct Params { size:vec4u, effects:vec4f, blur:vec4u, bank:vec4u/*@checkpoint-fields*//*@end*/ }
 @group(0) @binding(0) var original:texture_2d<f32>;
 @group(0) @binding(1) var face_mask:texture_2d<f32>;
 @group(0) @binding(2) var source_fields:texture_2d<f32>;
@@ -20,7 +20,7 @@ fn edge(v:vec2i)->vec2i {return clamp(v,vec2i(0),vec2i(p.size.xy)-1);}
 fn smooth_unit(x:f32)->f32 {let t=clamp(x,0.,1.);return t*t*(3.-2.*t);}
 fn smoothstep_unit(e0:f32,e1:f32,x:f32)->f32 {let t=clamp((x-e0)/(e1-e0),0.,1.);return t*t*(3.-2.*t);}
 fn encode(v0:vec3f)->vec3f {let v=max(v0,vec3f(0.));return select(1.055*pow(v,vec3f(1./2.4))-0.055,v*12.92,v<=vec3f(0.0031308));}
-// Original SSE4.1 AOT rounds each mul/add separately, including encode then *255.
+// Round each multiply and add separately, including the final encoding and scale by 255.
 fn s3_source_mul(a:f32,b:f32)->f32 {return fma(a,b,0.);}
 fn s3_source_add(a:f32,b:f32)->f32 {return fma(1.,a,b);}
 fn s3_source_encode255(value:f32)->f32 {
@@ -69,6 +69,7 @@ fn prepare(@builtin(global_invocation_id) id:vec3u) {
     textureStore(byte_out,xy,vec4u(s3_source_bytes(source.rgb),0u));
     textureStore(mask_out,xy,vec4u(vec2u(round(vec2f(m.r,m.b)*(1.-m.g)*255.)),0u,0u));
 }
+/*@checkpoint-stages*/
 @compute @workgroup_size(8,8)
 fn triangular(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);let radius=i32(p.blur.x);let stride=i32(p.blur.y);
@@ -156,6 +157,7 @@ fn skin_wide(@builtin(global_invocation_id) id:vec3u) {
     let numerator=fma(sum,vec3f(1./255.),vec3f(0.));let quotient=numerator/norm;
     textureStore(byte_out,xy,vec4u(vec3u(round(clamp(quotient+fma(-quotient,vec3f(norm),numerator)/norm,vec3f(0.),vec3f(1.))*255.)),0u));
 }
+/*@end*/
 fn skin_smooth(cur:vec3f,fine:vec3f,coarse:vec3f,regional:vec3f,_wide:vec3f,mask:f32)->vec3f {
     let s=clamp(p.effects.x,0.,1.);
     if s<=0. || mask<=0. {return cur;}

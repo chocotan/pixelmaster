@@ -5,7 +5,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem, FACE_PROTECTION};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -263,16 +263,7 @@ fn check(out: &Path, scene: Scene) -> Result<()> {
     }
     if id == "DSC00307" {
         let path = out.join("jawline_export.png");
-        s.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let exported = image::open(path)?.to_rgba8();
+        let exported = qa::export_png(&mut s, &recipe(100.), &path)?;
         let reset = qa::preview(&mut s, &recipe(0.), EDGE)?;
         qa::record(
             out,

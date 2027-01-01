@@ -16,11 +16,12 @@
 
 use pm_ai::{analyzer::PhotoAnalysis, anatomy::lm194};
 use pm_render_contract::semantics::{
-    Bank, FaceHlfRegion, HlfRegionKind, LocalToneSemantic, FACE_MASK_CHANNELS,
+    ActiveFace, Bank, FaceHlfRegion, HlfRegionKind, LocalToneSemantic, FACE_MASK_CHANNELS,
     HLF_NO_FACE_AREA_PCT,
 };
 
 use super::{hlf::build_face_hlf_data, semantic_bank};
+use crate::retouch::makeup_protect::PortraitProtection;
 
 /// Reference mask-buffer long side (`~1000px`); kernel radii are specified at this scale.
 const REFERENCE_LONG_SIDE: f32 = 1000.0;
@@ -49,13 +50,13 @@ pub(crate) struct HlfAtlas {
 /// Build the Face+Body atlas. `None` only when the analysis has no semantic bank (legacy fallback).
 pub(crate) fn build_hlf_atlas(
     analysis: &PhotoAnalysis,
-    active_face: f32,
+    active_face: ActiveFace,
     decoded: Option<&pm_engine::DecodedImage>,
-    makeup_protect: bool,
+    protection: PortraitProtection,
 ) -> Option<HlfAtlas> {
     let bank = semantic_bank(analysis)?;
     let (fw, fh, face_rgba, mut regions) =
-        build_face_hlf_data(analysis, bank, active_face, decoded, makeup_protect)?;
+        build_face_hlf_data(analysis, bank, active_face, decoded, protection.makeup, protection.face_hlf)?;
     let (pw, ph) = (analysis.proxy_width as usize, analysis.proxy_height as usize);
     let plane_bytes = pw * ph * FACE_MASK_CHANNELS;
     let mut rgba = Vec::with_capacity(plane_bytes * 2);
@@ -84,7 +85,7 @@ struct Person {
 fn build_body_plane(
     analysis: &PhotoAnalysis,
     bank: Bank<'_>,
-    active_face: f32,
+    active_face: ActiveFace,
 ) -> Option<(Vec<u8>, Vec<FaceHlfRegion>)> {
     let (pw, ph) = (analysis.proxy_width as usize, analysis.proxy_height as usize);
     let (sw, sh) = (analysis.source_width as f32, analysis.source_height as f32);
@@ -125,7 +126,7 @@ fn build_body_plane(
         // The headless fallback is a frame mode. Mixing an unmatched pose
         // into a face-indexed frame also retouches figures on stage screens.
         if (!headless && face.is_none())
-            || (active_face >= 0.0 && face != Some(active_face as usize))
+            || active_face.index().is_some_and(|id| face != Some(id))
         {
             continue;
         }
@@ -154,14 +155,14 @@ fn build_body_plane(
         if clean.iter().filter(|&&v| v > 0).count() < min_active {
             continue;
         }
-        let feathered = tri_blur(&clean, crop.w, crop.h, kernel.feather);
+        let feathered = pm_render_contract::raster::triangular_blur_u8(&clean, crop.w, crop.h, kernel.feather);
         // Thin fingers and neck strips can lose their entire core to the reference erosion.
         let mut core = erode_rect(&feathered, crop.w, crop.h, kernel.erode);
         let mass = |a: &[u8]| a.iter().map(|&v| u64::from(v)).sum::<u64>();
         if mass(&core) * 3 < mass(&feathered) {
             core = erode_rect(&feathered, crop.w, crop.h, (kernel.erode / 2).max(1));
         }
-        let state318 = tri_blur(&core, crop.w, crop.h, kernel.state);
+        let state318 = pm_render_contract::raster::triangular_blur_u8(&core, crop.w, crop.h, kernel.state);
         // Feather inward only: the soft mask never reaches past the segmented skin (zero leak).
         let mut mask: Vec<u8> = feathered.iter().zip(&clean).map(|(&f, &c)| f.min(c)).collect();
         let mut collar = collar_band(analysis, &person, &crop, pw, ph);
@@ -469,72 +470,7 @@ fn segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     (p[0] - a[0] - ab[0] * t).hypot(p[1] - a[1] - ab[1] * t)
 }
 
-/// Exact separable triangular blur (`weights = r + 1 - |k|`, `denominator = (r + 1)^2` per axis,
-/// edge clamp, `u8` truncation after each axis) evaluated with two sliding box sums per line.
-fn tri_blur(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-    if radius == 0 || w == 0 || h == 0 {
-        return src.to_vec();
-    }
-    let mut tmp = vec![0u8; w * h];
-    let mut line = vec![0u8; w.max(h)];
-    let mut out_line = vec![0u8; w.max(h)];
-    for y in 0..h {
-        tri_blur_line(&src[y * w..(y + 1) * w], &mut tmp[y * w..(y + 1) * w], radius);
-    }
-    let mut dst = vec![0u8; w * h];
-    for x in 0..w {
-        for y in 0..h {
-            line[y] = tmp[y * w + x];
-        }
-        tri_blur_line(&line[..h], &mut out_line[..h], radius);
-        for y in 0..h {
-            dst[y * w + x] = out_line[y];
-        }
-    }
-    dst
-}
-
-fn tri_blur_line(src: &[u8], dst: &mut [u8], radius: usize) {
-    let n = src.len();
-    let r = radius;
-    let denom = ((r + 1) * (r + 1)) as u32;
-    // p[j] = src[clamp(j - r)] for j in 0..n + 2r; tri(x) = sum_{i=0..=r} B[x + i], B[y] = sum_{j=0..=r} p[y + j].
-    let p = |j: usize| u32::from(src[j.saturating_sub(r).min(n - 1)]);
-    let mut boxed = vec![0u32; n + r];
-    let mut sum: u32 = (0..=r).map(p).sum();
-    boxed[0] = sum;
-    for y in 1..n + r {
-        sum = sum + p(y + r) - p(y - 1);
-        boxed[y] = sum;
-    }
-    let mut acc: u32 = boxed[..=r].iter().sum();
-    dst[0] = (acc / denom) as u8;
-    for x in 1..n {
-        acc = acc + boxed[x + r] - boxed[x - 1];
-        dst[x] = (acc / denom) as u8;
-    }
-}
-
-/// `cv::erode(MORPH_RECT, (2r+1)x(2r+1))` with replicated borders.
 fn erode_rect(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-    let r = radius as isize;
-    let mut tmp = vec![0u8; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            tmp[y * w + x] = (-r..=r)
-                .map(|d| src[y * w + (x as isize + d).clamp(0, w as isize - 1) as usize])
-                .min()
-                .unwrap_or(0);
-        }
-    }
-    let mut dst = vec![0u8; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            dst[y * w + x] = (-r..=r)
-                .map(|d| tmp[(y as isize + d).clamp(0, h as isize - 1) as usize * w + x])
-                .min()
-                .unwrap_or(0);
-        }
-    }
-    dst
+    use pm_render_contract::raster::{BoxWindow, Morphology};
+    BoxWindow::centered(radius).extrema(Morphology::Erode, src, [w, h])
 }

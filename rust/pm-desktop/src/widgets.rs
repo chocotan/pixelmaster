@@ -77,34 +77,89 @@ pub(crate) fn button_metrics(height: f32) -> (f32, f32, f32) {
     }
 }
 
-pub fn button(
-    ui: &mut Ui,
-    rect: Rect,
-    icon: &str,
-    label: &str,
-    hint: &str,
-    look: Look,
-) -> Response {
-    button_with_id(
-        ui,
-        ui.id().with((hint, icon, label)),
-        rect,
-        icon,
-        label,
-        hint,
-        look,
-    )
+enum ButtonId {
+    Scoped(Option<Id>),
+    Exact(Id),
 }
 
-pub fn button_with_id(
-    ui: &mut Ui,
-    id: egui::Id,
-    rect: Rect,
-    icon: &str,
-    label: &str,
-    hint: &str,
-    look: Look,
-) -> Response {
+// A translated label, a running task count or a new shortcut must not change focus.
+#[track_caller]
+pub(crate) fn scoped_button_id(ui: &Ui, salt: Option<Id>) -> Id {
+    let site = std::panic::Location::caller();
+    ui.id().with((site.file(), site.line(), site.column(), salt))
+}
+
+/// Text buttons announce their visible label. An icon-only action needs its own name.
+#[must_use]
+pub(crate) struct Btn<'a> {
+    label: &'a str,
+    icon: &'a str,
+    name: &'a str,
+    hint: Option<&'a str>,
+    id: ButtonId,
+}
+
+impl<'a> Btn<'a> {
+    pub fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            icon: "",
+            name: label,
+            hint: None,
+            id: ButtonId::Scoped(None),
+        }
+    }
+
+    pub fn icon(icon: &'a str, name: &'a str) -> Self {
+        Self {
+            label: "",
+            icon,
+            name,
+            hint: Some(name),
+            id: ButtonId::Scoped(None),
+        }
+    }
+
+    /// The caller draws the visible label, for example beside a menu arrow.
+    pub fn custom(name: &'a str) -> Self {
+        Self { name, ..Self::new("") }
+    }
+
+    pub fn leading(mut self, icon: &'a str) -> Self {
+        self.icon = icon;
+        self
+    }
+
+    pub fn hint(mut self, hint: &'a str) -> Self {
+        self.hint = Some(hint);
+        self
+    }
+
+    pub fn id(mut self, id: Id) -> Self {
+        self.id = ButtonId::Exact(id);
+        self
+    }
+
+    /// Distinguish repeated rows at one call site by a stable item key.
+    pub fn id_salt(mut self, salt: impl std::hash::Hash) -> Self {
+        self.id = ButtonId::Scoped(Some(Id::new(salt)));
+        self
+    }
+
+    #[track_caller]
+    pub fn show(self, ui: &Ui, rect: Rect, look: Look) -> Response {
+        let id = match self.id {
+            ButtonId::Exact(id) => id,
+            ButtonId::Scoped(salt) => scoped_button_id(ui, salt),
+        };
+        paint_button(ui, id, rect, self, look)
+    }
+}
+
+fn paint_button(ui: &Ui, id: Id, rect: Rect, btn: Btn<'_>, look: Look) -> Response {
+    let Btn {
+        label, icon, name, hint, ..
+    } = btn;
     let enabled = !matches!(look, Look::Off | Look::FlatOff) && ui.is_enabled();
     let response = ui.interact(
         rect,
@@ -116,17 +171,8 @@ pub fn button_with_id(
         },
     );
     let label_t = tr_str(label);
-    let hint_t = tr_str(hint);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            enabled,
-            if hint_t.is_empty() {
-                label_t.as_ref()
-            } else {
-                hint_t.as_ref()
-            },
-        )
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tr_str(name).as_ref())
     });
     let hot = enabled && response.hovered();
     let painter = ui.painter_at(rect);
@@ -278,6 +324,7 @@ pub fn button_with_id(
     let text = painter.layout_no_wrap(label_t.as_ref().to_owned(), font, color);
     let gap = if label_t.is_empty() { 0. } else { gap };
     let leading = if icon.is_empty() { 0. } else { size + gap };
+    let clipped = text.size().x + leading > rect.width();
     let mut x = rect.center().x - (text.size().x + leading) / 2.;
     if !icon.is_empty() {
         icons::paint(
@@ -297,24 +344,22 @@ pub fn button_with_id(
         color,
     );
     if enabled && response.clicked() {
-        let target = if !label.is_empty() {
-            label
-        } else if !hint.is_empty() {
-            hint
-        } else {
-            icon
-        };
-        crate::trace::ui_trigger("button", target, if label.is_empty() { "" } else { hint });
+        crate::trace::ui_trigger("button", name, hint.filter(|h| *h != name).unwrap_or(""));
     }
     let response = if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         response
     };
-    if hint_t.is_empty() {
-        response
-    } else {
-        response.on_hover_text(hint_t.as_ref())
+    let tip = hint.filter(|h| !h.is_empty()).map(tr_str);
+    let tip = tip
+        .as_deref()
+        .filter(|&text| text != label_t.as_ref())
+        .or_else(|| (clipped && !label_t.is_empty()).then_some(label_t.as_ref()));
+    match tip {
+        Some(text) if response.enabled() => response.on_hover_text(text),
+        Some(text) => response.on_disabled_hover_text(text),
+        None => response,
     }
 }
 

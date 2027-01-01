@@ -1,3 +1,4 @@
+use crate::shortcuts::{CommandId as Cmd, ShortcutScope};
 mod adjustments;
 mod canvas;
 mod card;
@@ -14,7 +15,7 @@ mod widgets;
 
 use std::{path::PathBuf, sync::LazyLock};
 
-use crate::i18n::{is_en, tr};
+use crate::i18n::tr;
 use anyhow::{Context, Result};
 pub(crate) use canvas::Projection;
 use pm_engine::project::{self, PhotoEntry};
@@ -693,14 +694,14 @@ impl Masks {
         {
             return None;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::O)) {
+        if ctx.input_mut(|i| ShortcutScope::Masks.take(i, Cmd::MaskOverlay)) {
             self.toggle_overlay();
             ctx.request_repaint();
             return None;
         }
         if self.has_selected_component()
             && ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                ShortcutScope::Masks.take(i, Cmd::MaskDelete)
                     || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
             })
         {
@@ -712,11 +713,7 @@ impl Masks {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    self.error = Some(if is_en() {
-                        format!("Failed to delete mask component · {err:#}")
-                    } else {
-                        format!("删除蒙版组件失败 · {err:#}")
-                    });
+                    self.error = Some(format!("{} · {err:#}", tr("删除蒙版组件失败")));
                     ctx.request_repaint();
                 }
             }
@@ -726,7 +723,7 @@ impl Masks {
             return None;
         }
         if !matches!(self.tool, Tool::None | Tool::Semantic)
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::E))
+            && ctx.input_mut(|i| ShortcutScope::Masks.take(i, Cmd::MaskSubtract))
         {
             self.operation = match self.operation {
                 Operation::Subtract => Operation::Add,
@@ -739,10 +736,10 @@ impl Masks {
         if !matches!(self.tool, Tool::None | Tool::Semantic) {
             let feather_delta = ctx.input_mut(|i| {
                 let mut d = 0.0;
-                if i.consume_key(egui::Modifiers::SHIFT, egui::Key::OpenBracket) {
+                if ShortcutScope::Masks.take(i, Cmd::LessFeather) {
                     d -= 0.05;
                 }
-                if i.consume_key(egui::Modifiers::SHIFT, egui::Key::CloseBracket) {
+                if ShortcutScope::Masks.take(i, Cmd::MoreFeather) {
                     d += 0.05;
                 }
                 d
@@ -756,10 +753,10 @@ impl Masks {
         if self.tool == Tool::Brush {
             let size_delta = ctx.input_mut(|i| {
                 let mut d = 0.0;
-                if i.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket) {
+                if ShortcutScope::Masks.take(i, Cmd::MaskSmaller) {
                     d -= 1.0;
                 }
-                if i.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket) {
+                if ShortcutScope::Masks.take(i, Cmd::MaskLarger) {
                     d += 1.0;
                 }
                 d

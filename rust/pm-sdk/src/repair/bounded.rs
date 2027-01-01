@@ -14,7 +14,7 @@ pub(crate) struct Prepared<'a> {
     radius: f32,
     offset: [f32; 2],
     points: Vec<[f32; 2]>,
-    correction: Option<(usize, usize, usize, Vec<[f32; 3]>)>,
+    correction: Option<poisson::CorrectionGrid>,
     _host: RawHostReservation,
 }
 
@@ -106,10 +106,7 @@ impl<'a> Prepared<'a> {
         if let RepairOp::Stroke(stroke) = op {
             bytes += std::mem::size_of_val(stroke.points.as_slice()) as u64;
             if stroke.mode != RepairMode::Stamp {
-                let edge = rect.width.max(rect.height);
-                let ds = if edge > 320 { 4 } else if edge > 160 { 2 } else { 1 };
-                // Exact coarse fields + reduction/solver/warm-start scratch; never a full F32 image.
-                bytes += u64::from(rect.width.div_ceil(ds).max(2)) * u64::from(rect.height.div_ceil(ds).max(2)) * 48 + 65536;
+                bytes += poisson::CorrectionGrid::reserved_bytes(rect.width, rect.height);
             }
         }
         bytes
@@ -137,12 +134,12 @@ impl<'a> Prepared<'a> {
             let r = prepared.radius;
             let (x0, y0) = (rect.x, rect.y);
             let (rw, rh) = (rect.width as usize, rect.height as usize);
-            prepared.correction = Some(poisson::solve_harmonic_correction_with(rw, rh, r, |x, y| {
+            prepared.correction = Some(poisson::CorrectionGrid::solve(rw, rh, r, |x, y| -> Result<_> {
                 let gx = x0 + x as u32; let gy = y0 + y as u32;
                 let alpha = prepared.alpha(stroke, gx, gy);
-                if alpha >= 0.02 { return Ok((alpha, [0.; 3], [0.; 3])); }
-                let dest = samples.pixel(gx, gy)?.map(|v| v as f32 / 255.);
-                Ok((alpha, [dest[0], dest[1], dest[2]], prepared.source(samples, gx, gy)?))
+                if alpha >= poisson::BOUNDARY_ALPHA { return Ok((alpha, [0.; 3], [0.; 3])); }
+                let dest = destination_rgb(&samples.pixel(gx, gy)?, 0);
+                Ok((alpha, dest, prepared.source(samples, gx, gy)?))
             })?);
         }
         Ok(prepared)
@@ -174,17 +171,13 @@ impl<'a> Prepared<'a> {
         for gy in area.y..area.bottom() { for gx in area.x..area.right() {
             let alpha = self.alpha(stroke, gx, gy); if alpha <= 1e-4 { continue; }
             let at = (((gy - origin[1]) * frame.width + gx - origin[0]) * 4) as usize;
-            let dest = [frame.rgba[at] as f32 / 255., frame.rgba[at + 1] as f32 / 255., frame.rgba[at + 2] as f32 / 255.];
+            let dest = destination_rgb(&frame.rgba, at);
             let source = self.source(samples, gx, gy)?;
-            let blended = if let Some((ds, gw, gh, correction)) = &self.correction {
-                let x = (gx - rx) as usize; let y = (gy - ry) as usize;
-                let corr = if *ds == 1 { correction[y * gw + x] } else {
-                    poisson::sample_rgb3_bilinear(correction, *gw, *gh,
-                        (x as f32 + 0.5) / *ds as f32 - 0.5, (y as f32 + 0.5) / *ds as f32 - 0.5)
-                };
-                std::array::from_fn(|c| (source[c] + corr[c]).clamp(0., 1.))
-            } else { clone_blend(source, dest, stroke.blend_mode) };
-            for c in 0..3 { frame.rgba[at + c] = ((dest[c] + (blended[c] - dest[c]) * alpha).clamp(0., 1.) * 255.).round() as u8; }
+            let blended = match &self.correction {
+                Some(grid) => grid.corrected((gx - rx) as usize, (gy - ry) as usize, source),
+                None => clone_blend(source, dest, stroke.blend_mode),
+            };
+            blend_pixel(&mut frame.rgba[at..at + 3], dest, blended, alpha);
         }}
         Ok(())
     }

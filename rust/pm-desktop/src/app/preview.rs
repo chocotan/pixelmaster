@@ -1,15 +1,80 @@
 use super::*;
+use super::activity::ActivityTaskGuard;
+
+/// A preliminary frame is part of the same numbered request. Its final reply
+/// (including cancellation) releases all of the request's UI state at once.
+pub(super) struct PreviewTask {
+    seq: u64,
+    target: Target,
+    topology: u64,
+    started: Instant,
+    cancelled: bool,
+    preliminary: bool,
+}
+
+impl PreviewTask {
+    fn matches(&self, seq: u64, target: Target) -> bool {
+        self.seq == seq && self.target == target
+    }
+
+    pub(super) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
 
 impl PhotoSession {
-    pub(super) fn leave_portrait(&mut self, ctx: &egui::Context) {
-        self.local_opened = None;
-        self.masks.leave_local();
+    pub(super) fn ai_preview_pending(&self) -> bool {
+        self.requested.as_ref().is_some_and(|task| task.preliminary)
+    }
+
+    pub(super) fn cancel_preview(&mut self, worker: &Worker) {
+        if let Some(task) = self.requested.as_mut().filter(|task| !task.cancelled) {
+            worker.cancel_render(task.seq);
+            task.cancelled = true;
+        }
+    }
+
+    fn finish_preview(&mut self, seq: u64, target: Target) -> Option<PreviewTask> {
+        self.requested.take_if(|task| task.matches(seq, target))
+    }
+
+    pub(super) fn analysis_pending(&self) -> bool {
+        self.analysis_task.as_ref().is_some_and(|task| !task.is_cancelled())
+    }
+
+    pub(super) fn start_analysis(
+        &mut self,
+        worker: &Worker,
+        force: bool,
+        interest: pm_sdk::CancellationToken,
+    ) -> Result<()> {
+        worker.analyze(self.source, force, interest.clone())?;
+        self.analysis_task = Some(ActivityTaskGuard::new(interest));
+        self.tools.local_masks_pending = true;
+        self.ai_remove.analysis_pending = true;
+        Ok(())
+    }
+
+    fn finish_analysis(&mut self) {
+        if let Some(task) = self.analysis_task.take() {
+            task.complete();
+        }
         self.tools.local_masks_pending = false;
-        // The render thread may already have installed a newer result while the
-        // analysis thread was persisting. Its event is suppressed after cancellation.
+        self.ai_remove.analysis_pending = false;
+    }
+
+    fn accept_pending_analysis(&mut self, ctx: &egui::Context) {
         if let Some(frame) = self.pending_frame_analysis.take() {
             self.accept_analysis(ctx, &frame);
         }
+    }
+
+    pub(super) fn leave_portrait(&mut self, ctx: &egui::Context) {
+        self.local_opened = None;
+        self.masks.leave_local();
+        // Stop blocking the current view, but keep same-photo recognition alive.
+        self.tools.local_masks_pending = false;
+        self.accept_pending_analysis(ctx);
     }
 
     fn advance_analysis(&mut self, id: u64) {
@@ -237,7 +302,6 @@ impl Desktop {
         }
         if self.display.fallback_only
             || e.requested.is_some()
-            || e.ai_preview_pending
             || e.tools.local_masks_pending
             || e.restore_tools
             || e.tool_pending
@@ -375,12 +439,15 @@ impl Desktop {
                 ctx.request_repaint_after(delay);
             }
         }
-        if self.editor.info.is_some() && !self.editor.ai_preview_pending {
+        // An ordinary queued panel request can use the in-flight result. A
+        // user-forced reanalysis must supersede it instead of being overwritten.
+        if self.editor.info.is_some()
+            && !self.editor.ai_preview_pending()
+            && !(self.editor.analysis_pending() && self.editor.masks.can_accept_frame_summary())
+        {
             if let Some((force, interest)) = self.editor.masks.take_analysis_request() {
-                if let Err(err) = self.worker.analyze(self.editor.source, force, interest) {
+                if let Err(err) = self.editor.start_analysis(&self.worker, force, interest) {
                     self.editor.masks.set_analysis(Err(err.to_string()));
-                } else {
-                    self.editor.tools.local_masks_pending = true;
                 }
             }
         }
@@ -397,7 +464,8 @@ impl Desktop {
             return;
         }
         let target = self.editor.target();
-        if let Some(in_flight) = self.editor.requested {
+        if let Some(task) = &self.editor.requested {
+            let in_flight = task.target;
             // If `按住原图` is already satisfied from cached `original_view`, keep any in-flight
             // edited render running in the background so releasing `按住原图` doesn't restart AI!
             if target.original && self.editor.canvas.displayed == Some(target) {
@@ -405,20 +473,19 @@ impl Desktop {
             }
             let can_cancel_same_photo = self.editor.info.is_some()
                 && !self.editor.tools.local_masks_pending
-                && !self.editor.ai_preview_pending;
+                && !task.preliminary;
             match evaluate_in_flight(
                 in_flight,
                 target,
                 self.editor.gesture,
                 beauty_active,
-                topology == self.editor.requested_topology,
+                topology == task.topology,
                 can_cancel_same_photo,
-                self.editor.requested_cancelled,
-                self.editor.requested_at.map(|at| at.elapsed()),
+                task.cancelled,
+                Some(task.elapsed()),
             ) {
                 InFlightAction::Cancel => {
-                    self.worker.cancel_render(self.editor.requested_seq);
-                    self.editor.requested_cancelled = true;
+                    self.editor.cancel_preview(&self.worker);
                 }
                 InFlightAction::WakeAfterMs(ms) => {
                     ctx.request_repaint_after(Duration::from_millis(ms));
@@ -509,11 +576,10 @@ impl Desktop {
             start,
         ) {
             Ok(seq) => {
-                self.editor.requested = Some(target);
-                self.editor.requested_seq = seq;
-                self.editor.requested_topology = topology;
-                self.editor.requested_at = Some(Instant::now());
-                self.editor.requested_cancelled = false;
+                self.editor.requested = Some(PreviewTask {
+                    seq, target, topology, started: Instant::now(),
+                    cancelled: false, preliminary: false,
+                });
                 ctx.request_repaint_after(Duration::from_millis(150));
             }
             Err(err) => {
@@ -524,6 +590,12 @@ impl Desktop {
     }
 
     pub(super) fn poll_worker(&mut self, ctx: &egui::Context) {
+        // Mask installation can satisfy and cancel a subscriber before the
+        // analysis thread replies. That thread deliberately suppresses stale events.
+        if self.editor.analysis_task.as_ref().is_some_and(ActivityTaskGuard::is_cancelled) {
+            self.editor.finish_analysis();
+            self.editor.accept_pending_analysis(ctx);
+        }
         if let Some((source, img)) = self.worker.poll_fast_preview() {
             if source == self.editor.source {
                 self.editor.canvas.seed_proxy_image(ctx, source, img);
@@ -549,10 +621,11 @@ impl Desktop {
                     }
                 }
                 Event::Analysis(source, interest, result)
-                    if source == self.editor.source && !interest.is_cancelled() =>
+                    if source == self.editor.source
+                        && self.editor.analysis_task.as_ref().is_some_and(|task| task.owns(&interest)) =>
                 {
                     let e = &mut self.editor;
-                    e.tools.local_masks_pending = false;
+                    e.finish_analysis();
                     // A newer render can arrive while the analysis thread persists its result.
                     if let Some(frame) = e.pending_frame_analysis.take() {
                         if !result.as_ref().is_ok_and(|installed| installed.0 > frame.0) {
@@ -593,15 +666,15 @@ impl Desktop {
                 }
                 Event::PreliminaryRender(seq, target, f) => {
                     let e = &mut self.editor;
-                    if e.requested != Some(target) || e.requested_seq != seq {
+                    let Some(task) = e.requested.as_mut().filter(|task| task.matches(seq, target) && !task.cancelled) else {
                         continue;
-                    }
+                    };
+                    task.preliminary = true;
                     let ipc_ms = crate::trace::ms(f.replied_at);
                     let upload_start = Instant::now();
                     let trace_id = f.trace_id;
                     let frame_start = f.start;
                     e.info = Some(f.info.clone());
-                    e.ai_preview_pending = true;
                     e.tools.set_size(f.canvas.width, f.canvas.height);
                     e.sdk_ms = f.sdk_ms;
                     e.last_e2e_ms = frame_start.elapsed().as_secs_f64() * 1000.;
@@ -625,11 +698,7 @@ impl Desktop {
                 }
                 Event::RenderCancelled(seq, target) => {
                     let e = &mut self.editor;
-                    if e.requested == Some(target) && e.requested_seq == seq {
-                        e.requested = None;
-                        e.requested_at = None;
-                        e.requested_cancelled = false;
-                        e.ai_preview_pending = false;
+                    if e.finish_preview(seq, target).is_some() {
                         if target.original != e.target().original {
                             e.changed_at = None;
                         }
@@ -638,13 +707,9 @@ impl Desktop {
                 }
                 Event::Render(seq, target, result) => {
                     let e = &mut self.editor;
-                    if e.requested != Some(target) || e.requested_seq != seq {
+                    let Some(task) = e.finish_preview(seq, target) else {
                         continue;
-                    }
-                    e.requested = None;
-                    e.requested_at = None;
-                    e.requested_cancelled = false;
-                    e.ai_preview_pending = false;
+                    };
                     match result {
                         Ok(f) => {
                             let ipc_ms = crate::trace::ms(f.replied_at);
@@ -768,7 +833,11 @@ impl Desktop {
                             }
                         }
                         Err(error) => {
-                            if target != e.target() {
+                            // A failed reply can already be queued by the time
+                            // cancellation is requested. Do not latch that error
+                            // on the next edit. Completed pixels still use the
+                            // original acceptance rules above.
+                            if task.cancelled || target != e.target() {
                                 continue;
                             }
                             if let Some(panel) = &mut e.beauty {

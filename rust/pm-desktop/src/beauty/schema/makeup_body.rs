@@ -1,7 +1,35 @@
 //! Bottom beauty sections: expression (4), teeth (5), eyes (6), makeup (7), hair (8), hands (9), feet (10), body (11), and clothes (12).
-use super::{Kind, MakeupLayerKind, Requirement, Section};
+use super::{Kind, MakeupLayerKind, PairRole, Requirement, Section};
 use crate::beauty::{availability::Checks, presets::EYELIGHT_PRESETS};
 use pm_engine::AdjustParams;
+
+// Show absolute values to the editor. A linked control keeps the original
+// scalar representation, while a split stores the two values around zero.
+macro_rules! eyelight_axis {
+    ($master:ident, $sides:ident, $label:literal, $limit:literal) => {
+        control!(
+            $master, $label, [],
+            min: -$limit,
+            max: $limit,
+            modifier_only: true,
+            absolute: Some(super::AbsolutePair {
+                labels: ["左", "右"],
+                values: |p| p.$sides.map(|delta| p.$master + delta),
+                present: |p| p.$sides != [0.; 2],
+                write: |p, values| {
+                    let [left, right] = values.unwrap_or([0.; 2]);
+                    if left == right {
+                        p.$master = left;
+                        p.$sides = [0.; 2];
+                    } else {
+                        p.$master = 0.;
+                        p.$sides = [left, right];
+                    }
+                },
+            })
+        )
+    };
+}
 
 // 4. 表情管理
 pub(super) const EXPRESSION_SECTION: Section = Section {
@@ -40,17 +68,18 @@ pub(super) const TEETH_SECTION: Section = Section {
                 ),
             ]),
             control!(teeth_white, "牙齿美白", [], children: &[
-                control!(teeth_brightness, "明度", [], default: 70., modifier_only: true),
-                control!(teeth_desaturation, "祛黄", [], default: 70., modifier_only: true),
+                control!(teeth_brightness, "明度", [], modifier_only: true),
+                control!(teeth_desaturation, "祛黄", [], modifier_only: true),
             ]),
             control!(
                 gum_reduce,
                 "露龈调整",
                 [],
                 requirement: Requirement::Face,
+                pair_role: PairRole::UnsignedOffset,
                 children: &[
-                    control!(gum_reduce_left, "露龈调整-左", [], requirement: Requirement::Face),
-                    control!(gum_reduce_right, "露龈调整-右", [], requirement: Requirement::Face),
+                    control!(gum_reduce_left, "露龈调整-左", [], requirement: Requirement::Face, pair_role: PairRole::Member),
+                    control!(gum_reduce_right, "露龈调整-右", [], requirement: Requirement::Face, pair_role: PairRole::Member),
                 ]
             ),
         ],
@@ -67,8 +96,8 @@ pub(super) const EYES_SECTION: Section = Section {
             "眼部调整",
             &[
                 control!(eye_sym, "眼睛对称", [], requirement: Requirement::Face, children: &[
-                    control!(eye_sym_hori, "水平对称", [], requirement: Requirement::Face, default: 100., modifier_only: true),
-                    control!(eye_sym_size, "大小对称", [], requirement: Requirement::Face, default: 100., modifier_only: true),
+                    control!(eye_sym_hori, "水平对称", [], requirement: Requirement::Face, modifier_only: true),
+                    control!(eye_sym_size, "大小对称", [], requirement: Requirement::Face, modifier_only: true),
                     control!(
                         eye_sym_ref,
                         "参考眼",
@@ -80,9 +109,9 @@ pub(super) const EYES_SECTION: Section = Section {
                     ),
                 ]),
                 control!(eye_bright, "亮眼", [], children: &[
-                    control!(eye_bright_white, "眼白提亮", [], default: 80., modifier_only: true),
-                    control!(eye_bright_highlight, "眼神光", [], default: 40., modifier_only: true),
-                    control!(eye_bright_pupil, "瞳孔增强", [], default: 80., modifier_only: true),
+                    control!(eye_bright_white, "眼白提亮", [], modifier_only: true),
+                    control!(eye_bright_highlight, "眼神光", [], modifier_only: true),
+                    control!(eye_bright_pupil, "瞳孔增强", [], modifier_only: true),
                 ]),
                 control!(retouch_eye_redness, "祛红血丝", ["eye_redness"]),
                 control!(eye_red, "眼白净化", ["eye_whiten"], fallback_gpu: true),
@@ -90,46 +119,56 @@ pub(super) const EYES_SECTION: Section = Section {
                     retouch_eyelid_tape,
                     "祛双眼皮贴",
                     [],
+                    pair_role: PairRole::UnsignedOffset,
                     param_unavailable: Some(|_, _| Some("祛双眼皮贴模型升级中，暂不可用".into())),
                     children: &[
                         control!(
                             retouch_eyelid_tape_left,
                             "祛双眼皮贴-左",
                             [],
+                            pair_role: PairRole::Member,
                             param_unavailable: Some(|_, _| Some("祛双眼皮贴模型升级中，暂不可用".into()))
                         ),
                         control!(
                             retouch_eyelid_tape_right,
                             "祛双眼皮贴-右",
                             [],
+                            pair_role: PairRole::Member,
                             param_unavailable: Some(|_, _| Some("祛双眼皮贴模型升级中，暂不可用".into()))
                         ),
                     ]
                 ),
                 control!(retouch_glasses_glare, "眼镜祛反光", ["glasses_glare"]),
-                control!(retouch_eyelid, "AI 双眼皮", ["eyelid_enhance"], children: &[
-                    control!(
-                        retouch_eyelid_style,
-                        "眼皮类型",
-                        [],
-                        kind: Kind::Choice(&[
-                            (0, "自然平扇"),
-                            (1, "开扇"),
-                            (2, "平行"),
-                            (3, "欧美"),
-                            (4, "新月"),
-                            (5, "单眼皮"),
-                        ]),
-                        max: 5.,
-                        modifier_only: true,
-                    ),
-                    control!(retouch_eyelid_width, "双眼皮宽度", [], default: 50., modifier_only: true),
-                    control!(retouch_eyelid_length, "双眼皮长度", [], default: 50., modifier_only: true),
-                    control!(retouch_eyelid_medial_height, "眼头高度", [], default: 50., modifier_only: true),
-                    control!(retouch_eyelid_lateral_height, "眼尾高度", [], default: 50., modifier_only: true),
-                    control!(retouch_eyelid_medial_length, "眼头长度", [], default: 50., modifier_only: true),
-                    control!(retouch_eyelid_lateral_length, "眼尾长度", [], default: 50., modifier_only: true),
-                ]),
+                control!(retouch_eyelid, "AI 双眼皮", ["eyelid_enhance"],
+                    value: AdjustParams::effective_eyelid_degree,
+                    children: &[
+                        control!(
+                            retouch_eyelid_style,
+                            "眼皮类型",
+                            [],
+                            kind: Kind::Choice(&[
+                                (0, "自然平扇"),
+                                (AdjustParams::OPEN_FAN_STYLE, "开扇"),
+                                (2, "平行"),
+                                (3, "欧美"),
+                                (4, "新月"),
+                                (AdjustParams::MONOLID_STYLE, "单眼皮"),
+                            ]),
+                            max: AdjustParams::MONOLID_STYLE as f32,
+                            modifier_only: true,
+                        ),
+                        control!(retouch_eyelid_width, "双眼皮宽度", [], modifier_only: true),
+                        control!(retouch_eyelid_length, "双眼皮长度", [], modifier_only: true),
+                        control!(retouch_eyelid_medial_height, "眼头高度", [], modifier_only: true),
+                        control!(retouch_eyelid_lateral_height, "眼尾高度", [], modifier_only: true),
+                        control!(retouch_eyelid_medial_length, "眼头长度", [], modifier_only: true,
+                            param_unavailable: Some(|_, p| {
+                                (p.retouch_eyelid_style.round() == f32::from(AdjustParams::OPEN_FAN_STYLE))
+                                    .then(|| "开扇样式固定眼头位置".into())
+                            })),
+                        control!(retouch_eyelid_lateral_length, "眼尾长度", [], modifier_only: true),
+                    ]
+                ),
             ],
         ),
         (
@@ -149,12 +188,26 @@ pub(super) const EYES_SECTION: Section = Section {
                     max: 12.,
                     children: &[
                         control!(eyelight_amount, "眼神光强度", [], modifier_only: true),
-                        control!(eyelight_left, "左眼强度", [], default: 100., modifier_only: true),
-                        control!(eyelight_right, "右眼强度", [], default: 100., modifier_only: true),
-                        control!(eyelight_rotation, "旋转角度", [], min: -180., max: 180., modifier_only: true),
-                        control!(eyelight_offset_x, "水平位置", [], min: -100., max: 100., modifier_only: true),
-                        control!(eyelight_offset_y, "垂直位置", [], min: -100., max: 100., modifier_only: true),
-                        control!(eyelight_flip, "水平翻转", [], kind: Kind::Switch, modifier_only: true),
+                        control!(eyelight_left, "左眼强度", [], modifier_only: true),
+                        control!(eyelight_right, "右眼强度", [], modifier_only: true),
+                        eyelight_axis!(eyelight_rotation, eyelight_rotation_sides, "旋转角度", 180.),
+                        eyelight_axis!(eyelight_offset_x, eyelight_offset_x_sides, "水平位置", 100.),
+                        eyelight_axis!(eyelight_offset_y, eyelight_offset_y_sides, "垂直位置", 100.),
+                        control!(eyelight_flip, "水平翻转", [], kind: Kind::Switch, modifier_only: true,
+                            absolute: Some(super::AbsolutePair {
+                                labels: ["左", "右"],
+                                values: |p| p.eyelight_flip_sides.map(|delta| {
+                                    if p.eyelight_mirrored() ^ delta { 100. } else { 0. }
+                                }),
+                                present: |p| p.eyelight_flip_sides != [false; 2],
+                                write: |p, values| {
+                                    let sides = values.unwrap_or([0.; 2]).map(|v| v > 0.);
+                                    let linked = sides[0] == sides[1];
+                                    p.eyelight_flip = if linked && sides[0] { 1. } else { 0. };
+                                    p.eyelight_flip_sides = if linked { [false; 2] } else { sides };
+                                },
+                            })
+                        ),
                     ]
                 ),
             ],
@@ -201,28 +254,25 @@ pub(super) const MAKEUP_SECTION: Section = Section {
                     "主题妆容",
                     [],
                     kind: Kind::MakeupV2(MakeupLayerKind::Theme),
-                    hint: Some("一键应用完整主题妆容，下方美瞳/腮红/口红可单独覆盖或关闭")
+                    hint: Some("美瞳、腮红和口红可单独调整或关闭。")
                 ),
                 control!(
                     makeup_contact_preset,
                     "美瞳色号",
                     [],
-                    kind: Kind::MakeupV2(MakeupLayerKind::Contact),
-                    hint: Some("8 款美瞳色号，支持 15 种混合模式与主题继承/单独关闭")
+                    kind: Kind::MakeupV2(MakeupLayerKind::Contact)
                 ),
                 control!(
                     makeup_blush_color,
                     "腮红色号",
                     [],
-                    kind: Kind::MakeupV2(MakeupLayerKind::Blush),
-                    hint: Some("7 款腮红色号，支持 15 种混合模式与主题继承/单独关闭")
+                    kind: Kind::MakeupV2(MakeupLayerKind::Blush)
                 ),
                 control!(
                     makeup_lip_color,
                     "口红色号",
                     [],
-                    kind: Kind::MakeupV2(MakeupLayerKind::Lip),
-                    hint: Some("13 款口红色号（含桑葚/杏桃/蔓越莓），支持 5 种质感与 15 种混合模式")
+                    kind: Kind::MakeupV2(MakeupLayerKind::Lip)
                 ),
             ],
         ),
@@ -249,23 +299,19 @@ pub(super) const HAIR_SECTION: Section = Section {
                     retouch_hair_remove,
                     "AI 祛碎发",
                     ["hair_flyaway", "hair_strand"],
-                    hint: Some("同时祛除背景与人物区域上的散落碎发，展开可分别微调背景区域和人物区域强度"),
+                    linkage: super::Linkage::HairRemove,
                     children: &[
                         control!(
                             retouch_hair_remove_bg,
                             "背景区域",
                             ["hair_flyaway"],
-                            default: 100.,
-                            modifier_only: true,
-                            hint: Some("调整人物轮廓外背景区域中飞散碎发的祛除比例")
+                            modifier_only: true
                         ),
                         control!(
                             retouch_hair_remove_person,
                             "人物区域",
                             ["hair_strand"],
-                            default: 100.,
-                            modifier_only: true,
-                            hint: Some("调整人物主体（面部、颈部及衣物前景）上散落碎发的祛除比例")
+                            modifier_only: true
                         ),
                     ]
                 ),
@@ -274,7 +320,22 @@ pub(super) const HAIR_SECTION: Section = Section {
         (
             "发质与发色",
             &[
-                control!(retouch_hair_smooth, "头发柔顺", ["hair_smooth_coarse", "hair_smooth_detail"]),
+                control!(
+                    retouch_hair_smooth,
+                    "头发柔顺",
+                    ["hair_smooth_coarse", "hair_smooth_detail"],
+                    linkage: super::Linkage::HairSmooth,
+                    children: &[control!(
+                        retouch_hair_remove_frizzy,
+                        "发丝调整",
+                        [],
+                        modifier_only: true,
+                        hint: Some("调低可保留更多原始发丝，柔顺细节强度不变"),
+                        param_unavailable: Some(|_, p| {
+                            (p.retouch_hair_smooth <= 0.).then(|| "请先启用头发柔顺".into())
+                        })
+                    )]
+                ),
                 control!(retouch_hair_gloss, "头发光泽", ["hair_gloss"]),
                 control!(retouch_hair_gray, "祛白发", ["hair_gray"]),
                 control!(
@@ -406,7 +467,6 @@ pub(super) const BODY_SECTION: Section = Section {
                     "美体背景保护",
                     [],
                     kind: Kind::Switch,
-                    default: 1.,
                     max: 1.,
                     modifier_only: true,
                     hint: Some("美体塑形时抑制人物外背景直线的连带形变（默认开启）")
@@ -416,7 +476,6 @@ pub(super) const BODY_SECTION: Section = Section {
                     "孕肚保护",
                     [],
                     kind: Kind::Switch,
-                    default: 0.,
                     max: 1.,
                     modifier_only: true,
                     hint: Some("美体塑形时自动保护孕肚轮廓并禁用瘦腰、腰长、上半身长与体态流畅")
@@ -437,8 +496,14 @@ pub(super) const BODY_SECTION: Section = Section {
                 control!(neck_len, "脖子长度", [], min: -100.),
                 control!(slim_neck, "瘦脖子", [], min: -100.),
                 control!(swan_neck, "天鹅颈", []),
-                control!(right_shoulder, "直角肩", []),
-                control!(shoulder_width, "肩宽", [], min: -100.),
+                control!(right_shoulder, "直角肩", [], pair_role: PairRole::UnsignedOffset, children: &[
+                    control!(right_shoulder_left, "直角肩-左", [], pair_role: PairRole::Member),
+                    control!(right_shoulder_right, "直角肩-右", [], pair_role: PairRole::Member),
+                ]),
+                control!(shoulder_width, "肩宽", [], min: -100., pair_role: PairRole::SignedOffset, children: &[
+                    control!(shoulder_width_left, "肩宽-左", [], min: -100., pair_role: PairRole::Member),
+                    control!(shoulder_width_right, "肩宽-右", [], min: -100., pair_role: PairRole::Member),
+                ]),
                 control!(slim_arm, "瘦手臂", [], min: -100.),
                 control!(chest_enlarge, "丰胸", [], min: -100.),
                 control!(chest_lift, "挺胸", []),
@@ -480,7 +545,6 @@ pub(super) const CLOTHES_SECTION: Section = Section {
                 retouch_clothes_coarse,
                 "去粗褶皱",
                 ["clothes_wrinkle_guide", "clothes_wrinkle_repair"],
-                hint: Some("抚平衣物上的明显大折痕，展开可按上装与下装独立调整"),
                 value: |p| clothes_pair(p, 0).into_iter().fold(0.0, f32::max),
                 absolute: Some(super::AbsolutePair {
                     labels: ["上装", "下装"],
@@ -493,7 +557,6 @@ pub(super) const CLOTHES_SECTION: Section = Section {
                 retouch_clothes_detail,
                 "去细褶皱",
                 ["clothes_wrinkle_guide", "clothes_wrinkle_repair"],
-                hint: Some("淡化衣物面料上的细小褶纹，展开可按上装与下装独立调整"),
                 value: |p| clothes_pair(p, 1).into_iter().fold(0.0, f32::max),
                 absolute: Some(super::AbsolutePair {
                     labels: ["上装", "下装"],

@@ -5,15 +5,13 @@
 //! A source/revision/AI key guards every step; publish only after the caller's GPU
 //! error check and revision check. Discard/trim drops these resources and retains
 //! the caller's original integer Bayer data and metadata for reconstruction.
-mod accumulate;
 mod blend;
-mod develop;
-mod gain;
 pub mod image;
 pub mod job;
 mod prepare;
 mod resources;
 pub mod xtrans;
+use crate::passes::compute;
 use crate::uniforms::raw_denoise::RawDenoiseUniform as Uniform;
 use anyhow::{ensure, Result};
 pub use resources::{
@@ -43,22 +41,6 @@ struct Kernel {
     pipeline: wgpu::ComputePipeline,
 }
 impl Kernel {
-    fn new(device: &wgpu::Device, source: &'static str, entry: &str, cache: Option<&wgpu::PipelineCache>) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("RAW denoise"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        Self {
-            pipeline: device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            }),
-        }
-    }
     fn encode(
         &self,
         device: &wgpu::Device,
@@ -84,18 +66,10 @@ impl Kernel {
                 resource: b.as_entire_binding(),
             })
             .collect();
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RAW denoise budgeted bindings"),
-            layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("RAW denoise"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+        let group = compute::bind_group(
+            device, &self.pipeline, Some("RAW denoise budgeted bindings"), &entries,
+        );
+        compute::dispatch(encoder, &self.pipeline, &group, Some("RAW denoise"), groups);
     }
 }
 /// Pipelines allocate no image data; `RawResources` owns the caller-budgeted scratch.
@@ -114,15 +88,24 @@ impl RawDenoisePass {
     }
 
     pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
-        let s = shader_sources();
+        let [prepare, gain, finish, accumulate, develop, blend] = shader_sources().map(|source| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("RAW denoise"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+        });
+        let kernel = |module: &wgpu::ShaderModule, entry: &str| {
+            let pipeline = compute::entry_pipeline(device, module, entry, cache);
+            Kernel { pipeline }
+        };
         Self {
-            prepare: Kernel::new(device, s[0], "main", cache),
-            gain_partial: Kernel::new(device, s[1], "partial", cache),
-            gain_final: Kernel::new(device, s[1], "finish_gain", cache),
-            finish: Kernel::new(device, s[2], "main", cache),
-            accumulate: Kernel::new(device, s[3], "main", cache),
-            develop: Kernel::new(device, s[4], "main", cache),
-            blend: Kernel::new(device, s[5], "main", cache),
+            prepare: kernel(&prepare, "main"),
+            gain_partial: kernel(&gain, "partial"),
+            gain_final: kernel(&gain, "finish_gain"),
+            finish: kernel(&finish, "main"),
+            accumulate: kernel(&accumulate, "main"),
+            develop: kernel(&develop, "main"),
+            blend: kernel(&blend, "main"),
         }
     }
 }

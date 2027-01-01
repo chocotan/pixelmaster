@@ -1,11 +1,13 @@
 use super::*;
-use std::sync::atomic::{AtomicU64,Ordering};
+#[cfg(not(target_os = "linux"))]
 fn case_path()->PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT:AtomicU64=AtomicU64::new(0);
     let dir=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ml/qa/wgpu-phase3/raw-publication/unit");
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(format!("parent-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)))
 }
+#[cfg(not(target_os = "linux"))]
 fn descriptor()->SourceDescriptor {SourceDescriptor{extent:RenderExtent{width:1,height:1},identity:(71,9),
     encoding:pm_render_contract::SourceEncoding::LinearSrgb,element_type:ElementType::F32}}
 #[cfg(not(target_os="linux"))]

@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::*;
 impl ColorPass {
     /// The original detail guide; taps remain in guide-pixel units.
@@ -299,13 +300,10 @@ impl ColorPass {
             layout: &self.layout,
             entries: &entries,
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("S7 color"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(output.width().div_ceil(8), output.height().div_ceil(8), 1);
+        compute::dispatch(
+            encoder, &self.pipeline, &bind, Some("S7 color"),
+            compute::groups_8x8([output.width(), output.height()]),
+        );
         Ok(())
     }
 }

@@ -1,3 +1,4 @@
+use crate::shortcuts::CommandId as Cmd;
 use super::{workspace::InspectorTab, *};
 use crate::{
     adjust, beauty,
@@ -6,7 +7,7 @@ use crate::{
     library::widgets::Palette,
     masks::PanelAction,
     style,
-    widgets::{at, button, line, Look},
+    widgets::{at, line, Btn, Look},
 };
 use egui::{vec2, Align2, FontId, Rect, Ui};
 
@@ -162,19 +163,18 @@ impl Desktop {
                         .photo()
                         .is_some_and(|photo| adjust::is_modified(photo, self.editor.info.as_ref()));
                     let enabled = self.editor.info.is_some() && modified;
-                    if button(
-                        ui,
-                        reset_rect,
-                        "rotate-ccw",
-                        "",
-                        if modified {
-                            "重置全局调整（Ctrl+Z 可撤销）"
+                    if Btn::icon("rotate-ccw", "重置全局调整")
+                        .hint(if modified {
+                            "重置全局调整"
                         } else {
                             "暂无已修改的全局调整"
-                        },
-                        if enabled { Look::Flat } else { Look::FlatOff },
-                    )
-                    .clicked()
+                        })
+                        .show(
+                            ui,
+                            reset_rect,
+                            if enabled { Look::Flat } else { Look::FlatOff },
+                        )
+                        .clicked()
                     {
                         self.reset_global();
                     }
@@ -182,16 +182,17 @@ impl Desktop {
                     let count = self.photo().map_or(0, Masks::layer_count);
                     let layers_rect = at(r, reset_rect.left() - r.left() - 34., 10., 28., 28.);
                     let layers_open = self.editor.masks.layers_open();
-                    let layers_tip = if is_en() { "Mask Layers" } else { "图层列表" };
-                    let layers_clicked = button(
-                        ui,
-                        layers_rect,
-                        "layers",
-                        "",
-                        layers_tip,
-                        if layers_open { Look::Active } else { Look::Flat },
-                    )
-                    .clicked();
+                    let layers_clicked = Btn::icon("layers", "蒙版列表")
+                        .show(
+                            ui,
+                            layers_rect,
+                            if layers_open {
+                                Look::Active
+                            } else {
+                                Look::Flat
+                            },
+                        )
+                        .clicked();
                     if count > 0 {
                         let text = ui.painter().layout_no_wrap(
                             count.to_string(),
@@ -214,18 +215,17 @@ impl Desktop {
 
                     let modified = count > 0;
                     let enabled = self.editor.info.is_some() && modified && !self.editor.tool_pending;
-                    if button(
-                        ui,
-                        reset_rect,
-                        "rotate-ccw",
-                        "",
-                        if modified {
-                            "重置全部局部蒙版（Ctrl+Z 可撤销）"
+                    if Btn::icon("rotate-ccw", "重置全部局部蒙版")
+                        .hint(if modified {
+                            "重置全部局部蒙版"
                         } else {
                             "暂无局部蒙版或局部调整"
-                        },
-                        if enabled { Look::Flat } else { Look::FlatOff },
-                    )
+                        })
+                        .show(
+                            ui,
+                            reset_rect,
+                            if enabled { Look::Flat } else { Look::FlatOff },
+                        )
                     .clicked()
                         && enabled
                     {
@@ -236,19 +236,18 @@ impl Desktop {
                         .photo()
                         .is_some_and(|photo| beauty::Panel::is_modified(&photo.params));
                     let enabled = self.editor.info.is_some() && modified && !self.editor.tool_pending;
-                    if button(
-                        ui,
-                        reset_rect,
-                        "rotate-ccw",
-                        "",
-                        if modified {
-                            "重置全部人像美颜（Ctrl+Z 可撤销）"
+                    if Btn::icon("rotate-ccw", "重置人像美颜")
+                        .hint(if modified {
+                            "重置全部人像美颜"
                         } else {
                             "暂无已修改的人像美颜"
-                        },
-                        if enabled { Look::Flat } else { Look::FlatOff },
-                    )
-                    .clicked()
+                        })
+                        .show(
+                            ui,
+                            reset_rect,
+                            if enabled { Look::Flat } else { Look::FlatOff },
+                        )
+                        .clicked()
                     {
                         self.reset_beauty();
                     }
@@ -358,7 +357,7 @@ impl Desktop {
         self.editor.failed = None;
         self.commit(Some("重置全部局部蒙版"));
         if self.error.is_none() {
-            self.notify(tr("已重置局部蒙版 · Ctrl+Z 可撤销"));
+            self.notify(Cmd::Undo.hint(tr("已重置局部蒙版")));
         }
     }
 
@@ -452,14 +451,14 @@ fn history(
         );
     }
     if total > 1
-        && button(
-            ui,
-            at(r, r.width() - INSET - 64., 14., 64., 30.),
-            "trash-2",
-            "清空",
-            "清空历史记录（保留当前画面状态）",
-            Look::Flat,
-        )
+        && Btn::new("清空")
+            .leading("trash-2")
+            .hint("清空历史记录（保留当前画面状态）")
+            .show(
+                ui,
+                at(r, r.width() - INSET - 64., 14., 64., 30.),
+                Look::Flat,
+            )
         .clicked()
     {
         out.action = Some(HistoryAction::Clear);
@@ -623,11 +622,10 @@ fn summary(
     has_layers_btn: bool,
     show_histogram: bool,
 ) {
-    let show_processing = e.ai_preview_pending
+    let elapsed = e.requested.as_ref().map(|task| task.elapsed());
+    let show_processing = e.ai_preview_pending()
         || (e.adjustment != Adjustment::Local
-            && e.requested.is_some()
-            && e.requested_at
-                .is_some_and(|at| at.elapsed() >= Duration::from_millis(180)));
+            && elapsed.is_some_and(|age| age >= Duration::from_millis(180)));
     let right_margin = if has_layers_btn {
         68.
     } else if has_reset {
@@ -646,10 +644,8 @@ fn summary(
             p.danger,
         );
     } else if show_processing {
-        let elapsed_s = e
-            .requested_at
-            .map_or(0.0, |at| at.elapsed().as_secs_f64());
-        let label = if e.ai_preview_pending {
+        let elapsed_s = elapsed.map_or(0.0, |age| age.as_secs_f64());
+        let label = if e.ai_preview_pending() {
             if is_en() {
                 format!("AI {elapsed_s:.1}s")
             } else {
@@ -799,14 +795,10 @@ fn footer(
     let en = is_en();
     let copy_enabled = enabled && !busy;
     let copy_look = if copy_enabled { Look::Box } else { Look::Off };
-    if button(
-        ui,
-        copy_r,
-        "copy",
-        if en { "Copy" } else { "复制" },
-        "复制参数    Ctrl + Shift + C",
-        copy_look,
-    )
+    if Btn::new(if en { "Copy" } else { "复制" })
+        .leading("copy")
+        .hint(&Cmd::CopySettings.hint_if(tr("复制参数"), copy_enabled))
+        .show(ui, copy_r, copy_look)
     .clicked()
         && copy_enabled
     {
@@ -815,18 +807,14 @@ fn footer(
 
     let paste_enabled = enabled && !busy && has_copied;
     let paste_look = if paste_enabled { Look::Box } else { Look::Off };
-    if button(
-        ui,
-        paste_r,
-        "check",
-        if en { "Paste" } else { "粘贴" },
-        if has_copied {
-            "粘贴参数    Ctrl + Shift + V"
+    if Btn::new(if en { "Paste" } else { "粘贴" })
+        .leading("check")
+        .hint(&if has_copied {
+            Cmd::PasteSettings.hint_if(tr("粘贴参数"), paste_enabled)
         } else {
-            "剪贴板暂无参数，请先按 Ctrl+Shift+C 复制"
-        },
-        paste_look,
-    )
+            Cmd::CopySettings.hint_if(tr("剪贴板暂无参数"), copy_enabled)
+        })
+        .show(ui, paste_r, paste_look)
     .clicked()
         && paste_enabled
     {
@@ -835,18 +823,14 @@ fn footer(
 
     let sync_enabled = enabled && !busy && multi_photo;
     let sync_look = if sync_enabled { Look::Box } else { Look::Off };
-    if button(
-        ui,
-        sync_r,
-        "copy-check",
-        if en { "Sync…" } else { "同步…" },
-        if multi_photo {
-            "打开同步选项，将当前参数同步到选中照片 (Ctrl + Shift + S)"
+    if Btn::new(if en { "Sync…" } else { "同步…" })
+        .leading("copy-check")
+        .hint(&if multi_photo {
+            Cmd::SyncSettings.hint_if(tr("同步设置"), sync_enabled)
         } else {
-            "项目中至少需要 2 张照片才能同步设置"
-        },
-        sync_look,
-    )
+            tr("项目中至少需要 2 张照片才能同步设置").to_owned()
+        })
+        .show(ui, sync_r, sync_look)
     .clicked()
         && sync_enabled
     {

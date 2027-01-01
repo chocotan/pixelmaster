@@ -264,7 +264,7 @@ fn gpu_retouch_sxb_qsf_hair_strand_and_tiled_parity() {
         })
         .collect();
 
-    // 1) TiledFullFrame (LerpEndpoint): Blemish -> NeutralGray (zero mask outside ellipse -> exact identity)
+    // 1) LerpEndpoint: Blemish -> NeutralGray (zero mask outside ellipse -> exact identity)
     let mut full_blemish = vec![0.0f32; n_canvas * 3];
     let mut full_ng = vec![0.0f32; n_canvas * 3];
     let mut all_skin = vec![0.0f32; n_canvas];

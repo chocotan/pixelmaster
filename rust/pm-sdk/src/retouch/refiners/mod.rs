@@ -7,7 +7,7 @@ mod face_undereye;
 mod face_wrinkles;
 mod hair;
 
-use crate::retouch::features::{Context, Roi};
+use crate::retouch::features::{Context, Roi, Wrinkle323Zone};
 use crate::retouch::registry::StageId;
 
 /// Immutable context supplied to a domain-specific [`DeltaRefiner`].
@@ -28,14 +28,6 @@ pub(crate) trait DeltaRefiner: Sync {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>>;
 }
 
-struct NoopRefiner;
-
-impl DeltaRefiner for NoopRefiner {
-    fn refine(&self, _ctx: &RefineCtx<'_>, _delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        None
-    }
-}
-
 /// Both flyaway controls share a region split and apply protection once.
 struct HairStrandRefiner;
 
@@ -43,62 +35,43 @@ impl DeltaRefiner for HairStrandRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let [l, t, r, b] = ctx.rect;
         if ctx.edge > 0 && r > l && b > t {
-            ctx.context.split_flyaway_delta(ctx.roi, ctx.rect, ctx.edge, ctx.input_px, delta_512);
+            ctx.context
+                .split_flyaway_delta(ctx.roi, ctx.rect, ctx.edge, ctx.input_px, delta_512);
         }
         None
     }
 }
 
-static NOOP: NoopRefiner = NoopRefiner;
-static HAIR_STRAND: HairStrandRefiner = HairStrandRefiner;
-static BODY_FURU: body_furu::FuruRefiner = body_furu::FuruRefiner;
-static BODY_NG: body_skin::BodyNeutralGrayRefiner = body_skin::BodyNeutralGrayRefiner;
-static FACE_NASOLABIAL: face_wrinkles::NasolabialZoneRefiner = face_wrinkles::NasolabialZoneRefiner;
-static FACE_BEARD: face_wrinkles::BeardBelowNoseRefiner = face_wrinkles::BeardBelowNoseRefiner;
-static FACE_PERIORBITAL: face_wrinkles::PeriorbitalZoneRefiner = face_wrinkles::PeriorbitalZoneRefiner;
-static FACE_FOREHEAD: face_wrinkles::ForeheadBeltRefiner = face_wrinkles::ForeheadBeltRefiner;
-static FACE_GLABELLA: face_wrinkles::GlabellaBeltRefiner = face_wrinkles::GlabellaBeltRefiner;
-static FACE_MARIONETTE: face_wrinkles::MarionetteZoneRefiner = face_wrinkles::MarionetteZoneRefiner;
-static FACE_NOSE_BRIDGE: face_wrinkles::NoseBridgeZoneRefiner = face_wrinkles::NoseBridgeZoneRefiner;
-static FACE_CHEEK: face_wrinkles::CheekZoneRefiner = face_wrinkles::CheekZoneRefiner;
-static FACE_PERIORAL: face_wrinkles::PerioralZoneRefiner = face_wrinkles::PerioralZoneRefiner;
-static FACE_LIP: face_wrinkles::LipWrinkleRefiner = face_wrinkles::LipWrinkleRefiner;
-static FACE_EYELID_TAPE: face_wrinkles::EyelidTapeSideRefiner = face_wrinkles::EyelidTapeSideRefiner;
-static FACE_DOUBLE_CHIN: face_double_chin::DoubleChinRefiner = face_double_chin::DoubleChinRefiner;
-static FACE_SKIN_PAINT_GUARD: face_skin_guard::FaceSkinPaintGuardRefiner =
-    face_skin_guard::FaceSkinPaintGuardRefiner;
-static DEOIL_SPECULAR_GUARD: face_skin_guard::DeoilSpecularGuardRefiner =
-    face_skin_guard::DeoilSpecularGuardRefiner;
-static FACE_UNDER_EYE: face_undereye::UnderEyeRefiner = face_undereye::UnderEyeRefiner;
-static FACE_GLASSES_GLARE: face_eyes::GlassesGlareRefiner = face_eyes::GlassesGlareRefiner;
-static FACE_EYELID_CREASE: face_eyes::EyelidCreaseRefiner = face_eyes::EyelidCreaseRefiner;
-static HAIR_GRAY: hair::HairGrayRefiner = hair::HairGrayRefiner;
-
-/// Compile-time static strategy lookup for each [`StageId`] (zero heap allocation).
-pub(crate) fn refiner_for(stage: StageId) -> &'static dyn DeltaRefiner {
-    match stage {
-        StageId::FaceSkinUnify | StageId::Plump => &FACE_SKIN_PAINT_GUARD,
-        StageId::FaceDeoil => &DEOIL_SPECULAR_GUARD,
-        StageId::ArmpitFold => &BODY_FURU,
-        StageId::HairGray => &HAIR_GRAY,
-        StageId::HairFlyaway | StageId::HairStrand => &HAIR_STRAND,
-        StageId::BodyNeutralGray => &BODY_NG,
-        StageId::NasolabialFolds => &FACE_NASOLABIAL,
-        StageId::BeardShadow | StageId::BeardStubble => &FACE_BEARD,
-        StageId::CrowFeet => &FACE_PERIORBITAL,
-        StageId::ForeheadWrinkles => &FACE_FOREHEAD,
-        StageId::FrownWrinkles => &FACE_GLABELLA,
-        StageId::MarionetteLines => &FACE_MARIONETTE,
-        StageId::NasalWrinkles => &FACE_NOSE_BRIDGE,
-        StageId::CheekWrinkles => &FACE_CHEEK,
-        StageId::PerioralWrinkles => &FACE_PERIORAL,
-        StageId::LipWrinkles => &FACE_LIP,
-        StageId::DoubleChin => &FACE_DOUBLE_CHIN,
-        StageId::EyelidTape => &FACE_EYELID_TAPE,
-        StageId::EyeDarkCircles | StageId::EyeBag | StageId::EyeAegyosalRemove => &FACE_UNDER_EYE,
-        StageId::GlassesGlare => &FACE_GLASSES_GLARE,
-        StageId::EyelidEnhance => &FACE_EYELID_CREASE,
-        _ => &NOOP,
+impl RefineCtx<'_> {
+    /// Only generic RGB endpoints enter this dispatch. Dedicated models have
+    /// their own postprocessing and must never apply these guards twice.
+    fn refine(&self, delta: &mut [f32]) -> Option<Vec<f32>> {
+        use StageId as S;
+        match self.stage {
+            S::FaceSkinUnify | S::Plump => {
+                face_skin_guard::FaceSkinPaintGuardRefiner.refine(self, delta)
+            }
+            S::FaceDeoil => face_skin_guard::DeoilSpecularGuardRefiner.refine(self, delta),
+            S::ArmpitFold => body_furu::FuruRefiner.refine(self, delta),
+            S::HairGray => hair::HairGrayRefiner.refine(self, delta),
+            S::HairFlyaway | S::HairStrand => HairStrandRefiner.refine(self, delta),
+            S::BodyNeutralGray => body_skin::BodyNeutralGrayRefiner.refine(self, delta),
+            S::BeardShadow | S::BeardStubble => {
+                face_wrinkles::BeardBelowNoseRefiner.refine(self, delta)
+            }
+            S::LipWrinkles => face_wrinkles::LipWrinkleRefiner.refine(self, delta),
+            S::DoubleChin => face_double_chin::DoubleChinRefiner.refine(self, delta),
+            S::EyelidTape => face_wrinkles::EyelidTapeSideRefiner.refine(self, delta),
+            S::EyeDarkCircles | S::EyeBag | S::EyeAegyosalRemove => {
+                face_undereye::UnderEyeRefiner.refine(self, delta)
+            }
+            S::GlassesGlare => face_eyes::GlassesGlareRefiner.refine(self, delta),
+            S::EyelidEnhance => face_eyes::EyelidCreaseRefiner.refine(self, delta),
+            // Share the zone-to-stage mapping with the dedicated producer.
+            // Other stages retain just the calibrated gain.
+            id => face_wrinkles::WrinkleRefiner(Wrinkle323Zone::from_stage_id(id)?)
+                .refine(self, delta),
+        }
     }
 }
 
@@ -129,5 +102,5 @@ pub(crate) fn refine_stage_delta(
         input_px,
         mask_px,
     };
-    refiner_for(stage).refine(&ctx, delta_512)
+    ctx.refine(delta_512)
 }

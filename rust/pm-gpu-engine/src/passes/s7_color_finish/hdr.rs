@@ -19,9 +19,6 @@ pub fn native_hdr_shader_source() -> String {
 }
 /// The registry must validate this exact variant, including storage params and the Float tail.
 pub fn native_hdr_shader_from_components(base: &str, boundary: &str) -> String {
-    let start = base.find("fn display_input(").unwrap();
-    let end = base[start..].find("@compute").unwrap() + start;
-    let mut source = base.to_owned();
     let boundary = format!(
         "{}{}",
         boundary,
@@ -35,11 +32,10 @@ fn write_finish(xy: vec2i, color: vec3f) {
 }
 "#
     );
-    source.replace_range(start..end, &boundary);
-    source.replace(
-        "texture_storage_2d<rgba8unorm,write>",
-        "texture_storage_2d<rgba32float,write>",
-    )
+    let source = crate::passes::shader_source::slot(base, "finish-boundary")
+        .expect("S7 display boundary")
+        .bind(&boundary);
+    crate::passes::precision::storage_format(&source, &["output"], wgpu::TextureFormat::Rgba32Float)
 }
 impl ColorPass {
     pub fn new_native_hdr(device: &wgpu::Device) -> Result<Self> {

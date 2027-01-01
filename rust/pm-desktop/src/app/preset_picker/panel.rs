@@ -8,7 +8,7 @@ use crate::{
     layout::{INSET, INSPECTOR_CONTENT},
     library::widgets::Palette,
     style,
-    widgets::{at, button_with_id, line, Look},
+    widgets::{at, line, Btn, Look},
 };
 use egui::{pos2, vec2, Align2, FontId, Id, Key, Rect, Sense, Stroke, Ui};
 use pm_engine::presets;
@@ -190,44 +190,30 @@ impl Desktop {
         } else {
             Look::Off
         };
-        if button_with_id(
-            ui,
-            ui.id().with("preset-save"),
-            save_rect,
-            "plus",
-            if is_en() { "Save" } else { "保存" },
-            "保存预设",
-            save_look,
-        )
+        if Btn::new(tr("保存"))
+            .leading("plus")
+            .id(ui.id().with("preset-save"))
+            .show(ui, save_rect, save_look)
         .clicked()
             && has_photo
             && !self.editor.tool_pending
         {
             self.workspace.preset_name = Some(String::new());
         }
-        if button_with_id(
-            ui,
-            ui.id().with("preset-import"),
-            import_rect,
-            "file-up",
-            "导入",
-            "导入外部 .pmpreset 或 Lightroom .xmp 预设",
-            Look::Flat,
-        )
-        .clicked()
+        if Btn::new("导入")
+            .leading("file-up")
+            .id(ui.id().with("preset-import"))
+            .hint("导入外部 .pmpreset 或 Lightroom .xmp 预设")
+            .show(ui, import_rect, Look::Flat)
+            .clicked()
         {
             self.import_presets_dialog(ctx);
         }
-        if button_with_id(
-            ui,
-            ui.id().with("preset-refresh"),
-            refresh_rect,
-            "refresh-cw",
-            "刷新",
-            "重新扫描预设目录",
-            Look::Flat,
-        )
-        .clicked()
+        if Btn::new("刷新")
+            .leading("refresh-cw")
+            .id(ui.id().with("preset-refresh"))
+            .show(ui, refresh_rect, Look::Flat)
+            .clicked()
         {
             self.reload_presets_with_ctx(ctx);
         }

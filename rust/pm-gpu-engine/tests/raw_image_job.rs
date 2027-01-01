@@ -8,7 +8,7 @@ use pm_render_contract::AiDiscardReason;
 
 #[test]
 fn checkpoints_reuse_the_real_eight_slot_table_and_receipts_are_exact() {
-    let c = fixtures::fixture(0, false, 1.0);
+    let c = fixtures::fixture(0, false);
     let p = fixtures::prepared(&c);
     let b = fixtures::bridge();
     let epoch = fixtures::transaction(&p, 0);
@@ -58,7 +58,7 @@ fn checkpoints_reuse_the_real_eight_slot_table_and_receipts_are_exact() {
 #[test]
 fn source_analysis_cancel_supersession_and_every_epoch_field_reject_private_work() {
     for field in 0..7 {
-        let c = fixtures::fixture(0, false, 1.0);
+        let c = fixtures::fixture(0, false);
         let p = fixtures::prepared(&c);
         let b = fixtures::bridge();
         let e = fixtures::transaction(&p, 0);
@@ -104,7 +104,7 @@ fn source_analysis_cancel_supersession_and_every_epoch_field_reject_private_work
 
 #[test]
 fn complete_crop_planning_is_bounded_for_odd_extents_and_100mp_is_descriptor_only() {
-    let c = fixtures::fixture(0, true, 1.0);
+    let c = fixtures::fixture(0, true);
     let p = fixtures::prepared(&c);
     let epoch = ImageEpoch {
         transaction: fixtures::transaction(&p, 0),

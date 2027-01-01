@@ -242,16 +242,8 @@ fn cases() -> Vec<ToneParams> {
 }
 
 #[test]
-#[ignore = "requires GPU and PM_TONE_REFERENCE pointing to compiled ml/tools/probe_s5_tone.cpp"]
-fn s5_matches_actual_halide_math_for_tone_wb_calibration_raw_and_detail() {
-    let reference =
-        std::env::var("PM_TONE_REFERENCE").expect("build ml/tools/probe_s5_tone.cpp first");
-    let dir = std::env::var_os("PM_TONE_OUTPUT").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ml/qa/wgpu-phase1/tone"));
-    std::fs::create_dir_all(&dir).unwrap();
-    let report_path = dir.join("report.json");
-    if report_path.exists() {
-        std::fs::remove_file(&report_path).unwrap();
-    }
+#[ignore = "requires selected GPU"]
+fn s5_zero_local_controls_and_alpha_preserve_tone_wb_calibration_raw_and_detail() {
     let (w, h) = (65u32, 17u32);
     let n = (w * h) as usize;
     let mut src = Vec::new();
@@ -279,30 +271,6 @@ fn s5_matches_actual_halide_math_for_tone_wb_calibration_raw_and_detail() {
         support.extend([0.003 + 0.07 * x, y * 0.6, 0.0, 0.0]);
     }
     let cases = cases();
-    for (index, p) in cases.iter().enumerate() {
-        let local: [f32; 12] = if index == cases.len() - 1 {
-            [
-                0.25, 12.0, 8.0, -15.0, 20.0, -8.0, -10.0, 12.0, -8.0, 0.0, 15.0, 5.0,
-            ]
-        } else {
-            [0.0; 12]
-        };
-        let mut bytes = Vec::new();
-        bytes.extend(w.to_le_bytes());
-        bytes.extend(h.to_le_bytes());
-        bytes.extend(bytemuck::bytes_of(p));
-        bytes.extend(bytemuck::cast_slice(&src));
-        bytes.extend(bytemuck::cast_slice(&detail));
-        bytes.extend(bytemuck::cast_slice(&support));
-        bytes.extend(bytemuck::cast_slice(&local));
-        std::fs::write(dir.join(format!("case-{index}.input")), bytes).unwrap();
-    }
-    assert!(std::process::Command::new(reference)
-        .arg(&dir)
-        .arg(cases.len().to_string())
-        .status()
-        .unwrap()
-        .success());
     let ctx = GpuContext::new().unwrap();
     let pass = TonePass::new(&ctx.device);
     let input = texture(&ctx, w, h, 1, wgpu::TextureFormat::Rgba16Float, false);
@@ -313,8 +281,6 @@ fn s5_matches_actual_halide_math_for_tone_wb_calibration_raw_and_detail() {
     upload(&ctx, &s, &support);
     let l = texture(&ctx, 1, 1, 3, wgpu::TextureFormat::Rgba32Float, false);
     let output = texture(&ctx, w, h, 1, wgpu::TextureFormat::Rgba16Float, true);
-    let mut reports = Vec::new();
-    let mut failures = Vec::new();
     for (index, p) in cases.iter().enumerate() {
         let local: [f32; 12] = if index == cases.len() - 1 {
             [
@@ -361,56 +327,10 @@ fn s5_matches_actual_halide_math_for_tone_wb_calibration_raw_and_detail() {
                 "S5 case {index}: removing zero local controls changed specialization output"
             );
         }
-        std::fs::write(
-            dir.join(format!("case-{index}.wgpu.f32")),
-            bytemuck::cast_slice(&actual),
-        )
-        .unwrap();
-        let raw = std::fs::read(dir.join(format!("case-{index}.halide.f32"))).unwrap();
-        let expected: Vec<f32> = raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        assert_eq!(expected.len(), actual.len());
-        let mut square = 0.0f64;
-        let mut max = 0u8;
         for i in 0..actual.len() {
             if i % 4 == 3 {
                 assert_eq!(actual[i], src[i]);
-                continue;
             }
-            let delta = gamma_byte(actual[i]).abs_diff(gamma_byte(expected[i]));
-            max = max.max(delta);
-            square += (delta as f64).powi(2);
-        }
-        let mse = square / (n * 3) as f64;
-        let psnr = if mse == 0.0 {
-            f64::INFINITY
-        } else {
-            10.0 * (255.0f64.powi(2) / mse).log10()
-        };
-        eprintln!("S5 case {index}: max {max}, PSNR {psnr:.4}");
-        reports.push(format!(
-            "{{\"case\":{index},\"max_lsb\":{max},\"psnr_db\":{}}}",
-            if psnr.is_finite() {
-                psnr.to_string()
-            } else {
-                "null".into()
-            }
-        ));
-        if max > 1 || psnr < 54.0 {
-            failures.push(index);
         }
     }
-    std::fs::write(
-        dir.join("report.json"),
-        format!(
-            "{{\"adapter\":{:?},\"cases\":[{}],\"failures\":{:?}}}",
-            ctx.identity.name,
-            reports.join(","),
-            failures
-        ),
-    )
-    .unwrap();
-    assert!(failures.is_empty(), "S5 Halide parity failed: {failures:?}");
 }

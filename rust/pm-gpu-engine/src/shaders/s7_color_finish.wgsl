@@ -310,7 +310,7 @@ fn curve(v: f32, channel: u32) -> f32 {
     return mix(luts[1538u+base*4u+channel],luts[1538u+min(base+1u,p.config.z-1u)*4u+channel],frac);
 }
 fn display_curve(v: vec3f) -> vec3f {
-    // Halide gates both parametric and point curves with apply_curve.
+    // apply_curve gates both parametric and point curves.
     if p.config.x==0u {return v;}
     var c=v;
     if p.config.w!=0u {
@@ -545,6 +545,29 @@ fn sample_ai_bilateral_affine(
     let out_b = c_lut.b + aff[6] * c_lut.r + aff[7] * c_lut.g + aff[8] * c_lut.b + aff[11];
     return clamp(vec3f(out_r, out_g, out_b), vec3f(0.0), vec3f(1.0));
 }
+// Supplied by the shared color contract for both S7 variants.
+override STATS_LIGHTNESS_GAIN: f32;
+override LIGHTNESS_LIMIT: f32;
+override CHROMA_LIMIT: f32;
+override SOURCE_STD_FLOOR: f32;
+override CHROMA_SCALE_MIN: f32;
+override CHROMA_SCALE_MAX: f32;
+override SKIN_LIGHTNESS_ATTENUATION: f32;
+override SKIN_CHROMA_ATTENUATION: f32;
+override SKIN_CHROMA_CAP: f32;
+
+fn statistical_correction(clab: vec3f, tail: u32) -> vec3f {
+    let dl_raw = eval_quantile_l(clab.x, tail) - clab.x;
+    let dl = LIGHTNESS_LIMIT * tanh(dl_raw / LIGHTNESS_LIMIT);
+    let src_mean = vec2f(luts[tail + 14u], luts[tail + 15u]);
+    let src_std = max(vec2f(luts[tail + 16u], luts[tail + 17u]), vec2f(SOURCE_STD_FLOOR));
+    let ref_mean = vec2f(luts[tail + 18u], luts[tail + 19u]);
+    let ref_std = vec2f(luts[tail + 20u], luts[tail + 21u]);
+    let scale = clamp(ref_std / src_std, vec2f(CHROMA_SCALE_MIN), vec2f(CHROMA_SCALE_MAX));
+    let dab_raw = ((clab.yz - src_mean) * scale + ref_mean) - clab.yz;
+    return vec3f(dl, CHROMA_LIMIT * tanh(dab_raw / CHROMA_LIMIT));
+}
+
 fn apply_color_match(srgb_in: vec3f, xy: vec2i) -> vec3f {
     let strength = clamp(p.vignette_extra.w, 0.0, 1.0);
     if strength <= 1e-4 { return srgb_in; }
@@ -561,10 +584,12 @@ fn apply_color_match(srgb_in: vec3f, xy: vec2i) -> vec3f {
     let clab = srgb_to_cie_lab(srgb_in);
     let prot = clamp(p.calibration_sat.w, 0.0, 1.0);
     let sw = select(0.0, skin_protection_weight(clab, xy), prot > 1e-4);
+    let tone_scale = clamp(luts[extra_base + 0u], 0.0, 2.0);
+    let color_scale = clamp(luts[extra_base + 1u], 0.0, 2.0);
+    var correction: vec3f;
+    var lightness_strength = strength;
 
     if cm_mode >= 1.5 {
-        let tone_scale = clamp(luts[extra_base + 0u], 0.0, 2.0);
-        let color_scale = clamp(luts[extra_base + 1u], 0.0, 2.0);
         let lut_n = max(u32(floor(luts[extra_base + 2u] + 0.5)), 2u);
         let gd = max(u32(floor(luts[extra_base + 3u] + 0.5)), 2u);
         let gh = max(u32(floor(luts[extra_base + 4u] + 0.5)), 2u);
@@ -577,43 +602,18 @@ fn apply_color_match(srgb_in: vec3f, xy: vec2i) -> vec3f {
         let luma = clamp(dot(clamped_in, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
         let uv = ai_color_match_uv(xy);
         let cand = sample_ai_bilateral_affine(grid_base, gd, gh, gw, uv, luma, c_lut);
-        let cand_lab = srgb_to_cie_lab(cand);
-
-        let l_mix = strength * tone_scale * (1.0 - 0.30 * prot * sw);
-        let ab_mix = strength * color_scale * (1.0 - clamp(prot * 1.35, 0.0, 0.96) * sw);
-        let out_lab = vec3f(
-            clamp(clab.x + (cand_lab.x - clab.x) * l_mix, 0.0, 100.0),
-            clab.y + (cand_lab.y - clab.y) * ab_mix,
-            clab.z + (cand_lab.z - clab.z) * ab_mix,
-        );
-        return cie_lab_to_srgb_gamut(out_lab);
+        correction = srgb_to_cie_lab(cand) - clab;
+    } else {
+        correction = statistical_correction(clab, tail);
+        lightness_strength *= STATS_LIGHTNESS_GAIN;
     }
 
-    let tone_scale = clamp(luts[extra_base + 0u], 0.0, 2.0);
-    let color_scale = clamp(luts[extra_base + 1u], 0.0, 2.0);
-    let dl_raw = eval_quantile_l(clab.x, tail) - clab.x;
-    let dl = 20.0 * tanh(dl_raw / 20.0);
-    let src_am = luts[tail + 14u];
-    let src_bm = luts[tail + 15u];
-    let src_as = max(luts[tail + 16u], 2.0);
-    let src_bs = max(luts[tail + 17u], 2.0);
-    let ref_am = luts[tail + 18u];
-    let ref_bm = luts[tail + 19u];
-    let ref_as = luts[tail + 20u];
-    let ref_bs = luts[tail + 21u];
-    let scale_a = clamp(ref_as / src_as, 0.55, 1.65);
-    let scale_b = clamp(ref_bs / src_bs, 0.55, 1.65);
-    let da_raw = ((clab.y - src_am) * scale_a + ref_am) - clab.y;
-    let db_raw = ((clab.z - src_bm) * scale_b + ref_bm) - clab.z;
-    let da = 34.0 * tanh(da_raw / 34.0);
-    let db = 34.0 * tanh(db_raw / 34.0);
-
-    let ab_mix = strength * color_scale * (1.0 - clamp(prot * 1.35, 0.0, 0.96) * sw);
-    let l_mix = strength * 0.55 * tone_scale * (1.0 - 0.30 * prot * sw);
+    let l_mix = lightness_strength * tone_scale * (1.0 - SKIN_LIGHTNESS_ATTENUATION * prot * sw);
+    let protection = clamp(prot * SKIN_CHROMA_ATTENUATION, 0.0, SKIN_CHROMA_CAP);
+    let ab_mix = strength * color_scale * (1.0 - protection * sw);
     let out_lab = vec3f(
-        clamp(clab.x + dl * l_mix, 0.0, 100.0),
-        clab.y + da * ab_mix,
-        clab.z + db * ab_mix,
+        clamp(clab.x + correction.x * l_mix, 0.0, 100.0),
+        clab.yz + correction.yz * ab_mix,
     );
     return cie_lab_to_srgb_gamut(out_lab);
 }
@@ -783,6 +783,7 @@ fn apply_global_lut(srgb_in: vec3f) -> vec3f {
     }
     return mix(srgb_in, mapped, strength);
 }
+/*@finish-boundary*/
 fn display_input(v: vec3f) -> vec3f { return clamp(encode(v),vec3f(0.),vec3f(1.)); }
 fn write_finish(xy: vec2i, color: vec3f) {
     let input_alpha=textureLoad(s1_base_image,xy,0).a;
@@ -790,6 +791,7 @@ fn write_finish(xy: vec2i, color: vec3f) {
     // Quantize explicitly: unorm texture conversion otherwise uses ties-to-even.
     textureStore(output,xy,floor(vec4f(color,alpha)*255.+0.5)/255.);
 }
+/*@end*/
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let dims=textureDimensions(output);if any(id.xy>=dims) {return;}

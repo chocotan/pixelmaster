@@ -1,4 +1,4 @@
-// Native graph/remove.h::source_scores, all 48 deterministic candidates.
+// Score all 48 deterministic repair source candidates.
 struct Params {
     extent: vec4<u32>, roi: vec4<u32>, gather: vec4<i32>, operation: vec4<u32>,
     brush: vec4<f32>, offset_eye: vec4<f32>, eye: vec4<f32>, flags: vec4<u32>,

@@ -1,4 +1,4 @@
-//! Teeth pair ordering and activation match tone_color.cpp before bright eyes.
+//! Teeth whitening and brightness run before eye brightening.
 use super::MakeupParams;
 use crate::lut_registry::LutId;
 pub(super) fn luts(p: &MakeupParams) -> [Option<LutId>; 2] {

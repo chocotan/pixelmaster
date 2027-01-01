@@ -7,7 +7,7 @@ use crate::{
     layout::INSET,
     library::widgets::Palette,
     style,
-    widgets::{at, button, line, Look},
+    widgets::{at, line, Btn, Look},
 };
 use egui::{vec2, Align2, Color32, FontId, Sense, Stroke, Ui};
 use pm_sdk::{AiRemoveEngine, AiRemoveRequest, MaskTarget, SubjectProtectMode};
@@ -63,16 +63,17 @@ impl AiRemove {
             FontId::proportional(13.),
             p.accent,
         );
-        if button(
-            ui,
-            at(r, r.width() - 68.0, 8.0, 26.0, 26.0),
+        if Btn::icon(
             if self.show_overlay { "eye" } else { "eye-off" },
-            "",
             if self.show_overlay {
                 "隐藏选区叠加"
             } else {
                 "显示选区叠加"
             },
+        )
+        .show(
+            ui,
+            at(r, r.width() - 68.0, 8.0, 26.0, 26.0),
             if self.show_overlay {
                 Look::Flat
             } else {
@@ -83,19 +84,17 @@ impl AiRemove {
         {
             self.show_overlay = !self.show_overlay;
         }
-        if button(
-            ui,
-            at(r, r.width() - 38.0, 8.0, 26.0, 26.0),
-            "x",
-            "",
-            "关闭 AI 消除，有改动时选择应用或放弃",
-            if self.is_heavy_busy() {
-                Look::Off
-            } else {
-                Look::Flat
-            },
-        )
-        .clicked()
+        if Btn::icon("x", "关闭")
+            .show(
+                ui,
+                at(r, r.width() - 38.0, 8.0, 26.0, 26.0),
+                if self.is_heavy_busy() {
+                    Look::Off
+                } else {
+                    Look::Flat
+                },
+            )
+            .clicked()
         {
             out = Some(PanelEvent::RequestClose);
         }
@@ -156,30 +155,27 @@ impl AiRemove {
                 if self.ai_patch_count > 0 {
                     let row = ui.allocate_space(vec2(ui.available_width(), 32.)).1;
                     let half = (row.width() - 6.) * 0.5;
-                    let compare = button(
+                    let compare = Btn::new("按住看原图").leading("eye").show(
                         ui,
                         at(row, 0., 0., half, 32.),
-                        "eye",
-                        "按住看原图",
-                        "按住对比原图，也可按住反斜杠键",
                         Look::Box,
                     );
                     if compare.is_pointer_button_down_on() {
                         out = Some(PanelEvent::Compare);
                     }
-                    if button(
-                        ui,
-                        at(row, half + 6., 0., half, 32.),
-                        "rotate-ccw",
-                        "重新处理",
-                        "撤销上次消除，恢复选区后可调整参数再执行",
-                        if self.can_reprocess() {
-                            Look::Box
-                        } else {
-                            Look::Off
-                        },
-                    )
-                    .clicked()
+                    if Btn::new("重新处理")
+                        .leading("rotate-ccw")
+                        .hint("撤销上次消除，恢复选区后可调整参数再执行")
+                        .show(
+                            ui,
+                            at(row, half + 6., 0., half, 32.),
+                            if self.can_reprocess() {
+                                Look::Box
+                            } else {
+                                Look::Off
+                            },
+                        )
+                        .clicked()
                     {
                         out = Some(PanelEvent::Reprocess);
                     }
@@ -231,15 +227,10 @@ impl AiRemove {
                 ui.label(egui::RichText::new(tr_str(warning).as_ref()).size(13.0).color(p.text));
                 ui.add_space(4.0);
                 let (_, rect) = ui.allocate_space(vec2(if is_en() { 96.0 } else { 88.0 }, 22.0));
-                if button(
-                    ui,
-                    rect,
-                    "refresh-cw",
-                    "重新检测",
-                    "重新检测模型目录",
-                    Look::Box,
-                )
-                .clicked()
+                if Btn::new("重新检测")
+                    .leading("refresh-cw")
+                    .show(ui, rect, Look::Box)
+                    .clicked()
                 {
                     recheck = true;
                 }
@@ -262,35 +253,26 @@ impl AiRemove {
         } else {
             Look::Box
         };
-        if button(
-            ui,
-            at(row, 0.0, 0.0, half, 30.0),
-            "sparkles",
-            "深度消除 (AI)",
-            if deep_ready {
-                "Big-LaMa 深度学习填补 + 局部高清 ROI"
-            } else {
-                "缺少 LaMa 模型"
-            },
-            deep_look,
-        )
-        .clicked()
+        if Btn::new("深度消除")
+            .leading("sparkles")
+            .hint(if deep_ready { "" } else { "缺少 LaMa 模型" })
+            .show(ui, at(row, 0.0, 0.0, half, 30.0), deep_look)
+            .clicked()
         {
             self.engine = AiRemoveEngine::Deep;
         }
-        if button(
-            ui,
-            at(row, half + 6.0, 0.0, half, 30.0),
-            "blend",
-            "快速消除",
-            "轻量无模型结构填补，适合小杂物与快速涂抹",
-            if self.engine == AiRemoveEngine::Fast {
-                Look::Active
-            } else {
-                Look::Box
-            },
-        )
-        .clicked()
+        if Btn::new("快速消除")
+            .leading("blend")
+            .show(
+                ui,
+                at(row, half + 6.0, 0.0, half, 30.0),
+                if self.engine == AiRemoveEngine::Fast {
+                    Look::Active
+                } else {
+                    Look::Box
+                },
+            )
+            .clicked()
         {
             self.engine = AiRemoveEngine::Fast;
         }
@@ -341,15 +323,16 @@ impl AiRemove {
             } else {
                 Look::Box
             };
-            if button(
-                ui,
-                at(tools_row, i as f32 * (third + 4.0), 0.0, third, 30.0),
-                icon,
-                label,
-                hint,
-                look,
-            )
-            .clicked()
+            if Btn::new(label)
+                .leading(icon)
+                .id_salt(i)
+                .hint(hint)
+                .show(
+                    ui,
+                    at(tools_row, i as f32 * (third + 4.0), 0.0, third, 30.0),
+                    look,
+                )
+                .clicked()
             {
                 self.object_tool = tool;
                 self.erase_back = false;
@@ -368,15 +351,14 @@ impl AiRemove {
         // Invert / Clear selection row (1-click direct clear!)
         let act_row = ui.allocate_space(vec2(ui.available_width(), 26.0)).1;
         let half = (act_row.width() - 6.0) * 0.5;
-        if button(
-            ui,
-            at(act_row, 0.0, 0.0, half, 26.0),
-            "contrast",
-            "反选选区",
-            "反转当前物体选区",
-            if self.has_mask { Look::Box } else { Look::Off },
-        )
-        .clicked()
+        if Btn::new("反选选区")
+            .leading("contrast")
+            .show(
+                ui,
+                at(act_row, 0.0, 0.0, half, 26.0),
+                if self.has_mask { Look::Box } else { Look::Off },
+            )
+            .clicked()
         {
             out = Some(PanelEvent::Submit(SubmitSpec::new(
                 AiRemoveRequest::InvertMask {
@@ -389,19 +371,18 @@ impl AiRemove {
                 "反选选区…",
             )));
         }
-        if button(
-            ui,
-            at(act_row, half + 6.0, 0.0, half, 26.0),
-            "x-circle",
-            "清空选区",
-            "一键清空当前选区与提示点",
-            if self.has_selection() {
-                Look::Box
-            } else {
-                Look::Off
-            },
-        )
-        .clicked()
+        if Btn::new("清空选区")
+            .leading("x-circle")
+            .show(
+                ui,
+                at(act_row, half + 6.0, 0.0, half, 26.0),
+                if self.has_selection() {
+                    Look::Box
+                } else {
+                    Look::Off
+                },
+            )
+            .clicked()
         {
             out = Some(PanelEvent::ClearSelection);
         }
@@ -529,15 +510,10 @@ impl AiRemove {
                     if self.protect_enabled {
                         if !self.analysis_ready && !self.analysis_pending {
                             let r = ui.allocate_space(vec2(ui.available_width(), 26.0)).1;
-                            if button(
-                                ui,
-                                r,
-                                "scan",
-                                "立即识别人像主体",
-                                "运行人像语义分割以生成主体保护蒙版",
-                                Look::Box,
-                            )
-                            .clicked()
+                            if Btn::new("立即识别人像主体")
+                                .leading("scan")
+                                .show(ui, r, Look::Box)
+                                .clicked()
                             {
                                 out = Some(PanelEvent::RequestAnalysis);
                             }
@@ -557,19 +533,18 @@ impl AiRemove {
                         .into_iter()
                         .enumerate()
                         {
-                            if button(
-                                ui,
-                                at(row, idx as f32 * (half + 6.0), 0.0, half, 26.0),
-                                "",
-                                lbl,
-                                lbl,
-                                if self.protect_scope == scope {
-                                    Look::Active
-                                } else {
-                                    Look::Box
-                                },
-                            )
-                            .clicked()
+                            if Btn::new(lbl)
+                                .id_salt(idx)
+                                .show(
+                                    ui,
+                                    at(row, idx as f32 * (half + 6.0), 0.0, half, 26.0),
+                                    if self.protect_scope == scope {
+                                        Look::Active
+                                    } else {
+                                        Look::Box
+                                    },
+                                )
+                                .clicked()
                             {
                                 self.protect_scope = scope;
                                 self.schedule_preview_debounce();
@@ -594,23 +569,26 @@ impl AiRemove {
 
         // Primary auto-detect button (1-click scan or rescan, never trapped in RequestClose).
         let scan_row = ui.allocate_space(vec2(ui.available_width(), 32.0)).1;
-        if button(
+        if Btn::new(if self.passerby_scanned {
+            "重新智能识别人物"
+        } else {
+            "智能识别人物与路人"
+        })
+        .leading("scan")
+        .hint(if ready {
+            "自动识别画面人物并区分主角与背景路人；漏检路人可直接用下方画笔补充"
+        } else {
+            "需要行人检测 + SAM 2 + LaMa 模型；也可直接使用下方「添加画笔」手动涂抹"
+        })
+        .show(
             ui,
             scan_row,
-            "scan",
-            if self.passerby_scanned {
-                "重新智能识别人物"
-            } else {
-                "智能识别人物与路人"
-            },
-            if ready {
-                "自动识别画面人物并区分主角与背景路人；漏检路人可直接用下方画笔补充"
-            } else {
-                "需要行人检测 + SAM 2 + LaMa 模型；也可直接使用下方「添加画笔」手动涂抹"
-            },
             if !ready || self.is_heavy_busy() {
                 Look::Off
-            } else if !self.has_selection() && self.ai_patch_count == 0 && !self.passerby_scanned {
+            } else if !self.has_selection()
+                && self.ai_patch_count == 0
+                && !self.passerby_scanned
+            {
                 Look::Primary
             } else {
                 Look::Box
@@ -666,15 +644,16 @@ impl AiRemove {
             } else {
                 Look::Box
             };
-            if button(
-                ui,
-                at(tools_row, i as f32 * (third + 4.0), 0.0, third, 30.0),
-                icon,
-                label,
-                hint,
-                look,
-            )
-            .clicked()
+            if Btn::new(label)
+                .leading(icon)
+                .id_salt(i)
+                .hint(hint)
+                .show(
+                    ui,
+                    at(tools_row, i as f32 * (third + 4.0), 0.0, third, 30.0),
+                    look,
+                )
+                .clicked()
             {
                 self.set_passerby_tool(tool);
             }
@@ -688,15 +667,14 @@ impl AiRemove {
         let act_row = ui.allocate_space(vec2(ui.available_width(), 26.0)).1;
         if self.passerby_has_brush_edits && self.passerby_scanned {
             let third_w = (act_row.width() - 8.0) / 3.0;
-            if button(
-                ui,
-                at(act_row, 0.0, 0.0, third_w, 26.0),
-                "contrast",
-                "反选",
-                "反转当前路人祛除范围",
-                if self.has_mask { Look::Box } else { Look::Off },
-            )
-            .clicked()
+            if Btn::new("反选")
+                .leading("contrast")
+                .show(
+                    ui,
+                    at(act_row, 0.0, 0.0, third_w, 26.0),
+                    if self.has_mask { Look::Box } else { Look::Off },
+                )
+                .clicked()
             {
                 out = Some(PanelEvent::Submit(SubmitSpec::new(
                     AiRemoveRequest::InvertMask {
@@ -709,45 +687,43 @@ impl AiRemove {
                     "反选路人选区…",
                 )));
             }
-            if button(
-                ui,
-                at(act_row, third_w + 4.0, 0.0, third_w, 26.0),
-                "rotate-ccw",
-                "清手涂",
-                "仅清除手动涂抹，保留自动识别人物",
-                Look::Box,
-            )
-            .clicked()
+            if Btn::new("清手涂")
+                .leading("rotate-ccw")
+                .hint("仅清除手动涂抹，保留自动识别人物")
+                .show(
+                    ui,
+                    at(act_row, third_w + 4.0, 0.0, third_w, 26.0),
+                    Look::Box,
+                )
+                .clicked()
             {
                 out = Some(PanelEvent::ClearPasserbyBrush);
             }
-            if button(
-                ui,
-                at(act_row, 2.0 * (third_w + 4.0), 0.0, third_w, 26.0),
-                "x-circle",
-                "清空",
-                "一键清空全部待祛除选区",
-                if self.has_selection() {
-                    Look::Box
-                } else {
-                    Look::Off
-                },
-            )
-            .clicked()
+            if Btn::new("清空")
+                .leading("x-circle")
+                .show(
+                    ui,
+                    at(act_row, 2.0 * (third_w + 4.0), 0.0, third_w, 26.0),
+                    if self.has_selection() {
+                        Look::Box
+                    } else {
+                        Look::Off
+                    },
+                )
+                .clicked()
             {
                 out = Some(PanelEvent::ClearSelection);
             }
         } else {
             let half = (act_row.width() - 6.0) * 0.5;
-            if button(
-                ui,
-                at(act_row, 0.0, 0.0, half, 26.0),
-                "contrast",
-                "反选选区",
-                "反转当前路人祛除范围",
-                if self.has_mask { Look::Box } else { Look::Off },
-            )
-            .clicked()
+            if Btn::new("反选选区")
+                .leading("contrast")
+                .show(
+                    ui,
+                    at(act_row, 0.0, 0.0, half, 26.0),
+                    if self.has_mask { Look::Box } else { Look::Off },
+                )
+                .clicked()
             {
                 out = Some(PanelEvent::Submit(SubmitSpec::new(
                     AiRemoveRequest::InvertMask {
@@ -760,19 +736,18 @@ impl AiRemove {
                     "反选路人选区…",
                 )));
             }
-            if button(
-                ui,
-                at(act_row, half + 6.0, 0.0, half, 26.0),
-                "x-circle",
-                "清空选区",
-                "一键清空全部待祛除选区",
-                if self.has_selection() {
-                    Look::Box
-                } else {
-                    Look::Off
-                },
-            )
-            .clicked()
+            if Btn::new("清空选区")
+                .leading("x-circle")
+                .show(
+                    ui,
+                    at(act_row, half + 6.0, 0.0, half, 26.0),
+                    if self.has_selection() {
+                        Look::Box
+                    } else {
+                        Look::Off
+                    },
+                )
+                .clicked()
             {
                 out = Some(PanelEvent::ClearSelection);
             }
@@ -820,38 +795,35 @@ impl AiRemove {
                     );
                     let keep_w = if is_en() { 58.0 } else { 48.0 };
                     let all_w = if is_en() { 34.0 } else { 44.0 };
-                    if button(
-                        ui,
-                        at(head, head.width() - keep_w - all_w - 4.0, 0.0, all_w, 22.0),
-                        "",
-                        "全选",
-                        "选中全部人物",
-                        if self.candidates.is_empty() {
-                            Look::Off
-                        } else {
-                            Look::Flat
-                        },
-                    )
-                    .clicked()
+                    if Btn::new("全选")
+                        .show(
+                            ui,
+                            at(head, head.width() - keep_w - all_w - 4.0, 0.0, all_w, 22.0),
+                            if self.candidates.is_empty() {
+                                Look::Off
+                            } else {
+                                Look::Flat
+                            },
+                        )
+                        .clicked()
                     {
                         self.selected_ids = self.candidates.iter().map(|c| c.id).collect();
                         if let Some(prev) = self.build_preview_spec() {
                             out = Some(PanelEvent::Submit(prev));
                         }
                     }
-                    if button(
-                        ui,
-                        at(head, head.width() - keep_w, 0.0, keep_w, 22.0),
-                        "",
-                        "全保护",
-                        "取消选中全部人物",
-                        if self.candidates.is_empty() {
-                            Look::Off
-                        } else {
-                            Look::Flat
-                        },
-                    )
-                    .clicked()
+                    if Btn::new("全保护")
+                        .hint("取消选中全部人物")
+                        .show(
+                            ui,
+                            at(head, head.width() - keep_w, 0.0, keep_w, 22.0),
+                            if self.candidates.is_empty() {
+                                Look::Off
+                            } else {
+                                Look::Flat
+                            },
+                        )
+                        .clicked()
                     {
                         self.selected_ids.clear();
                         if let Some(prev) = self.build_preview_spec() {

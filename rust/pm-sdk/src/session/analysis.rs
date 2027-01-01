@@ -30,7 +30,7 @@ impl BodyShapingDemand {
         let local_limb_mask = liquify.slim_arm.abs() > 0.01
             || liquify.thigh.abs() > 0.01
             || liquify.calf.abs() > 0.01
-            || liquify.slim_waist.abs() > 0.01
+            || liquify.slim_waist_requested()
             || liquify.body_fluency.abs() > 0.01;
         let any_body_active = liquify.body_active();
         Self {
@@ -657,7 +657,6 @@ impl Session {
             && self.doc.export_generation.is_none_or(|g| g == v.generation), "export revision mismatch");
         anyhow::ensure!(!outcome.force || !v.transient, "refresh used a fallback provider; retry recognition");
         let first_install = self.doc.analysis.is_none();
-        let summary = analysis_summary(&outcome.analysis, outcome.from_cache);
         let cancel = self.cancel.clone();
         crate::pipeline::install_analysis_with_payload_key(
             self,
@@ -678,6 +677,7 @@ impl Session {
                 })
             },
         )?;
+        let summary = analysis_summary(&outcome.analysis, outcome.from_cache);
         self.doc.reopening_analysis = None;
         self.doc.analysis_scope = Some(outcome.scope);
         self.doc.analysis_version = Some(v.clone());

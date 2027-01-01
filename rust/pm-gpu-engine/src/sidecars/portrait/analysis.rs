@@ -1,6 +1,6 @@
 //! Host analysis shares one immutable original-source mip across face selections.
 use super::*;
-use crate::passes::skin_tone::{measure_skin_mean, SkinMeanMask, SkinMeanPixels, SkinMeanSource};
+use crate::passes::skin_tone::{SkinMeanPixels, SkinMeanSource};
 use crate::passes::portrait_beauty::statistics::{measure_portrait_statistics, PortraitStatistics, StatisticsKey, StatisticsMask, StatisticsOrigin, StatisticsSource};
 use pm_render_contract::gpu_abi::MakeupSlotMask;
 use pm_render_contract::semantics::{
@@ -19,7 +19,6 @@ pub(crate) struct Analysis {
     pub key: u64,
     pub statistics_key: StatisticsKey,
     pub beauty_statistics: Option<Arc<PortraitStatistics>>,
-    pub statistics: Option<SkinToneStats>,
     pub poses: Option<[FacePose; PERSON_SLOTS]>,
     pub selected_slot_mask: u64,
 }
@@ -130,18 +129,6 @@ impl PortraitStore {
             .face
             .as_ref()
             .expect("portrait analysis requires explicit face mask");
-        let statistics = measure_skin_mean(
-            SkinMeanSource {
-                extent: mip.extent,
-                pixels: SkinMeanPixels::LinearF32(&mip.pixels),
-            },
-            Some(SkinMeanMask {
-                extent: [face.metadata.width, face.metadata.height],
-                rgba: &face.host,
-                active_face,
-            }),
-        )?
-        .map(|m| m.statistics);
         let poses = semantics.metadata.is_semantic()
             .then(|| {
                 portrait_pose::measure(
@@ -178,7 +165,6 @@ impl PortraitStore {
             key,
             statistics_key,
             beauty_statistics,
-            statistics,
             poses,
             selected_slot_mask,
         };

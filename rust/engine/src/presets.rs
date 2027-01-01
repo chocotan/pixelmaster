@@ -50,6 +50,9 @@ pub struct EditPreset {
     pub favorite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_curves: Option<bool>,
+    /// Absent in older or source-independent presets.
+    #[serde(default, rename = "sourceIsRaw", skip_serializing_if = "Option::is_none")]
+    pub source_is_raw: Option<bool>,
     pub adjustments: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beauty: Option<Map<String, Value>>,
@@ -66,6 +69,7 @@ impl EditPreset {
             category: None,
             favorite: false,
             include_curves: None,
+            source_is_raw: None,
             adjustments: values.into_iter().filter(|(key, _)| edit_key(key)).collect(),
             beauty: None,
             curves,
@@ -149,6 +153,7 @@ impl EditPreset {
             category,
             favorite: false,
             include_curves: Some(include_curves),
+            source_is_raw: None,
             adjustments,
             beauty: (!beauty_map.is_empty()).then_some(beauty_map),
             curves: if include_curves {
@@ -164,6 +169,7 @@ impl EditPreset {
     /// Omit controls that the source photo cannot set. A RAW preset may still
     /// explicitly store zero to switch off native denoise on another RAW photo.
     pub fn for_source(mut self, is_raw: bool) -> Self {
+        self.source_is_raw = self.adjustments.contains_key("colorNoise").then_some(is_raw);
         self.adjustments.retain(|key, _| groups::applies_to_photo(key, is_raw));
         self
     }
@@ -213,6 +219,7 @@ impl EditPreset {
 
     pub fn content_eq(&self, other: &Self) -> bool {
         self.version == other.version
+            && self.source_is_raw == other.source_is_raw
             && self.name == other.name
             && self.category == other.category
             && self.favorite == other.favorite

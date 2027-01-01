@@ -7,7 +7,7 @@ use super::{
     SubjectSelection, Tool, AI_RECORDS, BACKGROUND, SEMANTICS,
 };
 use crate::{
-    i18n::{is_en, tr, tr_str},
+    i18n::{is_en, tr},
     render::LocalAiMaskRequest,
 };
 use egui::{vec2, Align2, FontId, Rect, TextureHandle, Ui, UiBuilder};
@@ -72,10 +72,10 @@ pub(super) fn scene_class_short_zh(cls: pm_sdk::SceneClass) -> &'static str {
 
 pub(super) fn raster_origin_label(origin: Option<RasterMaskOrigin>) -> &'static str {
     match origin {
-        Some(RasterMaskOrigin::Subject) => "一键主体",
-        Some(RasterMaskOrigin::Background) => "背景 (AI)",
-        Some(RasterMaskOrigin::Sky) => "天空 (AI)",
-        Some(RasterMaskOrigin::SceneClasses(_)) => "场景与宠物 (AI)",
+        Some(RasterMaskOrigin::Subject) => "主体",
+        Some(RasterMaskOrigin::Background) => "背景",
+        Some(RasterMaskOrigin::Sky) => "天空",
+        Some(RasterMaskOrigin::SceneClasses(_)) => "场景与宠物",
         Some(RasterMaskOrigin::SmartObject) => "智能选区",
         None => "栅格蒙版",
     }
@@ -196,10 +196,8 @@ impl Masks {
             .fill(palette.inset)
             .stroke((1., palette.line))
             .show(ui, |ui| {
-                hint(ui, "左键点选对象 · 右键 / Alt 点选排除 · 拖动框选目标");
-                ui.add_space(8.);
-                let status_row = row(ui, 20.);
                 if busy {
+                    let status_row = row(ui, 20.);
                     ui.put(
                         Rect::from_center_size(
                             status_row.left_center() + vec2(7., 0.),
@@ -215,6 +213,7 @@ impl Masks {
                         palette.accent,
                     );
                 } else if self.smart_select.plane_id.is_some() {
+                    let status_row = row(ui, 20.);
                     let pos_n = self.smart_select.points.iter().filter(|p| p.positive).count();
                     let neg_n = self.smart_select.points.len() - pos_n;
                     let mut summary = if is_en() {
@@ -239,15 +238,10 @@ impl Masks {
                     }
                     label(ui, status_row, &summary, 11., palette.text);
                 } else if !free && self.smart_select.slot.is_none() {
+                    let status_row = row(ui, 20.);
                     label(ui, status_row, &limit_text(), 11., palette.warning);
                 } else {
-                    label(
-                        ui,
-                        status_row,
-                        "在画布上点击或框选任意物体",
-                        11.,
-                        caption(palette),
-                    );
+                    hint(ui, "左键点选对象 · 右键 / Alt 点选排除 · 拖动框选目标");
                 }
 
                 ui.add_space(8.);
@@ -360,7 +354,6 @@ impl Masks {
                         "+ 画笔补充",
                         Button::Plain,
                     )
-                    .on_hover_text(tr("使用画笔继续补充当前 AI 选区"))
                     .clicked()
                     {
                         *edit = Some(Edit::RefineSlot {
@@ -376,7 +369,6 @@ impl Masks {
                         "- 画笔擦除",
                         Button::Plain,
                     )
-                    .on_hover_text(tr("使用画笔擦除当前 AI 选区溢出边缘"))
                     .clicked()
                     {
                         *edit = Some(Edit::RefineSlot {
@@ -397,7 +389,6 @@ impl Masks {
                         "新建选区",
                         Button::New,
                     )
-                    .on_hover_text(tr("保留当前选区并创建新的 AI 选区图层"))
                     .on_disabled_hover_text(limit_text())
                     .clicked()
                     {
@@ -433,34 +424,31 @@ impl Masks {
 
         // Row 1: Universal AI Subject / Smart Background / Guided-Filter AI Sky.
         let r1 = row(ui, 34.);
-        let cards: [(&str, &str, &str, Option<usize>, PendingAiMaskKind, LocalAiMaskRequest); 3] = [
+        let cards = [
             (
                 "sparkles",
-                "一键主体",
-                "自动识别主体（人像、宠物、静物、商品与建筑通用）",
+                "主体",
                 subject_slot,
                 PendingAiMaskKind::Subject,
                 LocalAiMaskRequest::Subject,
             ),
             (
                 "image",
-                if is_en() { "Background" } else { "背景 (AI)" },
-                "智能识别主体外背景（非人像照片自动按 1 − 主体生成）",
+                "背景",
                 bg_slot,
                 PendingAiMaskKind::Background,
                 LocalAiMaskRequest::Background,
             ),
             (
                 "sun-medium",
-                "天空 (AI)",
-                "智能识别天空并沿树梢、建筑与发丝引导滤波精修",
+                "天空",
                 sky_slot,
                 PendingAiMaskKind::Sky,
                 LocalAiMaskRequest::Sky,
             ),
         ];
 
-        for (idx, (glyph, text, tip, existing, kind, req)) in cards.into_iter().enumerate() {
+        for (idx, (glyph, text, existing, kind, req)) in cards.into_iter().enumerate() {
             let rect = cell(r1, idx, 3);
             let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
             let disabled = busy_kind.is_some() || (!free && existing.is_none());
@@ -475,7 +463,6 @@ impl Masks {
                 Button::Layer
             };
             let resp = button(&mut child, rect, glyph, text, style)
-                .on_hover_text(tr(tip))
                 .on_disabled_hover_text(if busy_kind.is_some() {
                     tr("正在计算 AI 蒙版，请稍候").into()
                 } else {
@@ -523,7 +510,6 @@ impl Masks {
                 Button::Layer
             };
             let resp = button(&mut child, rect, "", short_label, style)
-                .on_hover_text(tr(slot_name))
                 .on_disabled_hover_text(limit_text());
             if existing.is_some_and(|i| adjustments::has_adjustments(photo, custom_record(i))) {
                 ui.painter().circle_filled(
@@ -567,9 +553,9 @@ impl Masks {
                 egui::Spinner::new().size(11.),
             );
             let msg = match kind {
-                PendingAiMaskKind::Subject => "正在计算一键主体蒙版…",
-                PendingAiMaskKind::Background => "正在计算背景 (AI) 蒙版…",
-                PendingAiMaskKind::Sky => "正在计算天空 (AI) 蒙版…",
+                PendingAiMaskKind::Subject => "正在生成主体蒙版…",
+                PendingAiMaskKind::Background => "正在生成背景蒙版…",
+                PendingAiMaskKind::Sky => "正在生成天空蒙版…",
                 PendingAiMaskKind::SmartObject => "正在计算 AI 选区蒙版…",
                 PendingAiMaskKind::ScenePet(_) => "正在计算场景与宠物蒙版…",
             };
@@ -588,12 +574,11 @@ impl Masks {
         // Scene & Pet AI semantic quick masks (12-class lightweight scene_pet_seg.onnx + Guided Filter).
         ui.add_space(8.);
         let sp_hdr = row(ui, 18.);
-        label(ui, sp_hdr, "场景与宠物 (AI)", 10.5, palette.secondary);
+        label(ui, sp_hdr, "场景与宠物", 10.5, palette.secondary);
         ui.add_space(4.);
         let mut sp_row = row(ui, 24.);
         let mut sp_x = sp_row.left();
         for &(cls, short_zh) in &SCENE_PET_PILLS {
-            let slot_name = format!("{short_zh} (AI)");
             let existing = raster_slot(doc, RasterMaskOrigin::SceneClasses(1 << cls.as_usize()));
             let width = button_text(ui, short_zh).size().x + 18.;
             if sp_x + width > sp_row.right() {
@@ -615,7 +600,6 @@ impl Masks {
                 Button::Layer
             };
             let resp = button(&mut child, rect, "", short_zh, style)
-                .on_hover_text(tr_str(&slot_name).into_owned())
                 .on_disabled_hover_text(if busy_kind.is_some() {
                     tr("正在计算 AI 蒙版，请稍候").into()
                 } else {
@@ -706,10 +690,7 @@ impl Masks {
             }
         } else if matches!(&self.analysis, Analysis::Ready(..)) {
             ui.add_space(8.);
-            hint(
-                ui,
-                "未检测到人物 · 可直接使用上方「一键主体」「背景 (AI)」「天空 (AI)」或切换「AI 选区」点选任意物体",
-            );
+            hint(ui, "未检测到人物");
         }
 
         // Refinement bar for whichever mask is currently active under Subjects.
@@ -734,8 +715,7 @@ impl Masks {
             .width(target.available_width())
             .show_index(&mut target, &mut self.semantic_mask, TARGETS.len(), |i| {
                 tr(TARGETS[i])
-            })
-            .on_hover_text(tr("语义目标"));
+            });
         let background = self.semantic_mask == 1;
         let mut part = ui.new_child(UiBuilder::new().max_rect(cell(r, 1, 2)));
         part.spacing_mut().interact_size.y = r.height();
@@ -753,9 +733,7 @@ impl Masks {
                 for &(id, label, _) in PARTS {
                     ui.selectable_value(&mut self.semantic_part, id, tr(label));
                 }
-            })
-            .response
-            .on_hover_text(tr("语义区域"));
+            });
         let record = if background {
             BACKGROUND
         } else {
@@ -906,7 +884,6 @@ impl Masks {
         ui.add_space(8.);
         let r = row(ui, 27.);
         if button(ui, cell(r, 0, 3), "brush", "+ 画笔补充", Button::Plain)
-            .on_hover_text(tr("用画笔补充当前蒙版选区"))
             .clicked()
         {
             *edit = Some(Edit::RefineSlot {
@@ -916,7 +893,6 @@ impl Masks {
             });
         }
         if button(ui, cell(r, 1, 3), "eraser", "- 画笔擦除", Button::Plain)
-            .on_hover_text(tr("用画笔擦除当前蒙版溢出边缘"))
             .clicked()
         {
             *edit = Some(Edit::RefineSlot {
@@ -932,7 +908,6 @@ impl Masks {
             Button::Plain
         };
         if button(ui, cell(r, 2, 3), "contrast", invert_label, invert_style)
-            .on_hover_text(tr("反相当前蒙版范围"))
             .clicked()
         {
             *edit = Some(Edit::ToggleSlotInvert(slot));

@@ -3,10 +3,11 @@
 //! Combines:
 //! - Multi-mode clone blending (Normal / Multiply / Screen / Darken / Lighten)
 //! - 48-candidate ring-border auto-source search (`Spot`)
-//! - Seamless Gaussian boundary-difference illumination correction (`Spot` & `Patch` healing)
+//! - Harmonic boundary-difference illumination correction (`Spot` & `Patch` healing)
 //! - Resolution-independent normalized `[0, 1]` stroke geometry so Preview, 100% Region,
 //!   and Full-Res Export produce identical results with unlimited strokes and full Undo/Redo.
 
+use pm_render_contract::math::smoothstep_rising as smoothstep;
 use pm_render_contract::ViewportRect;
 use serde::{Deserialize, Serialize};
 
@@ -1207,95 +1208,90 @@ fn apply_single_stroke(
     [off_u, off_v]: [f32; 2],
 ) {
     let bounds = stroke.bounds(full).intersect(region);
-    if bounds.is_empty() { return; }
+    if bounds.is_empty() {
+        return;
+    }
     let w = region.width as usize;
     let h = region.height as usize;
     let [fw, fh] = full.map(|size| size as f32);
     let r = (stroke.radius * fw.min(fh)).max(1.5);
     let dx = off_u * fw;
     let dy = off_v * fh;
-    let pts: Vec<[f32; 2]> = stroke.points.iter().map(|p| [p[0] * fw, p[1] * fh]).collect();
+    let pts: Vec<[f32; 2]> = stroke
+        .points
+        .iter()
+        .map(|p| [p[0] * fw, p[1] * fh])
+        .collect();
     let heal_mode = stroke.mode != RepairMode::Stamp;
     let bx0 = (bounds.x - region.x) as usize;
     let by0 = (bounds.y - region.y) as usize;
     let rw = bounds.width as usize;
     let rh = bounds.height as usize;
 
-    let mut alpha = vec![0.0f32; rw * rh];
-    let mut sampled = vec![[0.0f32; 3]; rw * rh];
-    let mut dest_orig = vec![[0.0f32; 3]; rw * rh];
-
+    // A stroke may read its own destination. Freeze all source samples
+    // before writing, but read each destination pixel directly before its
+    // single write instead of storing a second RGB image of the whole patch.
+    let mut alpha = Vec::with_capacity(rw * rh);
+    let mut sampled = Vec::with_capacity(rw * rh);
     for ly in 0..rh {
         let py = (bounds.y + ly as u32) as f32 + 0.5;
         for lx in 0..rw {
             let px = (bounds.x + lx as u32) as f32 + 0.5;
-            let idx = ly * rw + lx;
-            alpha[idx] = stroke_alpha([px, py], &pts, r, stroke.feather, stroke.opacity);
-            let off = ((by0 + ly) * w + (bx0 + lx)) * 4;
-            dest_orig[idx] = [
-                rgba[off] as f32 / 255.0,
-                rgba[off + 1] as f32 / 255.0,
-                rgba[off + 2] as f32 / 255.0,
-            ];
-            sampled[idx] = sample_rgb_f32(rgba, w, h, px + dx - region.x as f32, py + dy - region.y as f32);
+            alpha.push(stroke_alpha(
+                [px, py],
+                &pts,
+                r,
+                stroke.feather,
+                stroke.opacity,
+            ));
+            sampled.push(sample_rgb_f32(
+                rgba,
+                w,
+                h,
+                px + dx - region.x as f32,
+                py + dy - region.y as f32,
+            ));
         }
     }
 
-    if !heal_mode {
-        // Multi-mode clone stamp blending
-        for ly in 0..rh {
-            for lx in 0..rw {
-                let idx = ly * rw + lx;
-                let a = alpha[idx];
-                if a <= 1e-4 {
-                    continue;
-                }
-                let src = sampled[idx];
-                let dst = dest_orig[idx];
-                let blended = clone_blend(src, dst, stroke.blend_mode);
-                let out_off = ((by0 + ly) * w + (bx0 + lx)) * 4;
-                for c in 0..3 {
-                    let v = dst[c] + (blended[c] - dst[c]) * a;
-                    rgba[out_off + c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-            }
-        }
-        return;
-    }
-
-    // Seamless Poisson Healing (Spot / Patch):
-    // Solve Laplace's equation Delta(C) = 0 on the masked interior with exact Dirichlet boundary
-    // C = (dest - sampled) on the surrounding ring (Membrane Interpolation / Poisson Cloning).
-    // Preserves 100% of high-frequency source texture with zero halo across sharp lighting gradients.
-    let (ds, gw, gh, c_field) =
-        poisson::solve_harmonic_correction(rw, rh, &alpha, &dest_orig, &sampled, r);
-
+    let offset = |x: usize, y: usize| ((by0 + y) * w + bx0 + x) * 4;
+    let correction = heal_mode.then(|| {
+        poisson::CorrectionGrid::solve::<std::convert::Infallible>(rw, rh, r, |x, y| {
+            let i = y * rw + x;
+            let dst = destination_rgb(rgba, offset(x, y));
+            Ok((alpha[i], dst, sampled[i]))
+        })
+        .unwrap_or_else(|never| match never {})
+    });
     for ly in 0..rh {
-        let fy = (ly as f32 + 0.5) / ds as f32 - 0.5;
         for lx in 0..rw {
-            let idx = ly * rw + lx;
-            let a = alpha[idx];
+            let index = ly * rw + lx;
+            let a = alpha[index];
             if a <= 1e-4 {
                 continue;
             }
-            let corr = if ds == 1 {
-                c_field[ly * gw + lx]
-            } else {
-                let fx = (lx as f32 + 0.5) / ds as f32 - 0.5;
-                poisson::sample_rgb3_bilinear(&c_field, gw, gh, fx, fy)
+            let at = offset(lx, ly);
+            let dst = destination_rgb(rgba, at);
+            let src = sampled[index];
+            let blended = match &correction {
+                Some(grid) => grid.corrected(lx, ly, src),
+                None => clone_blend(src, dst, stroke.blend_mode),
             };
-            let rep = [
-                (sampled[idx][0] + corr[0]).clamp(0.0, 1.0),
-                (sampled[idx][1] + corr[1]).clamp(0.0, 1.0),
-                (sampled[idx][2] + corr[2]).clamp(0.0, 1.0),
-            ];
-            let dst = dest_orig[idx];
-            let out_off = ((by0 + ly) * w + (bx0 + lx)) * 4;
-            for c in 0..3 {
-                let v = dst[c] + (rep[c] - dst[c]) * a;
-                rgba[out_off + c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
+            blend_pixel(&mut rgba[at..at + 3], dst, blended, a);
         }
+    }
+}
+
+#[inline]
+fn destination_rgb(rgba: &[u8], at: usize) -> [f32; 3] {
+    std::array::from_fn(|c| rgba[at + c] as f32 / 255.0)
+}
+
+#[inline]
+fn blend_pixel(rgb: &mut [u8], dest: [f32; 3], blended: [f32; 3], alpha: f32) {
+    for c in 0..3 {
+        let v = dest[c] + (blended[c] - dest[c]) * alpha;
+        rgb[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
 }
 
@@ -1320,12 +1316,6 @@ fn clone_blend(src: [f32; 3], dst: [f32; 3], mode: CloneBlendMode) -> [f32; 3] {
             src[2].max(dst[2]),
         ],
     }
-}
-
-#[inline]
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// The nearest segment gives maximum coverage for the whole stroke, even at

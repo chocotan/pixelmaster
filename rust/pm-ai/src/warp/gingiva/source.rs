@@ -1,5 +1,7 @@
 //! Open-mouth source mesh for RemoveGingiva 1009.
 
+use crate::warp::kernel::{add2 as add, mul as scale, sub};
+
 type Point = [f32; 2];
 
 /// Use the prepared P lips and reconstruct extended supports from Q.
@@ -128,18 +130,6 @@ pub(super) fn stabilize(
     }
     // Infeasible or non-convergent geometry still goes through the original winding check.
     src
-}
-
-fn add(a: Point, b: Point) -> Point {
-    [a[0] + b[0], a[1] + b[1]]
-}
-
-fn sub(a: Point, b: Point) -> Point {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-fn scale(a: Point, k: f32) -> Point {
-    [a[0] * k, a[1] * k]
 }
 
 fn mean(a: Point, b: Point) -> Point {

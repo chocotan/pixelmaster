@@ -6,11 +6,16 @@
 
 use std::fmt;
 
+#[path = "body_input/rgb.rs"]
+mod rgb;
+#[path = "body_input/roi.rs"]
+mod roi;
+use rgb::INV_255;
+
 pub const VERSION: &str = "pm_body_shaping_local_inputs_v1";
 pub const HEIGHT: usize = 512;
 pub const WIDTH: usize = 384;
 pub const MAX_MASK_SIDE: usize = 512;
-const INV_255: f32 = 1.0f32 / 255.0f32;
 
 #[derive(Debug)]
 pub struct PreparedLocalInputs {
@@ -37,64 +42,42 @@ impl fmt::Display for LocalInputError {
 }
 impl std::error::Error for LocalInputError {}
 
-fn crop_for_bbox(
+pub(crate) fn crop_for_bbox(
     width: usize,
     height: usize,
     bbox: [f32; 4],
 ) -> Result<(i32, i32, i32, i32), LocalInputError> {
-    if !bbox.iter().all(|&value| {
-        let truncated = f64::from(value).trunc();
-        truncated.is_finite()
-            && truncated >= f64::from(i32::MIN)
-            && truncated <= f64::from(i32::MAX)
-    }) {
-        return Err(LocalInputError(
-            "bbox coordinates must be finite and fit i32 after truncation",
-        ));
-    }
-    let [x1, y1, x2, y2] = bbox.map(|v| v as i32);
-    let (x1, x2) = (x1.clamp(0, width as i32), x2.clamp(0, width as i32));
-    let (y1, y2) = (y1.clamp(0, height as i32), y2.clamp(0, height as i32));
-    if x2 <= x1 || y2 <= y1 {
-        return Err(LocalInputError(
-            "bbox must have positive width and height after clipping",
-        ));
-    }
-    Ok((x1, y1, x2 - x1, y2 - y1))
+    let [x1, y1, x2, y2] = roi::clipped_bbox(width, height, bbox).map_err(LocalInputError)?;
+    Ok((x1 as i32, y1 as i32, (x2 - x1) as i32, (y2 - y1) as i32))
 }
 
 pub(crate) fn mask_dimensions(width: i32, height: i32) -> (usize, usize) {
-    let scale = (512.0 / f64::from(width.max(height))).min(1.0);
+    let scale = (MAX_MASK_SIDE as f64 / f64::from(width.max(height))).min(1.0);
     let size = |v| ((f64::from(v) * scale + 0.5).floor() as usize).max(1);
     (size(width), size(height))
 }
 
+/// Returns the actual per-axis pixel step after independent dimension rounding.
+pub(crate) fn mask_geometry(width: i32, height: i32) -> ((usize, usize), [f32; 2]) {
+    let (mw, mh) = mask_dimensions(width, height);
+    let steps = [(f64::from(width) / mw as f64) as f32, (f64::from(height) / mh as f64) as f32];
+    ((mw, mh), steps)
+}
+
 fn image_plane(rgb: &[u8], source_width: usize, crop: (i32, i32, i32, i32)) -> Vec<u8> {
     let (x0, y0, width, height) = crop;
-    let mut planes = vec![0u8; 3 * HEIGHT * WIDTH];
-    for y in 0..HEIGHT {
-        let sy = (f64::from(y0) + (y as f64 + 0.5) * f64::from(height) / 512.0 - 0.5)
-            .clamp(f64::from(y0), f64::from(y0 + height - 1));
-        let iy = sy.floor() as usize;
-        let ny = (iy + 1).min((y0 + height - 1) as usize);
-        let fy = sy - iy as f64;
-        for x in 0..WIDTH {
-            let sx = (f64::from(x0) + (x as f64 + 0.5) * f64::from(width) / 384.0 - 0.5)
-                .clamp(f64::from(x0), f64::from(x0 + width - 1));
-            let ix = sx.floor() as usize;
-            let nx = (ix + 1).min((x0 + width - 1) as usize);
-            let fx = sx - ix as f64;
-            for channel in 0..3 {
-                let at =
-                    |xx: usize, yy: usize| f64::from(rgb[(yy * source_width + xx) * 3 + channel]);
-                let top = at(ix, iy) * (1.0 - fx) + at(nx, iy) * fx;
-                let bottom = at(ix, ny) * (1.0 - fx) + at(nx, ny) * fx;
-                planes[channel * HEIGHT * WIDTH + y * WIDTH + x] =
-                    (top * (1.0 - fy) + bottom * fy + 0.5).floor() as u8;
-            }
-        }
-    }
-    planes
+    let right = x0 + width - 1;
+    let bottom = y0 + height - 1;
+    let pixels = rgb.as_chunks::<3>().0;
+    rgb::planes(
+        [WIDTH, HEIGHT],
+        |x, y| {
+            let sx = f64::from(x0) + (x as f64 + 0.5) * f64::from(width) / WIDTH as f64 - 0.5;
+            let sy = f64::from(y0) + (y as f64 + 0.5) * f64::from(height) / HEIGHT as f64 - 0.5;
+            [sx.clamp(f64::from(x0), f64::from(right)), sy.clamp(f64::from(y0), f64::from(bottom))]
+        },
+        |x, y| pixels[(y as usize).min(bottom as usize) * source_width + (x as usize).min(right as usize)],
+    )
 }
 
 /// Prepare rectangle RGB01 CHW without model, teacher or external-library I/O.
@@ -105,18 +88,9 @@ pub fn prepare_local_inputs(
     height: usize,
     bbox: [f32; 4],
 ) -> Result<PreparedLocalInputs, LocalInputError> {
-    if width == 0 || height == 0 || width > i32::MAX as usize || height > i32::MAX as usize {
-        return Err(LocalInputError("rgb dimensions must be positive i32"));
-    }
-    let expected = width
-        .checked_mul(height)
-        .and_then(|area| area.checked_mul(3))
-        .ok_or(LocalInputError("rgb dimensions overflow byte length"))?;
-    if rgb.len() != expected {
-        return Err(LocalInputError("rgb byte length must equal width*height*3"));
-    }
+    roi::validate_rgb(rgb, width, height).map_err(LocalInputError)?;
     let crop = crop_for_bbox(width, height, bbox)?;
-    let (mask_width, mask_height) = mask_dimensions(crop.2, crop.3);
+    let ((mask_width, mask_height), source_from_mask) = mask_geometry(crop.2, crop.3);
     let image = image_plane(rgb, width, crop)
         .into_iter()
         .map(|value| f32::from(value) * INV_255)
@@ -126,10 +100,7 @@ pub fn prepare_local_inputs(
         crop,
         mask_width,
         mask_height,
-        source_from_mask: [
-            (f64::from(crop.2) / mask_width as f64) as f32,
-            (f64::from(crop.3) / mask_height as f64) as f32,
-        ],
+        source_from_mask,
         roi_origin: [crop.0 as f32, crop.1 as f32],
         source_width: width,
         source_height: height,

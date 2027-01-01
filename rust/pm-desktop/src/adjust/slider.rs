@@ -174,12 +174,7 @@ impl ResetSlider<'_> {
         let bar = if self.read_only {
             bar.on_hover_text(tr("正在应用工具更改，请稍候"))
         } else {
-            let bar = bar.on_hover_cursor(CursorIcon::PointingHand);
-            if let Some(hint) = polarity_hint {
-                bar.on_hover_text(hint)
-            } else {
-                bar
-            }
+            bar.on_hover_cursor(CursorIcon::PointingHand)
         };
         bar.widget_info(|| {
             egui::WidgetInfo::slider(
@@ -389,11 +384,6 @@ impl ResetSlider<'_> {
             *details = Rect::from_center_size(title.right_center() + vec2(9., 0.), vec2(16., 16.));
         }
         let label_response = button_enabled(ui, title, id.with("label"), base_label, !self.read_only);
-        let label_response = if let Some(hint) = polarity_hint {
-            label_response.on_hover_text(format!("{base_label} · {hint}"))
-        } else {
-            label_response
-        };
 
         let mut reset = bar.double_clicked() || label_response.double_clicked();
         let mut scrubbing = false;
@@ -583,7 +573,9 @@ impl ResetSlider<'_> {
                     palette.secondary
                 },
             );
-            if let Some(hint) = polarity_hint {
+            if let Some(hint) =
+                polarity_hint.filter(|_| hovered || bar.has_focus() || label_response.has_focus())
+            {
                 let hint_x = top.left() + base_width + 4.;
                 if hint_x + 12. < title.right() {
                     painter.text(
@@ -591,13 +583,7 @@ impl ResetSlider<'_> {
                         Align2::LEFT_CENTER,
                         hint,
                         hint_font,
-                        if !ui.is_enabled() {
-                            palette.muted.gamma_multiply(0.75)
-                        } else if hovered || bar.dragged() {
-                            palette.subtle
-                        } else {
-                            palette.muted
-                        },
+                        palette.subtle,
                     );
                 }
             }

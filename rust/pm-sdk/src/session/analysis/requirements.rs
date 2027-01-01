@@ -34,11 +34,11 @@ impl PortraitInput {
 // use either direction, while a passive child value cannot enable its master.
 fn uses_portrait_sidecars(p: &AdjustParams) -> bool {
     pipeline::geometry_sidecar_required(p)
+        || p.stereo_degrees() != [0.; 2]
         || (p.skin_tone_preset != 0.0 && p.skin_tone_preset_amount != 0.0)
         || (p.teeth_white > 0.0 && (p.teeth_desaturation > 0.0 || p.teeth_brightness > 0.0))
         || [
             p.skin_smooth,
-            p.neutral_gray_stereoscopic,
             p.blemish,
             p.dark_circle,
             p.deoil,
@@ -156,9 +156,6 @@ impl Session {
         let eyelight = p.eyelight_params()?.active();
         let features =
             retouch::features_enabled_with_dir(p, self.config.retouch_models_dir.as_deref());
-        if features {
-            retouch::validate_feature_geometry(p)?;
-        }
         if !features && !RecipeAnalysis::with_eyelight(recipe, eyelight).required(self) {
             return Ok(None);
         }
@@ -187,6 +184,10 @@ impl Session {
         p: &AdjustParams,
         retouch: bool,
     ) -> bool {
+        if self.sync.analysis_rollback.is_some() {
+            // The worker must restore the accepted banks before direct display.
+            return false;
+        }
         let needs_input = retouch
             || inputs.portrait_target()
             || ((self.config.models_dir.is_some() || self.doc.analysis.is_some())

@@ -1,4 +1,4 @@
-// graph/detail.h denoised_channel/dehazed_luma/native_dehaze_channel.
+// Denoise each channel and apply luminance-guided dehazing.
 struct Params {
     luminance_amount: f32,
     chroma_amount: f32,
@@ -36,8 +36,8 @@ fn luma(v: vec3<f32>) -> f32 {
 fn product(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
     return fma(a, b, vec3<f32>(0.0));
 }
-// Same positive-f32 Halide log/exp lowering used by S1, preserving polynomial order.
-fn halide_pow(value: vec3<f32>, power: f32) -> vec3<f32> {
+// Match the S1 positive-f32 log and exp polynomials and their evaluation order.
+fn positive_pow_approx(value: vec3<f32>, power: f32) -> vec3<f32> {
     let bits = bitcast<vec3<i32>>(select(value, vec3<f32>(1.0), value == vec3<f32>(0.0)));
     let mantissa = bits & vec3<i32>(0x007fffff);
     let bias = vec3<i32>(127) - (mantissa >> vec3<u32>(22u));
@@ -72,12 +72,12 @@ fn halide_pow(value: vec3<f32>, power: f32) -> vec3<f32> {
 }
 fn linear_to_srgb(v: vec3<f32>) -> vec3<f32> {
     let value = max(v, vec3<f32>(0.0));
-    return select(1.055 * halide_pow(value, 1.0 / 2.4) - 0.055, value * 12.92,
+    return select(1.055 * positive_pow_approx(value, 1.0 / 2.4) - 0.055, value * 12.92,
         value <= vec3<f32>(0.0031308));
 }
 fn srgb_to_linear(v: vec3<f32>) -> vec3<f32> {
     let value = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
-    return select(halide_pow((value + 0.055) / 1.055, 2.4), value / 12.92,
+    return select(positive_pow_approx((value + 0.055) / 1.055, 2.4), value / 12.92,
         value <= vec3<f32>(0.04045));
 }
 fn sample_rgb(p: vec2<i32>) -> vec3<f32> {
@@ -218,7 +218,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         center = vec4<f32>(apply_longitudinal_defringe(p, center.rgb, params.padding.y), center.a);
     }
     let y = luma(center.rgb);
-    // Preserve Halide's cross_blur_luma addition order (center first).
+    // Accumulate the cross-shaped luma blur from the center outward.
     let fine = ((((y * 4.0 + luma(sample_rgb(p - vec2<i32>(1, 0))))
         + luma(sample_rgb(p + vec2<i32>(1, 0))))
         + luma(sample_rgb(p - vec2<i32>(0, 1))))
@@ -261,7 +261,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let haze_alpha = clamp((-w) * 0.55 * (0.35 + 0.65 * dark), 0.0, 0.75);
         let negative_denom = 1.0 / max(1.0 - haze_alpha, 0.25);
         let denom = select(negative_denom, positive_t, w > 0.0);
-        let high = halide_pow(vec3<f32>(2.0), clamp(params.tone_high_ev, -8.0, 4.0));
+        let high = positive_pow_approx(vec3<f32>(2.0), clamp(params.tone_high_ev, -8.0, 4.0));
         let air = clamp(linear_to_srgb(high), vec3<f32>(0.72), vec3<f32>(0.96));
         let v = max(finite(denoised), vec3<f32>(0.0));
         let encoded = linear_to_srgb(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)));

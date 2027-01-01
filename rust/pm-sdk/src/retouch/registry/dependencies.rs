@@ -3,10 +3,20 @@ use super::{DomainMask, RetouchPreset, StageId, StageSpec, COUNT, STAGE_SPECS};
 use StageId as S;
 
 impl StageSpec {
+    /// The shadow adapter reads the jawline slider in addition to its pixels.
+    /// Keep that dependency explicit even if either stage's domains change.
+    pub(in crate::retouch) const fn strength_input(&self) -> Option<StageId> {
+        match self.id {
+            S::DoubleChinShadow => Some(S::JawlineEnhance),
+            _ => None,
+        }
+    }
+
     /// The caller already restricts candidates to earlier execution ranks.
     pub fn depends_on(&self, earlier: StageId) -> bool {
-        earlier.domains().intersects(self.domains)
-            && !is_decoupled_same_domain_pair(earlier.index(), self.id.index())
+        self.strength_input() == Some(earlier)
+            || (earlier.domains().intersects(self.domains)
+                && !is_decoupled_same_domain_pair(earlier.index(), self.id.index()))
     }
 
     pub fn earlier_dependencies(self) -> impl Iterator<Item = StageId> {
@@ -157,7 +167,6 @@ const _: () = {
 };
 
 /// Return the 0-based execution rank of `stage` in `EXEC_ORDER_IDS` in O(1) time.
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) const fn stage_exec_pos(stage: usize) -> usize {
     if stage < COUNT {
@@ -286,7 +295,7 @@ pub(in crate::retouch) fn uses_body_unify_input(stage: usize, strengths: &[f32])
 }
 
 pub(in crate::retouch) fn needs_ordered_input(stage: usize, strengths: &[f32]) -> bool {
-    super::is_tiled_stage(stage) || has_active_earlier_dep(stage, strengths)
+    has_active_earlier_dep(stage, strengths)
 }
 
 /// Model identity follows all active producers, including indirect references.

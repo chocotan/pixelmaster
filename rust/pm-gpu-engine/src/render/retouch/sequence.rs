@@ -26,6 +26,7 @@ struct SequencePoolScratch {
     pong: Option<PoolTexture>,
     kt_mask_tex: Option<PoolTexture>,
     kt_snap: Option<PoolTexture>,
+    secondary_snap: Option<PoolTexture>,
     l3_u8: Option<PoolTexture>,
     l3_work: Option<PoolTexture>,
     l3_out: Option<PoolTexture>,
@@ -51,7 +52,7 @@ impl SequencePoolScratch {
         drop(self.base_input);
         for slot in [
             self.resize_scratch, self.display_u8, self.out_u8, self.l3_out, self.l3_work,
-            self.l3_u8, self.kt_snap, self.kt_mask_tex, self.pong, self.ping, self.l1_work,
+            self.l3_u8, self.kt_snap, self.secondary_snap, self.kt_mask_tex, self.pong, self.ping, self.l1_work,
             self.base_u8,
         ] {
             if let Some(t) = slot {
@@ -117,20 +118,26 @@ impl SequenceEncoder<'_> {
         self.scratch.pong = Some(acquire_tex(self.pool, self.device, base_w, base_h, work_fmt)?);
         // A protected sequence without a texture adjustment can use the
         // same pooled scratch slot for its intermediate entry image.
-        let makeup_only = active_kt.is_none() && composite_ops[op_offset..].iter()
-            .any(|op| op.desc.mode == RetouchBlendMode::MakeupSnapshot);
-        if makeup_only || active_kt.is_some_and(|k| !k.is_soften()) {
+        let snapshots = |secondary| composite_ops[op_offset..].iter().any(|op| {
+            op.desc.mode == RetouchBlendMode::MakeupSnapshot && op.desc.secondary_protection() == secondary
+        });
+        if (active_kt.is_none() && snapshots(false)) || active_kt.is_some_and(|k| !k.is_soften()) {
             self.scratch.kt_snap =
+                Some(acquire_tex(self.pool, self.device, base_w, base_h, work_fmt)?);
+        }
+        if snapshots(true) {
+            self.scratch.secondary_snap =
                 Some(acquire_tex(self.pool, self.device, base_w, base_h, work_fmt)?);
         }
         let stage_kt = active_kt.map(|k| RetouchKeepTextureStage {
             after_op_index: k.after_op_index - op_offset, ng_degree: k.ng_degree,
             keep_texture: k.keep_texture, face_mask: self.scratch.kt_mask_tex.as_ref().map(|t| &t.texture),
         });
-        let in_ping = self.runtime.composite.encode_sequence_with_keep_texture(
-            self.device, self.encoder, &self.runtime.keep_texture,
+        let in_ping = self.runtime.composite.encode_sequence_inner(
+            self.device, self.encoder, Some(&self.runtime.keep_texture),
             self.scratch.l2_texture(ping_slot), tex(&self.scratch.pong),
             self.scratch.kt_snap.as_ref().map(|t| &t.texture),
+            self.scratch.secondary_snap.as_ref().map(|t| &t.texture),
             &composite_ops[op_offset..], color_space, stage_kt.as_ref(),
         )?;
         Ok(if in_ping { ping_slot } else { L2Slot::Pong })

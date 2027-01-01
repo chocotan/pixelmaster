@@ -2,8 +2,9 @@
 // Per-eye 200x200 RGBA8 ROI masks (R=catchlight, G=aperture feather, B=radial pupil disc, A=gate)
 // are sampled through source-normalized ROI rectangles so preview and tiled export match.
 fn eye_roi_texel(layer:u32,xy:vec2i)->vec4f {
-    let c=vec2u(clamp(xy,vec2i(0),vec2i(199)));
-    return unpack4x8unorm(eye_hl_bytes[layer*40000u+c.y*200u+c.x]);
+    let edge=PM_EYE_HIGHLIGHT_ROI;
+    let c=vec2u(clamp(xy,vec2i(0),vec2i(i32(edge)-1)));
+    return unpack4x8unorm(eye_hl_bytes[(layer*edge+c.y)*edge+c.x]);
 }
 struct EyeWeights { aperture:f32, pupil:f32, catchlight:f32 }
 fn eye_roi(uv:vec2f)->EyeWeights {
@@ -13,7 +14,7 @@ fn eye_roi(uv:vec2f)->EyeWeights {
         if uv.x<r.x || uv.y<r.y || uv.x>=r.z || uv.y>=r.w {continue;}
         let owner=p.eye_owners[i/4u][i%4u];
         if !slot_enabled(owner) {continue;}
-        let pos=(uv-r.xy)/(r.zw-r.xy)*200.-0.5;
+        let pos=(uv-r.xy)/(r.zw-r.xy)*f32(PM_EYE_HIGHLIGHT_ROI)-0.5;
         let b=vec2i(floor(pos));let f=pos-floor(pos);
         let top=mix(eye_roi_texel(i,b),eye_roi_texel(i,b+vec2i(1,0)),f.x);
         let bottom=mix(eye_roi_texel(i,b+vec2i(0,1)),eye_roi_texel(i,b+vec2i(1,1)),f.x);
@@ -35,7 +36,7 @@ fn eye_roi(uv:vec2f)->EyeWeights {
     }
     return best;
 }
-fn geometry_uv(xy:vec2i)->vec2f {return textureLoad(geometry,clamp(xy,vec2i(0),vec2i(textureDimensions(source))-1),0).xy;}
+fn geometry_uv(xy:vec2i)->vec2f {return textureLoad(geometry,source_xy(xy),0).xy;}
 fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     if p.eyes.x<=0. {return rgb;}
     // Sclera and iris partition the eye aperture: their sum avoids a limbal-ring dip,
@@ -61,12 +62,13 @@ fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
         var other_color=rgb;
         if p.eyes.w>0. {
             let other=curve(rgb,1u);
-            let dims=vec2i(textureDimensions(source));
+            let dims=vec2i(canvas_size());
             let du=length(geometry_uv(xy+select(vec2i(1,0),vec2i(-1,0),xy.x+1>=dims.x))-uv);
             let dv=length(geometry_uv(xy+select(vec2i(0,1),vec2i(0,-1),xy.y+1>=dims.y))-uv);
             let canvas_min=select(f32(min(dims.x,dims.y)),min(1./du,1./dv),du>1e-6 && dv>1e-6);
-            let radius=clamp(canvas_min/360.,1.5,8.);
-            let offsets=array<vec2f,8>(vec2f(-1,0),vec2f(1,0),vec2f(0,-1),vec2f(0,1),vec2f(1,1),vec2f(-1,-1),vec2f(-1,1),vec2f(1,-1));
+            let radius=clamp(canvas_min/PM_IRIS_SHARPEN_SCALE,PM_IRIS_SHARPEN_MIN_PX,PM_IRIS_SHARPEN_MAX_PX);
+            // Function-local storage permits dynamic indexing on NVIDIA's tiled path.
+            var offsets=array<vec2f,8>(vec2f(-1,0),vec2f(1,0),vec2f(0,-1),vec2f(0,1),vec2f(1,1),vec2f(-1,-1),vec2f(-1,1),vec2f(1,-1));
             var blur=0.25*rgb;
             for(var i=0u;i<8u;i++) {blur+=select(0.0625,0.125,i<4u)*pixel_bilinear(vec2f(xy)+offsets[i]*radius);}
             let d=rgb-blur;let sharp=clamp(other+2.11*(max(d-13./255.,vec3f(0.))-max(-d-13./255.,vec3f(0.))),vec3f(0.),vec3f(1.));
@@ -93,7 +95,7 @@ fn remove_red(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     if iris>=0.35 {return rgb;}
     let sclera=sclera_prob(uv);
     if sclera<=0.001 {return rgb;}
-    let size=textureDimensions(source);
+    let size=canvas_size();
     let rad=select(i32(clamp(round(f32(min(size.x,size.y))/240.),2.,12.)),i32(p.face_mask.w),p.face_mask.w>1u);
     let r1=max(1,rad/2);
     var offsets=array<vec2i,8>(vec2i(-1,0),vec2i(1,0),vec2i(0,-1),vec2i(0,1),vec2i(-1,-1),vec2i(1,-1),vec2i(-1,1),vec2i(1,1));

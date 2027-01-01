@@ -1,3 +1,4 @@
+mod activity;
 mod ai_remove;
 mod batch_edits;
 mod chrome;
@@ -25,7 +26,7 @@ use crate::{
     library::{self, Command, Document, Library},
     masks::Masks,
     render::{self, Event, Target, Worker},
-    tools::{self, Tool, Tools},
+    tools::{self, Tool, ToolDecision, Tools},
 };
 use anyhow::Result;
 use pm_engine::project::{

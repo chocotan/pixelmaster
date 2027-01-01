@@ -1,9 +1,6 @@
 //! Shared Mode B op encoding, anatomical landmark indices, and precomputed face metrics.
 
-use crate::warp::{
-    add2, dot, len, mean_pts, mul, sub, FaceFrame, WarpOp, NATIVE_HEADER_ROWS, NATIVE_MAX_OPS,
-    NATIVE_MODE_SENTINEL, NATIVE_OP_ANISO_SCALE, NATIVE_OP_PUSH, NATIVE_OP_ROTATE, NATIVE_OP_SCALE,
-};
+use crate::warp::{add2, dot, len, mean_pts, mul, sub, FaceFrame, Motion, Protect, WarpOp};
 use crate::Face;
 
 // Local InsightFace 2D-106 landmark indices (kept self-contained per Wave-1 boundary).
@@ -159,17 +156,9 @@ pub(super) fn op_push(
     rx: f32,
     ry: f32,
     delta: [f32; 2],
-    protect_mask: u32,
+    protect: Protect,
 ) -> WarpOp {
-    WarpOp {
-        kind: NATIVE_OP_PUSH,
-        center,
-        rx,
-        ry,
-        dx_or_strength: delta[0],
-        dy: delta[1],
-        protect_mask,
-    }
+    WarpOp::new(center, rx, ry, Motion::Push(delta), protect)
 }
 
 #[inline]
@@ -178,25 +167,17 @@ pub(super) fn op_scale(
     rx: f32,
     ry: f32,
     strength: f32,
-    protect_mask: u32,
+    protect: Protect,
 ) -> WarpOp {
-    WarpOp {
-        kind: NATIVE_OP_SCALE,
-        center,
-        rx,
-        ry,
-        dx_or_strength: strength,
-        dy: 0.0,
-        protect_mask,
-    }
+    WarpOp::new(center, rx, ry, Motion::Scale(strength), protect)
 }
 
 /// §1.3 uses (x cos + y sin, -x sin + y cos), opposite Mode B's forward angle.
 #[inline]
 pub(super) fn feature_rotate(
-    center: [f32; 2], rx: f32, ry: f32, angle: f32, protect_mask: u32,
+    center: [f32; 2], rx: f32, ry: f32, angle: f32, protect: Protect,
 ) -> WarpOp {
-    op_rotate(center, rx, ry, -angle, protect_mask)
+    op_rotate(center, rx, ry, -angle, protect)
 }
 
 #[inline]
@@ -205,17 +186,9 @@ pub(super) fn op_rotate(
     rx: f32,
     ry: f32,
     theta: f32,
-    protect_mask: u32,
+    protect: Protect,
 ) -> WarpOp {
-    WarpOp {
-        kind: NATIVE_OP_ROTATE,
-        center,
-        rx,
-        ry,
-        dx_or_strength: theta,
-        dy: 0.0,
-        protect_mask,
-    }
+    WarpOp::new(center, rx, ry, Motion::Rotate(theta), protect)
 }
 
 #[inline]
@@ -225,73 +198,7 @@ pub(super) fn op_aniso_scale(
     ry: f32,
     sx: f32,
     sy: f32,
-    protect_mask: u32,
+    protect: Protect,
 ) -> WarpOp {
-    WarpOp {
-        kind: NATIVE_OP_ANISO_SCALE,
-        center,
-        rx,
-        ry,
-        dx_or_strength: sx,
-        dy: sy,
-        protect_mask,
-    }
-}
-
-pub(in crate::warp) fn encode_native_ops_table(
-    ops: &[WarpOp],
-    ex: [f32; 2],
-    zones: [[f32; 4]; 3],
-    source_width: u32,
-    source_height: u32,
-) -> [[f32; 4]; 64] {
-    let mut table = [[0.0f32; 4]; 64];
-    if ops.is_empty() || source_width == 0 || source_height == 0 {
-        return table;
-    }
-    let sw = source_width as f32;
-    let sh = source_height as f32;
-    let min_ext = sw.min(sh).max(1.0);
-
-    table[0] = [
-        NATIVE_MODE_SENTINEL,
-        ops.len().min(NATIVE_MAX_OPS) as f32,
-        ex[0],
-        ex[1],
-    ];
-    for (slot, zone) in zones.into_iter().enumerate() {
-        table[1 + slot] = [
-            zone[0] / sw,
-            zone[1] / sh,
-            zone[2] / min_ext,
-            zone[3] / min_ext,
-        ];
-    }
-
-    for (idx, op) in ops.iter().take(NATIVE_MAX_OPS).enumerate() {
-        let row = NATIVE_HEADER_ROWS + idx * 2;
-        table[row] = [
-            op.kind,
-            op.center[0] / sw,
-            op.center[1] / sh,
-            op.protect_mask as f32,
-        ];
-        if (op.kind - NATIVE_OP_PUSH).abs() < 0.5 {
-            table[row + 1] = [
-                op.rx / min_ext,
-                op.ry / min_ext,
-                op.dx_or_strength / min_ext,
-                op.dy / min_ext,
-            ];
-        } else {
-            // Scale strengths, rotation angles and signed eye factors are dimensionless.
-            table[row + 1] = [
-                op.rx / min_ext,
-                op.ry / min_ext,
-                op.dx_or_strength,
-                op.dy,
-            ];
-        }
-    }
-    table
+    WarpOp::new(center, rx, ry, Motion::Stretch([sx, sy]), protect)
 }

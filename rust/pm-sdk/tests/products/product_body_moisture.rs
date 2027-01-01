@@ -194,16 +194,7 @@ fn zoom(out: &Path, s: &mut Session, input: &Path) -> Result<()> {
         )?;
     }
     let path = out.join("DSC04674-export.png");
-    s.export(
-        &recipe(100.),
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let export = image::open(path)?.into_rgba8();
+    let export = qa::export_png(s, &recipe(100.), &path)?;
     let size = export.dimensions();
     ensure!(size == image::image_dimensions(input)?, "导出尺寸不符");
     let mut err = 0;

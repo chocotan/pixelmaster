@@ -1,9 +1,10 @@
-//! Strict S2 translation of tone_color.cpp and source_cache.cpp::DetailGuide.
+//! S2 denoising, dehazing and source-space detail guide.
 //!
 //! All textures belong to the graph/pool. `encode` only allocates a 48-byte
 //! uniform buffer. Guide scratch is source-dependent and can be recycled after
 //! `encode_guide`; the two-channel guide stays cached until the source changes.
 
+use crate::passes::compute;
 use crate::uniforms::denoise::DenoiseParams;
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
@@ -20,7 +21,7 @@ pub struct GuideScratch<'a> {
 }
 
 /// Scratch dimensions in `GuideScratch` member order. Guide output is W x H.
-/// The extended domains preserve Halide's unbounded intermediate functions.
+/// Extended bounds let each filter read intermediate values beyond the output edge.
 pub fn guide_scratch_extents(width: u32, height: u32) -> Result<[(u32, u32); 3]> {
     ensure!(
         width > 0 && height > 0 && width.max(height) <= DETAIL_GUIDE_MAX_EXTENT,
@@ -47,8 +48,7 @@ impl DenoiseDehazePass {
     pub fn shader_source_from_components(source: &str, format: wgpu::TextureFormat) -> Result<String> {
         match format {
             wgpu::TextureFormat::Rgba16Float => Ok(super::precision::nearest_even_fp16(source, "output")),
-            wgpu::TextureFormat::Rgba32Float => Ok(source.replace(
-                "texture_storage_2d<rgba16float, write>", "texture_storage_2d<rgba32float, write>")),
+            wgpu::TextureFormat::Rgba32Float => Ok(super::precision::storage_format(source, &["output"], format)),
             _ => anyhow::bail!("S2 output must be linear RGBA16/32Float, got {format:?}"),
         }
     }
@@ -73,7 +73,7 @@ impl DenoiseDehazePass {
             entries: &[sampled(0), sampled(1), storage(2, wgpu::TextureFormat::Rgba32Float)],
         });
         let guide_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("S2 Halide DetailGuide"),
+            label: Some("S2 luminance detail guide"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/s2_detail_guide.wgsl").into()),
         });
         let guide_pipelines = ["box_h", "coefficients", "coefficients_h", "guide"]
@@ -99,7 +99,7 @@ impl DenoiseDehazePass {
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("S2 Halide denoise/dehaze"),
+            label: Some("S2 denoise and dehaze"),
             source: wgpu::ShaderSource::Wgsl(Self::shader_source_for_format(output_format)
                 .expect("S2 constructors select a supported output format").into()),
         });
@@ -182,14 +182,7 @@ fn pipeline(
         bind_group_layouts: &[layout],
         push_constant_ranges: &[],
     });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout: Some(&layout),
-        module: shader,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache,
-    })
+    compute::pipeline(device, shader, Some(&layout), entry, entry, cache)
 }
 
 fn view(binding: u32, texture: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
@@ -205,11 +198,8 @@ fn dispatch(
     bindings: &wgpu::BindGroup,
     output: &wgpu::Texture,
 ) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("S2"),
-        timestamp_writes: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bindings, &[]);
-    pass.dispatch_workgroups(output.width().div_ceil(8), output.height().div_ceil(8), 1);
+    compute::dispatch(
+        encoder, pipeline, bindings, Some("S2"),
+        compute::groups_8x8([output.width(), output.height()]),
+    );
 }

@@ -8,28 +8,27 @@ use pm_engine::backend::{
     GpuRetouchOp, RetouchAtlasCacheMissError, RetouchAtlasHostSlices,
     RetouchBlendMode, RetouchColorSpace,
 };
-#[cfg(feature = "wgpu-backend")]
-use rayon::prelude::*;
-use std::collections::HashMap;
-use std::sync::Arc;
+use super::protection::ProtectionAssets;
 
 #[cfg(feature = "wgpu-backend")]
 use super::blend_policy::{
-    base_host_slices, lerp_endpoint_op, resolve_roi_blend, splitmix_atlas_key, PlannedGpuOp,
+    base_host_slices, resolve_roi_blend, splitmix_atlas_key, PlannedGpuOp,
 };
+#[cfg(all(test, feature = "wgpu-backend"))]
+use super::blend_policy::lerp_endpoint_op;
 #[cfg(feature = "wgpu-backend")]
 use super::trace;
 use crate::retouch::features;
 use crate::retouch::params::SparseSubParams;
 #[cfg(feature = "wgpu-backend")]
-use crate::retouch::registry::{
-    is_makeup_protected_stage, ExecKind,
-};
+use super::protection::Restores;
+#[cfg(all(test, feature = "wgpu-backend"))]
+use crate::retouch::Pixels;
 use crate::retouch::registry::{StageId, COUNT, EXEC_ORDER};
 use crate::retouch::stages::apply_single_stage_mem_at;
 #[cfg(feature = "wgpu-backend")]
 use crate::retouch::{
-    ensure_base_rgb_f32, feature_upstream_for_view_mode_sub, next_gpu_tag, Gpu512Batch, Pixels,
+    feature_upstream_for_view_mode_sub, Gpu512Batch,
     SparseDeltaPatch, StageQuality,
 };
 use crate::retouch::{Cache, Stage, StageData, View};
@@ -59,7 +58,8 @@ pub(in crate::retouch) fn apply_stage_to_cpu_input(
     let origin = cache.origin;
     let stage = if projected.is_some() { &mut projected } else { &mut cache.stages[stage_idx] };
     apply_single_stage_mem_at(
-        rgb, width, origin, stage_idx, stage, cache.features.as_ref(), &mut cache.skin_masks, strengths, sub, view, strict_upstream, cancel,
+        rgb, width, origin, stage_idx, stage, cache.features.as_ref(),
+        strengths, sub, view, strict_upstream, cancel,
     )
 }
 
@@ -95,49 +95,6 @@ pub(in crate::retouch) fn materialize_gpu512_stages(
         }
     }
     Ok(())
-}
-
-/// Prepare host-side cached makeup protection buffers in `cache` / `makeup_masks` when active.
-#[cfg(feature = "wgpu-backend")]
-pub(in crate::retouch) fn prepare_makeup_protect_assets(
-    cache: &mut Cache,
-    makeup_masks: &mut HashMap<String, (u64, Arc<Vec<f32>>)>,
-    strengths: &[f32; COUNT],
-) -> Option<(u64, Arc<Vec<f32>>)> {
-    let face_skin_modified = EXEC_ORDER.iter().any(|&s| {
-        strengths[s] != 0.0 && is_makeup_protected_stage(s)
-    });
-    if !face_skin_modified
-        || !cache.features.as_ref().is_some_and(|ctx| ctx.is_makeup_protect_enabled())
-        || !ensure_base_rgb_f32(cache)
-    {
-        return None;
-    }
-    if let Some((tag, mask)) = makeup_masks.get(&cache.key) {
-        return Some((*tag, Arc::clone(mask)));
-    }
-    let ctx = cache.features.as_ref()?;
-    let (w, h) = (cache.base.width as usize, cache.base.height as usize);
-    let (ox, oy) = (ctx.origin[0] as f64, ctx.origin[1] as f64);
-    let mut mask = vec![0.0f32; w * h];
-    mask.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let py = oy + y as f64;
-        for (x, dst) in row.iter_mut().enumerate() {
-            let mp = ctx.makeup_protection(ox + x as f64, py);
-            *dst = if mp > 1e-4 { mp.clamp(0.0, 1.0) } else { 0.0 };
-        }
-    });
-    let tag = next_gpu_tag();
-    let arc = Arc::new(mask);
-    makeup_masks.insert(cache.key.clone(), (tag, Arc::clone(&arc)));
-    Some((tag, arc))
-}
-
-#[cfg(not(feature = "wgpu-backend"))]
-pub(in crate::retouch) fn prepare_makeup_protect_assets(
-    _cache: &mut Cache, _makeup_masks: &mut HashMap<String, (u64, Arc<Vec<f32>>)>, _strengths: &[f32; COUNT],
-) -> Option<(u64, Arc<Vec<f32>>)> {
-    None
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -217,7 +174,7 @@ fn plan_gpu512_stage<'a>(
                 body_mask_f32,
                 wocan_mask_f32: entry.wocan_512.as_deref(),
                 multihead_f32: entry.multihead_masks_512.as_deref(),
-                high_freq_f32: entry.high_freq_512.as_deref(),
+                high_freq_f32: blend.detail_for_upload(entry.high_freq_512.as_deref()),
                 ..base_host_slices([edge_u32, edge_u32], entry.delta_512.as_ref())
             },
         ));
@@ -251,7 +208,7 @@ fn plan_sparse_stage<'a>(
                 body_mask_f32,
                 wocan_mask_f32: patch.wocan_mask.as_deref(),
                 multihead_f32: patch.multihead_masks.as_deref(),
-                high_freq_f32: patch.high_freq_rgb.as_deref(),
+                high_freq_f32: blend.detail_for_upload(patch.high_freq_rgb.as_deref()),
                 ..base_host_slices([pw, ph], patch.delta.as_slice())
             },
         ));
@@ -261,20 +218,19 @@ fn plan_sparse_stage<'a>(
 #[cfg(feature = "wgpu-backend")]
 fn build_gpu_ops<'a>(
     cache: &'a Cache,
-    makeup_assets: Option<&'a (u64, Arc<Vec<f32>>)>,
+    makeup_assets: Option<&'a ProtectionAssets>,
     controls: &CompositeControls<'_>,
 ) -> Result<BuiltGpuOps<'a>> {
+    #[cfg(test)]
     let extent = [cache.base.width, cache.base.height];
     let mut planned: Vec<PlannedGpuOp<'a>> = Vec::with_capacity(24);
-    let mut makeup_start = None;
+    let mut restores = Restores::new(cache, makeup_assets, controls.strengths)?;
 
     for &stage_idx in &EXEC_ORDER {
+        let start = planned.len();
         let degree = crate::retouch::registry::square_roi_degree(stage_idx, controls.strengths[stage_idx]);
         if degree != 0.0 {
             anyhow::ensure!(degree.is_finite() && (0.0..=100.0).contains(&degree), "invalid retouch degree");
-            if makeup_assets.is_some() && is_makeup_protected_stage(stage_idx) {
-                makeup_start.get_or_insert(planned.len());
-            }
             let st = cache.stages[stage_idx].as_ref().context("missing retouch stage endpoint")?;
             if controls.strict_upstream {
                 let expected = feature_upstream_for_view_mode_sub(
@@ -285,18 +241,13 @@ fn build_gpu_ops<'a>(
             let stage_id = StageId::from_index(stage_idx).context("invalid retouch stage id")?;
             anyhow::ensure!(st.gpu_tag != 0, "untagged retouch stage in GPU compositor");
             match &st.data {
+                #[cfg(test)]
                 StageData::Full(Pixels::Memory(ep)) => {
-                    let mask_slice = match stage_id.spec().exec {
-                        ExecKind::TiledFullFrame { mask_slot } => match cache.skin_masks[mask_slot.index()].as_ref() {
-                            Some(Pixels::Memory(m)) => Some(m.as_slice()),
-                            _ => None,
-                        },
-                        ExecKind::RoiPatch { .. } => None,
-                    };
                     let deg_norm = (degree / 100.0).clamp(0.0, 1.0);
                     let key = splitmix_atlas_key(st.gpu_tag, 1, extent[0], extent[1], 0);
-                    planned.push(lerp_endpoint_op(key, extent, deg_norm, ep.as_slice(), mask_slice));
+                    planned.push(lerp_endpoint_op(key, extent, deg_norm, ep.as_slice(), None));
                 }
+                #[cfg(test)]
                 StageData::Full(Pixels::Disk { .. }) => anyhow::bail!("unexpected disk full stage in GPU compositor"),
                 StageData::Gpu512(batch) => {
                     plan_gpu512_stage(cache, stage_idx, stage_id, st.gpu_tag, degree, batch, controls, &mut planned);
@@ -307,22 +258,7 @@ fn build_gpu_ops<'a>(
                 _ => anyhow::bail!("stage requires native CPU byte composition"),
             }
         }
-        if crate::retouch::makeup_protect::ends_group(stage_idx) {
-            let Some(start) = makeup_start.take().filter(|&i| i < planned.len()) else { continue; };
-            let (mp_tag, mp_mask) = makeup_assets.context("missing makeup protection mask")?;
-            let base_rgb = cache.base_rgb_f32.as_deref().context("missing makeup entry")?;
-            let key = splitmix_atlas_key(*mp_tag, 4, extent[0], extent[1], 0);
-            let mut restore = lerp_endpoint_op(key, extent, 1.0, base_rgb, Some(mp_mask.as_slice()));
-            if start > 0 {
-                // The first group can use the base atlas. Subsequent groups
-                // snapshot the current GPU texture in the same submission.
-                let mut snapshot = restore;
-                snapshot.1.mode = RetouchBlendMode::MakeupSnapshot;
-                planned.insert(start, snapshot);
-            }
-            restore.1.mode = RetouchBlendMode::MakeupRestore;
-            planned.push(restore);
-        }
+        restores.stage(stage_idx, start, &mut planned);
     }
     Ok(BuiltGpuOps { planned })
 }
@@ -348,7 +284,7 @@ fn submit_gpu_sequence(
     let keys: Vec<u64> = built.planned.iter().map(|(k, _, _)| *k).collect();
     let hits = engine.has_retouch_atlases(&keys);
     let make_ops = |include_cached: bool| -> Vec<GpuRetouchOp<'_>> {
-        // The snapshot and the two restores share one immutable mask atlas.
+        // Every protection capture and restore shares one immutable atlas.
         let mut supplied_makeup = false;
         built.planned.iter().zip(hits.iter()).map(|((key, desc, slices), &hit)| {
             let makeup = matches!(desc.mode, RetouchBlendMode::MakeupSnapshot | RetouchBlendMode::MakeupRestore);
@@ -381,7 +317,7 @@ fn submit_gpu_sequence(
 #[cfg(feature = "wgpu-backend")]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::retouch) fn execute_gpu_composite(
-    engine: &dyn pm_engine::RenderBackend, cache: &Cache, makeup_assets: Option<&(u64, Arc<Vec<f32>>)>,
+    engine: &dyn pm_engine::RenderBackend, cache: &Cache, makeup_assets: Option<&ProtectionAssets>,
     strengths: &[f32; COUNT], sub: SparseSubParams, wocan_keep: f32, _keep_texture: f32, view: View,
     strict_upstream: bool, live_l3: Option<&Frame>, l2_offset: [u32; 2], interactive: bool,
     crop_rect_when_no_l3: [u32; 4], display_extent: Option<[u32; 2]>,
@@ -395,7 +331,7 @@ pub(in crate::retouch) fn execute_gpu_composite(
 #[cfg(not(feature = "wgpu-backend"))]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::retouch) fn execute_gpu_composite(
-    _engine: &dyn pm_engine::RenderBackend, _cache: &Cache, _makeup_assets: Option<&(u64, Arc<Vec<f32>>)>,
+    _engine: &dyn pm_engine::RenderBackend, _cache: &Cache, _makeup_assets: Option<&ProtectionAssets>,
     _strengths: &[f32; COUNT], _sub: SparseSubParams, _wocan_keep: f32, _keep_texture: f32, _view: View,
     _strict_upstream: bool, _live_l3: Option<&Frame>, _l2_offset: [u32; 2], _interactive: bool,
     _crop_rect_when_no_l3: [u32; 4], _display_extent: Option<[u32; 2]>,

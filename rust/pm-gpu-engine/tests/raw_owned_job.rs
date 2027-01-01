@@ -2,11 +2,19 @@ mod raw_owned_job {
     pub mod fixtures;
 }
 use pm_gpu_engine::aux::raw_denoise::{job::*, PreparedRaw};
+use pm_gpu_engine::aux::ai_region::{AiTicket, HostTensorBridge};
 use raw_owned_job::fixtures::*;
+
+fn tickets(bridge: &HostTensorBridge, p: &PreparedRaw) -> Vec<AiTicket> {
+    p.tile_indices()
+        .iter()
+        .map(|i| bridge.begin(transaction(p, *i)).unwrap())
+        .collect()
+}
 
 #[test]
 fn maximum_roi_gpu_reservation_stays_bounded_for_100mp_descriptor() {
-    let c = fixture(0, true, 1.0);
+    let c = fixture(0, true);
     let mut metadata = c.metadata.clone();
     metadata.crop = [0, 0, c.descriptor.width, c.descriptor.height];
     let p = PreparedRaw::new(c.descriptor, &metadata, [0, 0, 1024, 1024]).unwrap();
@@ -34,10 +42,10 @@ fn maximum_roi_gpu_reservation_stays_bounded_for_100mp_descriptor() {
 
 #[test]
 fn public_plan_rejects_mismatched_transactions_and_has_sensor_independent_gpu_peak() {
-    let c = fixture(0, false, 1.0);
+    let c = fixture(0, false);
     let p = prepared(&c);
     let bridge = bridge();
-    let job = RawOwnedJob::new(p.clone(), tickets(&bridge, &p), c.amount).unwrap();
+    let job = RawOwnedJob::new(p.clone(), tickets(&bridge, &p), 1.0).unwrap();
     let runtime = ModelRuntimeMemory {
         host_bytes: 512 * 1024 * 1024,
         gpu_bytes: 0,
@@ -109,7 +117,7 @@ fn public_plan_rejects_mismatched_transactions_and_has_sensor_independent_gpu_pe
             assert!(RawOwnedJob::new(p.clone(), vec![ticket], 1.0).is_err());
         }
     }
-    let large = fixture(2, true, 1.0);
+    let large = fixture(2, true);
     let lp = prepared(&large);
     assert!(lp.tile_indices().len() > 1);
     for field in 0..3 {

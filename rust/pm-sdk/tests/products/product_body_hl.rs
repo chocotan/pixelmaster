@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, ImageBuffer, Luma, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -261,16 +261,7 @@ fn scene(out: &Path, name: &str, skin: Rect, guards: &[Rect], check_preview: boo
     let (w, h) = image::image_dimensions(input)?;
     let export_png = |session: &mut Session, recipe: &Recipe, tag: &str| -> Result<_> {
         let file = out.join(format!("{name}-{tag}.png"));
-        session.export(
-            recipe,
-            ExportOptions {
-                path: file.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let frame = image::open(file)?.into_rgba8();
+        let frame = qa::export_png(session, recipe, &file)?;
         ensure!(frame.dimensions() == (w, h), "{name} export geometry");
         Ok(frame)
     };

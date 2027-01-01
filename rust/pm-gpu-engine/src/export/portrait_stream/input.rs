@@ -8,6 +8,7 @@ use crate::{
     uniforms::beauty::BeautyParams,
 };
 use anyhow::{ensure, Result};
+use pm_render_contract::semantics::{LocalToneSemantic, PERSON_SLOTS};
 use pm_render_contract::{ElementType, RenderExtent, SourceEncoding};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,7 +17,12 @@ pub struct SemanticDescriptor {
     pub source_id: u64,
     pub revision: u64,
 }
-pub(crate) const TAP_BYTES: usize = pm_render_contract::semantics::PERSON_SLOTS * 3;
+pub(super) const TAP_CHANNELS: [usize; 3] = [
+    LocalToneSemantic::FaceSkin as usize,
+    LocalToneSemantic::BodySkin as usize,
+    LocalToneSemantic::NeckSkin as usize,
+];
+pub(crate) const TAP_BYTES: usize = PERSON_SLOTS * TAP_CHANNELS.len();
 
 /// Compact S3 gather: face, body and neck per owner. Dense readers can use the adapter below.
 pub trait SemanticReader {
@@ -39,9 +45,9 @@ pub(crate) fn pack_taps(bank: pm_render_contract::semantics::Bank<'_>, width: u3
     for (y,row) in out.chunks_exact_mut(window.extent.width as usize*TAP_BYTES).enumerate() {
         let start=(window.origin[1] as usize+y)*width as usize+window.origin[0] as usize;
         for (x,tap) in row.chunks_exact_mut(TAP_BYTES).enumerate() {
-            for (owner,channels) in tap.chunks_exact_mut(3).take(bank.slots()).enumerate() {
+            for (owner,channels) in tap.chunks_exact_mut(TAP_CHANNELS.len()).take(bank.slots()).enumerate() {
                 let slot=bank.slot(start+x,owner);
-                channels.copy_from_slice(&[slot[3],slot[4],slot[13]]);
+                channels.copy_from_slice(&TAP_CHANNELS.map(|channel| slot[channel]));
             }
         }
     }
@@ -79,6 +85,15 @@ pub struct StreamEpoch {
     pub moisture: Option<ConsumerEpoch>,
 }
 impl StreamEpoch {
+    pub(crate) fn composition_revision(prepared_revision: u64, skin_revision: u64) -> u64 {
+        crate::graph::node::fingerprint(&(
+            prepared_revision,
+            skin_revision,
+            "S3-moisture-before-hlf-output-f32",
+        ))
+        .max(1)
+    }
+
     pub fn parameter_bits(p: &BeautyParams) -> [u32; 24] {
         bytemuck::cast(*p)
     }

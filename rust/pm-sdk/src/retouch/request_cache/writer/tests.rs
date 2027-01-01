@@ -1,7 +1,7 @@
 use super::*;
 use crate::retouch::request::StageRoutes;
 use super::super::{codec::*, identity::*, store, StageRequest, recover_cache_error};
-use crate::retouch::{registry::{StageId, COUNT}, Pixels, View};
+use crate::retouch::{registry::{StageId, COUNT}, View};
 use crate::{AdjustParams, Session};
 use anyhow::Result;
 use super::super::store::MAX_REQUEST_BLOB_BYTES;
@@ -42,6 +42,7 @@ fn qa_test_root() -> PathBuf {
     path
 }
 
+#[cfg(feature = "wgpu-backend")]
 fn install_test_cache_store(session: &mut Session, root: PathBuf) {
     let store = Arc::new(CacheStore::open_with_probe(&root, Arc::new(TestSpaceProbe::ample())).unwrap());
     Arc::get_mut(&mut session.cache_hub).unwrap().replace_store_for_test(store);
@@ -555,9 +556,7 @@ fn recoverable_cache_failures_are_misses_but_typed_cancellation_always_propagate
     session.cancel.cancel();
     session.cancel.reset();
     assert!(matches!(session.try_load_persistent_feature_delta(&ctx, StageId::EyeBag.index(), &[]), Err(error) if error.is::<crate::SdkCancellation>()));
-    assert!(matches!(session.try_load_persistent_tiled_stage(&ctx, StageId::EyeBag.index(), 0, 0, 0, "geometry", &[]), Err(error) if error.is::<crate::SdkCancellation>()));
     assert!(session.persist_feature_deltas_if_settled(&ctx, StageId::EyeBag.index(), &[], &[]).unwrap_err().is::<crate::SdkCancellation>());
-    assert!(session.persist_tiled_stage_if_settled(&ctx, StageId::EyeBag.index(), None, &[], &Pixels::Memory(Vec::new().into()), &[]).unwrap_err().is::<crate::SdkCancellation>());
 }
 
 #[test]

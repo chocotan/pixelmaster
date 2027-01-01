@@ -1,4 +1,4 @@
-// Native portrait.h: 12x12 healthy-skin target and mask-normalized water glow.
+// Estimate the skin target on a 12x12 grid and normalize glow by mask coverage.
 struct U {size:vec4u,controls:vec4f}
 @group(0) @binding(0) var current_rgb:texture_2d<u32>;
 @group(0) @binding(1) var masks:texture_2d<u32>;
@@ -30,8 +30,10 @@ fn quant(v:vec3f)->vec3f {return round(clamp(v,vec3f(0.),vec3f(1.))*255.)*(1./25
 fn decode(v0:vec3f)->vec3f {let v=clamp(v0,vec3f(0.),vec3f(1.));return select(pow((v+0.055)/1.055,vec3f(2.4)),v/12.92,v<=vec3f(0.04045));}
 fn encode(v0:vec3f)->vec3f {let v=max(v0,vec3f(0.));return select(1.055*pow(v,vec3f(1./2.4))-0.055,v*12.92,v<=vec3f(0.0031308));}
 fn dominant_sample(gx:u32,gy:u32,bank:u32)->vec4f {
+    /*@dominant-coordinates*/
     let sx=i32(floor(divide(f32(gx)+0.5,12.)*f32(p.size.x)));
     let sy=i32(floor(fma(f32(gy),1.f/12.f,0.5f/12.f)*f32(p.size.y)));let q=edge(vec2i(sx,sy));
+    /*@end*/
     let rgb=vec3f(textureLoad(reference,q,0).rgb);
     let light=fma(rgb.b,0.114f*(1.f/255.f),fma(rgb.g,0.587f*(1.f/255.f),fma(rgb.r,0.299f*(1.f/255.f),-0.54)));
     let lum_w=1.-min(abs(light)*2.1,0.92);

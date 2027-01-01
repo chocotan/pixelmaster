@@ -3,14 +3,19 @@ use crate::qa;
 
 use anyhow::{ensure, Result};
 use image::{imageops, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
 type Rect = [u32; 4];
-fn lighting([master, facial, contour]: [f32; 3]) -> Recipe {
+fn master_only(master: f32) -> Recipe {
     let mut recipe = Recipe::default();
     recipe.params.neutral_gray_stereoscopic = master;
+    recipe
+}
+
+fn lighting([master, facial, contour]: [f32; 3]) -> Recipe {
+    let mut recipe = master_only(master);
     recipe.params.retouch_feature_lighting = facial;
     recipe.params.retouch_contour_lighting = contour;
     recipe
@@ -93,7 +98,7 @@ fn orientations(out: &Path, s: &mut Session, name: &str, face: Rect, locks: &[Re
     let mut reference = None;
     for (id, turn, flip) in [("orig", 0, false), ("rot90", 1, false), ("flip", 0, true)] {
         let mut render = |flat, stereo| -> Result<RgbaImage> {
-            let mut r = lighting([stereo, 0., 0.]);
+            let mut r = master_only(stereo);
             r.params.skin_smooth = flat;
             r.params.crop.quarter_turns = turn;
             r.params.crop.flip_h = flip;
@@ -179,6 +184,12 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
         base.dimensions() == (1000, 1500),
         "{name} 预览尺寸与锚点不匹配"
     );
+    let defaults = master_only(100.);
+    let implicit_levels = [
+        defaults.params.neutral_gray_stereoscopic,
+        defaults.params.retouch_feature_lighting,
+        defaults.params.retouch_contour_lighting,
+    ];
     let mut cases = vec![
         ("half", "立体 50，五官和轮廓各 80", [50., 80., 80.]),
         ("full", "立体 100，五官和轮廓各 80", [100., 80., 80.]),
@@ -186,33 +197,42 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
     if sweep {
         cases.extend([
             ("solo_half", "立体 50，关闭子项", [50., 0., 0.]),
-            ("implicit", "仅设置主控", [100., 0., 0.]),
+            ("implicit", "仅设置主控，子项默认各 80", implicit_levels),
             ("partial", "立体 100，五官和轮廓各 40", [100., 40., 40.]),
-            ("facial", "立体满档，仅开五官", [100., 100., 0.]),
-            ("contour", "立体满档，仅开轮廓", [100., 0., 100.]),
+            ("facial", "立体满档，五官 100，轮廓 0", [100., 100., 0.]),
+            ("contour", "立体满档，五官 0，轮廓 100", [100., 0., 100.]),
             ("both", "立体、五官及轮廓满档", [100., 100., 100.]),
-            ("wg_half", "独立五官 50", [0., 50., 0.]),
-            ("wg", "独立五官", [0., 100., 0.]),
-            ("lk_half", "独立轮廓 50", [0., 0., 50.]),
-            ("lk", "独立轮廓", [0., 0., 100.]),
-            ("legacy", "既有双子项配方", [0., 100., 100.]),
-            ("start", "满档子项下主控从 0 调到 1", [1., 100., 100.]),
+            ("wg_half", "立体满档，五官 50，轮廓 0", [100., 50., 0.]),
+            ("wg", "立体满档，五官 100，轮廓 0", [100., 100., 0.]),
+            ("lk_half", "立体满档，五官 0，轮廓 50", [100., 0., 50.]),
+            ("lk", "立体满档，五官 0，轮廓 100", [100., 0., 100.]),
+            ("legacy", "主控关闭，双子项满档仍无效果", [0., 100., 100.]),
+            ("start", "满档子项下主控为 1，仍未激活", [1., 100., 100.]),
         ]);
     }
     cases.push(("reset", "立体及子项归零", [0., 0., 0.]));
+    let mut half = None;
     let mut implicit = None;
     let mut full = None;
     let mut wg = None;
     let mut standalone_half_sum = 0;
-    let mut implicit_sum = 0;
     let mut full_sum = 0;
     let mut half_sum = 0;
     for (id, label, levels) in cases {
-        let on = qa::preview(&mut session, &lighting(levels), 1500)?;
+        let explicit;
+        let recipe = if id == "implicit" {
+            &defaults
+        } else {
+            explicit = lighting(levels);
+            &explicit
+        };
+        let on = qa::preview(&mut session, recipe, 1500)?;
         ensure!(base.dimensions() == on.dimensions(), "{name} {id} 尺寸变化");
         let d = measure(&base, &on, face, locks);
         let reference = match id {
-            "partial" | "facial" | "contour" | "legacy" | "start" => implicit.as_ref(),
+            "partial" => half.as_ref(),
+            "facial" | "contour" => implicit.as_ref(),
+            "legacy" | "start" => Some(&base),
             "lk" => wg.as_ref(),
             "implicit" | "both" => full.as_ref(),
             _ => None,
@@ -221,14 +241,13 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
         let comparison_sum = compared.as_ref().map(|d| d.sum);
         let comparison_peak = compared.as_ref().map(|d| d.peak);
         let response = match id {
-            "reset" => base == on,
+            "reset" | "solo_half" | "legacy" | "start" => base == on,
             "half" => d.visible > 0,
             "full" => d.sum > half_sum && d.brighter > 0 && d.darker > 0 && d.visible > 0,
-            "implicit" => d.sum > standalone_half_sum && d.sum < full_sum && d.visible > 0,
-            "partial" => d.sum > implicit_sum && d.sum < full_sum,
+            "implicit" => levels == [100., 80., 80.] && full.as_ref() == Some(&on) && d.visible > 0,
+            // Both inputs produce 40% on each channel before projection.
+            "partial" => half.as_ref() == Some(&on) && d.sum < full_sum && d.visible > 0,
             "facial" | "contour" => comparison_sum.is_some_and(|v| v > 0) && d.visible > 0,
-            "legacy" => comparison_sum == Some(0) && d.visible > 0,
-            "start" => comparison_peak.is_some_and(|v| v <= 1) && d.visible > 0,
             "wg" => d.sum > standalone_half_sum && d.visible > 0,
             "lk" => {
                 d.sum > standalone_half_sum
@@ -253,17 +272,17 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
                 "board":board,"difference_gain":8}),
         )?;
         match id {
-            "half" => half_sum = d.sum,
+            "half" => {
+                half_sum = d.sum;
+                half = Some(on);
+            }
             "full" => {
                 full_sum = d.sum;
                 full = Some(on);
             }
-            "implicit" => {
-                implicit_sum = d.sum;
-                implicit = Some(on);
-            }
+            "implicit" => implicit = Some(on),
             "wg" => wg = Some(on),
-            "solo_half" | "wg_half" | "lk_half" => standalone_half_sum = d.sum,
+            "wg_half" | "lk_half" => standalone_half_sum = d.sum,
             _ => (),
         }
     }
@@ -293,16 +312,7 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
         }
         let preview = qa::preview(&mut session, &recipe, edge)?;
         let path = out.join(format!("{name}-export.png"));
-        session.export(
-            &recipe,
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let export = image::open(path)?.to_rgba8();
+        let export = qa::export_png(&mut session, &recipe, &path)?;
         let changed = neutral
             .pixels()
             .zip(preview.pixels())

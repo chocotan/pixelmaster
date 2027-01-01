@@ -1,4 +1,4 @@
-// tone_color.cpp::u6_sampled, graph/composition.h::sample_inpaint_patch.
+// Sample the repair patch and combine it with the source image.
 // Raw encoded bytes are interpolated BEFORE sRGB decoding, unlike tool sampling.
 struct Params { source_atlas:vec4<u32>, flags:vec4<u32>, controls:vec4<f32> }
 struct Rect { source_rect:vec4<u32>, atlas_rect:vec4<u32> }

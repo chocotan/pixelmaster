@@ -33,7 +33,7 @@ impl PrepareAccess {
 
 impl Session {
     /// Consume the exact background Context, including its lazily prepared ROI families.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(in crate::retouch) fn retouch_feature_context(
         &self,
         params: &AdjustParams,
@@ -67,7 +67,7 @@ impl Session {
                 // transferring ownership, outside every cancellation or cache lock.
                 if context.makeup_protect && self.doc.decoded.is_some() {
                     context.makeup_proxy =
-                        makeup_field(analysis, params.active_face, self.doc.decoded.as_deref());
+                        makeup_field(analysis, params.face_selection()?, self.doc.decoded.as_deref());
                 }
                 context
             }
@@ -90,7 +90,7 @@ impl Session {
 
     /// Refresh once per render after lazy Context creation, before feature execution. Region and
     /// different canvas sizes retain their existing path, including regions at origin (0, 0).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(in crate::retouch) fn bind_retouch_preprocess(
         &mut self,
         view: View,
@@ -147,7 +147,10 @@ impl Session {
                     self.doc.decoded.as_deref(),
                 )?;
                 cache.roi_masks.clear();
-                cache.skin_masks = [None, None];
+                #[cfg(test)]
+                {
+                    cache.skin_masks = [None, None];
+                }
             } else {
                 // The same analysis content may have been reinstalled with a new owner.
                 context.analysis = Arc::clone(analysis);

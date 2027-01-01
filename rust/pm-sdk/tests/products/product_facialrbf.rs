@@ -1,6 +1,6 @@
 //! The signed motion must occur on a visible edge of a real portrait. Compare the
 //! actual SDK image with samples in both directions of the full-quality field.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as changed};
 
 use anyhow::{ensure, Context, Result};
 use image::{Rgba, RgbaImage};
@@ -96,13 +96,6 @@ const CONTROLS: &[Control] = &[
 
 fn delta(a: &Rgba<u8>, b: &Rgba<u8>) -> u8 {
     (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap()
-}
-
-fn changed(a: &RgbaImage, b: &RgbaImage, [l, t, r, bottom]: Rect) -> usize {
-    (t..bottom)
-        .flat_map(|y| (l..r).map(move |x| (x, y)))
-        .filter(|&(x, y)| delta(a.get_pixel(x, y), b.get_pixel(x, y)) >= 3)
-        .count()
 }
 
 fn board(

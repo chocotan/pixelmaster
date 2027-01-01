@@ -1,5 +1,3 @@
-#[path = "../../../test-support/reference_fixture.rs"]
-mod reference_fixture;
 use crate::{
     export::{
         moisture_consumer::VerifiedReader,
@@ -165,7 +163,6 @@ impl SemanticReader for Semantics {
     }
 }
 pub struct Case {
-    pub name: String,
     pub p: BeautyParams,
     pub source: Reader,
     pub mask: Reader,
@@ -177,10 +174,7 @@ pub struct Case {
     pub coverage: crate::passes::portrait_beauty::resource_plan::MaskCoverage,
 }
 impl Case {
-    pub fn load(line: &str) -> Self {
-        Self::load_at(line, &fixtures())
-    }
-    pub fn load_at(line: &str, fixture_root: &Path) -> Self {
+    fn load(line: &str) -> Self {
         use crate::export::{
             moisture_consumer::{ConsumerEpoch, MaskProjection},
             moisture_pyramid::PyramidEpoch,
@@ -191,7 +185,7 @@ impl Case {
         };
         let c: Vec<_> = line.split_whitespace().collect();
         let n = |i: usize| c[i].parse::<u32>().unwrap();
-        let name = c[0].to_owned();
+        let name = c[0];
         let extent = RenderExtent {
             width: n(1),
             height: n(2),
@@ -203,7 +197,7 @@ impl Case {
         let repair = n(5) as u64;
         let values: Vec<f32> = c[6..].iter().map(|v| v.parse().unwrap()).collect();
         let p: BeautyParams = bytemuck::cast(<[f32; 24]>::try_from(values).unwrap());
-        let dir = fixture_root.join(&name);
+        let dir = fixtures().join(name);
         let key = CorrectionKey {
             source_id: 7,
             source_revision: 2,
@@ -294,16 +288,21 @@ impl Case {
         )
         .unwrap()
         .unwrap();
+        // Pin the statistics computed from the input canvas and masks above.
+        let stats_bytes: Vec<_> = std::iter::once(stats.mean().mean_luma())
+            .chain(stats.body_deltas().iter().flatten().copied())
+            .flat_map(f32::to_le_bytes)
+            .collect();
         let pins = StreamPins {
             source: hash(&source.path),
-            provider: hash(&root().join("rust/pm-halide-worker/halide/generator/graph/portrait.h")),
+            provider: hash(&root().join("rust/pm-gpu-engine/src/passes/portrait_beauty/composition/mod.rs")),
             model: hash(&root().join("config/model-manifest.json")),
             executable: hash(&std::env::current_exe().unwrap()),
             assets: hash(&root().join("rust/pm-gpu-engine/assets/luts/portrait-contour-maps.bin")),
             shader: hash(&root().join("rust/pm-gpu-engine/src/shaders/s3_correction.wgsl")),
             ai_aux: hash(&mask.path),
             tensor: hash(&semantics.reader.path),
-            upstream_params: hash(&dir.join(&reference_fixture::name("stats.reference.f32"))),
+            upstream_params: pm_cache::sha256_bytes(&stats_bytes),
             rules8_current: hash(&root().join("rust/pm-render-contract/src/lib.rs")),
             device_revision: 1,
         };
@@ -364,7 +363,6 @@ impl Case {
             moisture,
         };
         Self {
-            name,
             p,
             source,
             mask,

@@ -145,7 +145,6 @@ pub(crate) fn session(failures: u64, unavailable: bool) -> (Session, Calls, Arc<
             compute_capability_minor: 0,
             cuda_driver_api_version: 0,
             nvidia_kernel_driver: String::new(),
-            halide_target: String::new(),
             ptx_target: String::new(),
             platform_name: String::new(),
             platform_vendor: String::new(),

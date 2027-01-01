@@ -4,23 +4,23 @@
 //! native cubic upsample. Final image and boundary qualification requires host
 //! calibration; this module does not implement a native shader or image warp.
 
-use std::path::Path;
-
 use anyhow::{ensure, Context, Result};
-use ort::{
-    session::Session,
-    value::{TensorElementType, TensorRef, ValueType},
-};
-
+use ort::{session::Session, value::{TensorElementType, TensorRef}};
+#[cfg(test)]
+use ort::value::ValueType;
+use pm_render_contract::geometry::Affine2x3;
+use crate::body_model::{self, check_tensor};
 use crate::{
     body_shaping_v1_inputs::{prepare_inputs, PreparedBodyShapingInputs, SIZE},
     pose::PoseInstance,
-    session::{pm_session, pm_session_cpu},
 };
 
 pub const MODEL_FILENAME: &str = "body_shaping.onnx";
 pub const INPUT_VERSION: &str = crate::body_shaping_v1_inputs::VERSION;
 const AREA: usize = SIZE * SIZE;
+const INPUT_SHAPE: [i64; 4] = [1, 3, SIZE as i64, SIZE as i64];
+const SKELETON_SHAPE: [i64; 4] = [1, 14, SIZE as i64, SIZE as i64];
+const CONDITION_SHAPE: [i64; 1] = [1];
 const OUTPUT_SHAPE: [i64; 4] = [1, 2, SIZE as i64, SIZE as i64];
 
 /// Independent raw backward displacement, in flow-grid pixel units.
@@ -123,13 +123,19 @@ impl BodyShapingFlowField {
         Ok(())
     }
 
+    /// Source pixels to flow-grid indices. The packed affine already contains
+    /// the model's subpixel shift, so no additional half step is applied here.
+    #[inline]
+    fn flow_grid_position(&self, x: f32, y: f32) -> [f64; 2] {
+        Affine2x3::from_coefficients(self.flow_from_source.map(f64::from))
+            .apply(f64::from(x), f64::from(y))
+    }
+
     /// Smoothstep taper in `[0, 1]` that is 0 on the 256-grid crop boundary and 1 once the sample
     /// is `band` grid cells inside it (0 outside). Used only by the protected scene lattice; the raw
     /// sampler below keeps its hard-zero border contract.
     pub fn crop_edge_weight(&self, x: f32, y: f32, band: f32) -> f32 {
-        let [a, b, tx, c, d, ty] = self.flow_from_source.map(f64::from);
-        let u = a * f64::from(x) + b * f64::from(y) + tx;
-        let v = c * f64::from(x) + d * f64::from(y) + ty;
+        let [u, v] = self.flow_grid_position(x, y);
         let last = (SIZE - 1) as f64;
         let inside = u.min(last - u).min(v.min(last - v));
         if !inside.is_finite() || inside <= 0.0 {
@@ -170,9 +176,7 @@ impl BodyShapingFlowField {
         if strength == 0.0 {
             return Ok((0.0, 0.0));
         }
-        let [a, b, tx, c, d, ty] = self.flow_from_source.map(f64::from);
-        let u = a * f64::from(x) + b * f64::from(y) + tx;
-        let v = c * f64::from(x) + d * f64::from(y) + ty;
+        let [u, v] = self.flow_grid_position(x, y);
         // Products of finite f32 coefficients and coordinates cannot overflow f64.
         ensure!(VALIDATED || (u.is_finite() && v.is_finite()), "body_shaping_v1 invalid sample affine");
         let last = (SIZE - 1) as f64;
@@ -204,55 +208,36 @@ impl BodyShapingFlowField {
     }
 }
 
-pub struct BodyShapingV1 {
-    session: Session,
+body_model::executor!(BodyShapingV1, "body_shaping_v1", MODEL_FILENAME, check_ports);
+
+fn check_ports(session: &Session) -> Result<()> {
+    ensure!(
+        session.inputs().len() == 3 && session.outputs().len() == 1,
+        "body_shaping_v1 requires exactly image, skeleton, condition -> flow"
+    );
+    for (name, ty, shape) in [
+        ("image", TensorElementType::Float32, &INPUT_SHAPE[..]),
+        ("skeleton", TensorElementType::Float32, &SKELETON_SHAPE[..]),
+        ("condition", TensorElementType::Int64, &CONDITION_SHAPE[..]),
+    ] {
+        let outlet = session
+            .inputs()
+            .iter()
+            .find(|outlet| outlet.name() == name)
+            .with_context(|| format!("body_shaping_v1 missing input {name}"))?;
+        check_tensor(outlet.name(), outlet.dtype(), name, ty, shape)?;
+    }
+    let outlet = &session.outputs()[0];
+    check_tensor(
+        outlet.name(),
+        outlet.dtype(),
+        "flow",
+        TensorElementType::Float32,
+        &OUTPUT_SHAPE,
+    )
 }
 
 impl BodyShapingV1 {
-    pub(crate) fn session(&self) -> &Session { &self.session }
-
-    pub fn new(model_path: &str) -> Result<Self> {
-        check_filename(model_path)?;
-        Self::from_session(pm_session(model_path)?)
-    }
-
-    pub fn new_cpu(model_path: &str) -> Result<Self> {
-        check_filename(model_path)?;
-        Self::from_session(pm_session_cpu(model_path)?)
-    }
-
-    pub(crate) fn from_session(session: Session) -> Result<Self> {
-        ensure!(
-            session.inputs().len() == 3 && session.outputs().len() == 1,
-            "body_shaping_v1 requires exactly image, skeleton, condition -> flow"
-        );
-        for (name, ty, shape) in [
-            ("image", TensorElementType::Float32, &[1, 3, 256, 256][..]),
-            (
-                "skeleton",
-                TensorElementType::Float32,
-                &[1, 14, 256, 256][..],
-            ),
-            ("condition", TensorElementType::Int64, &[1][..]),
-        ] {
-            let outlet = session
-                .inputs()
-                .iter()
-                .find(|outlet| outlet.name() == name)
-                .with_context(|| format!("body_shaping_v1 missing input {name}"))?;
-            check_tensor(outlet.name(), outlet.dtype(), name, ty, shape)?;
-        }
-        let outlet = &session.outputs()[0];
-        check_tensor(
-            outlet.name(),
-            outlet.dtype(),
-            "flow",
-            TensorElementType::Float32,
-            &OUTPUT_SHAPE,
-        )?;
-        Ok(Self { session })
-    }
-
     /// Run once on the caller's RGB proxy and its pose, with an explicit category.
     pub fn infer(
         &mut self,
@@ -281,63 +266,22 @@ impl BodyShapingV1 {
         validate_condition(condition)?;
         validate_prepared(&prepared)?;
         let image =
-            TensorRef::from_array_view(([1usize, 3, SIZE, SIZE], prepared.image.as_slice()))
+            TensorRef::from_array_view((INPUT_SHAPE, prepared.image.as_slice()))
                 .context("body_shaping_v1 image tensor")?;
         let skeleton =
-            TensorRef::from_array_view(([1usize, 14, SIZE, SIZE], prepared.skeleton.as_slice()))
+            TensorRef::from_array_view((SKELETON_SHAPE, prepared.skeleton.as_slice()))
                 .context("body_shaping_v1 skeleton tensor")?;
         let condition_values = [condition];
-        let category = TensorRef::from_array_view(([1usize], condition_values.as_slice()))
+        let category = TensorRef::from_array_view((CONDITION_SHAPE, condition_values.as_slice()))
             .context("body_shaping_v1 condition tensor")?;
-        crate::session::SessionRunExt::run_shrunk(
+        body_model::run_f32(
             &mut self.session,
-            ort::inputs![
-                "image" => image, "skeleton" => skeleton, "condition" => category,
-            ],
-            |e| anyhow::anyhow!("body_shaping_v1 run: {e:?}"),
-            |outputs| {
-                ensure!(
-                    outputs.len() == 1,
-                    "body_shaping_v1 requires exactly one output"
-                );
-                let (shape, data) = outputs
-                    .get("flow")
-                    .context("body_shaping_v1 missing flow")?
-                    .try_extract_tensor::<f32>()
-                    .context("body_shaping_v1 flow must be F32")?;
-                BodyShapingFlowField::from_planar_output(&prepared, shape, data, condition)
-            },
+            MODEL,
+            ort::inputs!["image" => image, "skeleton" => skeleton, "condition" => category],
+            "flow",
+            |shape, data| BodyShapingFlowField::from_planar_output(&prepared, shape, data, condition),
         )
     }
-}
-
-fn check_filename(path: &str) -> Result<()> {
-    ensure!(
-        Path::new(path).file_name().and_then(|name| name.to_str()) == Some(MODEL_FILENAME),
-        "body_shaping_v1 requires {MODEL_FILENAME}"
-    );
-    Ok(())
-}
-
-fn check_tensor(
-    name: &str,
-    dtype: &ValueType,
-    expected_name: &str,
-    expected_type: TensorElementType,
-    expected_shape: &[i64],
-) -> Result<()> {
-    ensure!(
-        name == expected_name,
-        "body_shaping_v1 tensor must be named {expected_name}, got {name}"
-    );
-    ensure!(
-        matches!(dtype, ValueType::Tensor { ty, shape, .. }
-            if *ty == expected_type && shape.len() == expected_shape.len()
-                && shape.iter().zip(expected_shape).enumerate().all(|(axis, (actual, expected))|
-                    actual == expected || (axis == 0 && *actual == -1))),
-        "body_shaping_v1 {name} must be {expected_type:?} {expected_shape:?} with only batch dynamic, got {dtype:?}"
-    );
-    Ok(())
 }
 
 fn validate_condition(condition: i64) -> Result<()> {
@@ -370,18 +314,8 @@ fn validate_geometry(forward: &[f32; 6], inverse: &[f32; 4]) -> Result<()> {
 }
 
 fn validate_prepared(prepared: &PreparedBodyShapingInputs) -> Result<()> {
-    ensure!(
-        prepared.image.len() == 3 * AREA && prepared.skeleton.len() == 14 * AREA,
-        "body_shaping_v1 prepared image/skeleton length mismatch"
-    );
-    ensure!(
-        prepared
-            .image
-            .iter()
-            .chain(&prepared.skeleton)
-            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
-        "body_shaping_v1 prepared image/skeleton must be finite in [0,1]"
-    );
+    body_model::validate_unit_plane(MODEL, "image", &prepared.image, 3 * AREA)?;
+    body_model::validate_unit_plane(MODEL, "skeleton", &prepared.skeleton, 14 * AREA)?;
     ensure!(
         prepared.crop.2 > 0,
         "body_shaping_v1 prepared crop side must be positive"

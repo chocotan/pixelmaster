@@ -27,8 +27,8 @@ pub(crate) use overlay::{
 #[cfg(test)]
 pub(crate) use warp::{body_support_for_params, build_dense_warp_for_params};
 pub(crate) use warp::{
-    effective_leg_k_for_analysis, ensure_dense_warp_cached_report, liquify_params_from_adjust,
-    strip_halide_vertical_stretch_if_pose, upload_geometry_anchors,
+    ensure_dense_warp_cached_report, liquify_params_from_adjust,
+    without_fixed_stretch, upload_geometry_anchors,
 };
 
 use pm_ai::analyzer::PhotoAnalysis;
@@ -37,7 +37,7 @@ use pm_render_contract::gpu_abi::color_constants::{BT709_FIXED_SHIFT, BT709_FIXE
 pub(crate) use pm_render_contract::semantics::BANK_STRIDE;
 use pm_render_contract::semantics::{
     face_selection_coverage, FaceMaskChannel, LocalToneSemantic, FACE_FREEZE, FACE_MASK_CHANNELS,
-    Bank, FACE_PROTECTION,
+    ActiveFace, Bank, FACE_PROTECTION,
 };
 
 #[cfg(test)]
@@ -52,6 +52,17 @@ pub(crate) fn build_local_overlay_rgba_for_params(
 
 pub(crate) fn semantic_bank(analysis: &PhotoAnalysis) -> Option<Bank<'_>> {
     analysis.bank()
+}
+
+/// Source landmark centres follow the analyzer's endpoint-aligned grid.
+/// ROI edges and bilinear sample positions use different conventions.
+#[inline]
+pub(crate) fn source_to_proxy(value: f32, source: u32, proxy: u32) -> f32 {
+    if source <= 1 || proxy <= 1 {
+        0.0
+    } else {
+        value * (proxy - 1) as f32 / (source - 1) as f32
+    }
 }
 
 pub(crate) fn slot_pixels(bank: Bank<'_>, width: usize, slot: usize) -> impl Iterator<Item = usize> {
@@ -146,7 +157,7 @@ fn display_mask_channel(bytes: [u8; 2], encoding: pm_render_contract::SourceEnco
     let raw = crate::decoded_pixels::read_f16_le(bytes);
     let value = if raw.is_nan() { f32::NAN } else { raw };
     match encoding {
-        SourceEncoding::LinearSrgb => pm_engine::decode::linear_to_srgb_clamped(value),
+        SourceEncoding::LinearSrgb => pm_render_contract::color::linear_to_srgb_clamped(value),
         SourceEncoding::GammaSrgb => value.clamp(0.0, 1.0),
     }
 }
@@ -205,7 +216,7 @@ pub(crate) fn sample_decoded_srgb_f32_crop(
 /// optional `makeup_protect` zones so GPU Moisturize/Surface stages never bleach cheek artwork.
 fn apply_portrait_paint_and_makeup_guard(
     analysis: &PhotoAnalysis,
-    active_face: f32,
+    active_face: ActiveFace,
     decoded: Option<&pm_engine::DecodedImage>,
     makeup_protect: bool,
     rgba: &mut [u8],
@@ -222,7 +233,7 @@ fn apply_portrait_paint_and_makeup_guard(
         let sw = analysis.source_width.max(1) as f32;
         let sh = analysis.source_height.max(1) as f32;
         for (fi, face) in analysis.context.faces.iter().enumerate() {
-            if active_face >= 0.0 && fi as i32 != active_face as i32 {
+            if active_face.index().is_some_and(|id| id != fi) {
                 continue;
             }
             let bx1 = face.bbox[0] * (pw.saturating_sub(1)) as f32 / (sw - 1.0).max(1.0);
@@ -286,11 +297,11 @@ fn apply_portrait_paint_and_makeup_guard(
 /// Build RGBA8 portrait mask bank (`[skin, protection, body, under_eye_pouch]`).
 pub(crate) fn build_portrait_mask_rgba_protected(
     analysis: &PhotoAnalysis,
-    active_face: f32,
+    active_face: ActiveFace,
     decoded: Option<&pm_engine::DecodedImage>,
     makeup_protect: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if active_face < 0.0 {
+    if active_face == ActiveFace::All {
         if let Some(rgba) = analysis.face_mask_rgba.as_ref() {
             if rgba.len()
                 == (analysis.proxy_width as usize)
@@ -320,7 +331,7 @@ pub(crate) fn build_portrait_mask_rgba_protected(
         .faces
         .iter()
         .enumerate()
-        .filter(|(index, _)| active_face < 0.0 || *index == active_face as usize)
+        .filter(|(index, _)| active_face.index().is_none_or(|id| *index == id))
         .filter_map(|(_, face)| face.regions)
         .flat_map(|regions| {
             let dx = regions.eye_r[0] - regions.eye_l[0];
@@ -332,15 +343,14 @@ pub(crate) fn build_portrait_mask_rgba_protected(
             ]
         })
         .collect();
-    // Single-face selection (`active_face >= 0`) must match the raw semantic slot bytes
-    // verbatim for `resolve_selected_slot_mask`; apply body exclusion and 3x3 feathering
-    // on the all-people mask (`active_face < 0`).
-    let refine_body = active_face < 0.0;
+    // A selected face must match the raw slot bytes for `resolve_selected_slot_mask`.
+    // Only the all-people mask receives body exclusion and 3x3 feathering.
+    let refine_body = active_face == ActiveFace::All;
     let mut any_body = false;
     let mut rgba = vec![0u8; width * height * FACE_MASK_CHANNELS];
     let mut skin_hair = if refine_body { vec![[0u8; 2]; width * height] } else { Vec::new() };
     for slot in 0..bank.slots() {
-        if active_face >= 0.0 && slot_faces[slot] != active_face as i32 {
+        if !active_face.includes_owner(slot_faces[slot]) {
             continue;
         }
         for i in slot_pixels(bank, width, slot) {

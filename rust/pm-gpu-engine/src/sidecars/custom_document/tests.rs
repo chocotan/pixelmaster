@@ -40,7 +40,7 @@ fn params() -> RenderParams {
             canvas_size: [W, H],
             ..Default::default()
         },
-        denoise: crate::uniforms::denoise::DenoiseParams::from_halide(&[0.; 1920], [0; 2]),
+        denoise: Default::default(),
         tone: Default::default(),
         color: Default::default(),
         ..Default::default()

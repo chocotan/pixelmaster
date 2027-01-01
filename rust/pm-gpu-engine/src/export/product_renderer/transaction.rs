@@ -169,7 +169,7 @@ struct GuardedRenderer<'a, R, C> {
     ledger: Arc<dyn CheckpointLedger>, active_host: RefCell<Option<Reservation>>,
 }
 impl<R: TileRenderer, C: JobSnapshotCurrent> TileRenderer for GuardedRenderer<'_, R, C> {
-    fn resources(&self, request: &TileRequest<'_>) -> Result<ResourceRequirements> {
+    fn resources(&self, request: &TileRequest) -> Result<ResourceRequirements> {
         self.active_host.borrow_mut().take();
         self.current.check(self.snapshot, ExportPoint::BeforeTile)?;
         ensure!(request.snapshot.generation == self.snapshot.revisions.generation + request.tile.index,
@@ -187,7 +187,7 @@ impl<R: TileRenderer, C: JobSnapshotCurrent> TileRenderer for GuardedRenderer<'_
         })?);
         Ok(resources)
     }
-    fn render(&mut self, request: &TileRequest<'_>, source: SourceWindowData<'_>) -> Result<RenderedTile> {
+    fn render(&mut self, request: &TileRequest, source: SourceWindowData<'_>) -> Result<RenderedTile> {
         self.current.check(self.snapshot, ExportPoint::BeforeUpload)?;
         let output = self.renderer.render(request, source)?;
         self.current.check(self.snapshot, ExportPoint::AfterGpu)?;
@@ -196,7 +196,7 @@ impl<R: TileRenderer, C: JobSnapshotCurrent> TileRenderer for GuardedRenderer<'_
 }
 struct RasterSink<'a, C> { raster: &'a mut TypedRaster, snapshot: &'a JobSnapshot, current: &'a C }
 impl<C: JobSnapshotCurrent> TileSink for RasterSink<'_, C> {
-    fn write_tile(&mut self, request: &TileRequest<'_>, tile: &RenderedTile) -> Result<()> {
+    fn write_tile(&mut self, request: &TileRequest, tile: &RenderedTile) -> Result<()> {
         self.current.check(self.snapshot, ExportPoint::BeforeSink)?;
         ensure!(tile.snapshot == request.snapshot, "stale tile reached raster sink");
         request.output.validate_pixels(&tile.pixels, request.tile.region.extent.pixels())?;

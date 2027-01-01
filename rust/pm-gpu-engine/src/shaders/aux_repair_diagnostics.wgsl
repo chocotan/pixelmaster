@@ -1,4 +1,4 @@
-// Native graph/remove.h::dust/visualize, separable Gaussian stages without approximation.
+// Dust detection and visualization with separable Gaussian filters.
 struct Params {
     extent: vec4<u32>, roi: vec4<u32>, gather: vec4<i32>, operation: vec4<u32>,
     brush: vec4<f32>, offset_eye: vec4<f32>, eye: vec4<f32>, flags: vec4<u32>,

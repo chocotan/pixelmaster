@@ -1,5 +1,6 @@
 //! GPU replacement for runtime/local_controls.h. Outputs remain in source space.
 pub use crate::uniforms::local::{LocalControlRecord, LOCAL_CONTROL_LAYERS};
+use crate::passes::compute;
 use crate::uniforms::local::{validate_records, LocalControlParams};
 use anyhow::{ensure, Result};
 use pm_render_contract::{RenderPurpose, CUSTOM_MASK_SLOTS};
@@ -210,14 +211,10 @@ impl LocalControlsPass {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("source-space local control preparation"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::pipeline(
+            device, &module, Some(&pipeline_layout),
+            "source-space local control preparation", "main", cache,
+        );
         Self { layout, pipeline }
     }
 
@@ -327,13 +324,10 @@ impl LocalControlsPass {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("source local controls"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(extent.0.div_ceil(8), extent.1.div_ceil(8), 1);
+        compute::dispatch(
+            encoder, &self.pipeline, &group, Some("source local controls"),
+            compute::groups_8x8([extent.0, extent.1]),
+        );
         Ok(())
     }
 }

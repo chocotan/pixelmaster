@@ -141,7 +141,12 @@ impl FaceMask15 {
 
         // Exact O(W*H) Euclidean circular morphological dilation via Felzenszwalb-Huttenlocher EDT.
         if dilate_r > 0.25 {
-            let dist_sq = edt2d_sq_from_foreground(&buf, roi_w, roi_h);
+            let dist_sq = pm_render_contract::raster::squared_distance_to_mask(
+                &buf,
+                [roi_w, roi_h],
+                1.0e20,
+                |v| v >= 0.5,
+            );
             let r_sq = dilate_r * dilate_r;
             for (dst, &d2) in buf.iter_mut().zip(&dist_sq) {
                 if d2 <= r_sq {
@@ -178,19 +183,7 @@ impl FaceMask15 {
         if lx < -1.0 || ly < -1.0 || lx > self.roi_w as f32 || ly > self.roi_h as f32 {
             return 0.0;
         }
-        let cx = lx.clamp(0.0, (self.roi_w - 1) as f32);
-        let cy = ly.clamp(0.0, (self.roi_h - 1) as f32);
-        let x0 = cx.floor() as usize;
-        let y0 = cy.floor() as usize;
-        let x1 = (x0 + 1).min(self.roi_w - 1);
-        let y1 = (y0 + 1).min(self.roi_h - 1);
-        let tx = cx - x0 as f32;
-        let ty = cy - y0 as f32;
-        let r0 = y0 * self.roi_w;
-        let r1 = y1 * self.roi_w;
-        let top = self.data[r0 + x0] + (self.data[r0 + x1] - self.data[r0 + x0]) * tx;
-        let bot = self.data[r1 + x0] + (self.data[r1 + x1] - self.data[r1 + x0]) * tx;
-        top + (bot - top) * ty
+        crate::warp::kernel::sample_lattice::<1>(&self.data, self.roi_w, self.roi_h, lx, ly)[0]
     }
 }
 
@@ -242,98 +235,6 @@ fn rasterize_polygon_into(
     }
 }
 
-/// Felzenszwalb-Huttenlocher 1D squared Euclidean distance transform in O(n).
-fn edt1d_sq(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
-    let n = f.len();
-    if n == 0 {
-        return;
-    }
-    let mut k = 0usize;
-    v[0] = 0;
-    z[0] = f32::NEG_INFINITY;
-    z[1] = f32::INFINITY;
-    for q in 1..n {
-        let fq = f[q];
-        if fq >= 1e18 {
-            continue;
-        }
-        let qf = q as f32;
-        loop {
-            let vk = v[k];
-            let vkf = vk as f32;
-            let s = ((fq + qf * qf) - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf));
-            if s <= z[k] {
-                if k == 0 {
-                    v[0] = q;
-                    z[0] = f32::NEG_INFINITY;
-                    z[1] = f32::INFINITY;
-                    break;
-                }
-                k -= 1;
-            } else {
-                k += 1;
-                v[k] = q;
-                z[k] = s;
-                z[k + 1] = f32::INFINITY;
-                break;
-            }
-        }
-    }
-    let mut kk = 0usize;
-    for (q, dst) in out.iter_mut().enumerate() {
-        let qf = q as f32;
-        while z[kk + 1] < qf {
-            kk += 1;
-        }
-        let vk = v[kk];
-        let d = qf - vk as f32;
-        *dst = d * d + f[vk];
-    }
-}
-
-/// Exact 2D squared Euclidean distance to the nearest foreground (`>= 0.5`) pixel.
-fn edt2d_sq_from_foreground(mask: &[f32], w: usize, h: usize) -> Vec<f32> {
-    const INF: f32 = 1e20;
-    let n = w * h;
-    let mut tmp = vec![INF; n];
-    let mut out = vec![INF; n];
-    let dim = w.max(h);
-    let mut f = vec![INF; dim];
-    let mut d = vec![INF; dim];
-    let mut v = vec![0usize; dim];
-    let mut z = vec![0.0f32; dim + 1];
-
-    // Columns
-    for x in 0..w {
-        let mut any = false;
-        for y in 0..h {
-            if mask[y * w + x] >= 0.5 {
-                f[y] = 0.0;
-                any = true;
-            } else {
-                f[y] = INF;
-            }
-        }
-        if !any {
-            continue;
-        }
-        edt1d_sq(&f[..h], &mut d[..h], &mut v[..h], &mut z[..=h]);
-        for y in 0..h {
-            tmp[y * w + x] = d[y];
-        }
-    }
-    // Rows
-    for y in 0..h {
-        let row = &tmp[y * w..(y + 1) * w];
-        if !row.iter().any(|&val| val < 1e18) {
-            continue;
-        }
-        edt1d_sq(row, &mut d[..w], &mut v[..w], &mut z[..=w]);
-        out[y * w..(y + 1) * w].copy_from_slice(&d[..w]);
-    }
-    out
-}
-
 /// Exact separable 1D Gaussian blur with replicate border padding.
 fn gaussian_blur_f32(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
     if sigma < 0.15 || w < 2 || h < 2 {
@@ -354,36 +255,8 @@ fn gaussian_blur_f32(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
         *k *= inv_sum;
     }
 
-    let mut tmp = vec![0.0f32; w * h];
-    let r_i = radius as isize;
-    let w_max = w as isize - 1;
-    let h_max = h as isize - 1;
-
-    for y in 0..h {
-        let src_row = &buf[y * w..(y + 1) * w];
-        let dst_row = &mut tmp[y * w..(y + 1) * w];
-        for (x, dst) in dst_row.iter_mut().enumerate() {
-            let xi = x as isize;
-            let mut acc = 0.0f32;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let sx = (xi + ki as isize - r_i).clamp(0, w_max) as usize;
-                acc += src_row[sx] * kw;
-            }
-            *dst = acc;
-        }
-    }
-    for y in 0..h {
-        let yi = y as isize;
-        let dst_row = &mut buf[y * w..(y + 1) * w];
-        dst_row.fill(0.0);
-        for (ki, &kw) in kernel.iter().enumerate() {
-            let sy = (yi + ki as isize - r_i).clamp(0, h_max) as usize;
-            let src_row = &tmp[sy * w..(sy + 1) * w];
-            for (dst, &sv) in dst_row.iter_mut().zip(src_row) {
-                *dst += sv * kw;
-            }
-        }
-    }
+    use pm_render_contract::raster::{Border, SeparableKernel};
+    SeparableKernel::new(&kernel, Border::Clamp).apply(buf, w);
 }
 
 #[derive(Clone, Copy, Debug)]

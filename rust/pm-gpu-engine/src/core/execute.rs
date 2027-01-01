@@ -45,9 +45,9 @@ fn validate_direct_target(
             params.geometry.portrait_blur == 0. && params.geometry.long_legs == 0.,
             "display texture does not support blur/long-legs portrait stages"
         );
-        if (s3_active || portrait_params.makeup.eye_red > 0.)
-            && [roi.width, roi.height] != [roi.canvas_width, roi.canvas_height]
-        {
+        let canvas = [roi.canvas_width, roi.canvas_height];
+        let needs_neighbors = portrait_params.makeup.eye_sampling(canvas).required != [0, 0];
+        if (s3_active || needs_neighbors) && [roi.width, roi.height] != canvas {
             return Err(crate::DisplayRoiNotResident(
                 "display texture cannot crop an expanded portrait ROI",
             )
@@ -113,17 +113,16 @@ fn resolve_s3_roi_window(
     face_hlf_regions: Option<&[pm_render_contract::semantics::FaceHlfRegion]>,
 ) -> Result<(Option<RenderParams>, NodeRoi)> {
     if !s3_active {
-        // SDR export and zoom render separate graph windows. The two sampling
-        // rings need real neighbours across tile edges, clamped only at the canvas.
+        // Use the same asymmetric S6 read footprint as bounded product tiles.
         let canvas = [roi.canvas_width, roi.canvas_height];
-        let radius = portrait_params.makeup.eye_red_radius(canvas);
-        if radius == 0 || [roi.width, roi.height] == canvas {
+        let [negative, positive] = portrait_params.makeup.eye_sampling(canvas).required;
+        if (negative == 0 && positive == 0) || [roi.width, roi.height] == canvas {
             return Ok((None, roi));
         }
-        let x = roi.origin_x.saturating_sub(radius);
-        let y = roi.origin_y.saturating_sub(radius);
-        let width = (roi.origin_x + roi.width).saturating_add(radius).min(canvas[0]) - x;
-        let height = (roi.origin_y + roi.height).saturating_add(radius).min(canvas[1]) - y;
+        let x = roi.origin_x.saturating_sub(negative);
+        let y = roi.origin_y.saturating_sub(negative);
+        let width = (roi.origin_x + roi.width).saturating_add(positive).min(canvas[0]) - x;
+        let height = (roi.origin_y + roi.height).saturating_add(positive).min(canvas[1]) - y;
         pm_render_contract::RenderExtent::preview(width, height)?;
         let mut local = params.clone();
         local.geometry.tile_origin = [x, y];

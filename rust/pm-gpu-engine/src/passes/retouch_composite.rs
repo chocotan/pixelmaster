@@ -44,7 +44,11 @@ const SHADER_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/retouch_comp
 fn format_shader(output_format: wgpu::TextureFormat) -> Result<String> {
     match output_format {
         wgpu::TextureFormat::Rgba16Float => Ok(SHADER_SOURCE.to_owned()),
-        wgpu::TextureFormat::Rgba32Float => Ok(SHADER_SOURCE.replace("rgba16float", "rgba32float")),
+        wgpu::TextureFormat::Rgba32Float => Ok(super::precision::storage_format(
+            SHADER_SOURCE,
+            &["dst_tex", "l3_out", "conv_work_out", "kt_dst_tex"],
+            output_format,
+        )),
         _ => anyhow::bail!(
             "RetouchComposite/TransferL3 output format must be Rgba16Float or Rgba32Float"
         ),

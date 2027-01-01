@@ -17,24 +17,7 @@ fn calls(sdk: &Session) -> u64 {
         .execution_stats()
         .attempts()
 }
-pub(super) fn current_spool(sdk: &Session, cleaned: bool) -> Result<PathBuf> {
-    fs::read_dir(
-        sdk.sync
-            .raw_owned
-            .directory
-            .as_ref()
-            .context("RAW directory")?
-            .path(),
-    )?
-    .map(|entry| entry.map(|entry| entry.path()))
-    .collect::<std::io::Result<Vec<_>>>()?
-    .into_iter()
-    .find(|path| {
-        path.extension().is_some_and(|ext| ext == "f32")
-            && path.to_string_lossy().ends_with(".cleaned.f32") == cleaned
-    })
-    .context("current profiled F32 spool")
-}
+
 pub(super) fn run(sdk: &mut Session, directory: &Path) -> Result<Value> {
     let source = PathBuf::from(std::env::var_os("PM_SDK_RAW_DCP").context("PM_SDK_RAW_DCP")?);
     let path = directory.join("profile-active.dcp");
@@ -152,13 +135,12 @@ pub(super) fn run(sdk: &mut Session, directory: &Path) -> Result<Value> {
             }, &mut pixels)?;
             fs::write(directory.join("profiled-cleaned.f32"), pixels)?;
         }
-        let native = super::reference::compare_profiled(sdk, amount, &frame.rgba, directory)?;
-        ensure!(
-            native["passed"] == true,
-            "profiled Native-v2 product comparison failed"
-        );
+        fs::write(
+            directory.join(format!("profile-amount-{amount}.rgba8")),
+            &frame.rgba,
+        )?;
         rows.push(
-            json!({"amount":amount,"attempts":calls(sdk),"native_product":native,
+            json!({"amount":amount,"attempts":calls(sdk),
             "profile_sha256":profile.key().profile_sha256}),
         );
     }
@@ -217,7 +199,6 @@ pub(super) fn run(sdk: &mut Session, directory: &Path) -> Result<Value> {
         json!({"passed":true,"profile_rows":rows,"same_session":session_id,
         "shared_runtime_reservation":true,"amount_nn_delta":0,"profile_changes_nn_delta":4,
         "profile_strength_rebuilt":true,"profile_file_replacement_rebuilt":true,
-        "zero_exact_profiled_original_f32":true,
-        "native_gate_scope":"Unified Native-v2 renderer consumes the captured GPU-developed F32 cleaned source; independent DCP math validation belongs to task124's GPU DCP contract tests"}),
+        "zero_exact_profiled_original_f32":true}),
     )
 }

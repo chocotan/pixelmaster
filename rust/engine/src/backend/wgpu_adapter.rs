@@ -7,7 +7,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 #[cfg(test)]
 use pm_gpu_engine::uniforms::RenderParams;
 use pm_gpu_engine::WgpuRenderEngine;
-use pm_render_contract::{GpuIdentity, RendererState};
+use pm_render_contract::{gpu_abi::warp_mode_b::AnchorTable, GpuIdentity, RendererState};
 use std::sync::{Arc, Mutex, MutexGuard, Once, TryLockError};
 #[path = "wgpu_backend/custom_document.rs"]
 mod custom_document;
@@ -150,6 +150,16 @@ impl RenderBackend for WgpuBackend {
     ) -> Result<()> {
         WgpuBackend::set_selected_face_mask_rgba(self, w, h, rgba, active_face)
     }
+    fn set_selected_face_mask_with_exclusion(
+        &self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        active_face: f32,
+        exclusion: Option<&[u8]>,
+    ) -> Result<()> {
+        WgpuBackend::set_selected_face_mask_with_exclusion(self, w, h, rgba, active_face, exclusion)
+    }
     fn set_face_hlf_data(
         &self,
         w: u32,
@@ -193,7 +203,7 @@ impl RenderBackend for WgpuBackend {
     fn set_custom_mask_bank(&self, w: u32, h: u32, c: u16, b: &[u8]) -> Result<()> {
         self.publish_custom_mask(w, h, c, b)
     }
-    fn set_geometry_anchors(&self, faces: &[[[f32; 4]; 64]]) -> Result<()> {
+    fn set_geometry_anchors(&self, faces: &[AnchorTable]) -> Result<()> {
         self.publish_anchors(faces)
     }
     fn set_gingiva_plan(&self, plan: Option<&pm_render_contract::geometry::GingivaPlan>) -> anyhow::Result<()> {

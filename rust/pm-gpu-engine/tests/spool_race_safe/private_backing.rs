@@ -1,6 +1,6 @@
 use super::*;
 use std::{io::{Read, Write}, os::{fd::FromRawFd, unix::{fs::{MetadataExt, OpenOptionsExt}, net::UnixStream}}, sync::Arc};
-#[path = "support.rs"] mod support;
+#[path = "directory.rs"] mod support;
 
 fn occupied(path: &Path) {
     assert_eq!(Backing::create(path).err().expect("same name must be exclusive").kind(), io::ErrorKind::AlreadyExists);

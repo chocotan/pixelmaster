@@ -3202,6 +3202,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "wgpu",
  "zstd",
 ]
@@ -3335,6 +3336,7 @@ dependencies = [
  "anyhow",
  "exr",
  "fs4",
+ "half",
  "image",
  "jxl-oxide",
  "kamadak-exif",
@@ -5490,6 +5492,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "proc-macro2",
+ "syn 2.0.119",
  "toml 0.9.12+spec-1.1.0",
 ]
 

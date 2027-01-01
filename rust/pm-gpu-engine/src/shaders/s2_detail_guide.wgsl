@@ -1,4 +1,4 @@
-// Exact DetailGuide graph in source_cache.cpp. Intermediate domains include
+// Source-space detail guide. Intermediate domains include
 // the halo: only source reads repeat edges, never intermediate statistics.
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var previous: texture_2d<f32>;

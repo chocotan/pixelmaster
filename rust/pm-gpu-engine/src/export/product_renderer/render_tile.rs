@@ -1,4 +1,4 @@
-use super::{renderer::ExportProductRenderer,source_windows::{GatheredOriginal,ProductSourceWindows},
+use super::{renderer::ExportProductRenderer,windows::{GatheredOriginal,ProductSourceWindows},
     checked_reader::CheckedReader,prepare::copy_core,gpu,ExportPoint,JobSnapshotCurrent,Reservation};
 use crate::{export::{portrait_checkpoint::CheckpointMemory,RenderedTile,ResourceRequirements,
     SourceWindow,SourceWindowData,TilePixels,TileRenderer,TileRequest},graph::node::RenderPassNode,
@@ -14,7 +14,7 @@ impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
         ProductSourceWindows {ctx:self.ctx,pool:self.pool.clone(),factory:self.s1.clone(),binding:self.binding.clone(),windows:self.windows.clone(),
             original:self.original,geometry:self.params.geometry,warp:self.warp,person:self.person,optical_lut:self.optical_lut,ledger:self.ledger.clone(),snapshot:self.snapshot,current:self.current}
     }
-    fn texture_keys(&self,request:&TileRequest<'_>)->Result<Vec<TextureKey>> {
+    fn texture_keys(&self,request:&TileRequest)->Result<Vec<TextureKey>> {
         let p=self.windows.plan(request.tile)?;let w=p.source_window.extent;let core=p.output_window.extent;let wide=[w[0]+8,w[1]+8];
         let f32key=|size:[u32;2]|TextureKey {width:size[0],height:size[1],format:wgpu::TextureFormat::Rgba32Float};
         let mut keys=[wide,wide,w,w,w,w,w,w,w,w,core,core,core,core,core,[1,1],[1,1],core].map(f32key).to_vec();
@@ -28,7 +28,7 @@ impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
     }
 }
 impl<C:JobSnapshotCurrent> TileRenderer for ExportProductRenderer<'_,'_,C> {
-    fn resources(&self,r:&TileRequest<'_>)->Result<ResourceRequirements> {
+    fn resources(&self,r:&TileRequest)->Result<ResourceRequirements> {
         self.current.check(self.snapshot,ExportPoint::BeforeTile)?;self.ctx.check()?;
         ensure!(r.source==self.original && (r.output.format()==crate::export::ExportFormat::HdrRgba32Float)==self.hdr.is_some(),"product request source/domain differs");
         if let Some(hdr)=&self.hdr {
@@ -43,7 +43,7 @@ impl<C:JobSnapshotCurrent> TileRenderer for ExportProductRenderer<'_,'_,C> {
             upload_staging_gpu_bytes:source+wp*16,readback_slots:1,resident_host_bytes:0,
             working_host_bytes:source*2+wp*32+self.curves.packed_byte_len()+65536})
     }
-    fn render(&mut self,r:&TileRequest<'_>,source:SourceWindowData<'_>)->Result<RenderedTile> {
+    fn render(&mut self,r:&TileRequest,source:SourceWindowData<'_>)->Result<RenderedTile> {
         self.current.check(self.snapshot,ExportPoint::BeforeUpload)?;self.prepared_scene.verify()?;
         let p=self.windows.plan(r.tile)?;let w=p.source_window;let core=p.output_window;let offset=[core.origin[0]-w.origin[0],core.origin[1]-w.origin[1]];
         let descriptor=self.prepared_scene.descriptor();

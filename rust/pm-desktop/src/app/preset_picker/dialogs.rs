@@ -84,11 +84,7 @@ impl Desktop {
                 self.reload_presets_with_ctx(ctx);
             }
             Err(err) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to rename preset · {err:#}")
-                } else {
-                    format!("重命名预设失败 · {err:#}")
-                });
+                self.error = Some(format!("{} · {err:#}", tr("重命名预设失败")));
             }
         }
     }
@@ -158,11 +154,7 @@ impl Desktop {
                     self.reload_presets_with_ctx(ctx);
                 }
                 Err(err) => {
-                    self.error = Some(if is_en() {
-                        format!("Failed to delete preset · {err:#}")
-                    } else {
-                        format!("删除预设失败 · {err:#}")
-                    });
+                    self.error = Some(format!("{} · {err:#}", tr("删除预设失败")));
                 }
             }
         }

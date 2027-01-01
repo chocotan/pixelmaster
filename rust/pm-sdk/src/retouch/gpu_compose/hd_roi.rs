@@ -7,8 +7,9 @@ use rayon::prelude::*;
 
 use crate::retouch::dsp;
 use crate::retouch::features::Context;
+use crate::retouch::makeup_protect::Layer;
 use crate::retouch::params::SparseSubParams;
-use crate::retouch::registry::{ExecKind, StageId, COUNT};
+use crate::retouch::registry::{DetailCorrection, DetailMask, StageId, COUNT, HD_DETAIL_ORDER};
 use crate::retouch::{Cache, Gpu512Batch, StageData};
 
 /// Source payload backing a [`HighResRoiDetail`].
@@ -89,70 +90,30 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
         // Only retained HD batches and the native lip residual add detail here.
         _ => return None,
     };
+    let spec = stage_id.spec();
     let has_relevant = batch.deltas.iter().zip(&batch.full_roi_rects).any(|(d, r)| {
         let rw = r[2].saturating_sub(r[0]);
         let rh = r[3].saturating_sub(r[1]);
-        rw > 0 && rh > 0 && (d.edge as u32 > rw.max(rh) || matches!(stage_id, StageId::FaceDeoil | StageId::FaceMole))
+        rw > 0 && rh > 0 && (d.edge as u32 > rw.max(rh) || spec.detail_correction().is_some())
     });
-    let normalize_multi_roi = matches!(
-        stage_id.spec().exec,
-        ExecKind::RoiPatch {
-            normalize_multi_roi: true,
-            ..
-        }
-    );
-    let feather_overlap = (normalize_multi_roi || matches!(stage_id, StageId::HairFlyaway | StageId::HairStrand))
-        && batch.deltas.len() > 1;
     has_relevant.then_some(HighResRoiDetail {
         stage_id,
         source: HighResRoiSource::Gpu512(batch, cache.features.as_ref()),
         degree: deg,
-        mask_div_080: !matches!(
-            stage_id,
-            StageId::FaceBlemish
-                | StageId::NasolabialFolds
-                | StageId::EyeDarkCircles
-                | StageId::EyeBag
-                | StageId::LipWrinkles
-                | StageId::EyelidEnhance
-                | StageId::TeethRepair
-                | StageId::HairFlyaway
-                | StageId::HairStrand
-                | StageId::FaceDeoil
-                | StageId::FaceMole
-                | StageId::BodyBlemish
-        ),
-        feather_overlap,
+        mask_div_080: spec.detail_mask() == DetailMask::Normalize,
+        feather_overlap: spec.feather_overlap(batch.deltas.len()),
         sub,
     })
 }
 
-/// Extract all active super-resolved ROI delta batches in `EXEC_ORDER`.
+/// Preserve the established display-detail order, independent of inference order.
 pub(in crate::retouch) fn high_res_roi_details<'a>(
     cache: &'a Cache,
     strengths: &[f32; COUNT],
     sub: SparseSubParams,
 ) -> Vec<HighResRoiDetail<'a>> {
     let mut details = Vec::new();
-    for stage_id in [
-        StageId::FaceBlemish,
-        StageId::FaceMole,
-        StageId::EyeDarkCircles,
-        StageId::EyeBag,
-        StageId::FaceDeoil,
-        StageId::LipWrinkles,
-        StageId::BodyBlemish,
-        StageId::HandVeins,
-        StageId::HandNeutral,
-        StageId::FootVeins,
-        StageId::EyeRedness,
-        StageId::EyeWhiten,
-        StageId::EyelidEnhance,
-        StageId::TeethRepair,
-        StageId::TeethBlemish,
-        StageId::TeethEdge,
-        StageId::HairStrand,
-    ] {
+    for stage_id in HD_DETAIL_ORDER {
         if let Some(detail) = high_res_stage_detail(cache, stage_id, strengths, sub) {
             details.push(detail);
         }
@@ -486,10 +447,14 @@ pub(in crate::retouch) fn prepare_hd_rois(
                 continue;
             }
         };
-        let makeup = context.filter(|ctx| {
-            ctx.is_makeup_protect_enabled()
-                && crate::retouch::registry::is_makeup_protected_stage(hd.stage_id.index())
+        let layers = Layer::ORDER.map(|layer| {
+            context.filter(|ctx| layer.enabled(ctx) && layer.protects(hd.stage_id.index()))
+                .map(|ctx| (layer, ctx))
         });
+        let detail_mask = hd.stage_id.spec().detail_mask();
+        let correction = hd.stage_id.spec().detail_correction();
+        let is_qyg_glint = correction == Some(DetailCorrection::Glint);
+        let is_quzhi_dark_core = correction == Some(DetailCorrection::DarkCore);
         for (roi_idx, (entry, &rect)) in batch
             .deltas
             .iter()
@@ -499,8 +464,6 @@ pub(in crate::retouch) fn prepare_hd_rois(
             let [rl, rt, rr, rb] = rect;
             let rw = rr.saturating_sub(rl) as usize;
             let rh = rb.saturating_sub(rt) as usize;
-            let is_qyg_glint = hd.stage_id == StageId::FaceDeoil;
-            let is_quzhi_dark_core = hd.stage_id == StageId::FaceMole;
             let has_super_res = entry.edge > rw.max(rh);
             if rw == 0 || rh == 0 || (!has_super_res && !is_qyg_glint && !is_quzhi_dark_core) {
                 continue;
@@ -514,7 +477,7 @@ pub(in crate::retouch) fn prepare_hd_rois(
             }
             let edge = entry.edge;
             let (delta, mask, degree, div080): (Arc<[f32]>, Arc<[f32]>, f32, bool) =
-                if hd.stage_id == StageId::FaceBlemish {
+                if detail_mask == DetailMask::Blemish {
                     // Both sides of the HD residual use the same effective strength
                     // as the canonical GPU patch, regardless of makeup protection.
                     let degree = hd.degree * entry.role_scale(context, hd.stage_id);
@@ -542,7 +505,7 @@ pub(in crate::retouch) fn prepare_hd_rois(
                             hd.mask_div_080,
                         )
                     }
-                } else if matches!(hd.stage_id, StageId::EyeDarkCircles | StageId::EyeBag) {
+                } else if detail_mask == DetailMask::UnderEye {
                     let wk = hd.sub.wocan_keep.clamp(0.0, 1.0);
                     let w_src = (wk > 0.0).then_some(entry.wocan_512.as_deref()).flatten();
                     let eff_mask: Vec<f32> = entry
@@ -565,17 +528,8 @@ pub(in crate::retouch) fn prepare_hd_rois(
                         hd.degree,
                         false,
                     )
-                } else if matches!(
-                    hd.stage_id,
-                    StageId::EyelidEnhance
-                        | StageId::TeethRepair
-                        | StageId::FaceDeoil
-                        | StageId::FaceMole
-                        | StageId::LipWrinkles
-                ) || (matches!(
-                    hd.stage_id,
-                    StageId::BodyBlemish | StageId::HairStrand | StageId::HairFlyaway
-                ) && !hd.feather_overlap)
+                } else if detail_mask == DetailMask::Support
+                    || (detail_mask == DetailMask::OverlapSupport && !hd.feather_overlap)
                 {
                     let eff_mask: Vec<f32> = entry
                         .mask_512
@@ -593,10 +547,7 @@ pub(in crate::retouch) fn prepare_hd_rois(
                         batch,
                         roi_idx,
                         hd.mask_div_080,
-                        matches!(
-                            hd.stage_id,
-                            StageId::BodyBlemish | StageId::HairStrand | StageId::HairFlyaway
-                        ),
+                        detail_mask == DetailMask::OverlapSupport,
                     );
                     (
                         Arc::clone(&entry.delta_512),
@@ -615,16 +566,19 @@ pub(in crate::retouch) fn prepare_hd_rois(
 
             // Both terms of the HD residual must refer to the same protected
             // group. Otherwise the raw model detail reappears over restored makeup.
-            let (mask, div080) = if let Some(ctx) = makeup {
+            let (mask, div080) = if layers.iter().any(Option::is_some) {
                 let mut retained = mask.to_vec();
                 retained.par_chunks_exact_mut(edge).enumerate().for_each(|(y, row)| {
                     let cy = rt as f64 + (y as f64 + 0.5) * rh as f64 / edge as f64 - 0.5;
                     for (x, m) in row.iter_mut().enumerate() {
                         if *m <= 0. { continue; }
                         let cx = rl as f64 + (x as f64 + 0.5) * rw as f64 / edge as f64 - 0.5;
-                        let protection = (ctx.makeup_protection(cx, cy) * 255.).round();
-                        let alpha = if div080 { (*m / blend::MASK_ALPHA_NORM).clamp(0., 1.) } else { *m };
-                        *m = if protection >= 255. { 0. } else { alpha * (1. - protection / 256.) };
+                        let mut alpha = if div080 { (*m / blend::MASK_ALPHA_NORM).clamp(0., 1.) } else { *m };
+                        for &(layer, ctx) in layers.iter().flatten() {
+                            let protection = (layer.coverage(ctx, cx, cy) * 255.).round();
+                            alpha *= if protection >= 255. { 0. } else { 1. - protection / 256. };
+                        }
+                        *m = alpha;
                     }
                 });
                 (Arc::from(retained), false)

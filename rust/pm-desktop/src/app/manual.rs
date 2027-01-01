@@ -1,5 +1,11 @@
 use super::*;
 
+enum ManualClose {
+    Closed,
+    Drawing,
+    Queued,
+}
+
 impl Desktop {
     pub(super) fn activate_tool(&mut self, tool: Tool) {
         if self.editor.is_visual_modal_busy() {
@@ -7,7 +13,7 @@ impl Desktop {
         }
         if let Some(current) = self.editor.activity.manual() {
             if current == tool {
-                self.close_tool(true);
+                self.close_tool(ToolDecision::Apply);
                 return;
             }
             if self.editor.tool_pending {
@@ -17,11 +23,11 @@ impl Desktop {
                 return;
             }
             // Manual strokes are already recorded in photo.history; switch in 1 click.
-            self.finish_manual(true);
+            self.finish_manual(ToolDecision::Apply);
             self.enter_manual_tool(tool);
             return;
         }
-        if self.editor.tool_pending || !self.finish_exclusive_activity(true) {
+        if self.editor.tool_pending || !self.settle_activity() {
             return;
         }
         self.enter_manual_tool(tool);
@@ -41,33 +47,50 @@ impl Desktop {
         self.editor.color_sample = None;
     }
 
-    pub(super) fn close_tool(&mut self, accept: bool) {
+    /// An explicit button/key already has its own feedback. A navigation attempt
+    /// also needs to tell the caller whether it can continue immediately.
+    pub(super) fn close_tool(&mut self, decision: ToolDecision) {
         if self.editor.activity.manual().is_some() {
-            if self.editor.tools.stroke_active() {
-                if accept {
-                    return;
-                }
-                self.editor.tools.cancel_stroke();
-            }
-            if self.editor.tool_pending {
-                self.editor.tools.queue_exit(if accept {
-                    tools::PendingManualExit::Apply
-                } else {
-                    tools::PendingManualExit::Cancel
-                });
-                return;
-            }
-            self.finish_manual(accept);
-            return;
-        }
-        if accept {
-            self.complete_tool(true);
+            self.close_manual(decision);
+        } else if decision == ToolDecision::Apply {
+            self.complete_tool(decision);
         } else {
             self.request_tool_exit();
         }
     }
 
-    pub(super) fn finish_manual(&mut self, accept: bool) {
+    pub(super) fn leave_manual(&mut self, decision: ToolDecision) -> bool {
+        let message = match self.close_manual(decision) {
+            ManualClose::Closed => return true,
+            ManualClose::Drawing => crate::i18n::tr("请先完成当前笔触"),
+            ManualClose::Queued => match decision {
+                ToolDecision::Apply => crate::i18n::tr("正在提交上一笔，完成后自动关闭"),
+                ToolDecision::Discard => crate::i18n::tr("正在取消当前修改…"),
+            },
+        };
+        self.notify(message);
+        false
+    }
+
+    fn close_manual(&mut self, decision: ToolDecision) -> ManualClose {
+        if self.editor.tools.stroke_active() {
+            if decision == ToolDecision::Apply {
+                return ManualClose::Drawing;
+            }
+            self.editor.tools.cancel_stroke();
+        }
+        if self.editor.tool_pending {
+            self.editor.tools.queue_exit(match decision {
+                ToolDecision::Apply => tools::PendingManualExit::Apply,
+                ToolDecision::Discard => tools::PendingManualExit::Cancel,
+            });
+            return ManualClose::Queued;
+        }
+        self.finish_manual(decision);
+        ManualClose::Closed
+    }
+
+    pub(super) fn finish_manual(&mut self, decision: ToolDecision) {
         if self.editor.tool_pending || self.editor.activity.manual().is_none() {
             return;
         }
@@ -81,7 +104,7 @@ impl Desktop {
         self.editor.liquify_commit_until_edit = None;
         self.editor.canvas.set_live_liquify(None);
         self.display.clear_live_liquify();
-        if !accept {
+        if decision == ToolDecision::Discard {
             let photo = &mut self.doc.as_mut().unwrap().project.photos[self.editor.index];
             if tool.cancel(&mut photo.tool_state, before) {
                 self.editor.gesture = true;
@@ -92,11 +115,11 @@ impl Desktop {
                 self.commit(Some(&history_label));
                 self.notify(if crate::i18n::is_en() {
                     format!(
-                        "Canceled {} edits · Ctrl+Z to restore",
-                        crate::i18n::tr(tool.label())
+                        "Canceled {} edits · {} to restore",
+                        crate::i18n::tr(tool.label()), crate::shortcuts::CommandId::Undo.label()
                     )
                 } else {
-                    format!("已取消{}修改 · Ctrl+Z 可恢复", tool.label())
+                    format!("已取消{}修改 · {} 可恢复", tool.label(), crate::shortcuts::CommandId::Undo.label())
                 });
             }
         }
@@ -120,12 +143,8 @@ impl Desktop {
         let Some(photo) = self.photo() else { return };
         let photo = Box::new(render::snapshot(photo, true));
         // Abort stale in-flight preview renders so Command::Tool runs without head-of-line delay.
-        if self.editor.requested.is_some()
-            && !self.editor.requested_cancelled
-            && !self.editor.tools.local_masks_pending
-        {
-            self.worker.cancel_render(self.editor.requested_seq);
-            self.editor.requested_cancelled = true;
+        if !self.editor.tools.local_masks_pending {
+            self.editor.cancel_preview(&self.worker);
         }
         let committing_liquify_dabs = matches!(action, tools::Action::Dabs { .. });
         let needs_sync = !matches!(
@@ -171,7 +190,7 @@ impl Desktop {
         if matches!(pending_exit, Some(tools::PendingManualExit::Cancel)) {
             self.editor.tools.clear_queued_liquify_dabs();
             let prev_edit = self.editor.edit;
-            self.finish_manual(false);
+            self.finish_manual(ToolDecision::Discard);
             // The worker session already mutated for this in-flight command; force clean restore.
             self.editor.restore_tools = true;
             self.editor.sync_tools = true;
@@ -216,14 +235,7 @@ impl Desktop {
                         if self.editor.tool_pending {
                             self.editor.tools.queue_exit(exit);
                         } else {
-                            match exit {
-                                tools::PendingManualExit::Apply => self.finish_manual(true),
-                                tools::PendingManualExit::SwitchTool(next) => {
-                                    self.finish_manual(true);
-                                    self.enter_manual_tool(next);
-                                }
-                                tools::PendingManualExit::Cancel => (),
-                            }
+                            self.finish_pending_exit(exit);
                         }
                     }
                     return;
@@ -241,13 +253,20 @@ impl Desktop {
                 });
             }
         }
-        match pending_exit {
-            Some(tools::PendingManualExit::Apply) => self.finish_manual(true),
-            Some(tools::PendingManualExit::SwitchTool(next)) => {
-                self.finish_manual(true);
+        if let Some(exit) = pending_exit {
+            self.finish_pending_exit(exit);
+        }
+    }
+
+    fn finish_pending_exit(&mut self, exit: tools::PendingManualExit) {
+        match exit {
+            tools::PendingManualExit::Apply => self.finish_manual(ToolDecision::Apply),
+            tools::PendingManualExit::SwitchTool(next) => {
+                self.finish_manual(ToolDecision::Apply);
                 self.enter_manual_tool(next);
             }
-            Some(tools::PendingManualExit::Cancel) | None => (),
+            // A cancellation is handled before installing the worker result.
+            tools::PendingManualExit::Cancel => (),
         }
     }
 }

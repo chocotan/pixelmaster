@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::atlas::create_sampled_2d;
 use super::{format_shader, RetouchColorSpace};
 use anyhow::{ensure, Result};
@@ -124,14 +125,7 @@ impl RetouchKeepTexturePass {
             label: Some("RetouchKeepTexturePass"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("keep_texture"),
-            layout: None,
-            module: &module,
-            entry_point: Some("keep_texture"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::entry_pipeline(device, &module, "keep_texture", cache);
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("RetouchKeepTexturePass validation failed: {err}");
         }
@@ -244,18 +238,13 @@ impl RetouchKeepTexturePass {
                 resource: uniform.as_entire_binding(),
             },
         ];
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RetouchKeepTexturePass::bind"),
-            layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("RetouchKeepTexturePass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        let bind = compute::bind_group(
+            device, &self.pipeline, Some("RetouchKeepTexturePass::bind"), &entries,
+        );
+        compute::dispatch(
+            encoder, &self.pipeline, &bind, Some("RetouchKeepTexturePass"),
+            compute::groups_8x8([w, h]),
+        );
         Ok(())
     }
 }

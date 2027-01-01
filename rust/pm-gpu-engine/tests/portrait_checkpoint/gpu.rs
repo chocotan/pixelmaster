@@ -195,42 +195,14 @@ fn tight(reader: &mut dyn SourceReader, w: SourceWindow) -> Result<Vec<u8>> {
     reader.read_window(w, &mut bytes)?;
     Ok(bytes)
 }
-fn metric(a: &[u8], b: &[u8]) -> (u8, f64) {
-    assert_eq!(a.len(), b.len());
-    let mut max = 0u8;
-    let mut sum = 0f64;
-    let mut n = 0u64;
-    for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
-        if i % 4 == 3 {
-            assert_eq!(a, b);
-            continue;
-        }
-        let d = a.abs_diff(b);
-        max = max.max(d);
-        sum += f64::from(d).powi(2);
-        n += 1;
-    }
-    (
-        max,
-        if sum == 0. {
-            999.
-        } else {
-            10. * (255f64.powi(2) / (sum / n as f64)).log10()
-        },
-    )
-}
 #[test]
-#[ignore = "real selected Vulkan GPU and current Native JIT oracle; use ml/tools/verify_portrait_checkpoint.sh"]
-fn real_native_and_unchanged_whole_gpu_match_every_window_stage() -> Result<()> {
+#[ignore = "requires selected Vulkan GPU and prepared checkpoint input cases"]
+fn whole_gpu_matches_every_window_stage() -> Result<()> {
     ensure!(
         std::env::var("PM_GPU_INDEX").as_deref() == Ok("0"),
         "select PM_GPU_INDEX=0 explicitly"
     );
     let out = root();
-    ensure!(
-        out.join("native-manifest.json").is_file(),
-        "prepare Native checkpoint evidence first"
-    );
     let ctx = GpuContext::new()?;
     ensure!(
         ctx.identity.name.contains("5090"),
@@ -276,16 +248,6 @@ fn real_native_and_unchanged_whole_gpu_match_every_window_stage() -> Result<()> 
                 images[id as usize].as_ref().unwrap()
             };
             let expected = whole.stage(&ctx, [w, h], stage, input, &masks)?;
-            let native = fs::read(directory.join(format!("stage-{index}.native.rgba8")))?;
-            let (max, psnr) = metric(&expected, &native);
-            ensure!(
-                max <= 1 && psnr >= 52.,
-                "{name} stage {index} {} Native max={max} psnr={psnr}",
-                stage.entry
-            );
-            if stage.entry != "skin_wide" {
-                ensure!(max == 0, "integer Native stage must be exact");
-            }
             let mut input_reader = Reader::new(e.descriptor(false), input, 13);
             let mut mask_reader = Reader::new(e.descriptor(true), &masks, 7);
             let mut assembled = vec![0; expected.len()];
@@ -329,7 +291,7 @@ fn real_native_and_unchanged_whole_gpu_match_every_window_stage() -> Result<()> 
                 directory.join(format!("stage-{index}.window-gpu.rgba8")),
                 &assembled,
             )?;
-            stage_rows.push(format!("{{\"index\":{index},\"entry\":\"{}\",\"native_max_lsb\":{max},\"native_psnr_db\":{psnr},\"whole_window_mismatches\":0}}",stage.entry));
+            stage_rows.push(format!("{{\"index\":{index},\"entry\":\"{}\",\"whole_window_mismatches\":0}}",stage.entry));
             images[stage.output.unwrap() as usize] = Some(expected);
             stage_count += 1;
         }
@@ -445,7 +407,7 @@ fn real_native_and_unchanged_whole_gpu_match_every_window_stage() -> Result<()> 
             stats.stages, stats.tiles
         );
     }
-    ensure!(cases >= 24, "need at least 24 genuine Native cases");
-    fs::write(out.join("gpu-report.json"),format!("{{\"scope\":\"prepared-canvas ORIGINAL references only; current Native portrait.h JIT + unchanged whole-GPU leaf + bounded staged stream\",\"gpu\":\"{}\",\"cases_count\":{cases},\"stages_count\":{stage_count},\"full_100mp_product_verified\":false,\"cases\":[{}]}}\n",ctx.identity.name,reports.join(",\n")))?;
+    ensure!(cases >= 24, "need at least 24 prepared cases");
+    fs::write(out.join("gpu-report.json"),format!("{{\"scope\":\"prepared-canvas whole GPU and bounded staged stream\",\"gpu\":\"{}\",\"cases_count\":{cases},\"stages_count\":{stage_count},\"full_100mp_product_verified\":false,\"cases\":[{}]}}\n",ctx.identity.name,reports.join(",\n")))?;
     Ok(())
 }

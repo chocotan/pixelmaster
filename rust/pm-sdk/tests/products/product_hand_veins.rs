@@ -4,7 +4,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -128,16 +128,7 @@ fn native(out: &Path, session: &mut Session, w: u32, h: u32) -> Result<()> {
     let adjusted = region(100.)?;
     let zero = region(0.)?;
     let path = out.join("DSC08947_export.png");
-    session.export(
-        &recipe(100.),
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let export = image::open(path)?.into_rgba8();
+    let export = qa::export_png(session, &recipe(100.), &path)?;
     ensure!(
         export.dimensions() == (w, h),
         "手部祛青筋导出尺寸与原片不同"
@@ -354,16 +345,7 @@ fn scene(out: &Path, scene: Scene) -> Result<()> {
             analysis.source_width.max(analysis.source_height),
         )?;
         let path = out.join(format!("{id}_export.png"));
-        session.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let png = image::open(path)?.to_rgba8();
+        let png = qa::export_png(&mut session, &recipe(100.), &path)?;
         qa::record(
             out,
             &format!("{id}.export"),

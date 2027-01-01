@@ -7,12 +7,12 @@ mod selection;
 mod tiles;
 
 use crate::{
-    i18n::{is_en, tr},
+    i18n::{tr, tr_fmt, tr_photos},
     library::{
         widgets::{text, Palette},
         Document,
     },
-    widgets::{at, button, Look},
+    widgets::{at, Btn, Look},
 };
 pub use batch::{BatchScope, BatchView};
 use egui::{vec2, Key, ScrollArea, Ui, UiBuilder};
@@ -129,7 +129,9 @@ impl Filmstrip {
                     egui::pos2(text_rect.right() + 12., viewport.center().y - 12.),
                     vec2(96., 24.),
                 );
-                if button(&mut bar, reset_rect, "rotate-ccw", "显示全部", "清除筛选条件", Look::Box)
+                if Btn::new("显示全部")
+                    .leading("rotate-ccw")
+                    .show(&mut bar, reset_rect, Look::Box)
                     .clicked()
                 {
                     self.reset_filter();
@@ -211,11 +213,10 @@ impl Filmstrip {
             .dialog(egui::Id::new("remove-many-photos"))
             .show(ctx, |ui| {
                 ui.set_width(360.);
-                ui.heading(if is_en() {
-                    format!("Remove {} selected photo(s) from project?", valid.len())
-                } else {
-                    format!("从项目移除选中的 {} 张照片？", valid.len())
-                });
+                ui.heading(tr_fmt(
+                    "从项目移除选中的 {photos}？",
+                    &[("photos", &tr_photos(valid.len()))],
+                ));
                 ui.label(tr(
                     "只移除项目中的照片及编辑记录，磁盘上的原始文件始终保留。",
                 ));
@@ -231,11 +232,7 @@ impl Filmstrip {
                 if valid.len() > 3 {
                     ui.colored_label(
                         p.subtle,
-                        if is_en() {
-                            format!("… and {} more", valid.len() - 3)
-                        } else {
-                            format!("… 另 {} 张", valid.len() - 3)
-                        },
+                        tr_fmt("… 另 {count} 张", &[("count", &(valid.len() - 3))]),
                     );
                 }
                 ui.add_space(8.);

@@ -159,16 +159,6 @@ impl RetouchPreprocessCache {
             );
         }
         job.access.checkpoint()?;
-        let (canvas_w, canvas_h) = job.access.scope.canvas;
-        let skin_started = std::time::Instant::now();
-        context.prebuild_skin_masks(canvas_w, canvas_h, job.params.active_face)?;
-        if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
-            eprintln!(
-                "[retouch_prepare] phase=skin_masks background=true wall_ms={:.6}",
-                skin_started.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        job.access.checkpoint()?;
         let completed = Self::prepare_masks(job, &context)?;
         // A budget stop can still leave a useful context. Keep its incomplete
         // status so a future request may prepare the missing masks.

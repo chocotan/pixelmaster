@@ -1,6 +1,6 @@
 //! Static model, geometry, protection and cache contracts, in stable StageId order.
 use super::{
-    DomainMask, ExecKind, RetouchPreset, StageId, StageSpec, WarmupPolicy, WarpZoneMask, COUNT,
+    DomainMask, RetouchPreset, RoiPatch, StageId, StageSpec, WarmupPolicy, WarpZoneMask, COUNT,
 };
 
 impl StageSpec {
@@ -52,13 +52,7 @@ impl StageSpec {
     }
 
     const fn normalize_overlaps(mut self) -> Self {
-        let ExecKind::RoiPatch { edge, .. } = self.exec else {
-            panic!("only ROI patches can normalize overlaps")
-        };
-        self.exec = ExecKind::RoiPatch {
-            edge,
-            normalize_multi_roi: true,
-        };
+        self.roi.normalize_multi_roi = true;
         self
     }
 
@@ -102,7 +96,7 @@ const fn roi_stage(
         id,
         preset,
         domains,
-        exec: ExecKind::RoiPatch {
+        roi: RoiPatch {
             edge,
             normalize_multi_roi: false,
         },

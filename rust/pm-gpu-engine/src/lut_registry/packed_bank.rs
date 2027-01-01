@@ -9,7 +9,7 @@ pub(super) struct PackedBank {
     pub touched: u64,
 }
 impl LutRegistry {
-    /// Replaces the previous immutable bank as one LRU asset. Borrow through queue
+    /// Replaces the S6 makeup bank as one LRU asset. Borrow through queue
     /// submission: S4 nodes must be submitted/dropped before this mutable call.
     pub fn load_rgb_bank(
         &mut self,
@@ -25,10 +25,11 @@ impl LutRegistry {
         let mut total = 0u64;
         for (i, id) in ids.iter().enumerate() {
             ensure!(
-                !ids[..i].contains(id)
+                id.is_makeup_atlas()
+                    && !ids[..i].contains(id)
                     && id.metadata().edge == 64
                     && id.source().len() == 512 * 512 * 3,
-                "packed LUT bank requires unique exact 64³ RGB atlases"
+                "packed LUT bank requires unique 64³ RGB makeup atlases"
             );
             total += id.source().len() as u64;
         }

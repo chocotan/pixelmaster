@@ -1,5 +1,5 @@
 //! Top beauty sections: blemish removal (1) and skin retouch/tone (2).
-use super::{Kind, Section};
+use super::{Kind, Linkage, PairRole, Section};
 use crate::beauty::{availability::Checks, presets::SKIN_TONE_PRESETS};
 use pm_engine::AdjustParams;
 use pm_render_contract::FaceEdit;
@@ -33,8 +33,8 @@ pub(super) const BLEMISH_SECTION: Section = Section {
                     ["face_blemish"],
                     hint: Some("展开后可分别调整祛痘和祛斑"),
                     children: &[
-                        control!(retouch_acne, "祛痘", [], default: 100., modifier_only: true),
-                        control!(retouch_spot, "祛斑", [], default: 100., modifier_only: true),
+                        control!(retouch_acne, "祛痘", [], modifier_only: true),
+                        control!(retouch_spot, "祛斑", [], modifier_only: true),
                     ]
                 ),
                 control!(retouch_mole, "祛痣", ["face_mole"], kind: Kind::Switch),
@@ -45,21 +45,20 @@ pub(super) const BLEMISH_SECTION: Section = Section {
                         retouch_aegyosal_keep,
                         "卧蚕保留",
                         [],
-                        default: 100.,
                         modifier_only: true,
                         hint: Some("祛眼袋时保留卧蚕"),
                         param_unavailable: Some(aegyosal_keep_unavailable)
                     ),
                 ]),
                 control!(retouch_lip_wrinkles, "唇纹修整", ["lip_wrinkles"]),
-                control!(retouch_double_chin, "祛双下巴", ["double_chin"], children: &[
-                    control!(retouch_double_chin_fold, "祛除程度", [], default: 100., modifier_only: true),
+                control!(retouch_double_chin, "祛双下巴", ["double_chin"], linkage: Linkage::Chin, children: &[
+                    control!(retouch_double_chin_fold, "祛除程度", [], modifier_only: true),
                     control!(retouch_double_chin_shadow, "阴影程度", [], modifier_only: true, hint: Some("在祛除效果上增加下颌阴影")),
                 ]),
                 control!(retouch_jawline, "下颌线增强", ["jawline_enhance"]),
-                control!(retouch_beard, "祛胡须", ["beard_shadow", "beard_stubble"], children: &[
-                    control!(retouch_beard_shadow, "祛胡青", ["beard_shadow"]),
-                    control!(retouch_beard_stubble, "祛胡渣", ["beard_stubble"]),
+                control!(retouch_beard, "祛胡须", ["beard_shadow", "beard_stubble"], linkage: Linkage::Beard, children: &[
+                    control!(retouch_beard_shadow, "祛胡青", ["beard_shadow"], modifier_only: true),
+                    control!(retouch_beard_stubble, "祛胡渣", ["beard_stubble"], modifier_only: true),
                 ]),
                 control!(
                     retouch_beard_protect,
@@ -67,7 +66,7 @@ pub(super) const BLEMISH_SECTION: Section = Section {
                     [],
                     kind: Kind::Switch,
                     modifier_only: true,
-                    hint: Some("祛除杂乱胡渣和胡青时保留原有造型胡须")
+                    hint: Some("祛斑、祛痣、祛纹和磨皮时保护胡型。祛胡须强度保持不变")
                 ),
                 control!(retouch_neck_wrinkles, "祛颈纹", ["neck_wrinkles"]),
                 control!(
@@ -87,9 +86,9 @@ pub(super) const BLEMISH_SECTION: Section = Section {
                 control!(retouch_frown_wrinkles, "祛川字纹", ["face_wrinkles"]),
                 control!(retouch_crow_feet, "祛眼周纹", ["face_wrinkles"]),
                 control!(retouch_nasal_wrinkles, "祛鼻背纹", ["face_wrinkles"]),
-                control!(retouch_nasolabial_folds, "祛法令纹", ["face_wrinkles"], children: &[
-                    control!(retouch_nasolabial_folds_left, "祛法令纹-左", ["face_wrinkles"]),
-                    control!(retouch_nasolabial_folds_right, "祛法令纹-右", ["face_wrinkles"]),
+                control!(retouch_nasolabial_folds, "祛法令纹", ["face_wrinkles"], pair_role: PairRole::Maximum, children: &[
+                    control!(retouch_nasolabial_folds_left, "祛法令纹-左", ["face_wrinkles"], pair_role: PairRole::Member),
+                    control!(retouch_nasolabial_folds_right, "祛法令纹-右", ["face_wrinkles"], pair_role: PairRole::Member),
                 ]),
                 control!(retouch_cheek_wrinkles, "祛脸颊纹", ["face_wrinkles"]),
                 control!(retouch_marionette_lines, "祛木偶纹", ["face_wrinkles"]),
@@ -114,7 +113,7 @@ pub(super) const SKIN_SECTION: Section = Section {
     default_open: true,
     extra_reset: &[
         control!(retouch_neutral_gray, "中性灰磨皮（旧）", []),
-        control!(keep_texture, "质感保留（旧）", [], default: 50., modifier_only: true),
+        control!(keep_texture, "质感保留（旧）", [], modifier_only: true),
         control!(face_skin_uniform, "肤色统一（旧）", []),
     ],
     groups: &[
@@ -122,9 +121,9 @@ pub(super) const SKIN_SECTION: Section = Section {
             super::NEUTRAL_GRAY_GROUP,
             &[
                 control!(skin_smooth, "中性灰平整（脸部）", []),
-                control!(neutral_gray_stereoscopic, "中性灰立体（脸部）", [], children: &[
-                    control!(retouch_feature_lighting, "五官", []),
-                    control!(retouch_contour_lighting, "轮廓", []),
+                control!(neutral_gray_stereoscopic, "中性灰立体（脸部）", [], linkage: Linkage::Stereo, children: &[
+                    control!(retouch_feature_lighting, "五官", [], modifier_only: true),
+                    control!(retouch_contour_lighting, "轮廓", [], modifier_only: true),
                 ]),
                 control!(
                     retouch_body_neutral_gray,
@@ -142,22 +141,20 @@ pub(super) const SKIN_SECTION: Section = Section {
                         face_hl_high,
                         "高频",
                         [],
-                        default: 50.,
                         modifier_only: true,
                         hint: Some("50 为中性点（高频毛孔不增不减）；低于 50 柔化毛孔，高于 50 增强质感。默认 50")
                     ),
-                    control!(face_hl_low, "低频", [], default: 50., modifier_only: true),
+                    control!(face_hl_low, "低频", [], modifier_only: true),
                 ]),
                 control!(retouch_body_hlsmooth, "高低频磨皮（身体）", [], children: &[
                     control!(
                         body_hl_high,
                         "高频",
                         [],
-                        default: 50.,
                         modifier_only: true,
                         hint: Some("50 为中性点（高频纹理不增不减）；低于 50 进一步抹平，高于 50 增强纹理。默认 50")
                     ),
-                    control!(body_hl_low, "低频", [], default: 50., modifier_only: true),
+                    control!(body_hl_low, "低频", [], modifier_only: true),
                 ]),
                 control!(face_moisturize, "水润磨皮（脸部）", []),
                 control!(body_moisturize, "水润磨皮（身体）", []),

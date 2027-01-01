@@ -4,7 +4,7 @@ use pm_ai::{analyzer::PhotoAnalysis, retouch_endpoint::SourceMask};
 #[cfg(test)]
 use pm_engine::crop::CropFrame;
 use pm_engine::crop::SourceSize;
-use pm_render_contract::semantics::{BANK_STRIDE, DENSE_SLOTS, PERSON_SLOTS, SEMANTICS_PER_SLOT};
+use pm_render_contract::semantics::{ActiveFace, BANK_STRIDE, DENSE_SLOTS, PERSON_SLOTS, SEMANTICS_PER_SLOT};
 
 mod affine;
 mod bounds;
@@ -40,9 +40,11 @@ pub(super) use skin_db::SkinDbStage;
 mod sxb_v2;
 pub(super) use sxb_v2::SxbV2;
 mod wrinkles_323;
-pub(super) use wrinkles_323::{Wrinkle323Zone, Wrinkles323Stage};
+pub(super) use wrinkles_323::{Wrinkle323Zone, WrinkleMaterial, Wrinkles323Stage};
 pub(crate) use wrinkles_323::clear_shared_cache as clear_wrinkles323_shared_cache;
 mod mask_cache;
+mod native_patches;
+pub(super) use native_patches::NativePatches;
 mod occlusion;
 pub(super) use flyaway::refine_flyaways;
 pub(crate) mod preprocess;
@@ -62,14 +64,12 @@ pub(super) use delta::{
     wrinkle_roi_key, wrinkle_stage_prefix_hash, CachedFeatureDelta512, QYG_GLINT_ACT_HI,
     QYG_GLINT_ACT_LO, QYG_GLINT_ATTENUATION,
 };
-#[allow(unused_imports)]
-pub(super) use source_crop::{resize_base_roi, resized_source_for_stage};
 pub(super) use textured::Textured;
-use crate::retouch::registry::{is_tiled_stage, StageId};
+use crate::retouch::registry::StageId;
 
 fn makeup_field(
     analysis: &PhotoAnalysis,
-    active_face: f32,
+    active_face: ActiveFace,
     decoded: Option<&pm_engine::DecodedImage>,
 ) -> Vec<f32> {
     let field = crate::retouch::makeup_protect::makeup_field(analysis, active_face, decoded);
@@ -87,10 +87,7 @@ pub(super) fn empty_preview_roi(cache: &mut Cache, roi: Roi, edge: usize) -> Res
 }
 
 pub(crate) fn features_enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
-    released_degrees(p, dir)
-        .iter()
-        .enumerate()
-        .any(|(i, &d)| d != 0.0 && !is_tiled_stage(i))
+    released_degrees(p, dir).iter().any(|&d| d != 0.0)
 }
 pub(super) fn shape_warp_active(p: &AdjustParams) -> bool {
     crate::masks::liquify_params_from_adjust(p).any_active()
@@ -225,9 +222,11 @@ pub(crate) struct Context {
     projection_error: std::sync::Mutex<Option<String>>,
     makeup_protect: bool,
     makeup_proxy: Vec<f32>,
+    beard_proxy: Vec<u8>,
     warp_active: bool,
     heads: Vec<Roi>,
     blemish_visible_heads: std::sync::OnceLock<Vec<Roi>>,
+    protected_skin_heads: std::sync::OnceLock<Vec<Roi>>,
     plump_heads: std::sync::OnceLock<Vec<Roi>>,
     makeup_removal_heads: std::sync::OnceLock<Vec<Roi>>,
     wrinkle_heads: std::sync::OnceLock<Vec<Roi>>,
@@ -268,16 +267,8 @@ pub(crate) struct Context {
     pub(in crate::retouch) role_policy: pm_ai::person_role::RoleBeautyPolicy,
     pub(in crate::retouch) face_roles: Vec<pm_ai::person_role::PersonRolePrediction>,
     clothes: std::sync::OnceLock<Vec<Roi>>,
-    /// Background-built preview skin masks; consumed once by the matching foreground request.
-    prebuilt_skin: std::sync::Mutex<Option<PrebuiltSkinMasks>>,
 }
 
-pub(super) struct PrebuiltSkinMasks {
-    width: u32,
-    height: u32,
-    active_face_bits: u32,
-    masks: [Option<Pixels>; 2],
-}
 impl Context {
     #[inline]
     fn orientation(&self) -> pm_render_contract::orientation::Orientation {
@@ -286,6 +277,10 @@ impl Context {
 
     pub(in crate::retouch) fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    pub(in crate::retouch) fn protection_bytes(&self) -> u64 {
+        (self.makeup_proxy.capacity() * std::mem::size_of::<f32>() + self.beard_proxy.capacity()) as u64
     }
 
     #[inline]
@@ -357,7 +352,7 @@ impl Context {
         &self.analysis.local_tone_bank.as_deref().unwrap()[offset..][..SEMANTICS_PER_SLOT]
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn new(
         analysis: Arc<PhotoAnalysis>,
         p: &AdjustParams,
@@ -373,7 +368,6 @@ impl Context {
         optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
         decoded: Option<&pm_engine::DecodedImage>,
     ) -> Result<Self> {
-        validate_feature_geometry(p)?;
         let bank = analysis.bank().context("当前局部精修模型需要有效的人像语义蒙版，请重新执行AI分析")?;
         let w = analysis.proxy_width as usize;
         let slots = (0..bank.slots()).map(|slot| {
@@ -396,9 +390,10 @@ impl Context {
             .map_err(|e| anyhow!(e))?;
         #[cfg(not(test))]
         let _ = crop;
+        let active_face = p.face_selection()?;
         let makeup_protect = p.makeup_protect > 0.5;
         let makeup_proxy = if makeup_protect {
-            makeup_field(&analysis, p.active_face, decoded)
+            makeup_field(&analysis, active_face, decoded)
         } else {
             Vec::new()
         };
@@ -426,9 +421,11 @@ impl Context {
             projection_error: std::sync::Mutex::new(None),
             makeup_protect,
             makeup_proxy,
+            beard_proxy: Vec::new(),
             warp_active,
             heads: vec![],
             blemish_visible_heads: std::sync::OnceLock::new(),
+            protected_skin_heads: std::sync::OnceLock::new(),
             plump_heads: std::sync::OnceLock::new(),
             makeup_removal_heads: std::sync::OnceLock::new(),
             wrinkle_heads: std::sync::OnceLock::new(),
@@ -465,12 +462,17 @@ impl Context {
             hair_parts: std::sync::OnceLock::new(),
             hair_halos: std::sync::OnceLock::new(),
             owner_bounds,
-            active_face: (p.active_face >= 0.0).then_some(p.active_face as i32),
+            active_face: active_face.index().map(|id| id as i32),
             role_policy,
             face_roles,
             clothes: std::sync::OnceLock::new(),
-            prebuilt_skin: std::sync::Mutex::new(None),
         };
+        if crate::retouch::makeup_protect::beard_enabled(p) {
+            let selected = crate::retouch::makeup_protect::beard_slots(
+                &context.analysis, |id| context.face_selected(id),
+            );
+            context.beard_proxy = crate::retouch::makeup_protect::beard_field(&context.analysis, selected);
+        }
         let head_exp = if warp_active { 1.55 } else { 1.4 };
         let full_head_exp = if warp_active { 1.95 } else { 1.8 };
         let hair_exp = if warp_active { 1.45 } else { 1.35 };

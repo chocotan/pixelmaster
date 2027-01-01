@@ -1,6 +1,6 @@
 //! Sparse IO addresses are emitted by the unchanged production samplers on GPU.
 use super::{
-    gpu::{Address, Upload, WindowGpu},
+    gpu::{Address, Upload, WindowGpu, REQUEST_BYTES},
     input::gather,
     SourceWindow, StreamEpoch, StreamInputs,
 };
@@ -163,9 +163,9 @@ fn sparse_io(
     read: &mut impl FnMut(SourceWindow, &mut [u8]) -> Result<()>,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
-    ensure!(requests.len() % 40 == 0, "invalid GPU request byte count");
-    let mut order = Vec::with_capacity(requests.len() / 40 * taps);
-    for (pixel, p) in requests.chunks_exact(40).enumerate() {
+    ensure!(requests.len() % REQUEST_BYTES == 0, "invalid GPU request byte count");
+    let mut order = Vec::with_capacity(requests.len() / REQUEST_BYTES * taps);
+    for (pixel, p) in requests.chunks_exact(REQUEST_BYTES).enumerate() {
         for tap in 0..taps {
             let offset = (first_slot + tap) * 8;
             let x = u32::from_ne_bytes(p[offset..offset + 4].try_into()?);
@@ -181,7 +181,7 @@ fn sparse_io(
         }
     }
     order.sort_unstable_by_key(|r| r.0);
-    let mut output = vec![0; requests.len() / 40 * taps * bpp];
+    let mut output = vec![0; requests.len() / REQUEST_BYTES * taps * bpp];
     let mut first = 0;
     while first < order.len() {
         check()?;

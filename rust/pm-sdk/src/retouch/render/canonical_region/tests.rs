@@ -130,24 +130,15 @@ fn half_strength_fit_zoom_pan_and_original_toggle_share_nonzero_canonical_layers
         let strengths = released_degrees(&recipe.params, session.config.retouch_models_dir.as_deref());
         let sub = SparseSubParams::from_params(&recipe.params);
         let cache = session.retouch.caches[View::Preview.slot()].as_mut().unwrap();
-        let cw = cache.base.width;
         let ch = cache.base.height;
         cache.features = Some(features::Context::new(
             session.doc.analysis.clone().unwrap(), &recipe.params, canonical_extent,
         )?);
         for id in [StageId::FaceBlemish, StageId::FaceTexturedSmooth, StageId::NasolabialFolds] {
-            let data = if id.is_tiled() {
-                let endpoint: Vec<f32> = cache.base.rgba.chunks_exact(4).enumerate().flat_map(|(i, px)| {
-                    let amount = if (512..1536).contains(&(i as u32 % cw)) { 20.0 + id.index() as f32 * 5.0 } else { 0.0 };
-                    [px[0], px[1], px[2]].map(|value| (value as f32 + amount) / 255.0)
-                }).collect();
-                StageData::Full(Pixels::Memory(endpoint.into()))
-            } else {
-                StageData::Sparse(vec![SparseDeltaPatch {
-                    rect: [512, 0, 1536, ch], delta: vec![0.04; (1024 * ch * 3) as usize],
-                    body_mask: None, wocan_mask: None, multihead_masks: None, high_freq_rgb: None,
-                }])
-            };
+            let data = StageData::Sparse(vec![SparseDeltaPatch {
+                rect: [512, 0, 1536, ch], delta: vec![0.04; (1024 * ch * 3) as usize],
+                body_mask: None, wocan_mask: None, multihead_masks: None, high_freq_rgb: None,
+            }]);
             cache.stages[id.index()] = Some(Stage::new(
                 feature_upstream_for_view_mode_sub(&strengths, sub, id.index(), View::Preview, true), data,
             ));

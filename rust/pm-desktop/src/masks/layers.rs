@@ -1,3 +1,4 @@
+use crate::shortcuts::CommandId as Cmd;
 use super::{
     adjustments, custom_record, edit::Edit, key, name, targets, widgets::*, CustomMaskDocument,
     CustomMaskSlot, Masks, Scope, AI_RECORDS, SLOTS,
@@ -46,17 +47,12 @@ impl Masks {
         } else {
             records.len().max(active.len())
         };
-        let title = if self.scope == Scope::Custom {
-            if is_en() {
-                format!("AI Masks ({})", records.len())
-            } else {
-                format!("已添加 AI 蒙版 ({})", records.len())
-            }
-        } else if is_en() {
-            format!("Active Masks ({total_count})")
+        let heading = if self.scope == Scope::Custom {
+            tr("已添加 AI 蒙版")
         } else {
-            format!("已添加蒙版 ({total_count})")
+            tr("已添加蒙版")
         };
+        let title = format!("{heading} ({total_count})");
         label(ui, header, &title, 11., palette.secondary);
         if button(
             ui,
@@ -75,15 +71,9 @@ impl Masks {
             // mask produces 0.0 px total scroll height delta even at the bottom of the panel.
             let empty_row = row(ui, 28.);
             let msg = if self.scope == Scope::Custom {
-                if is_en() {
-                    "No AI masks added yet"
-                } else {
-                    "暂无已添加的 AI 蒙版"
-                }
-            } else if is_en() {
-                "Adjusted masks appear here"
+                tr("暂无已添加的 AI 蒙版")
             } else {
-                "调整上方参数后将自动记录到此处"
+                tr("调整上方参数后将自动记录到此处")
             };
             label(ui, empty_row, msg, 10.5, caption(palette));
             return;
@@ -141,8 +131,7 @@ impl Masks {
                 if visible { "" } else { "eye-off" },
                 galley,
                 style,
-            )
-            .on_hover_text(tr_str(&title).as_ref());
+            );
             if modified {
                 ui.painter().circle_filled(
                     select_rect.right_top() + vec2(-4., 5.),
@@ -159,9 +148,9 @@ impl Masks {
             }
             if removable {
                 let tip = if record < AI_RECORDS {
-                    "重置并移除该 AI 蒙版 (Ctrl+Z 可撤销)"
+                    "重置并移除该 AI 蒙版"
                 } else {
-                    "删除自定义蒙版 (Ctrl+Z 可撤销)"
+                    "删除自定义蒙版"
                 };
                 if action(ui, end(rect, 22.), "minus", tip).clicked() {
                     remove = Some(record);
@@ -214,15 +203,7 @@ impl Masks {
         );
         let menu = action(ui, end(header, 24.), "ellipsis", "蒙版菜单");
         popup(ui, &menu, |ui| {
-            if menu_item(
-                ui,
-                if self.effective_overlay() {
-                    "隐藏红色叠加 (O)"
-                } else {
-                    "显示红色叠加 (O)"
-                },
-                true,
-            ) {
+            if overlay_menu_item(ui, self.effective_overlay()) {
                 self.toggle_overlay();
             }
             if menu_item(ui, "删除当前蒙版", current.is_some()) {
@@ -236,7 +217,7 @@ impl Masks {
         line(ui);
         ui.add_space(10.);
         let base = row(ui, 36.);
-        let response = hit(ui, base).on_hover_text(tr("返回全图调色"));
+        let response = hit(ui, base);
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
@@ -373,7 +354,13 @@ impl Masks {
                 palette.accent,
             );
         }
-        if hit(ui, title).on_hover_text(tr_str(name).as_ref()).clicked() {
+        let response = hit(ui, title);
+        let response = if text_rect.right() > title.right() {
+            response.on_hover_text(tr_str(name).as_ref())
+        } else {
+            response
+        };
+        if response.clicked() {
             self.select_record(record);
         }
         if hovered {
@@ -440,15 +427,7 @@ impl Masks {
         let mut rename = action(ui, b.translate(vec2(-24., 0.)), "pencil", "重命名蒙版").clicked();
         let menu = action(ui, b, "ellipsis", "图层操作菜单");
         popup(ui, &menu, |ui| {
-            if menu_item(
-                ui,
-                if self.effective_overlay() {
-                    "隐藏红色叠加"
-                } else {
-                    "显示红色叠加"
-                },
-                true,
-            ) {
+            if overlay_menu_item(ui, self.effective_overlay()) {
                 self.toggle_overlay();
             }
             if menu_item(ui, "复制蒙版图层", free) {
@@ -492,7 +471,16 @@ fn popup(ui: &Ui, menu: &egui::Response, show: impl FnOnce(&mut Ui)) {
     });
 }
 
+fn overlay_menu_item(ui: &mut Ui, shown: bool) -> bool {
+    let text = if shown { tr("隐藏蒙版叠加") } else { tr("显示蒙版叠加") };
+    menu_item_with_key(ui, text, true, Some(Cmd::MaskOverlay))
+}
+
 fn menu_item(ui: &mut Ui, text: &str, enabled: bool) -> bool {
+    menu_item_with_key(ui, text, enabled, None)
+}
+
+fn menu_item_with_key(ui: &mut Ui, text: &str, enabled: bool, key: Option<Cmd>) -> bool {
     let palette = Palette::get(ui.ctx());
     let r = row(ui, 28.);
     let mut child = ui.new_child(UiBuilder::new().max_rect(r));
@@ -507,9 +495,15 @@ fn menu_item(ui: &mut Ui, text: &str, enabled: bool) -> bool {
     if resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(r, 4, palette.hover);
     }
+    let mut bounds = r.shrink2(vec2(10., 0.));
+    if let Some(command) = key.filter(|_| enabled) {
+        ui.painter().text(bounds.right_center(), Align2::RIGHT_CENTER, command.label(),
+            FontId::proportional(11.), palette.subtle);
+        bounds.max.x -= 20.;
+    }
     label(
         &child,
-        r.shrink2(vec2(10., 0.)),
+        bounds,
         text,
         11.,
         if text.starts_with("删除") {

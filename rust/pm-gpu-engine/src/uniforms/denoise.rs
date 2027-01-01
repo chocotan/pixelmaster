@@ -1,4 +1,4 @@
-//! S2 values map directly to graph/common.h and tone_color.cpp (no slider remapping).
+//! S2 controls use editor slider units.
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -10,7 +10,7 @@ pub struct DenoiseParams {
     pub color_detail: f32,
     pub color_smoothness: f32,
     pub dehaze: f32,
-    /// Source-analysis high-percentile EV (Halide parameter 170), not a slider.
+    /// Source-analysis high-percentile EV, measured before slider adjustments.
     pub tone_high_ev: f32,
     /// Top-left of the output inside the sampled input, including its S1 halo.
     pub input_origin: [u32; 2],
@@ -31,30 +31,6 @@ impl DenoiseParams {
             || self.padding[1] != 0
     }
 
-    /// Mirrors finite_or_zero(params(index)) at the Halide boundary.
-    pub fn from_halide(values: &[f32; 1920], input_origin: [u32; 2]) -> Self {
-        let p = |i: usize| {
-            let v = values[i];
-            if v.is_finite() && v.abs() <= 65504.0 {
-                v
-            } else {
-                0.0
-            }
-        };
-        Self {
-            luminance_amount: p(147),
-            chroma_amount: p(150),
-            luminance_detail: p(1727),
-            luminance_contrast: p(1728),
-            color_detail: p(1729),
-            color_smoothness: p(1730),
-            dehaze: p(145),
-            tone_high_ev: p(170),
-            input_origin,
-            padding: [0; 2],
-        }
-    }
-
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             [
@@ -69,7 +45,7 @@ impl DenoiseParams {
             ]
             .iter()
             .all(|v| v.is_finite() && v.abs() <= 65504.0),
-            "S2 parameters must be finite and inside the Halide f16 domain"
+            "S2 parameters must be finite and representable as finite f16 values"
         );
         Ok(())
     }

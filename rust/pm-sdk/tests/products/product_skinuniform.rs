@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::RgbaImage;
-use pm_sdk::{ExportOptions, Recipe};
+use pm_sdk::Recipe;
 use serde_json::json;
 use std::path::Path;
 
@@ -158,16 +158,7 @@ fn solo(out: &Path) -> Result<()> {
     let neutral = qa::preview(&mut s, &Recipe::default(), w.max(h))?;
     let preview = qa::preview(&mut s, &r, w.max(h))?;
     let file = out.join("export.png");
-    s.export(
-        &r,
-        ExportOptions {
-            path: file.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let export = image::open(file)?.into_rgba8();
+    let export = qa::export_png(&mut s, &r, &file)?;
     let changed = neutral
         .pixels()
         .zip(preview.pixels())

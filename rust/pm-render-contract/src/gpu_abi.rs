@@ -210,6 +210,16 @@ impl WarpProtectMask {
     pub const SEM_GLASSES: Self = Self(1 << 7);
     pub const SEM_BROWS: Self = Self(1 << 8);
     pub const SEM_BG: Self = Self(1 << 9);
+
+    /// Order of the three ellipse rows following the analytic table header.
+    pub const ZONES: [Self; 3] = [Self::EYES, Self::NOSE, Self::MOUTH];
+    pub const ELLIPSES: Self = Self::EYES.union(Self::NOSE).union(Self::MOUTH);
+    pub const SEMANTIC: Self = Self::SEM_TEETH
+        .union(Self::SEM_EYES)
+        .union(Self::SEM_HEAD)
+        .union(Self::SEM_GLASSES)
+        .union(Self::SEM_BROWS)
+        .union(Self::SEM_BG);
 }
 
 /// S6 selection in flags.zw (low word first). Zero means all; the first bit outside
@@ -262,16 +272,20 @@ impl MakeupSlotMask {
 /// Constants for Mode B analytic facial warp anchor tables (`pm-ai::warp` and `aux_warp_analytic.wgsl`).
 pub mod warp_mode_b {
     pub const ROWS_PER_FACE: usize = 64;
-    pub const HEADER_ROWS: usize = 4;
+    pub type AnchorTable = [[f32; 4]; ROWS_PER_FACE];
+    pub const HEADER_ROWS: usize = 1 + super::WarpProtectMask::ZONES.len();
     pub const MAX_OPS: usize = 28;
+    pub const ROWS_PER_OP: usize = 2;
     pub const SENTINEL: f32 = -10.0;
     pub const SENTINEL_THRESHOLD: f32 = -5.0;
     pub const OP_SCALE: f32 = 1.0;
     pub const OP_PUSH: f32 = 2.0;
     pub const OP_ROTATE: f32 = 3.0;
     pub const OP_ANISO_SCALE: f32 = 4.0;
-    pub const PROTECT_ELLIPSE_INNER_R2: f32 = 0.92 * 0.92;
-    pub const PROTECT_ELLIPSE_OUTER_R2: f32 = 1.42 * 1.42;
+    // Keep the literal squared radii used by both samplers. Multiplying
+    // 1.42 twice in f32 rounds the outer boundary one ULP lower.
+    pub const PROTECT_ELLIPSE_INNER_R2: f32 = 0.8464;
+    pub const PROTECT_ELLIPSE_OUTER_R2: f32 = 2.0164;
     pub const PROTECT_SOFT_STRENGTH: f32 = 0.65;
     pub const SCALE_CLAMP: f32 = 0.25;
     pub const PUSH_UV_CLAMP: f32 = 0.40;
@@ -412,7 +426,13 @@ pub fn emit_wgsl_abi_header() -> String {
         FaceMaskChannel::UnderEyePouch as u32,
     );
 
-    // 3. Makeup slot mask sentinels, low word first as in Params.flags.zw.
+    // 3. Makeup sampling and slot mask sentinels, low word first as in Params.flags.zw.
+    use crate::eye_highlight;
+    push_u32(&mut out, "PM_EYE_HIGHLIGHT_ROI", eye_highlight::EYE_HIGHLIGHT_ROI as u32);
+    push_u32(&mut out, "PM_SILKWORM_CURVE_WORDS", eye_highlight::SILKWORM_CURVE_WORDS as u32);
+    push_f32(&mut out, "PM_IRIS_SHARPEN_SCALE", eye_highlight::IRIS_SHARPEN_SCALE);
+    push_f32(&mut out, "PM_IRIS_SHARPEN_MIN_PX", eye_highlight::IRIS_SHARPEN_MIN_PX);
+    push_f32(&mut out, "PM_IRIS_SHARPEN_MAX_PX", eye_highlight::IRIS_SHARPEN_MAX_PX);
     for (name, mask) in [
         ("PM_MAKEUP_SLOT_MASK_ALL", MakeupSlotMask::All),
         ("PM_MAKEUP_SLOT_MASK_ALL_BITS", MakeupSlotMask::Selected(MakeupSlotMask::ALL_SLOTS_BITS)),

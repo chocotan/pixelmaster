@@ -1,7 +1,8 @@
+use crate::passes::compute;
 use super::*;
 impl TonePass {
     /// Input and output are linear sRGB; alpha passes through. S7 owns final encoding.
-    /// SDR display luma limiting and RAW sigmoid are part of S5, as in Halide.
+    /// S5 applies the SDR display luma limit and the RAW sigmoid.
     pub fn encode(
         &self,
         device: &wgpu::Device,
@@ -180,14 +181,11 @@ impl TonePass {
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("S5 tone bindings"), layout: &self.layout, entries: &entries,
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("S5 tone exposure local"),
-            timestamp_writes: None,
-        });
         let detail = aux.local_controls.is_some() || params.detail[..3].iter().any(|&v| v != 0.0);
-        pass.set_pipeline(&self.pipelines[usize::from(detail)]);
-        pass.set_bind_group(0, &bindings, &[]);
-        pass.dispatch_workgroups(output.width().div_ceil(8), output.height().div_ceil(8), 1);
+        compute::dispatch(
+            encoder, &self.pipelines[usize::from(detail)], &bindings, Some("S5 tone exposure local"),
+            compute::groups_8x8([output.width(), output.height()]),
+        );
         Ok(())
     }
 }

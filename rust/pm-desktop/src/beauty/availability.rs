@@ -141,7 +141,7 @@ pub fn sanitize_active_face(
     params: &mut AdjustParams,
     _summary: Option<&pm_sdk::AnalysisSummary>,
 ) -> bool {
-    if pm_render_contract::semantics::ActiveFace::try_from(params.active_face).is_ok() {
+    if params.face_selection().is_ok() {
         return false;
     }
     params.active_face = -1.0;

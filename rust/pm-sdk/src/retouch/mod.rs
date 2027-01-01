@@ -25,6 +25,7 @@ pub(crate) use features::clear_wrinkles323_shared_cache;
 mod gpu_compose;
 mod guards;
 mod keys;
+type CompositionKey = [u32; 24];
 mod l3_transfer;
 pub(crate) mod model_pool;
 pub(crate) mod makeup_protect;
@@ -40,8 +41,6 @@ pub(crate) mod registry;
 pub(crate) mod role_routing;
 mod request;
 mod request_cache;
-#[cfg(test)]
-pub(crate) use request_cache::RequestCacheWriteStats;
 pub(crate) use request_cache::SparseDeltaPersistence;
 mod snapshot;
 mod stash;
@@ -65,9 +64,11 @@ pub(in crate::retouch) use keys::{feature_delta_key, feature_upstream_for_view, 
 #[cfg(test)]
 pub(super) use keys::feature_upstream_for_view_mode;
 pub(in crate::retouch) use keys::feature_upstream_for_view_mode_sub;
-pub(super) use keys::{proven_noop_scope_digest, RamTiledStageKey, TiledBlockKey};
+pub(super) use keys::proven_noop_scope_digest;
+#[cfg(test)]
+pub(in crate::retouch) use keys::TiledBlockKey;
 pub(in crate::retouch) use keys::{
-    compose_sub_key, dependency_bits, feature_delta_key_sub, future_tiled_halo, FeatureDeltaKey,
+    compose_sub_key, dependency_bits, feature_delta_key_sub, FeatureDeltaKey,
     StageQuality,
 };
 #[cfg(test)]
@@ -88,8 +89,10 @@ use params::{
 #[cfg(test)]
 pub(in crate::retouch) use pixels::ensure_composed_l2;
 pub(in crate::retouch) use pixels::{
-    ensure_base_rgb_f32, ensure_composed_l2_arc, Gpu512Batch, Pixels, Stage, StageData,
+    ensure_base_rgb_f32, ensure_composed_l2_arc, Gpu512Batch, Stage, StageData,
 };
+#[cfg(test)]
+pub(in crate::retouch) use pixels::Pixels;
 pub(super) use pixels::SparseDeltaPatch;
 pub(super) use stash::{CachedLiveL3, DraftL1L2Cache, InteractiveWarpBase};
 use stash::StashedPhotoRetouch;
@@ -102,8 +105,8 @@ pub(crate) use registry::stage_exec_pos;
 #[cfg(test)]
 pub(crate) use registry::{consolidate_disjoint_domain_batches, stage_warp_footprint};
 pub(crate) use registry::{
-    has_active_earlier_dep, is_tiled_stage, stage_domains,
-    DomainMask, ExecKind, SkinMaskSlot, StageId, WarpZoneMask, COUNT,
+    has_active_earlier_dep, stage_domains,
+    DomainMask, StageId, WarpZoneMask, COUNT,
     EXEC_ORDER, STAGE_SPECS,
 };
 #[cfg(test)]
@@ -113,16 +116,18 @@ pub(crate) use render::fit_frame;
 pub(crate) use render::{full_preview, preview_dimensions, render_full_base};
 use stages::*;
 
+// These values remain part of the persistent ROI execution-contract digest.
 const CORE: u32 = 512;
-// Keep pooling grids aligned and supply context beyond this fixed U-Net's receptive radius.
 const HALO: u32 = 160;
+// ROI stages operate on the requested region without whole-frame model padding.
+const ROI_STAGE_HALO: u32 = 0;
 const PREVIEW_EDGE: u32 = 2048;
 pub(crate) const REGION_EDGE: u32 = 1536;
 const L2_COMPOSED_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const REGION_CACHE_LIMIT: usize = 16;
 const FEATURE_DELTA_CACHE_LIMIT: usize = 64;
+#[cfg(test)]
 const TILED_BLOCK_CACHE_LIMIT: usize = 64;
-const RAM_TILED_STAGE_MAX_BYTES: usize = 224 * 1024 * 1024;
 const DELTA_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 #[cfg(test)]
@@ -199,22 +204,23 @@ pub(crate) struct RetouchRuntime {
     partial_feature_deltas: HashMap<FeatureDeltaKey, Vec<features::CachedFeatureDelta512>>,
     feature_delta_order: std::collections::VecDeque<FeatureDeltaKey>,
     pub(super) raw_wrinkles_512: HashMap<u64, Vec<f32>>,
+    #[cfg(test)]
     pub(super) tiled_block_cache: HashMap<TiledBlockKey, Arc<Vec<f32>>>,
+    #[cfg(test)]
     pub(super) tiled_block_order: std::collections::VecDeque<TiledBlockKey>,
-    pub(super) ram_tiled_stage_cache: HashMap<RamTiledStageKey, Arc<Vec<f32>>>,
-    pub(super) ram_tiled_stage_order: std::collections::VecDeque<RamTiledStageKey>,
-    pub(super) ram_tiled_stage_bytes: usize,
     pub(super) draft_l1_l2_cache: Option<DraftL1L2Cache>,
     pub(super) cached_live_l3: Option<CachedLiveL3>,
     pub(super) cached_display_source: Option<CachedLiveL3>,
-    pub(super) last_interactive_l2_sig: Option<(String, [f32; COUNT], [u32; 24], u32)>,
+    pub(super) last_interactive_l2_sig: Option<(String, [f32; COUNT], CompositionKey, u32)>,
     pub(super) interactive_warp_base: Option<InteractiveWarpBase>,
     // At most one exact canonical pair per active photo. Never an export or model input.
     zoom_material: Option<Arc<render::ZoomMaterial>>,
     stage_coverages: HashMap<String, [Option<pm_render_contract::StageCoverage>; COUNT]>,
     l1_snapshots: HashMap<String, AdjustParams>,
-    makeup_protect_masks: HashMap<String, (u64, Arc<Vec<f32>>)>,
-    gpu_bridge: Option<Arc<dyn GpuDeltaAtlasBridge>>,
+    makeup_protect_masks: gpu_compose::ProtectionCache,
+    // Keep the public registration alive until replacement or runtime drop.
+    // The current compositor does not dispatch through this optional bridge.
+    _gpu_bridge: Option<Arc<dyn GpuDeltaAtlasBridge>>,
     photo_l2_lru: Vec<StashedPhotoRetouch>,
     vram_strategy: Arc<dyn VramBudgetStrategy>,
     last_model_digests: [Option<([u8; 32], Option<[u8; 32]>)>; COUNT],
@@ -235,11 +241,10 @@ macro_rules! init_retouch_runtime {
             partial_feature_deltas: HashMap::new(),
             feature_delta_order: std::collections::VecDeque::new(),
             raw_wrinkles_512: HashMap::new(),
+            #[cfg(test)]
             tiled_block_cache: HashMap::new(),
+            #[cfg(test)]
             tiled_block_order: std::collections::VecDeque::new(),
-            ram_tiled_stage_cache: HashMap::new(),
-            ram_tiled_stage_order: std::collections::VecDeque::new(),
-            ram_tiled_stage_bytes: 0,
             draft_l1_l2_cache: None,
             cached_live_l3: None,
             cached_display_source: None,
@@ -249,7 +254,7 @@ macro_rules! init_retouch_runtime {
             stage_coverages: HashMap::new(),
             l1_snapshots: HashMap::new(),
             makeup_protect_masks: HashMap::new(),
-            gpu_bridge: None,
+            _gpu_bridge: None,
             photo_l2_lru: Vec::new(),
             vram_strategy: $vram_strategy,
             last_model_digests: [None; COUNT],
@@ -268,17 +273,13 @@ impl Default for RetouchRuntime {
 }
 
 impl RetouchRuntime {
+    #[cfg(feature = "wgpu-backend")]
     pub(crate) fn with_strategy(vram_strategy: Arc<dyn VramBudgetStrategy>) -> Self {
         init_retouch_runtime!(vram_strategy)
     }
 
     pub(crate) fn set_gpu_bridge(&mut self, bridge: Option<Arc<dyn GpuDeltaAtlasBridge>>) {
-        self.gpu_bridge = bridge;
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn gpu_bridge(&self) -> Option<&Arc<dyn GpuDeltaAtlasBridge>> {
-        self.gpu_bridge.as_ref()
+        self._gpu_bridge = bridge;
     }
 
     fn coverage_for(&self, cache_key: &str, stage: usize) -> Option<pm_render_contract::StageCoverage> {
@@ -292,6 +293,11 @@ impl RetouchRuntime {
     }
 
     fn clear_cache_metadata(&mut self, cache_key: &str) {
+        // Preview, comparison and a full-size region can share a material
+        // identity. Never remove the last proof of coverage from a live view.
+        if self.caches.iter().flatten().chain(&self.region_caches).any(|c| c.key == cache_key) {
+            return;
+        }
         self.stage_coverages.remove(cache_key);
         self.l1_snapshots.remove(cache_key);
         self.makeup_protect_masks.remove(cache_key);
@@ -335,7 +341,7 @@ impl RetouchRuntime {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "wgpu-backend"))]
     pub(crate) fn has_active_preview_cache(&self) -> bool {
         self.caches[View::Preview.slot()].is_some()
     }
@@ -407,10 +413,11 @@ struct Cache {
     base: Frame,
     stages: [Option<Stage>; COUNT],
     features: Option<features::Context>,
+    #[cfg(test)]
     skin_masks: [Option<Pixels>; 2],
     composed_l2_id: u64,
-    composed_l2: Option<Box<([f32; COUNT], [u32; 24], u32, Arc<[u8]>)>>,
-    composed_l2_prefix: Option<Box<([f32; COUNT], [u32; 24], usize, Vec<f32>)>>,
+    composed_l2: Option<Box<([f32; COUNT], CompositionKey, u32, Arc<[u8]>)>>,
+    composed_l2_prefix: Option<Box<([f32; COUNT], CompositionKey, usize, Vec<f32>)>>,
     /// Materialized `base` flat RGB f32 buffer for fast zero-dep ROI cropping & unified cascade.
     base_rgb_f32: Option<Vec<f32>>,
     /// Shared resized ROI RGB inputs `(rect, edge) -> SourceRgb` for zero-dependency stages.

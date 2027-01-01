@@ -1,4 +1,6 @@
 //! Reusable beauty panel widgets: pills, chips, swatches, preset grids, and controls.
+mod bilateral;
+
 use super::{
     availability::AvailabilityContext,
     presets::{
@@ -7,7 +9,7 @@ use super::{
     },
     schema::{
         effective_makeup_v2, mutate_makeup_v2, Control, Kind, MakeupLayerKind,
-        DEFAULT_SKIN_PICKER_RGB, MAKEUP_V2_BLUSH_IDS, MAKEUP_V2_CONTACT_IDS,
+        reset_skin_picker_rgb, skin_picker_rgb_modified, MAKEUP_V2_BLUSH_IDS, MAKEUP_V2_CONTACT_IDS,
         MAKEUP_V2_LEGACY_LIP_IDS, MAKEUP_V2_THEME_IDS,
     },
 };
@@ -111,7 +113,12 @@ fn render_children(
     let mut changed = None;
     for child in parent.children {
         let block = avail.child_unavailable(child, p, parent_reason);
-        if control(ui, avail, child, p, block.as_deref(), comparing, None) {
+        if let Some(pair) = child.bilateral_pair(p) {
+            let edit = ui.push_id(child.key, |ui| {
+                bilateral::render(ui, avail, child, p, pair, comparing, false, block)
+            });
+            changed = edit.inner.or(changed);
+        } else if control(ui, avail, child, p, block.as_deref(), comparing, None) {
             changed = Some(child.label);
         }
     }
@@ -129,120 +136,27 @@ pub(super) fn control_with_children(
     let mut changed = None;
     ui.push_id(c.label, |ui| {
         let reason = avail.unavailable(c, p);
+        if let Some(pair) = c.bilateral_pair(p) {
+            changed = bilateral::render(ui, avail, c, p, pair, comparing, force_open, reason);
+            return;
+        }
 
-        if let Some(pair) = c.absolute {
-            let mut values = (pair.values)(p);
-            let id = ui.id().with("unlink");
-            let mut split =
-                values[0] != values[1] || ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-            let enabled = avail.is_enabled(c, reason.as_deref()) && !comparing;
-            let palette = Palette::get(ui.ctx());
-            let row = ui.add_enabled_ui(enabled, |ui| {
-                let mut reset = false;
-                ui.add_space(4.);
-                let header = ui.allocate_space(vec2(ui.available_width(), 22.)).1;
-                let toggle_w = if is_en() { 78. } else { 72. };
-                let reset_w = if c.is_modified(p) && !comparing { 24. } else { 0. };
-                let title_rect = header.with_max_x(header.right() - toggle_w - reset_w - 6.);
-                ui.painter().with_clip_rect(title_rect).text(
-                    header.left_center(),
-                    Align2::LEFT_CENTER,
-                    tr(c.label),
-                    FontId::proportional(13.),
-                    if !ui.is_enabled() {
-                        palette.muted
-                    } else if c.is_modified(p) {
-                        palette.text
-                    } else {
-                        palette.secondary
-                    },
-                );
-                let toggle_rect = Rect::from_min_size(
-                    egui::pos2(header.right() - toggle_w, header.top() + 1.),
-                    vec2(toggle_w, 20.),
-                );
-                let half = (toggle_w - 2.) * 0.5;
-                let left_pill = toggle_rect.with_max_x(toggle_rect.left() + half);
-                let right_pill = toggle_rect.with_min_x(left_pill.right() + 2.);
-                if swatch_cell(ui, left_pill, "联动", None, !split) && split {
-                    split = false;
-                    if values[0] != values[1] {
-                        values[1] = values[0];
-                        changed = Some(c.label);
-                    }
-                }
-                if swatch_cell(ui, right_pill, "分侧", None, split) {
-                    split = true;
-                }
-                if c.is_modified(p) && !comparing {
-                    let reset_rect = Rect::from_center_size(
-                        toggle_rect.left_center() - vec2(14., 0.),
-                        vec2(20., 20.),
-                    );
-                    let r = ui
-                        .interact(reset_rect, ui.id().with("abs-reset"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(if is_en() {
-                            format!("Reset {}", tr(c.label))
-                        } else {
-                            format!("重置{}", c.label)
-                        });
-                    icons::paint(
-                        ui.painter(),
-                        reset_rect.shrink(4.),
-                        "rotate-ccw",
-                        if r.hovered() {
-                            palette.accent
-                        } else {
-                            palette.secondary
-                        },
-                    );
-                    if r.clicked() {
-                        reset = true;
-                    }
-                }
-                if reset {
-                    c.reset(p);
-                    changed = Some(c.label);
-                    return;
-                }
-                ui.data_mut(|d| d.insert_temp(id, split));
-                if split {
-                    for (label, value) in pair.labels.into_iter().zip(&mut values) {
-                        if adjust::beauty_slider(
-                            ui,
-                            label,
-                            value,
-                            c.min..=c.max,
-                            c.default,
-                            comparing,
-                            None,
-                        ) {
-                            changed = Some(c.label);
-                        }
-                    }
-                } else if adjust::beauty_slider(
-                    ui,
-                    "整体",
-                    &mut values[0],
-                    c.min..=c.max,
-                    c.default,
-                    comparing,
-                    None,
-                ) {
-                    values[1] = values[0];
-                    changed = Some(c.label);
-                }
-                if changed.is_some() {
-                    (pair.write)(p, Some(values));
-                }
-            });
-            if enabled {
-                crate::trace::qa_rect(ui, row.response.id, c.key, row.response.rect);
-                crate::trace::qa_value(ui, row.response.id, c.key, values[0]);
+        // Removing a crease is binary in the current process. Keep the style
+        // chooser reachable even when off, without losing prior geometry edits.
+        if c.key == "retouch_eyelid" && p.full_monolid_mode() {
+            let toggle = Control {
+                kind: Kind::Switch,
+                hint: Some("仅消除原折痕，不生成新折痕"),
+                ..*c
+            };
+            if control(ui, avail, &toggle, p, reason.as_deref(), comparing, None) {
+                changed = Some(c.label);
             }
-            if let Some(reason) = reason {
-                row.response.on_hover_text(tr_str(&reason));
+            for child in c.children.iter().filter(|item| matches!(item.kind, Kind::Choice(_))) {
+                let block = avail.child_unavailable(child, p, &reason);
+                if control(ui, avail, child, p, block.as_deref(), comparing, None) {
+                    changed = Some(child.label);
+                }
             }
             return;
         }
@@ -367,12 +281,13 @@ pub(super) fn control(
 ) -> bool {
     let enabled = avail.is_enabled(c, reason);
     let (eff_min, eff_max, partial_reason) = avail.directional_bounds(c);
+    let default = c.default_value();
+    let hint = c.hint;
     let row = ui.add_enabled_ui(enabled && !comparing, |ui| match c.kind {
         Kind::Switch => {
-            let value = (c.field)(p);
-            let mut checked = *value > 0.5;
-            if adjust::switch(ui, c.label, &mut checked, c.hint) && !comparing {
-                *value = if checked { c.max } else { 0. };
+            let mut checked = (c.value)(p) > 0.5;
+            if adjust::switch(ui, c.label, &mut checked, hint) && !comparing {
+                *(c.field)(p) = if checked { c.max } else { 0. };
                 return true;
             }
             false
@@ -412,7 +327,7 @@ pub(super) fn control(
             c.label,
             (c.field)(p),
             eff_min..=eff_max,
-            c.default,
+            default,
             c.colors,
             comparing,
             details,
@@ -439,7 +354,7 @@ pub(super) fn control(
         .on_hover_text(tr_str(reason));
     } else if let Some(note) = partial_reason {
         row.response.on_hover_text(note);
-    } else if let Some(hint) = c.hint {
+    } else if let Some(hint) = hint {
         row.response.on_hover_text(tr(hint));
     }
     // Always permit resetting an existing non-zero value to default once analysis & model checks
@@ -787,9 +702,7 @@ fn skin_picker_widget(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing:
         p.skin_picker_g.round().clamp(0., 255.) as u8,
         p.skin_picker_b.round().clamp(0., 255.) as u8,
     ];
-    let rgb_modified = (p.skin_picker_r - DEFAULT_SKIN_PICKER_RGB[0]).abs() > 0.5
-        || (p.skin_picker_g - DEFAULT_SKIN_PICKER_RGB[1]).abs() > 0.5
-        || (p.skin_picker_b - DEFAULT_SKIN_PICKER_RGB[2]).abs() > 0.5;
+    let rgb_modified = skin_picker_rgb_modified(p);
     let mut changed = false;
 
     ui.add_space(4.);
@@ -879,9 +792,7 @@ fn skin_picker_widget(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing:
             },
         );
         if r.clicked() {
-            p.skin_picker_r = DEFAULT_SKIN_PICKER_RGB[0];
-            p.skin_picker_g = DEFAULT_SKIN_PICKER_RGB[1];
-            p.skin_picker_b = DEFAULT_SKIN_PICKER_RGB[2];
+            reset_skin_picker_rgb(p);
             changed = true;
         }
     }

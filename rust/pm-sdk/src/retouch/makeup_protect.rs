@@ -1,9 +1,13 @@
-use crate::retouch::features::Context;
-use crate::retouch::registry::{
-    is_makeup_protected_stage, stage_exec_pos, StageId, COUNT, EXEC_ORDER, MAKEUP_PROTECT_ANCHOR,
-};
+mod beard;
+mod groups;
+
+pub(crate) use beard::{beard_enabled, PortraitProtection};
+pub(super) use beard::{beard_field, beard_slots};
+pub(super) use groups::{GroupRestore, Layer};
+#[cfg(test)]
+pub(crate) use groups::apply_global_makeup_restore;
 use pm_ai::analyzer::PhotoAnalysis;
-use rayon::prelude::*;
+use pm_render_contract::semantics::ActiveFace;
 
 /// Silver pendants and dark painted chains can cross the forehead. The parser
 /// often assigns their tips to skin. Require an elongated, connected ridge
@@ -139,12 +143,12 @@ fn mark_connected_trim(
 /// depends on the subject's skin and coherent strokes, not just anatomy.
 pub(crate) fn makeup_field(
     analysis: &PhotoAnalysis,
-    active_face: f32,
+    active_face: ActiveFace,
     decoded: Option<&pm_engine::DecodedImage>,
 ) -> Vec<f32> {
     use pm_render_contract::semantics::LocalToneSemantic;
     let Some(decoded) = decoded else {
-        return build_makeup_protect_proxy(analysis, active_face);
+        return semantic_makeup_proxy(analysis, active_face);
     };
     let (pw, ph) = (
         analysis.proxy_width as usize,
@@ -162,10 +166,10 @@ pub(crate) fn makeup_field(
         .take(bank.slots())
         .enumerate()
     {
-        if active_face >= 0. && fid != active_face as i32 {
+        if !active_face.includes_owner(fid) {
             continue;
         }
-        let Some(face) = analysis.context.faces.get(fid as usize) else {
+        let Some(face) = usize::try_from(fid).ok().and_then(|id| analysis.context.faces.get(id)) else {
             continue;
         };
         let mut bounds = face.bbox;
@@ -288,8 +292,13 @@ pub(crate) fn makeup_field(
     field
 }
 
-/// Legacy semantic-only fallback for analysis handles without decoded pixels.
+#[cfg(test)]
 pub(crate) fn build_makeup_protect_proxy(analysis: &PhotoAnalysis, active_face: f32) -> Vec<f32> {
+    semantic_makeup_proxy(analysis, ActiveFace::try_from(active_face).expect("valid face selection"))
+}
+
+/// Legacy semantic-only fallback for analysis handles without decoded pixels.
+fn semantic_makeup_proxy(analysis: &PhotoAnalysis, active_face: ActiveFace) -> Vec<f32> {
     let pw = analysis.proxy_width as usize;
     let ph = analysis.proxy_height as usize;
     let mut out = vec![0.0f32; pw * ph];
@@ -299,7 +308,7 @@ pub(crate) fn build_makeup_protect_proxy(analysis: &PhotoAnalysis, active_face: 
     let faces = analysis.slot_faces();
     let mut hard = vec![0.0f32; pw * ph];
     for slot in 0..bank.slots() {
-        if active_face >= 0.0 && faces[slot] != active_face as i32 {
+        if !active_face.includes_owner(faces[slot]) {
             continue;
         }
         for i in crate::masks::slot_pixels(bank, pw, slot) {
@@ -332,7 +341,7 @@ pub(crate) fn build_makeup_protect_proxy(analysis: &PhotoAnalysis, active_face: 
     let sx = pw as f32 / (analysis.source_width.max(1) as f32);
     let sy = ph as f32 / (analysis.source_height.max(1) as f32);
     for (fid, face) in analysis.context.faces.iter().enumerate() {
-        if active_face >= 0.0 && fid as i32 != active_face as i32 {
+        if active_face.index().is_some_and(|id| id != fid) {
             continue;
         }
         let Some(regions) = face.regions else {
@@ -430,137 +439,4 @@ pub(crate) fn build_makeup_protect_proxy(analysis: &PhotoAnalysis, active_face: 
         }
     }
     out
-}
-
-/// The acne/mole pair has its own entry image, separate from the later face group.
-/// Boundaries are visited even if the last stage in a group is disabled.
-pub(super) fn ends_group(stage: usize) -> bool {
-    stage == StageId::FaceMole.index() || stage == MAKEUP_PROTECT_ANCHOR.index()
-}
-
-#[derive(Default)]
-pub(super) struct GroupRestore {
-    // Empty means this group starts at the original base. Otherwise save only
-    // the current working extent (a strip on the streaming path).
-    entry: Option<Vec<u8>>,
-}
-
-impl GroupRestore {
-    pub(super) fn pending(&self) -> bool {
-        self.entry.is_some()
-    }
-
-    /// Called before an active stage. The entry stays fixed between face edits.
-    pub(super) fn begin(
-        &mut self,
-        stage: usize,
-        strengths: &[f32; COUNT],
-        ctx: Option<&Context>,
-        rgb: &[f32],
-    ) {
-        if self.pending()
-            || !is_makeup_protected_stage(stage)
-            || !ctx.is_some_and(Context::is_makeup_protect_enabled)
-        {
-            return;
-        }
-        let prior = EXEC_ORDER[..stage_exec_pos(stage)]
-            .iter()
-            .any(|&s| strengths[s] != 0.);
-        let mut entry = Vec::new();
-        if prior {
-            entry.resize(rgb.len() / 3 * 4, 0);
-            entry
-                .par_chunks_mut(8192 * 4)
-                .zip(rgb.par_chunks(8192 * 3))
-                .for_each(|(dst, src)| {
-                    for (p, q) in dst.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
-                        for c in 0..3 {
-                            p[c] = (q[c] * 255.).round() as u8;
-                        }
-                    }
-                });
-        }
-        self.entry = Some(entry);
-    }
-
-    pub(super) fn finish(
-        &mut self,
-        stage: usize,
-        ctx: Option<&Context>,
-        rgb: &mut [f32],
-        base: &[u8],
-        width: usize,
-        [x0, y0]: [usize; 2],
-    ) {
-        if !ends_group(stage) {
-            return;
-        }
-        let (Some(entry), Some(ctx)) = (self.entry.take(), ctx) else {
-            return;
-        };
-        let pre = if entry.is_empty() { base } else { &entry };
-        if [x0, y0] == [0, 0] {
-            apply_global_makeup_restore(rgb, pre, width, rgb.len() / (width * 3), ctx);
-        } else {
-            for (dy, (row, src)) in rgb
-                .chunks_exact_mut(width * 3)
-                .zip(pre.chunks_exact(width * 4))
-                .enumerate()
-            {
-                apply_global_makeup_restore_row(row, src, [x0, y0 + dy], width, ctx);
-            }
-        }
-    }
-}
-
-/// Restore the group entry pixels in the same byte domain as the SIMD RGB mix.
-/// Preserve the exact source at full coverage: a residual negative LSB on an
-/// opaque decoration is visible in the byte-exact protected-region check.
-#[inline]
-fn apply_global_makeup_restore_row(
-    row_rgb: &mut [f32],
-    row_base_rgba: &[u8],
-    [x0, y]: [usize; 2],
-    width: usize,
-    context: &Context,
-) {
-    let ox = context.origin[0] as f64 + x0 as f64;
-    let py = context.origin[1] as f64 + y as f64;
-    for x in 0..width {
-        let m = (context.makeup_protection(ox + x as f64, py) * 255.).round() as u8;
-        if m == 0 {
-            continue;
-        }
-        let m = if m == 255 { 256 } else { u32::from(m) };
-        for c in 0..3 {
-            let post = &mut row_rgb[x * 3 + c];
-            let p = u32::from((*post * 255.).round() as u8);
-            let b = u32::from(row_base_rgba[x * 4 + c]);
-            if p != b {
-                *post = (((256 - m) * p + m * b) >> 8) as f32 / 255.;
-            }
-        }
-    }
-}
-
-/// Restore one completed group against its own entry, without touching image alpha.
-pub(crate) fn apply_global_makeup_restore(
-    rgb: &mut [f32],
-    base_rgba: &[u8],
-    width: usize,
-    height: usize,
-    context: &Context,
-) {
-    if !context.is_makeup_protect_enabled() {
-        return;
-    }
-    debug_assert_eq!(rgb.len(), width * height * 3);
-    debug_assert_eq!(base_rgba.len(), width * height * 4);
-    rgb.par_chunks_exact_mut(width * 3)
-        .zip(base_rgba.par_chunks_exact(width * 4))
-        .enumerate()
-        .for_each(|(y, (row_rgb, row_base))| {
-            apply_global_makeup_restore_row(row_rgb, row_base, [0, y], width, context);
-        });
 }

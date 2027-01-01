@@ -193,11 +193,7 @@ fn visit(
     }
     marks[index] = 1;
     for parent in &nodes[index].parents {
-        let parent_index = indexes[parent];
-        if marks[parent_index] == 1 {
-            return Err(RegionGraphError::Cycle(*parent));
-        }
-        visit(parent_index, nodes, indexes, marks)?;
+        visit(indexes[parent], nodes, indexes, marks)?;
     }
     marks[index] = 2;
     Ok(())

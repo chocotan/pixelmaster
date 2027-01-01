@@ -1,4 +1,4 @@
-use super::Desktop;
+use super::{activity::ActivityTaskGuard, Desktop};
 use crate::{
     beauty,
     filmstrip::THUMB_EDGE,
@@ -32,21 +32,14 @@ pub(super) struct Preparation {
 
 struct Photo {
     path: PathBuf,
-    effects: anyhow::Result<Vec<beauty::Effect>>,
+    effects: Vec<beauty::Effect>,
 }
 
 struct Run {
-    cancel: CancellationToken,
+    task: ActivityTaskGuard,
     events: mpsc::Receiver<Event>,
     active_cursor: Arc<AtomicUsize>,
     foreground_busy: Arc<AtomicBool>,
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        // 非阻塞取消：绝不在主 UI 线程调用 worker.join()，防止 LibRaw 解码期间卡顿 1–2 秒。
-        self.cancel.cancel();
-    }
 }
 
 #[derive(Debug)]
@@ -83,8 +76,8 @@ fn pick_next_outward(remaining: &[Option<Photo>], center: usize) -> Option<usize
 
 impl Desktop {
     pub(super) fn prepare_project(&mut self, ctx: &egui::Context) {
-        if let Some(run) = &self.workspace.preparation.run {
-            run.cancel.cancel();
+        if self.workspace.preparation.running() {
+            self.workspace.preparation.cancel();
             return;
         }
         let Some(doc) = self.doc.as_ref() else { return };
@@ -94,8 +87,7 @@ impl Desktop {
             .iter()
             .map(|photo| Photo {
                 path: photo.path.clone(),
-                effects: pm_sdk::validate_retouch_availability(&photo.params)
-                    .map(|()| beauty::active_models(&photo.params).collect()),
+                effects: beauty::active_models(&photo.params).collect(),
             })
             .collect();
         let cache = self
@@ -108,11 +100,7 @@ impl Desktop {
                 self.workspace.preparation = preparation;
             }
             Err(error) => {
-                self.error = Some(if is_en() {
-                    format!("Failed to start project preparation · {error}")
-                } else {
-                    format!("无法开始准备项目 · {error}")
-                });
+                self.error = Some(format!("{} · {error}", tr("无法开始准备项目")));
             }
         }
     }
@@ -160,11 +148,7 @@ impl Preparation {
                     None => match Session::new(config) {
                         Ok(session) => session.background_cache_handle(),
                         Err(e) => {
-                            return finish(Event::InitFailed(if is_en() {
-                                format!("Failed to initialize cache · {e:#}")
-                            } else {
-                                format!("初始化缓存失败 · {e:#}")
-                            }));
+                            return finish(Event::InitFailed(format!("{} · {e:#}", tr("初始化缓存失败"))));
                         }
                     },
                 };
@@ -172,11 +156,7 @@ impl Preparation {
                 let catalog = match pm_sdk::ModelCatalogSnapshot::capture() {
                     Ok(snapshot) => snapshot,
                     Err(e) => {
-                        return finish(Event::InitFailed(if is_en() {
-                            format!("Failed to read models directory · {e:#}")
-                        } else {
-                            format!("读取模型目录失败 · {e:#}")
-                        }));
+                        return finish(Event::InitFailed(format!("{} · {e:#}", tr("读取模型目录失败"))));
                     }
                 };
                 let _catalog_guard = catalog.enter();
@@ -212,7 +192,6 @@ impl Preparation {
                         eprintln!("[project-prep] request={index} scope=Base total={total}");
                     }
                     let prepare = || {
-                        let effects = effects?;
                         models::verify_beauty(&catalog, retouch_dir.as_deref(), effects)?;
                         cache.prepare_local_photo(&path, THUMB_EDGE, &cancel)
                     };
@@ -239,7 +218,7 @@ impl Preparation {
         Ok(Self {
             total,
             run: Some(Run {
-                cancel: token,
+                task: ActivityTaskGuard::new(token),
                 events,
                 active_cursor,
                 foreground_busy,
@@ -267,12 +246,12 @@ impl Preparation {
 
     pub fn active_status(&self) -> Option<(usize, usize, bool)> {
         let run = self.run.as_ref()?;
-        Some((self.done, self.total, run.cancel.is_cancelled()))
+        Some((self.done, self.total, run.task.is_cancelled()))
     }
 
     pub fn cancel(&self) {
         if let Some(run) = &self.run {
-            run.cancel.cancel();
+            run.task.cancel();
         }
     }
 
@@ -284,22 +263,14 @@ impl Preparation {
         let Some(run) = &self.run else {
             return tr("准备整个项目").into();
         };
-        if run.cancel.is_cancelled() {
+        if run.task.is_cancelled() {
             return tr("正在取消…").into();
         }
         if self.total >= 100 {
             let percent = self.done as u128 * 100 / self.total as u128;
-            return if is_en() {
-                format!("{percent}% · Cancel")
-            } else {
-                format!("{percent}% · 取消")
-            };
+            return format!("{percent}% · {}", tr("取消"));
         }
-        if is_en() {
-            format!("{}/{} · Cancel", self.done, self.total)
-        } else {
-            format!("{}/{} · 取消", self.done, self.total)
-        }
+        format!("{}/{} · {}", self.done, self.total, tr("取消"))
     }
 
     pub fn poll(&mut self) -> Option<String> {
@@ -327,24 +298,24 @@ impl Preparation {
                 Ok(Event::Finished) => break,
                 Err(mpsc::TryRecvError::Empty) => return None,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.error = Some(tr("项目准备意外中断").into());
+                    if run.task.is_cancelled() {
+                        self.cancelled = true;
+                    } else {
+                        self.error = Some(tr("项目准备意外中断").into());
+                    }
                     break;
                 }
             }
         }
-        self.run = None;
+        // Terminal delivery is already queued. Never join a decoder on the UI thread.
+        self.run.take()?.task.complete();
         let prepared = self.done - self.failed;
-        Some(if self.cancelled {
+        Some(if self.cancelled || self.error.is_some() {
+            let status = if self.cancelled { tr("已取消准备") } else { tr("准备未完成") };
             if is_en() {
-                format!("Preparation canceled · {prepared}/{} ready", self.total)
+                format!("{status} · {prepared}/{} ready", self.total)
             } else {
-                format!("已取消准备 · 成功 {prepared}/{} 张", self.total)
-            }
-        } else if self.error.is_some() {
-            if is_en() {
-                format!("Preparation incomplete · {prepared}/{} ready", self.total)
-            } else {
-                format!("准备未完成 · 成功 {prepared}/{} 张", self.total)
+                format!("{status} · 成功 {prepared}/{} 张", self.total)
             }
         } else if is_en() {
             format!("Project prepared · {prepared} photo(s) ready")

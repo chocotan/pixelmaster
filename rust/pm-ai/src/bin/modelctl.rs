@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use pm_ai::model_manifest::{self, ModelManifest, ModelRecord};
+use pm_ai::model_manifest::{self, ModelArtifact, ModelManifest, ModelRecord};
 use pm_ai::model_paths::{self, ModelPathsConfig, RuntimeModelEntry};
 
 fn main() -> Result<()> {
@@ -37,6 +37,9 @@ fn main() -> Result<()> {
     );
     let mut manifest = model_manifest::manifest()?;
     let catalog = model_paths::ModelCatalogSnapshot::capture_runtime()?;
+    if command != "verify-retouch" {
+        catalog.validate_analysis(pm_ai::analyzer::AnalysisScope::Full)?;
+    }
     for (filename, selected) in catalog.selected_analysis_records() {
         if let Some(model) = manifest.models.iter_mut().find(|m| m.filename == filename) {
             *model = selected.clone();
@@ -225,7 +228,7 @@ fn check_package(
     }
     for (model, path) in &weights {
         files.push(path.clone());
-        files.extend(model.artifact.external_data.keys().map(|name| path.with_file_name(name)));
+        files.extend(model.sibling_artifacts().map(|(name, _)| path.with_file_name(name)));
     }
     files.sort();
     files.dedup();
@@ -261,7 +264,7 @@ fn check_retouch_policy(manifest: &ModelManifest, cfg: &ModelPathsConfig) -> Res
         release.validate(preset, &cfg.retouch_models[preset])?;
         let model = &release.model;
         for (name, pin) in [(&model.filename, &model.artifact), (&release.report_filename, &release.report)]
-            .into_iter().chain(&model.artifact.external_data)
+            .into_iter().chain(model.sibling_artifacts())
         {
             anyhow::ensure!(Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name),
                 "非法精修发布文件名: {name}");
@@ -332,40 +335,37 @@ fn fetch_model(model: &ModelRecord, model_dir: &Path) -> Result<()> {
 
     anyhow::ensure!(model.source.url.starts_with("https://"),
         "{} 是本地导出产物，请按清单校验并安装 {}", model.id, model.source.url);
-    let temp_dir = destination.parent().unwrap_or(model_dir);
-    let temporary = temp_dir.join(format!(".{}.{}.part", model.filename, std::process::id()));
-    let backup = temp_dir.join(format!(".{}.{}.backup", model.filename, std::process::id()));
-    let _ = std::fs::remove_file(&temporary);
-    let _ = std::fs::remove_file(&backup);
+    // Install each verified companion before publishing a freshly downloaded graph.
+    for (name, artifact) in model.sibling_artifacts() {
+        let base = model.source.url.strip_suffix(&model.filename)
+            .filter(|url| url.ends_with('/'))
+            .context("配套文件需要与模型同目录的下载地址")?;
+        fetch_artifact(artifact, &format!("{base}{name}"), &destination.with_file_name(name))?;
+    }
+    fetch_artifact(&model.artifact, &model.source.url, &destination)?;
+    model_manifest::verify_file_integrity(model, &destination)?;
+    println!("安装完成  {}  {}", model.id, destination.display());
+    Ok(())
+}
 
-    println!("下载 {} <- {}", model.id, model.source.url);
+fn fetch_artifact(artifact: &ModelArtifact, url: &str, destination: &Path) -> Result<()> {
+    if destination.is_file() && model_manifest::verify_artifact_integrity(artifact, destination).is_ok() {
+        return Ok(());
+    }
+    let directory = destination.parent().context("模型缺少目标目录")?;
+    let temporary = tempfile::NamedTempFile::new_in(directory)?.into_temp_path();
+    println!("下载 {} <- {url}", destination.display());
     let status = Command::new("curl")
         .args(["--fail", "--location", "--retry", "3", "--output"])
         .arg(&temporary)
-        .arg(&model.source.url)
+        .arg(url)
         .status()
         .context("执行 curl 失败")?;
-    if !status.success() {
-        let _ = std::fs::remove_file(&temporary);
-        anyhow::bail!("下载失败: {}", model.id);
-    }
-    if let Err(error) = model_manifest::verify_file_integrity(model, &temporary) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error).context(format!("下载产物校验失败: {}", model.id));
-    }
-
-    if destination.exists() {
-        std::fs::rename(&destination, &backup)
-            .with_context(|| format!("备份旧模型失败: {}", destination.display()))?;
-    }
-    if let Err(error) = std::fs::rename(&temporary, &destination) {
-        if backup.exists() {
-            let _ = std::fs::rename(&backup, &destination);
-        }
-        return Err(error).context(format!("安装模型失败: {}", destination.display()));
-    }
-    let _ = std::fs::remove_file(&backup);
-    println!("安装完成  {}  {}", model.id, destination.display());
+    anyhow::ensure!(status.success(), "下载失败: {url}");
+    model_manifest::verify_artifact_integrity(artifact, &temporary)
+        .with_context(|| format!("下载产物校验失败: {url}"))?;
+    temporary.persist(destination)
+        .with_context(|| format!("安装模型文件失败: {}", destination.display()))?;
     Ok(())
 }
 

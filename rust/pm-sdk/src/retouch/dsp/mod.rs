@@ -1,5 +1,6 @@
 pub(crate) mod blur;
 pub(crate) mod color;
+pub(crate) mod morphology;
 pub(crate) mod resample;
 
 pub(crate) use blur::{box_blur_gray_2d, dilate_blur_2d};

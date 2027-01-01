@@ -1,6 +1,8 @@
 //! Production render boundary for the in-process wgpu backend.
 //! Unsupported optional operations fail explicitly.
 
+mod capabilities;
+pub use capabilities::{RegionReader, WarpPublisher};
 pub mod snapshot;
 #[cfg(feature = "wgpu-backend")]
 pub mod export_file;
@@ -28,7 +30,7 @@ pub use raw_owned::{PreparedRawSource,RawAmountRequest,RawPublicationRequest,Raw
 use crate::{crop::CropSettings, hdr::HdrFrame, AdjustParams, DecodedImage, Frame};
 use anyhow::{bail, ensure, Result};
 use pm_render_contract::{
-    CustomMaskDocument, GpuIdentity, RemoveOperation, RendererState, SourceRgbStatistics,
+    gpu_abi::warp_mode_b::AnchorTable, CustomMaskDocument, GpuIdentity, RemoveOperation, RendererState, SourceRgbStatistics,
     SourceRgbStatisticsRegion,
 };
 
@@ -167,6 +169,21 @@ pub trait RenderBackend: RawDenoiseBackend {
     ) -> Result<()> {
         unsupported("selected face masks")
     }
+    /// Publish S3-only skin exclusion with the selected mask in one revision.
+    /// S4, S6 and face selection continue to use the original RGBA.
+    fn set_selected_face_mask_with_exclusion(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        active_face: f32,
+        exclusion: Option<&[u8]>,
+    ) -> Result<()> {
+        if exclusion.is_some() {
+            return unsupported("S3 face skin exclusion");
+        }
+        self.set_selected_face_mask_rgba(width, height, rgba, active_face)
+    }
     fn set_face_hlf_data(
         &self,
         _width: u32,
@@ -255,7 +272,7 @@ pub trait RenderBackend: RawDenoiseBackend {
         self.set_custom_mask_document_for_crop(document, None, crop)?;
         Ok(())
     }
-    fn set_geometry_anchors(&self, _faces: &[[[f32; 4]; 64]]) -> Result<()> {
+    fn set_geometry_anchors(&self, _faces: &[AnchorTable]) -> Result<()> {
         unsupported("geometry anchors")
     }
     fn set_gingiva_plan(&self, plan: Option<&pm_render_contract::geometry::GingivaPlan>) -> anyhow::Result<()> {

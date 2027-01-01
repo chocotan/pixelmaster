@@ -4,7 +4,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::FineSemantic::{LeftHand, RightHand};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -197,16 +197,7 @@ fn scene(out: &Path, test: Scene) -> Result<()> {
     if matches!(id, "hand_neutral_01" | "hand_neutral_37") {
         let native = qa::preview(&mut session, &recipe(100.), 1280)?;
         let path = out.join(format!("{id}_export.png"));
-        session.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let png = image::open(path)?.to_rgba8();
+        let png = qa::export_png(&mut session, &recipe(100.), &path)?;
         qa::record(
             out,
             &format!("{id}.export"),

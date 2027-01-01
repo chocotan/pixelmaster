@@ -1,3 +1,5 @@
+use crate::passes::compute;
+
 pub(super) fn buffer(
     binding: u32,
     uniform: bool,
@@ -39,14 +41,7 @@ pub(super) fn pipeline(
         bind_group_layouts: &[&layout],
         push_constant_ranges: &[],
     });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&pl),
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache,
-    });
+    let pipeline = compute::pipeline(device, &module, Some(&pl), label, "main", cache);
     (layout, pipeline)
 }
 pub(super) fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {

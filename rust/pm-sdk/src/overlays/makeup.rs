@@ -146,10 +146,10 @@ pub(crate) fn face_layers(
             .with_context(|| format!("unmapped makeup face {}", entry.face_id))?;
         layers[slot] = base.with_overrides(entry.makeup_presets)?;
     }
-    let active = recipe.params.active_face;
+    let active = recipe.params.face_selection()?;
     let mut selected = Vec::new();
     for (slot, &face) in slots.iter().enumerate() {
-        if face >= 0 && (active < 0.0 || active.round() as i32 == face) {
+        if face >= 0 && active.includes_owner(face) {
             selected.push((slot, layers[slot]));
         }
     }

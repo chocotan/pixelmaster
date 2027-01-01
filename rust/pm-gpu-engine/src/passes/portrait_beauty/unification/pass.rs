@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::super::{arithmetic, BeautyDispatch, NativeArithmetic, SurfacePass};
 use super::{
     UnificationByteState, UnificationInputs, UnificationParams, UnificationPlan,
@@ -31,10 +32,7 @@ pub fn shader_source_from_components_with_arithmetic(format: wgpu::TextureFormat
     match format {
         wgpu::TextureFormat::Rgba32Float => Ok(source),
         wgpu::TextureFormat::Rgba16Float => Ok(crate::passes::precision::nearest_even_fp16(
-            &source.replace(
-                "var linear_out:texture_storage_2d<rgba32float,write>",
-                "var linear_out:texture_storage_2d<rgba16float,write>",
-            ),
+            &crate::passes::precision::storage_format(&source, &["linear_out"], format),
             "linear_out",
         )),
         _ => anyhow::bail!(
@@ -104,16 +102,7 @@ impl UnificationPass {
             "unify_guarded",
             "unify_face_guarded",
         ]
-        .map(|entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            })
-        });
+        .map(|entry| compute::entry_pipeline(device, &module, entry, cache));
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("S3 unification pipeline validation failed: {error}");
         }
@@ -458,17 +447,8 @@ impl UnificationPass {
         bank: Option<&wgpu::Buffer>,
         groups: [u32; 2],
     ) {
-        let views: Vec<_> = textures
-            .iter()
-            .map(|(binding, t)| (*binding, t.create_view(&Default::default())))
-            .collect();
-        let mut entries: Vec<_> = views
-            .iter()
-            .map(|(binding, v)| wgpu::BindGroupEntry {
-                binding: *binding,
-                resource: wgpu::BindingResource::TextureView(v),
-            })
-            .collect();
+        let views = compute::texture_views(textures);
+        let mut entries: Vec<_> = compute::texture_entries(&views).collect();
         if let Some(u) = u {
             entries.push(wgpu::BindGroupEntry {
                 binding: 9,
@@ -482,18 +462,11 @@ impl UnificationPass {
             });
         }
         let pipeline = &self.pipelines[index];
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("S3 unification bindings"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("S3 unification"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(groups[0], groups[1], 1);
+        let bind = compute::bind_group(device, pipeline, Some("S3 unification bindings"), &entries);
+        compute::dispatch(
+            encoder, pipeline, &bind, Some("S3 unification"),
+            [groups[0], groups[1], 1],
+        );
     }
 }
 fn uniform(

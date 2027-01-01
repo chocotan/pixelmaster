@@ -1,6 +1,5 @@
-//! Exact finite-domain encoding used inside portrait.h's strict HLFreq apply.
-//! This is an operator LUT, not a reference/oracle. Hardware parity still runs the
-//! actual production Halide helper. The caller uploads/charges these 64 KiB once.
+//! Encode high-frequency detail for every pair of original and low-pass bytes.
+//! The caller uploads the 64 KiB operator table once and accounts for its memory.
 use std::sync::OnceLock;
 pub const SURFACE_HIGH_LUT_BYTES: u64 = 256 * 256;
 pub fn high_frequency_codes() -> &'static [u8] {

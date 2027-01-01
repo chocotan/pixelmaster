@@ -1,5 +1,5 @@
 use super::{Document, Filmstrip, View};
-use crate::i18n::{is_en, tr};
+use crate::i18n::{tr, tr_fmt};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum BatchScope {
@@ -147,39 +147,23 @@ impl BatchView<'_> {
     }
 
     pub fn selection_label(&self) -> String {
-        if is_en() {
-            let current = match (self.active_selected, self.active_hidden()) {
-                (false, true) => " · Active unselected & hidden",
-                (false, false) => " · Active unselected",
-                (true, true) => " · Active hidden",
-                (true, false) => "",
-            };
-            if self.hidden_selected > 0 {
-                format!(
-                    "{} selected ({} hidden){current}",
-                    self.selected.len(),
-                    self.hidden_selected
-                )
-            } else {
-                format!("{} selected{current}", self.selected.len())
-            }
+        let selected = self.selected.len();
+        let hidden = self.hidden_selected;
+        let mut summary = if hidden > 0 {
+            tr_fmt(
+                "已选 {selected} 张，含 {hidden} 张已隐藏",
+                &[("selected", &selected), ("hidden", &hidden)],
+            )
         } else {
-            let current = match (self.active_selected, self.active_hidden()) {
-                (false, true) => " · 当前照片未选中且已隐藏",
-                (false, false) => " · 当前照片未选中",
-                (true, true) => " · 当前照片已隐藏",
-                (true, false) => "",
-            };
-            if self.hidden_selected > 0 {
-                format!(
-                    "已选 {} 张，含 {} 张已隐藏{current}",
-                    self.selected.len(),
-                    self.hidden_selected
-                )
-            } else {
-                format!("已选 {} 张{current}", self.selected.len())
-            }
-        }
+            tr_fmt("已选 {selected} 张", &[("selected", &selected)])
+        };
+        summary.push_str(tr(match (self.active_selected, self.active_hidden()) {
+            (false, true) => " · 当前照片未选中且已隐藏",
+            (false, false) => " · 当前照片未选中",
+            (true, true) => " · 当前照片已隐藏",
+            (true, false) => "",
+        }));
+        summary
     }
 
     fn active_hidden(&self) -> bool {

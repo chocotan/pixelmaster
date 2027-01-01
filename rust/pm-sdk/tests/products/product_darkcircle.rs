@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Result};
 use image::{imageops::FilterType, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe};
+use pm_sdk::Recipe;
 use serde_json::json;
 use std::path::Path;
 
@@ -171,16 +171,7 @@ fn check(out: &Path, scene: Scene) -> Result<()> {
                    "outside":outside,"replay_exact":replay==full}),
         )?;
         let path = out.join("export.png");
-        session.export(
-            &recipe(100., 100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let exported = image::open(path)?.to_rgba8();
+        let exported = qa::export_png(&mut session, &recipe(100., 100.), &path)?;
         qa::record(
             out,
             "darkcircle.export",

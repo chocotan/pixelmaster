@@ -1,5 +1,6 @@
 use crate::{Inner, WgpuRenderEngine};
 use anyhow::{anyhow, Context, Result};
+use pm_render_contract::gpu_abi::warp_mode_b::AnchorTable;
 use pm_render_contract::geometry::{SubjectRegions, WarpFieldView};
 impl WgpuRenderEngine {
     pub fn set_warp_field(&self, width: u32, height: u32, xy: &[f32]) -> Result<()> {
@@ -27,7 +28,7 @@ impl WgpuRenderEngine {
         let Inner { sidecars, pool, .. } = &mut *inner;
         sidecars.replace_warp(&self.context, pool, field, regions)
     }
-    pub fn set_geometry_anchors(&self, faces: &[[[f32; 4]; 64]]) -> Result<()> {
+    pub fn set_geometry_anchors(&self, faces: &[AnchorTable]) -> Result<()> {
         self.context.check()?;
         let mut inner = self
             .inner

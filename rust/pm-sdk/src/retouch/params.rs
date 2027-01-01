@@ -11,24 +11,7 @@ pub(super) use geometry::{
 mod components;
 pub(super) use components::SparseSubParams;
 
-// Existing projects allow a child to run by itself. In either axis alone the
-// calibrated endpoint is 0.4, or 80% of the joint 0.5 endpoint. Bilinear
-// interpolation preserves both axes and keeps each child live at master 100.
-pub(super) const STEREO_SOLO: f32 = 0.8;
-
-fn stereo_channels(p: &AdjustParams) -> [f32; 2] {
-    let m = (p.neutral_gray_stereoscopic / 100.0).clamp(0.0, 1.0);
-    [p.retouch_feature_lighting, p.retouch_contour_lighting].map(|level| {
-        let c = (level / 100.0).clamp(0.0, 1.0);
-        STEREO_SOLO * (m * (1.0 - c) + c * (1.0 - m)) + m * c
-    })
-}
-
-fn screen_combine(a: f32, b: f32) -> f32 {
-    let a = a.clamp(0.0, 100.0);
-    let b = b.clamp(0.0, 100.0);
-    (100.0 - (100.0 - a) * (100.0 - b) / 100.0).clamp(0.0, 100.0)
-}
+use pm_engine::screen_percent;
 
 impl Session {
     /// Pin the same selection for preflight, preprocess, key building and execution.
@@ -37,7 +20,6 @@ impl Session {
         &self,
         params: &AdjustParams,
     ) -> Result<Option<pm_ai::model_paths::ModelCatalogGuard>> {
-        validate_feature_geometry(params)?;
         let dir = self.config.retouch_models_dir.as_deref();
         if !enabled_with_dir(params, dir) {
             return Ok(None);
@@ -69,8 +51,15 @@ impl Session {
                 if spec.id == StageId::FaceDeoil && pm_ai::qyg_v21::is_installed(dir) {
                     continue;
                 }
-                if spec.id == StageId::EyelidEnhance && pm_ai::eyelid_v2::is_installed(dir) {
-                    continue;
+                if spec.id == StageId::EyelidEnhance {
+                    if pm_ai::eyelid_v2::is_installed(dir) {
+                        continue;
+                    }
+                    // A legacy generator alone cannot remove an existing crease.
+                    anyhow::ensure!(
+                        !params.full_monolid_mode(),
+                        "monolid removal requires the native eyelid models and alignment template"
+                    );
                 }
                 if (spec.id == StageId::DoubleChin || spec.id == StageId::DoubleChinShadow)
                     && pm_ai::sxb_v2::is_installed(dir)
@@ -291,22 +280,16 @@ fn map_degrees(
     // The joint two-stage clothing pyramid applies all coarse/detail & top/bottom weights once.
     let clothes = if tc.max(bc) > 0.0 || td.max(bd) > 0.0 { 100.0 } else { 0.0 };
     let qyd = if p.retouch_eye_bag / 100.0 > 0.001 { p.retouch_eye_bag } else { 0.0 };
-    let sxb_v2 = features::SxbV2::enabled(dir);
-    let (sxb, sxb_shadow) = if sxb_v2 {
-        let master = p.retouch_double_chin.clamp(0.0, 100.0);
-        let cd = p.retouch_double_chin_fold.clamp(0.0, 100.0);
-        let yy = p.retouch_double_chin_shadow.clamp(0.0, 100.0);
-        (
-            (master * cd / 100.0).clamp(0.0, 100.0),
-            (master * yy / 100.0).clamp(0.0, 100.0),
-        )
-    } else if p.retouch_double_chin_fold > 0.0 || p.retouch_double_chin_shadow > 0.0 {
-        (p.retouch_double_chin.clamp(0.0, 100.0), 0.0)
+    let [fold, shadow] = p.chin_degrees();
+    let [sxb, sxb_shadow] = if fold == 0. && shadow == 0. {
+        [0., 0.]
+    } else if features::SxbV2::enabled(dir) {
+        [fold, shadow]
     } else {
-        (0.0, 0.0)
+        // The single legacy stage applies both products while mixing its patch.
+        [p.retouch_double_chin.clamp(0., 100.), 0.]
     };
-    let qhq = screen_combine(p.retouch_beard, p.retouch_beard_shadow);
-    let qhz = screen_combine(p.retouch_beard, p.retouch_beard_stubble);
+    let [beard_shadow, beard_stubble] = p.beard_degrees();
     let hyq = if p.dark_circle / 100.0 > 0.001 && selected(RetouchPreset::EyeDarkCircles) {
         p.dark_circle
     } else {
@@ -319,18 +302,21 @@ fn map_degrees(
     };
     let flat_installed = features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Flat768);
     let skin_db_flat = if flat_installed {
-        screen_combine(p.retouch_neutral_gray, p.skin_smooth)
+        screen_percent(p.retouch_neutral_gray, p.skin_smooth)
     } else if dir.is_none() {
         p.retouch_neutral_gray.clamp(0.0, 100.0)
     } else {
         0.0
     };
-    let stereo_installed = features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Stereo768);
-    let (skin_db_stereo, feature_lighting, contour_lighting) = if stereo_installed {
-        let [wg, lk] = stereo_channels(p);
-        (100.0 * wg.max(lk), 0.0, 0.0)
+    let [features_gain, contour_gain] = p.stereo_degrees();
+    let stereo = features_gain.max(contour_gain);
+    let (skin_db_stereo, feature_lighting, contour_lighting) = if stereo == 0. {
+        (0., 0., 0.)
+    } else if features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Stereo768) {
+        (stereo, 0., 0.)
     } else {
-        (0.0, p.retouch_feature_lighting, p.retouch_contour_lighting)
+        // Older installations have separate 0..100 lighting endpoints.
+        (0., features_gain, contour_gain)
     };
     let eye_whiten = if p.eye_red != 0.0 && selected(RetouchPreset::EyeWhiten) {
         p.eye_red
@@ -342,16 +328,7 @@ fn map_degrees(
     let hair_unify = p.retouch_hair_color_unify;
     let hair_degree = 1.0 - 2.0 * ((hair_unify + 100.0) / 200.0);
     let hair_unify = if hair_degree.abs() > 0.001 { hair_unify } else { 0.0 };
-    // Apply the per-region cutoff to the normalized product. Recipes saved
-    // with the previous independent controls still activate their own branch.
-    let hair_remove = |region: f32, legacy: f32| {
-        let strength = (p.retouch_hair_remove.clamp(0.0, 100.0) / 100.0)
-            * (region.clamp(0.0, 100.0) / 100.0);
-        let degree = if f64::from(strength) < 0.001 { 0.0 } else { strength * 100.0 };
-        if legacy > 0.0 { screen_combine(degree, legacy) } else { degree }
-    };
-    let hair_flyaway = hair_remove(p.retouch_hair_remove_bg, p.retouch_hair_flyaway);
-    let hair_strand = hair_remove(p.retouch_hair_remove_person, p.retouch_hair_strand);
+    let [hair_flyaway, hair_strand] = p.hair_remove_degrees();
     [
         if p.retouch_textured_smooth / 100.0 > 0.01 { p.retouch_textured_smooth } else { 0.0 },
         p.retouch_nasolabial_folds
@@ -372,8 +349,8 @@ fn map_degrees(
         p.retouch_lip_wrinkles,
         p.retouch_marionette_lines,
         p.retouch_frown_wrinkles,
-        qhq,
-        qhz,
+        beard_shadow,
+        beard_stubble,
         p.retouch_neck_wrinkles,
         sxb,
         if p.retouch_armpit_fold / 100.0 > 0.001 { p.retouch_armpit_fold } else { 0.0 },
@@ -382,7 +359,7 @@ fn map_degrees(
         p.retouch_teeth_blemish,
         p.retouch_teeth_edge.clamp(0.0, 100.0),
         hair_flyaway,
-        p.retouch_hair_smooth,
+        p.hair_smooth_degree(),
         if p.retouch_hair_gloss / 100.0 > 0.001 { p.retouch_hair_gloss } else { 0.0 },
         if p.retouch_hair_gray / 100.0 >= 0.001 { p.retouch_hair_gray } else { 0.0 },
         if p.retouch_hair_part / 100.0 > 0.001 { p.retouch_hair_part } else { 0.0 },
@@ -408,7 +385,7 @@ fn map_degrees(
         p.retouch_foot_veins,
         p.retouch_stretch_marks,
         p.retouch_teeth_repair,
-        p.retouch_eyelid,
+        p.effective_eyelid_degree(),
         p.retouch_makeup_removal,
         if p.retouch_clavicle / 100.0 > 0.001 { p.retouch_clavicle } else { 0.0 },
         p.retouch_plump,
@@ -435,135 +412,43 @@ pub(crate) fn strip_native_retouch_stages(
     p: AdjustParams,
     strengths: &[f32; COUNT],
 ) -> AdjustParams {
-    let mut out = without_retouch_model_params(
-        p,
-        strengths[StageId::EyeDarkCircles.index()] > 0.0,
-        strengths[StageId::FaceDeoil.index()] > 0.0,
-        strengths[StageId::EyeWhiten.index()] > 0.0,
-        strengths[StageId::BodySkinUnify.index()] > 0.0,
-    );
+    let mut out = without_retouch_model_params(p, |stage| strengths[stage.index()] > 0.);
     if strengths[StageId::FaceNeutralGrayFlat.index()] > 0.0 {
         out.skin_smooth = 0.0;
     } else if p.retouch_neutral_gray > 0.0 {
-        out.skin_smooth = screen_combine(p.skin_smooth, p.retouch_neutral_gray);
-    }
-    if strengths[StageId::FaceNeutralGrayStereo.index()] > 0.0 {
-        out.neutral_gray_stereoscopic = 0.0;
+        out.skin_smooth = screen_percent(p.skin_smooth, p.retouch_neutral_gray);
     }
     out
 }
 
+/// Remove controls already consumed by SDK stages. A native fallback is
+/// retained only when its corresponding model did not own the adjustment.
 pub(crate) fn without_retouch_model_params(
     mut p: AdjustParams,
-    hyq_active: bool,
-    qyg_active: bool,
-    eye_whiten_active: bool,
-    body_skin_unify_active: bool,
+    model_active: impl Fn(StageId) -> bool,
 ) -> AdjustParams {
-    p.retouch_textured_smooth = 0.0;
-    p.retouch_neutral_gray = 0.0;
-    p.retouch_blemish = 0.0;
-    p.retouch_acne = 100.0;
-    p.retouch_spot = 100.0;
-    p.retouch_nasolabial_folds = 0.0;
-    p.retouch_nasolabial_folds_left = 0.0;
-    p.retouch_nasolabial_folds_right = 0.0;
-    p.retouch_face_skin_unify = 0.0;
-    p.retouch_body_neutral_gray = 0.0;
-    p.retouch_eye_redness = 0.0;
-    p.retouch_body_blemish = 0.0;
-    p.retouch_body_blemish_deep = 0.0;
-    p.retouch_mole = 0.0;
-    p.makeup_protect = 0.0;
-    p.retouch_forehead_wrinkles = 0.0;
-    p.retouch_crow_feet = 0.0;
-    p.retouch_eye_bag = 0.0;
-    p.retouch_aegyosal_keep = 100.0;
-    p.retouch_lip_wrinkles = 0.0;
-    p.retouch_neck_wrinkles = 0.0;
-    p.retouch_double_chin = 0.0;
-    p.retouch_double_chin_fold = 100.0;
-    p.retouch_double_chin_shadow = 0.0;
-    p.retouch_beard = 0.0;
-    p.retouch_beard_protect = 0.0;
-    p.retouch_beard_shadow = 0.0;
-    p.retouch_beard_stubble = 0.0;
-    p.retouch_marionette_lines = 0.0;
-    p.retouch_frown_wrinkles = 0.0;
-    p.retouch_armpit_fold = 0.0;
-    p.retouch_feature_lighting = 0.0;
-    p.retouch_contour_lighting = 0.0;
-    p.retouch_teeth_blemish = 0.0;
-    p.retouch_teeth_edge = 0.0;
-    p.retouch_hair_remove = 0.0;
-    p.retouch_hair_remove_bg = 100.0;
-    p.retouch_hair_remove_person = 100.0;
-    p.retouch_hair_flyaway = 0.0;
-    p.retouch_hair_smooth = 0.0;
-    p.retouch_hair_gloss = 0.0;
-    p.retouch_hair_gray = 0.0;
-    p.retouch_hair_part = 0.0;
-    p.retouch_hair_strand = 0.0;
-    p.retouch_hair_color_unify = 0.0;
-    p.retouch_clothes_detail = 0.0;
-    p.retouch_clothes_coarse = 0.0;
-    p.retouch_clothes_top_coarse = 0.0;
-    p.retouch_clothes_top_detail = 0.0;
-    p.retouch_clothes_bottom_coarse = 0.0;
-    p.retouch_clothes_bottom_detail = 0.0;
-    p.retouch_clothes_v2 = None;
-    p.retouch_hand_veins = 0.0;
-    p.retouch_hand_neutral = 0.0;
-    p.retouch_nasal_wrinkles = 0.0;
-    p.retouch_cheek_wrinkles = 0.0;
-    p.retouch_perioral_wrinkles = 0.0;
-    p.retouch_glasses_glare = 0.0;
-    p.retouch_eyelid_tape = 0.0;
-    p.retouch_eyelid_tape_left = 0.0;
-    p.retouch_eyelid_tape_right = 0.0;
-    p.retouch_foot_veins = 0.0;
-    p.retouch_stretch_marks = 0.0;
-    p.retouch_teeth_repair = 0.0;
-    p.retouch_eyelid = 0.0;
-    p.retouch_eyelid_style = 0.0;
-    p.retouch_eyelid_width = 50.0;
-    p.retouch_eyelid_length = 50.0;
-    p.retouch_eyelid_medial_height = 50.0;
-    p.retouch_eyelid_lateral_height = 50.0;
-    p.retouch_eyelid_medial_length = 50.0;
-    p.retouch_eyelid_lateral_length = 50.0;
-    p.retouch_makeup_removal = 0.0;
-    p.retouch_clavicle = 0.0;
-    p.retouch_plump = 0.0;
-    p.retouch_jawline = 0.0;
-    p.retouch_tattoo_remove = 0.0;
-    p.lens_blur_amount = 0.0;
-    p.lens_blur_focus = 0.5;
-    p.lens_blur_range = 0.2;
-    p.lens_blur_catseye = 0.0;
-    if body_skin_unify_active || p.body_skin_uniform / 100.0 <= 0.001 {
+    p.reset_sdk_retouch();
+    p.reset_lens_blur();
+    // The joint and separate lighting models own stereo, even when both
+    // child controls are off. Never send the master alone to the GPU.
+    p.neutral_gray_stereoscopic = 0.0;
+    if model_active(StageId::BodySkinUnify) || p.body_skin_uniform / 100.0 <= 0.001 {
         p.body_skin_uniform = 0.0;
     }
-    if hyq_active || p.dark_circle / 100.0 <= 0.001 {
+    if model_active(StageId::EyeDarkCircles) || p.dark_circle / 100.0 <= 0.001 {
         p.dark_circle = 0.0;
     }
-    if qyg_active {
+    if model_active(StageId::FaceDeoil) {
         p.deoil = 0.0;
     }
-    if eye_whiten_active {
+    if model_active(StageId::EyeWhiten) {
         p.eye_red = 0.0;
     }
     p
 }
 
-pub(super) fn recipe_has_l3_grading(
-    recipe: &Recipe,
-    params: &AdjustParams,
-    hyq_active: bool,
-    qyg_active: bool,
-    eye_whiten_active: bool,
-    body_skin_unify_active: bool,
-) -> Result<bool> {
+/// Render planning passes native parameters after stage ownership is resolved.
+pub(super) fn recipe_has_l3_grading(recipe: &Recipe, params: &AdjustParams) -> Result<bool> {
     if !recipe.local_curves.is_empty() || recipe.curves != Recipe::default().curves {
         return Ok(true);
     }
@@ -591,13 +476,7 @@ pub(super) fn recipe_has_l3_grading(
         return Ok(true);
     }
     let l1_key = crate::structured_hash::structured_hash(&l1_params(params))?;
-    let l3_key = crate::structured_hash::structured_hash(&without_retouch_model_params(
-        *params,
-        hyq_active,
-        qyg_active,
-        eye_whiten_active,
-        body_skin_unify_active,
-    ))?;
+    let l3_key = crate::structured_hash::structured_hash(params)?;
     Ok(l1_key != l3_key)
 }
 
@@ -614,8 +493,8 @@ mod body_hlf_native_tests {
         };
         let controls = |p: AdjustParams| [p.face_hl_smooth, p.face_hl_high, p.face_hl_low,
             p.retouch_body_hlsmooth, p.body_hl_high, p.body_hl_low];
-        assert_eq!(controls(without_retouch_model_params(p, true, true, true, true)), controls(p));
-        assert!(recipe_has_l3_grading(&Recipe::default(), &p, false, false, false, false).unwrap());
+        assert_eq!(controls(without_retouch_model_params(p, |_| true)), controls(p));
+        assert!(recipe_has_l3_grading(&Recipe::default(), &p).unwrap());
         for dir in [None, Some(Path::new("ml/data/hlf-no-model-fixture"))] {
             assert!(degrees_with_dir(&p, dir).iter().all(|&d| d == 0.));
             assert_eq!(controls(native_params(&p, dir)), [37., 63., 81., 49., 22., 94.]);
@@ -654,7 +533,7 @@ mod body_hlf_native_tests {
         let d = degrees_with_dir(&p, None);
         assert_eq!(d[StageId::BodyNeutralGray.index()], 21.);
         assert_eq!(d[StageId::BodyBlemish.index()], 34.);
-        let native = without_retouch_model_params(p, false, false, false, false);
+        let native = without_retouch_model_params(p, |_| false);
         assert_eq!(native.retouch_body_hlsmooth, 75.);
         assert_eq!(native.retouch_body_neutral_gray, 0.);
         assert_eq!(native.retouch_body_blemish, 0.);

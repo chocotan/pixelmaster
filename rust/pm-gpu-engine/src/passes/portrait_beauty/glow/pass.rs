@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{GlowParams,GlowInputs,GlowPlan,GlowResources};
 use super::super::{SurfacePass,BeautyDispatch,surface_plan::SurfaceResources};
 use anyhow::{ensure,Result};
@@ -14,7 +15,7 @@ impl GlowPass {
     pub fn new_cached(device:&wgpu::Device,cache:Option<&wgpu::PipelineCache>)->Result<Self> {
         let surface=SurfacePass::with_arithmetic_cached(device,crate::passes::portrait_beauty::NativeArithmetic::HostFma,cache)?;device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("S3 water glow"),source:wgpu::ShaderSource::Wgsl(crate::passes::precision::nearest_even_fp16(include_str!("../../../shaders/s3_glow.wgsl"),"linear_out").into())});
-        let pipelines=NAMES.map(|name|device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(name),layout:None,module:&module,entry_point:Some(name),compilation_options:Default::default(),cache}));
+        let pipelines = NAMES.map(|name| compute::entry_pipeline(device, &module, name, cache));
         if let Some(error)=pollster::block_on(device.pop_error_scope()) {anyhow::bail!("S3 water glow pipeline validation failed: {error}");}Ok(Self {surface,pipelines})
     }
     pub fn encode(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,p:&GlowParams,inputs:&GlowInputs<'_>,resources:Option<&GlowResources<'_>>)->Result<BeautyDispatch> {
@@ -34,10 +35,21 @@ impl GlowPass {
                 2=>vec![(0,r.current(&plan)),(1,refs.get(Masks)),(8,r.images[plan.luma.unwrap()])],
                 _=>vec![(0,r.current(&plan)),(1,refs.get(Masks)),(2,refs.get(Regional)),(3,refs.get(Wide)),(4,r.images[plan.luma.unwrap()]),(6,r.images[plan.dominant.unwrap()]),(7,input),(11,output),(13,refs.get(Coarse))],
             };
-            let views:Vec<_>=textures.iter().map(|(b,t)|(*b,t.create_view(&Default::default()))).collect();let mut entries:Vec<_>=views.iter().map(|(b,v)|wgpu::BindGroupEntry {binding:*b,resource:wgpu::BindingResource::TextureView(v)}).collect();
+            let views = compute::texture_views(&textures);
+            let mut entries: Vec<_> = compute::texture_entries(&views).collect();
             let u=Uniform {size:[input.width(),input.height(),0,0],controls:[p.glow[0]*0.01,p.surface.effects[3]*0.01,0.,0.]};let uniform=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("S3 water glow controls"),contents:bytemuck::bytes_of(&u),usage:wgpu::BufferUsages::UNIFORM});if index!=1 {entries.push(wgpu::BindGroupEntry {binding:12,resource:uniform.as_entire_binding()});}
-            let bind=device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some(NAMES[index]),layout:&self.pipelines[index].get_bind_group_layout(0),entries:&entries});let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some(NAMES[index]),timestamp_writes:None});pass.set_pipeline(&self.pipelines[index]);pass.set_bind_group(0,&bind,&[]);
-            let extent=match index {0=>[2,12],1=>[2,1],_=>[input.width().div_ceil(8),input.height().div_ceil(8)]};pass.dispatch_workgroups(extent[0],extent[1],1);
+            let bind = compute::bind_group(
+                device, &self.pipelines[index], Some(NAMES[index]), &entries,
+            );
+            let extent = match index {
+                0 => [2, 12],
+                1 => [2, 1],
+                _ => [input.width().div_ceil(8), input.height().div_ceil(8)],
+            };
+            compute::dispatch(
+                encoder, &self.pipelines[index], &bind, Some(NAMES[index]),
+                [extent[0], extent[1], 1],
+            );
         }
         let count=match before {BeautyDispatch::Encoded {dispatches}=>dispatches,BeautyDispatch::Bypassed=>0};Ok(BeautyDispatch::Encoded {dispatches:count+4})
     }

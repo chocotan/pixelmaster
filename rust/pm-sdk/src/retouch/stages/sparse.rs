@@ -150,32 +150,6 @@ fn apply_sparse_patch_row(
                 }
             }
         }
-    } else if stage_idx == StageId::BeardShadow.index() || stage_idx == StageId::BeardStubble.index() {
-        let hp = sub.huxu_protect.clamp(0.0, 1.0);
-        let bcore = if hp > blend::QHQ_PROTECT_MIN {
-            patch.wocan_mask.as_deref()
-        } else {
-            None
-        };
-        for lx in lx_start..lx_end {
-            let s = src_row + lx * 3;
-            let dr = patch.delta[s];
-            let dg = patch.delta[s + 1];
-            let db = patch.delta[s + 2];
-            if dr != 0.0 || dg != 0.0 || db != 0.0 {
-                let eff = if let Some(bc) = bcore {
-                    deg * (1.0 - blend::QHQ_PROTECT_STRENGTH * hp * bc[m_row + lx]).clamp(0.0, 1.0)
-                } else {
-                    deg
-                };
-                if eff > 1e-4 {
-                    let d = (dst_x0 + (lx - lx_start)) * 3;
-                    rgb_row[d] = (rgb_row[d] + dr * eff).clamp(0.0, 1.0);
-                    rgb_row[d + 1] = (rgb_row[d + 1] + dg * eff).clamp(0.0, 1.0);
-                    rgb_row[d + 2] = (rgb_row[d + 2] + db * eff).clamp(0.0, 1.0);
-                }
-            }
-        }
     } else if let Some(bmask) = &patch.body_mask {
         for lx in lx_start..lx_end {
             let m = bmask[m_row + lx];
@@ -233,7 +207,7 @@ pub(in crate::retouch) fn apply_sparse_patches(
     sub: SparseSubParams,
 ) {
     let deg = registry::square_roi_degree(stage_idx, degree) / 100.0;
-    let wk = sub.wocan_keep.clamp(0.0, 1.0);
+    let wk = sub.auxiliary_keep(stage_idx);
     let row_stride = width * 3;
     for patch in patches {
         let [l, t, r, b] = patch.rect;
@@ -277,7 +251,7 @@ pub(in crate::retouch) fn apply_sparse_patches_row(
     sub: SparseSubParams,
 ) {
     let deg = registry::square_roi_degree(stage_idx, degree) / 100.0;
-    let wk = sub.wocan_keep.clamp(0.0, 1.0);
+    let wk = sub.auxiliary_keep(stage_idx);
     let x_end = x_offset + row_w as u32;
     for patch in patches {
         let [l, t, r, b] = patch.rect;

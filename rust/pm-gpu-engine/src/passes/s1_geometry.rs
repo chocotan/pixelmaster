@@ -129,8 +129,7 @@ impl GeometryPass {
     /// Parent registry can read the real disk component and assert equality with production.
     pub fn shader_source_from_components(source: &str, format: wgpu::TextureFormat) -> Result<String> {
         match format {
-            wgpu::TextureFormat::Rgba32Float => Ok(source.replace(
-                "texture_storage_2d<rgba16float, write>", "texture_storage_2d<rgba32float, write>")),
+            wgpu::TextureFormat::Rgba32Float => Ok(super::precision::storage_format(source, &["output"], format)),
             wgpu::TextureFormat::Rgba16Float => Ok(crate::passes::precision::nearest_even_fp16(source, "output")),
             _ => anyhow::bail!("S1 output must be linear RGBA16/32F"),
         }

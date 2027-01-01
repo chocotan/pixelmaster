@@ -1,8 +1,8 @@
 //! Evaluate the inverse map in source space. Each layer samples the
 //! preceding result, including when two selected faces overlap.
-use super::super::{organ::eval_mode_b_tables, source_pixel_center};
+use super::super::source_pixel_center;
 use super::{
-    FaceGrid, FacePins, Fluency, OrganFields, OrganTable, PreparedFace, SemanticWarpGuard,
+    AnalyticWarp, FaceGrid, FacePins, Fluency, OrganFields, PreparedFace, SemanticWarpGuard,
 };
 use rayon::prelude::*;
 
@@ -21,6 +21,12 @@ pub(super) fn rasterize(
     let sampler = Sampler { grid, guard };
     let pin_mask = pins.mask.as_deref();
     let has_width = pins.has_width;
+    // Collect the inverse mouth order once, outside the pixel loop.
+    let mouth_passes = faces
+        .iter()
+        .filter_map(|face| face.prefix.upper_lip.as_ref())
+        .chain(faces.iter().filter_map(|face| face.prefix.smile.as_ref()))
+        .collect::<Vec<_>>();
     let min_ext = sw_f.min(sh_f);
     let border_band = (min_ext * 0.015).min(16.0).max(1.0);
     let max_move = (min_ext * 0.12).max(2.0);
@@ -64,6 +70,18 @@ pub(super) fn rasterize(
                         loc_dy += sdy;
                     }
 
+                    // The merged 90115 map is undone once, before the early mouth
+                    // nodes. Keep its small delta in the accumulator at source precision.
+                    if !mouth_passes.is_empty() && !pinned {
+                        let base = [gx + loc_dx, gy + loc_dy];
+                        let mut q = base;
+                        for pass in &mouth_passes {
+                            q = pass.sample(&sampler, q);
+                        }
+                        loc_dx += q[0] - base[0];
+                        loc_dy += q[1] - base[1];
+                    }
+
                     // Layer 5a: Face-only border fade and displacement cap.
                     let edge_x = gx.min(sw_f - 1.0 - gx);
                     let bt = (edge_x.min(edge_y) / border_band).clamp(0.0, 1.0);
@@ -87,61 +105,55 @@ pub(super) fn rasterize(
     xy
 }
 
-struct Sampler<'a> {
-    grid: FaceGrid,
-    guard: Option<&'a SemanticWarpGuard>,
+pub(super) struct Sampler<'a> {
+    pub(super) grid: FaceGrid,
+    pub(super) guard: Option<&'a SemanticWarpGuard>,
 }
 
 impl Sampler<'_> {
     #[inline]
     fn map_face(&self, face: &PreparedFace, [mut px, mut py]: [f32; 2], pinned: bool) -> [f32; 2] {
-        if !pinned {
-            [px, py] = self.map_shape(face, [px, py]);
-        }
-        // The chin-width contact can translate through a hand pin, even
-        // when all other contributions are held fixed.
-        if let (Some(width), Some(g)) = (&face.chin_width, self.guard) {
-            let [dx, dy] = width.eval([px, py], g);
-            px += dx;
-            py += dy;
-        }
         if pinned {
-            return [px, py];
+            return self.map_width(face, [px, py]);
         }
         let [fscale_x, fscale_y] = self.grid.scale;
-        if let Some(forehead) = &face.forehead {
-            [px, py] = forehead.eval(px, py, self.guard, fscale_x, fscale_y);
-        }
-
-        // Eye harmonization was fitted on post-symmetry landmarks, so
-        // inverse lookup must unwind it before the TPS correction.
         let organs = &face.organs;
-        [px, py] = self.map_tables(&organs.eye_sym_tables, organs.organ_bounds, [px, py]);
-        if let Some(sym) = &face.tps_sym {
-            let g_fx = (px + 0.5) * fscale_x - 0.5;
-            let g_fy = (py + 0.5) * fscale_y - 0.5;
-            let (dx, dy) = sym.eval(px, py, self.guard, g_fx, g_fy);
-            px += dx;
-            py += dy;
+        [px, py] = self.map_pose(face, [px, py]);
+        // From last to first: atlas, EyeRefine, negative M,
+        // hairline/forehead and contour, local organs, then AI symmetry.
+        [px, py] = self.map_atlas(face, [px, py]);
+        [px, py] = self.map_analytic(&organs.liquid_warp, organs.organ_bounds, [px, py]);
+        if let Some(eyes) = &organs.eye_refine {
+            [px, py] = eyes.eval([px, py], true, self.guard, fscale_x, fscale_y);
         }
-        [px, py] = self.map_tables(&organs.organ_tables, organs.organ_bounds, [px, py]);
-        self.map_organs(organs, [px, py])
+        if let Some(negative) = &organs.negative_m {
+            [px, py] = negative.sample(self, [px, py]);
+        }
+        [px, py] = self.map_hair(face, [px, py]);
+        [px, py] = self.map_forehead(face, [px, py]);
+        [px, py] = self.map_width(face, [px, py]);
+        [px, py] = self.map_contour(face, [px, py]);
+        [px, py] = self.map_analytic(&organs.organ_warp, organs.organ_bounds, [px, py]);
+        [px, py] = self.map_organs(organs, [px, py]);
+        self.map_symmetry(face, [px, py])
     }
 
     #[inline]
-    fn map_shape(&self, fe: &PreparedFace, [mut px, mut py]: [f32; 2]) -> [f32; 2] {
+    fn map_pose(&self, fe: &PreparedFace, [mut px, mut py]: [f32; 2]) -> [f32; 2] {
         let [fscale_x, fscale_y] = self.grid.scale;
-        let guard_ref = self.guard;
-        // Layer 2.5: 125-vertex mesh (legacy `face_small` and signed 3D pose cells)
+        // The 125-vertex mesh handles 106-point small-face fallback and 3D pose.
         if let Some(sf) = &fe.small_face {
             let (sdx, sdy) = sf.eval(px, py, fscale_x, fscale_y);
             px += sdx;
             py += sdy;
         }
-        // Inverse lookup order is pose, expression, then symmetry.
-        if let Some(smile) = &fe.organs.smile {
-            [px, py] = smile.eval(px, py, guard_ref, fscale_x, fscale_y);
-        }
+        [px, py]
+    }
+
+    #[inline]
+    fn map_hair(&self, fe: &PreparedFace, [mut px, mut py]: [f32; 2]) -> [f32; 2] {
+        let [fscale_x, fscale_y] = self.grid.scale;
+        let guard_ref = self.guard;
         // Layer 2.7: Semantic 27-ray Cranial Arch & Dome (`hairline`, `hair_crown`)
         if let Some(cr) = &fe.cranial {
             let g_fx = (px + 0.5) * fscale_x - 0.5;
@@ -170,12 +182,25 @@ impl Sampler<'_> {
                 py += cdy;
             }
         }
+        [px, py]
+    }
+
+    #[inline]
+    fn map_atlas(&self, fe: &PreparedFace, [mut px, mut py]: [f32; 2]) -> [f32; 2] {
+        let [fscale_x, fscale_y] = self.grid.scale;
         // The UV atlas includes the independently guarded FaceLift contribution.
         if let Some(uvm) = &fe.uv_mesh {
             let (udx, udy) = uvm.eval(px, py, fscale_x, fscale_y);
             px += udx;
             py += udy;
         }
+        [px, py]
+    }
+
+    #[inline]
+    fn map_contour(&self, fe: &PreparedFace, [mut px, mut py]: [f32; 2]) -> [f32; 2] {
+        let [fscale_x, fscale_y] = self.grid.scale;
+        let guard_ref = self.guard;
         // The analytic contour owns only controls left by the meshes.
         if let Some(cf) = &fe.contour {
             let g_fx = (px + 0.5) * fscale_x - 0.5;
@@ -188,17 +213,58 @@ impl Sampler<'_> {
     }
 
     #[inline]
-    fn map_tables(&self, tables: &[OrganTable], bounds: [f32; 4], [px, py]: [f32; 2]) -> [f32; 2] {
-        if !tables.is_empty()
+    fn map_width(&self, face: &PreparedFace, [mut px, mut py]: [f32; 2]) -> [f32; 2] {
+        // The chin-width contact can translate through a hand pin, even
+        // when all other contributions are held fixed.
+        if let (Some(width), Some(g)) = (&face.chin_width, self.guard) {
+            let [dx, dy] = width.eval([px, py], g);
+            px += dx;
+            py += dy;
+        }
+        [px, py]
+    }
+
+    #[inline]
+    fn map_forehead(&self, face: &PreparedFace, [mut px, mut py]: [f32; 2]) -> [f32; 2] {
+        let [fscale_x, fscale_y] = self.grid.scale;
+        if let Some(forehead) = &face.forehead {
+            [px, py] = forehead.eval(px, py, self.guard, fscale_x, fscale_y);
+        }
+
+        [px, py]
+    }
+
+    #[inline]
+    fn map_symmetry(&self, face: &PreparedFace, [mut px, mut py]: [f32; 2]) -> [f32; 2] {
+        let [fscale_x, fscale_y] = self.grid.scale;
+        // Eye harmonization was fitted on post-symmetry landmarks, so
+        // inverse lookup must unwind it before the TPS correction.
+        let organs = &face.organs;
+        [px, py] = self.map_analytic(&face.prefix.eye_warp, organs.organ_bounds, [px, py]);
+        if let Some(sym) = &face.prefix.symmetry {
+            let g_fx = (px + 0.5) * fscale_x - 0.5;
+            let g_fy = (py + 0.5) * fscale_y - 0.5;
+            let (dx, dy) = sym.eval(px, py, self.guard, g_fx, g_fy);
+            px += dx;
+            py += dy;
+        }
+        [px, py]
+    }
+
+    #[inline]
+    pub(super) fn map_analytic(
+        &self,
+        warp: &AnalyticWarp,
+        bounds: [f32; 4],
+        [px, py]: [f32; 2],
+    ) -> [f32; 2] {
+        if !warp.is_empty()
             && px >= bounds[0]
             && px <= bounds[2]
             && py >= bounds[1]
             && py <= bounds[3]
         {
-            let [sw_f, sh_f] = self.grid.source_px();
-            let [fscale_x, fscale_y] = self.grid.scale;
-            let (dx, dy) =
-                eval_mode_b_tables(tables, px, py, sw_f, sh_f, self.guard, fscale_x, fscale_y);
+            let [dx, dy] = warp.displacement([px, py], self.guard, self.grid.scale);
             [px + dx, py + dy]
         } else {
             [px, py]
@@ -209,10 +275,6 @@ impl Sampler<'_> {
     fn map_organs(&self, fe: &OrganFields, [mut px, mut py]: [f32; 2]) -> [f32; 2] {
         let [fscale_x, fscale_y] = self.grid.scale;
         let guard_ref = self.guard;
-        // EyeRefine: invert tilt and movement after the liquid draws.
-        if let Some(eyes) = &fe.eye_mesh {
-            [px, py] = eyes.eval([px, py], true, guard_ref, fscale_x, fscale_y);
-        }
         // F16, F15 and F14 inverse sampling precedes the earlier organ meshes.
         if let Some(brow) = &fe.brow_mesh {
             [px, py] = brow.eval(px, py, guard_ref, fscale_x, fscale_y);

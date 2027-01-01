@@ -2,7 +2,6 @@
 //! crates/engine/src/memory.rs and crates/ui-egui/src/render.rs.
 //! Copyright (c) 2026 ArtCraft Team and the LightCraft contributors (MIT).
 //! See docs/technical/licenses/algorithm-MIT.txt.
-//! Shared metadata policy only; image processing remains in Halide.
 
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;

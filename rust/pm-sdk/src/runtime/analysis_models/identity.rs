@@ -30,11 +30,10 @@ impl<'a> ResolvedModel<'a> {
         let record = catalog.analysis_record(kind);
         let mut paths = BTreeMap::new();
         if let Some(rec) = record {
-            for name in rec.artifact.external_data.keys() {
-                let candidate = path.with_file_name(name);
-                if candidate.is_file() {
-                    paths.insert(name.clone(), candidate);
-                }
+            // Required siblings must survive from resolution through session
+            // creation. A disappearing template must fail the same way as a weight.
+            for (name, _) in rec.sibling_artifacts() {
+                paths.insert(name.clone(), path.with_file_name(name));
             }
         }
         if let Some(ext) = crate::cache_hub::external_weights_candidate(&path) {
@@ -48,13 +47,13 @@ impl<'a> ResolvedModel<'a> {
         // The lexicographic order and the absence of a digest for an empty set
         // are both part of the existing session key.
         let mut entries = Vec::with_capacity(paths.len());
-        for (name, ext_path) in &paths {
-            let ext_stamp = FileStamp::from_path(ext_path).with_context(|| {
-                format!("stat analysis external weights {}", ext_path.display())
+        for (name, sibling) in &paths {
+            let sibling_stamp = FileStamp::from_path(sibling).with_context(|| {
+                format!("stat analysis companion {}", sibling.display())
             })?;
-            model_bytes = model_bytes.saturating_add(ext_stamp.byte_len);
-            entries.push((name.as_str(), ext_stamp.digest()));
-            external_stamps.push((ext_path.clone(), ext_stamp));
+            model_bytes = model_bytes.saturating_add(sibling_stamp.byte_len);
+            entries.push((name.as_str(), sibling_stamp.digest()));
+            external_stamps.push((sibling.clone(), sibling_stamp));
         }
         let external = if entries.is_empty() {
             None

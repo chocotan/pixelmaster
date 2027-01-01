@@ -1,12 +1,16 @@
+use crate::passes::compute;
 use super::{
     bindings, curve_asset, pipeline::Pipelines, validation, SkinToneInputs, SkinToneNode,
     SkinToneParams,
 };
 use crate::{lut_registry::LutRegistry, texture_pool::TexturePool, GpuContext};
 use anyhow::{ensure, Result};
+use pm_render_contract::semantics::{ActiveFace, PERSON_SLOTS};
 use wgpu::util::DeviceExt;
 
 type Palette = [[f32; 4]; 74];
+type OwnerLightness = [[f32; 4]; PERSON_SLOTS.div_ceil(4)];
+const USE_OWNER_LIGHTNESS: u32 = 1 << 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -18,6 +22,27 @@ struct ShaderParams {
     curve_rows: [u32; 4],
     translucency: Palette,
     preset: Palette,
+    owner_lightness: OwnerLightness,
+}
+
+/// B/C/H/S depend only on the slider. Evaluate the same integer L table
+/// for each owner in f64 and normalize exactly as the global palette does.
+fn owner_lightness(node: &SkinToneNode<'_>) -> Option<OwnerLightness> {
+    let degree = node.packed.finishing[1];
+    let masks = node.inputs.masks?;
+    if degree <= 0.05 || masks.active_face != ActiveFace::All || masks.semantics.is_none() {
+        return None;
+    }
+    let means = node.inputs.statistics?.owner_means?;
+    let global = node.packed.translucency_hsl[2];
+    let mut changed = false;
+    let mut table = OwnerLightness::default();
+    for (slot, mean) in means.into_iter().enumerate() {
+        let (_, _, [_, _, lightness]) = crate::uniforms::skin::translucency(degree, mean);
+        changed |= lightness != global;
+        table[slot / 4][slot % 4] = (f64::from(lightness) / 100.) as f32;
+    }
+    changed.then_some(table)
 }
 
 // Five-degree intervals, plus the first two samples for interpolation across red.
@@ -54,6 +79,9 @@ pub struct SkinTonePass {
     pipelines: Pipelines,
 }
 impl SkinTonePass {
+    /// The public graph controls are smaller than the expanded GPU palettes.
+    pub(crate) const SHADER_UNIFORM_BYTES: u64 = std::mem::size_of::<ShaderParams>() as u64;
+
     pub fn new(context: &GpuContext) -> Result<Self> {
         Ok(Self {
             pipelines: Pipelines::new(context)?,
@@ -173,7 +201,7 @@ impl SkinTonePass {
             .masks
             .ok_or_else(|| anyhow::anyhow!("S4 portrait mask missing"))?;
         let p = &node.packed;
-        let params = ShaderParams {
+        let mut params = ShaderParams {
             amounts: p.amounts,
             finishing: p.finishing,
             face_mask: p.face_mask,
@@ -181,7 +209,12 @@ impl SkinTonePass {
             curve_rows: p.curve_rows,
             translucency: palette([p.translucency_hsl; 8]),
             preset: palette(p.preset_hsl),
+            owner_lightness: OwnerLightness::default(),
         };
+        if let Some(table) = owner_lightness(node) {
+            params.owner_lightness = table;
+            params.curve_rows[3] |= USE_OWNER_LIGHTNESS;
+        }
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("S4 controls and active curve rows"),
             contents: bytemuck::bytes_of(&params),
@@ -243,13 +276,10 @@ impl SkinTonePass {
             layout: &variant.layout,
             entries: &entries,
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("S4 skin color"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&variant.pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+        compute::dispatch(
+            encoder, &variant.pipeline, &group, Some("S4 skin color"),
+            compute::groups_8x8(extent),
+        );
         Ok(())
     }
 }

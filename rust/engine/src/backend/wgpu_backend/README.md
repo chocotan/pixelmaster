@@ -12,8 +12,8 @@ keeps another source pixel vector.
   sample-major curve LUT; failed updates never replace accepted state.
 - `wgpu_params.rs`, `wgpu_pack_color.rs`: typed mapping using the existing profile,
   crop, calibration, WB, grading and point-color helpers.
-- `wgpu_fields.rs`: exhaustive serialized-field ownership, including explicitly
-  deferred non-default controls and documented legacy no-ops.
+- `../../render_types/fields.rs` declares the serialized fields shared by projects,
+  presets and the GPU adapter. `wgpu_fields.rs` validates native ownership.
 - `wgpu_backend/repair.rs`: existing trait tools and source/repair transaction guard;
   [repair.md](repair.md) documents atlas ownership, epochs, S1 precision and verification.
 - `../../curves.rs`: backend-independent curve normalization and monotone Hermite
@@ -39,34 +39,14 @@ Source metadata accepts the existing SourceMetadata contract: 1000..50000 K and
 -200..200 tint. The existing RAW injection and shader clamps are applied later.
 Exposure white uses `2^(-(0.7 - clamp(EXIF exposure_bias, -5, 5)))`.
 
-## Local controls and unsupported features
+## Local controls and output
 
-`local_records()` resolves dense-bank priority over legacy scalar controls and
-returns canonical mask/semantic/12-value records. The adapter converts them to
-native `LocalControlRecord` and calls `render_adjusted_rgba_with_local`. The local
-mask setter preserves the existing 1/20/48/68-channel product layouts; the native
-engine owns upload, budget accounting, revisions and failed-update rollback.
+The compact local records preserve dense-bank priority and keep HSL and
+curve data separately. SDK-only controls must be consumed before the native
+render. [Geometry](geometry.md), [portrait controls](portrait.md) and
+[repair](repair.md) have distinct sidecar lifetimes.
 
-Local HSL/curves, warp, face masks, custom-mask documents, repair tools and region
-rendering have product adapters. Their source/sidecar ownership remains in the GPU
-engine. Deferred non-default S3 beauty/AI controls are explicitly rejected by the
-field manifest. Nonzero blemish with live portrait masks is also rejected until
-the single native S3 factory is accepted; automatic atlas strength alone is wired
-through the existing blemish control. HDR-enabled preview retains its SDR rendition
-behavior, while HDR export has its separate acceptance work.
-
-## External reference fixtures
-
-The live-worker comparison programs are preserved locally under
-`rust/engine/retired/` and are not engine build targets. They require their frozen
-external reference binaries and original manifests; old AOT is not evidence of a
-new-symbol build. The production engine does not spawn or select a reference worker.
-
-The ignored bounded replay reads the frozen 71-recipe Native matrix from an explicit
-`PM_NATIVE_HDR_FIXTURE_DIR` directory. The existing local fixture is:
-
-`ml/qa/wgpu-phase3/portrait-stream/native-product-closure/canonical-stepwise-impact-r16/hdr71`
-
-It compares frozen Native bytes and current same-GPU whole/tiled output. Missing
-fixtures are errors, and the replay remains an explicitly invoked GPU test. The
-retirement change was checked with CPU tests only; it does not claim a new GPU run.
+The preview, HDR and bounded export adapters share typed frame preparation.
+[OutputContract](../../../../pm-gpu-engine/src/export/hdr.rs) validates
+the output format, HDR headroom and SDR rendition before rendering. The
+encoder publishes a file only after the final ownership and cancellation check.

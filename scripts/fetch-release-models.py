@@ -106,10 +106,6 @@ CUSTOM_COMPANIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("matting_refine.onnx", "person_role.onnx", "scene_pet_seg.onnx"),
         ("matting_refine.onnx.export.json",),
     ),
-    "face_fluency_flow.onnx": (
-        ("face_fluency_flow.template.bin",),
-        (),
-    ),
 }
 
 # Verified integrity pins for native 1:1 models and alignment templates staged under models/{custom,retouch}/.
@@ -120,7 +116,6 @@ COMPANION_PINS: dict[str, tuple[int, str]] = {
     "scene_pet_seg.onnx": (16002224, "6c28098de9a00a9fbb58ffcb4feeb9a1b2cb55b974552cb9efcfcd007d495f54"),
     "eyelid_gen.template.bin": (1552, "5d7b42206ba5c96a73c128b0bb3ed1030509d44bb224a4900695c45d6144e8ac"),
     "glasses_gate.onnx": (6109792, "d38472a7d1988a8deda08a50b815bf5889a823edd677384dceb0a12fb3d8d0db"),
-    "face_fluency_flow.template.bin": (1552, "b35c16b1bc6a6555553f6c59e24796d38700f81054f235de8970c299bd4a7d49"),
     "lip_wrinkles.onnx": (24154392, "e7233d9b3ed827a47ccba17c565ca5423528e42e9fc8fa0664b88dd6adb010fc"),
     "lip_wrinkles.template.bin": (1552, "a70b1f67f9e89d48190644fe0b711c786e89fef56aa443caaba9b6ee371e978e"),
     "eye_dark_circles.template.bin": (1552, "a3e2cb86380cf5050eac56c0430296f97be033de3f00fbbc8f53d92ee386cd06"),
@@ -129,7 +124,7 @@ COMPANION_PINS: dict[str, tuple[int, str]] = {
     "neck_wrinkles_detail.onnx": (269768, "b91a28d6b6ee6f798b7c9f2d75ad544e974d2fdb7b6deef6ff436e3f112e5ca9"),
     "eye_bag.template.bin": (1552, "1e1bca8e8b7c760e81ed76da4dec51173e0d43b3b264c4e79d21ddb02587919f"),
     "face_deoil.template.bin": (1136, "91425d08e72dcac1f6ca3e6f5436e88869583d920826358723ae9f98060dc5e9"),
-    "face_deoil.onnx": (16941721, "45e0b1b47ab4638af2d2a6cab8dc6fb052e29f0a4276c224130846067e709c40"),
+    "face_deoil.onnx": (13011326, "0efec3d2131b6c976d4a07022f888c24b7febf740b7b205c30e81eb3daca15cc"),
     "face_neutral_gray.template.bin": (1552, "c539587dc1aa28aae0441fa42db065b1a3885b1a41fae591242998e28bc339ce"),
     "face_neutral_gray_flat.onnx": (10507802, "91365ec72701708b44d1d64981ab05ae2c2797b3073296b9c985c4f07ae52ba3"),
     "face_neutral_gray_stereo.onnx": (10511209, "a964a03264a1ea3433f7b0792332de36c7e7dae22606bd070ee4b0759203121b"),
@@ -162,30 +157,64 @@ def _read_json(path: Path) -> dict:
     )
 
 
-def _manifest_artifacts(manifest_path: Path) -> dict[str, set[tuple[int, str]]]:
-    """Collect byte-size and SHA-256 pins across model-manifest.json, local-retouch.json, and companions."""
+def _release_models(manifest: dict, cfg: dict) -> list[dict]:
+    """Resolve each versioned analysis adapter to the one graph allowed in this bundle."""
+    by_name = {model["filename"]: model for model in manifest["models"]}
+    entries = {**cfg.get("pretrained", {}), **cfg.get("custom", {})}
+    for key, variants in manifest.get("analysisVersions", {}).items():
+        entry = entries[key]
+        if entry.get("enabled") is False:
+            continue
+        name = entry["filename"]
+        available = [*variants, by_name.get(name)]
+        matches = [m for m in available if m and m["filename"] == name
+                   and m["id"] == entry["manifestId"]
+                   and m["source"]["revision"] == entry.get("version")]
+        if len(matches) != 1 or Path(entry["path"]).name != name:
+            raise ValueError(f"Unregistered release model version for {key}: {name}")
+        selected = matches[0]
+        terms = selected["compliance"]
+        if (terms["approval"], terms["commercialUse"], terms["redistribution"]) != (
+            "approved", "allowed", "allowed"
+        ):
+            raise ValueError(f"Model is unavailable for release: {name}")
+        by_name[name] = selected
+    return list(by_name.values())
+
+
+def _release_inventory(config_path: Path):
+    """Use the selected release records for both checksums and companion planning."""
+    manifest_path = config_path.with_name("model-manifest.json")
     manifest = _read_json(manifest_path)
+    cfg = _read_json(config_path)
+    custom = dict(CUSTOM_COMPANIONS)
     out: dict[str, set[tuple[int, str]]] = {}
 
     def pin(name: str, artifact: dict) -> None:
         if artifact.get("bytes") and artifact.get("sha256"):
             out.setdefault(name, set()).add((int(artifact["bytes"]), str(artifact["sha256"]).lower()))
 
-    models = list(manifest.get("models", []))
-    for variants in manifest.get("analysisVersions", {}).values():
-        models.extend(variants)
+    models = _release_models(manifest, cfg)
     for release in manifest.get("retouchReleases", {}).values():
         models.append(release["model"])
         pin(release["reportFilename"], release["report"])
     for model in models:
-        pin(model["filename"], model["artifact"])
+        filename = model["filename"]
+        pin(filename, model["artifact"])
+        if resources := model.get("companions"):
+            required, optional = custom.get(filename, ((), ()))
+            custom[filename] = (required + tuple(resources), optional)
+            for name, artifact in resources.items():
+                if not name or Path(name).name != name or "\\" in name or ":" in name or name in (".", ".."):
+                    raise ValueError(f"Invalid model companion name: {name}")
+                pin(name, artifact)
         for name, artifact in model["artifact"].get("externalData", {}).items():
             pin(name, artifact)
 
     local_retouch_path = manifest_path.with_name("local-retouch.json")
     if local_retouch_path.is_file():
         local_pins = _read_json(local_retouch_path).get("pins", {})
-        paths = _read_json(manifest_path.with_name("model-paths.json")).get("retouchModels", {})
+        paths = cfg.get("retouchModels", {})
         for preset, entry in local_pins.items():
             model_name = Path(paths[preset]["model"]).name if preset in paths else f"{preset}.onnx"
             report_name = Path(paths[preset]["report"]).name if preset in paths else f"{preset}.onnx.export.json"
@@ -194,7 +223,7 @@ def _manifest_artifacts(manifest_path: Path) -> dict[str, set[tuple[int, str]]]:
 
     for name, (size, sha) in COMPANION_PINS.items():
         out.setdefault(name, set()).add((size, sha.lower()))
-    return out
+    return out, {"retouch": RETOUCH_COMPANIONS, "custom": custom}
 
 
 def active_model_mappings(config_path: Path) -> list[tuple[str, str]]:
@@ -251,37 +280,16 @@ def _resolve_model_source(source_root: Path, hf_rel: str, bundle_rel: str) -> Pa
     return None
 
 
-def _companion_plan(staged_bundle_files: set[str]) -> tuple[list[str], list[str]]:
-    """Return (required_bundle_rels, optional_bundle_rels) for staged retouch & custom models."""
+def _companion_plan(staged: set[str], catalogs: dict) -> tuple[list[str], list[str]]:
     required: set[str] = set()
     optional: set[str] = set()
-    present_retouch = {
-        Path(rel).name for rel in staged_bundle_files if rel.startswith("models/retouch/")
-    }
-    for parent_name in sorted(present_retouch):
-        req_names, opt_names = RETOUCH_COMPANIONS.get(parent_name, ((), ()))
-        for name in req_names:
-            bundle_rel = f"models/retouch/{name}"
-            if bundle_rel not in staged_bundle_files:
-                required.add(bundle_rel)
-        for name in opt_names:
-            bundle_rel = f"models/retouch/{name}"
-            if bundle_rel not in staged_bundle_files and bundle_rel not in required:
-                optional.add(bundle_rel)
-    present_custom = {
-        Path(rel).name for rel in staged_bundle_files if rel.startswith("models/custom/")
-    }
-    for parent_name in sorted(present_custom):
-        req_names, opt_names = CUSTOM_COMPANIONS.get(parent_name, ((), ()))
-        for name in req_names:
-            bundle_rel = f"models/custom/{name}"
-            if bundle_rel not in staged_bundle_files:
-                required.add(bundle_rel)
-        for name in opt_names:
-            bundle_rel = f"models/custom/{name}"
-            if bundle_rel not in staged_bundle_files and bundle_rel not in required:
-                optional.add(bundle_rel)
-    return sorted(required), sorted(optional)
+    for rel in staged:
+        path = Path(rel)
+        catalog = catalogs.get(path.parent.name, {})
+        needs, extras = catalog.get(path.name, ((), ()))
+        required.update(path.with_name(name).as_posix() for name in needs)
+        optional.update(path.with_name(name).as_posix() for name in extras)
+    return sorted(required - staged), sorted(optional - staged - required)
 
 
 def _verify_staged_file(path: Path, expected: dict[str, set[tuple[int, str]]]) -> None:
@@ -297,50 +305,26 @@ def _verify_staged_file(path: Path, expected: dict[str, set[tuple[int, str]]]) -
         raise ValueError(f"Model SHA-256 mismatch for {path.name}: got {actual_sha}")
 
 
-def audit_staged_bundle(
-    out_dir: Path,
-    expected_artifacts: dict[str, set[tuple[int, str]]] | None = None,
-) -> None:
-    """Verify every staged retouch model has all required companion models and templates."""
-    retouch_dir = out_dir / "models/retouch"
-    if not retouch_dir.is_dir():
-        return
-    if expected_artifacts is None:
-        expected_artifacts = _manifest_artifacts(ROOT / "config/model-manifest.json")
-    present = {p.name for p in retouch_dir.iterdir() if p.is_file() and not p.is_symlink()}
-    missing: list[str] = []
-    for parent_name in sorted(present):
-        req_names, _ = RETOUCH_COMPANIONS.get(parent_name, ((), ()))
-        for comp in req_names:
-            comp_path = retouch_dir / comp
-            if comp not in present or comp_path.stat().st_size == 0:
-                missing.append(f"models/retouch/{comp} (required by {parent_name})")
-                continue
-            if comp in expected_artifacts:
-                _verify_staged_file(comp_path, expected_artifacts)
-    if missing:
-        raise ValueError(
-            "Staged bundle is missing required retouch companion files:\n  - "
-            + "\n  - ".join(missing)
-        )
-    custom_dir = out_dir / "models/custom"
-    if custom_dir.is_dir():
-        present_custom = {p.name for p in custom_dir.iterdir() if p.is_file() and not p.is_symlink()}
-        missing_custom: list[str] = []
-        for parent_name in sorted(present_custom):
-            req_names, _ = CUSTOM_COMPANIONS.get(parent_name, ((), ()))
-            for comp in req_names:
-                comp_path = custom_dir / comp
-                if comp not in present_custom or comp_path.stat().st_size == 0:
-                    missing_custom.append(f"models/custom/{comp} (required by {parent_name})")
-                    continue
-                if comp in expected_artifacts:
-                    _verify_staged_file(comp_path, expected_artifacts)
-        if missing_custom:
-            raise ValueError(
-                "Staged bundle is missing required custom companion files:\n  - "
-                + "\n  - ".join(missing_custom)
-            )
+def audit_staged_bundle(out_dir: Path, inventory=None) -> None:
+    """Each companion group must be complete even when the other group is absent."""
+    expected, catalogs = inventory or _release_inventory(ROOT / "config/model-paths.json")
+    for group, catalog in catalogs.items():
+        directory = out_dir / "models" / group
+        if not directory.is_dir():
+            continue
+        present = {p.name for p in directory.iterdir() if p.is_file() and not p.is_symlink()}
+        missing: list[str] = []
+        for parent in sorted(present):
+            required, _ = catalog.get(parent, ((), ()))
+            for name in required:
+                path = directory / name
+                if name not in present or path.stat().st_size == 0:
+                    missing.append(f"models/{group}/{name} (required by {parent})")
+                else:
+                    _verify_staged_file(path, expected)
+        if missing:
+            raise ValueError(f"Staged bundle is missing required {group} companion files:\n  - "
+                             + "\n  - ".join(missing))
 
 
 def check_local_reports(source: Path) -> None:
@@ -356,10 +340,10 @@ def stage_release_models(
     config_path: Path = ROOT / "config/model-paths.json",
     dry_run: bool = False,
 ) -> list[str]:
-    expected_artifacts = _manifest_artifacts(config_path.with_name("model-manifest.json"))
+    expected_artifacts, catalogs = _release_inventory(config_path)
     mappings = active_model_mappings(config_path)
     primary_bundles = {bundle_rel for _, bundle_rel in mappings}
-    req_companions, opt_companions = _companion_plan(primary_bundles)
+    req_companions, opt_companions = _companion_plan(primary_bundles, catalogs)
 
     if dry_run:
         all_bundles = sorted(primary_bundles | set(req_companions) | set(opt_companions))
@@ -436,7 +420,7 @@ def stage_release_models(
             if src is not None:
                 install(src, bundle_rel)
 
-        audit_staged_bundle(out_dir, expected_artifacts)
+        audit_staged_bundle(out_dir, (expected_artifacts, catalogs))
         print(
             f"[models] Staged & SHA-256 verified {len(staged)} files "
             f"({total_bytes / 1048576:.1f} MiB) into {out_dir}",
@@ -478,7 +462,7 @@ def main() -> int:
         "--audit-bundle",
         type=Path,
         default=None,
-        help="Audit an existing staged/extracted bundle root for missing retouch companion files",
+        help="Audit an existing staged/extracted bundle for missing companion files",
     )
     ap.add_argument("--repo", default=os.environ.get("HF_MODEL_REPO", DEFAULT_MODEL_REPO))
     ap.add_argument(

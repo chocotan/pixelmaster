@@ -1,9 +1,10 @@
+use crate::shortcuts::CommandId as Cmd;
 use super::*;
 use crate::{
     i18n::tr,
     layout::{INSET, PANEL_FOOTER},
     library::widgets::Palette,
-    widgets::{button_with_id, line, Look},
+    widgets::{line, Btn, Look},
 };
 use egui::{vec2, Align2, FontId, Rect, Ui};
 
@@ -17,129 +18,9 @@ impl Desktop {
         }
     }
 
-    pub(in crate::app) fn dismiss_tool_exit(&mut self) {
-        self.workspace.tool_exit = false;
-        self.workspace.tool_discard = false;
-    }
-
-    fn has_tool_edits(&self) -> bool {
-        let Some(photo) = self.photo() else {
-            return false;
-        };
-        match &self.editor.activity {
-            Activity::Adjust => false,
-            Activity::Compose(draft) => draft.changed(&photo.params),
-            Activity::Manual { tool, before } => {
-                let key = if *tool == Tool::Liquify {
-                    "manualLiquify"
-                } else {
-                    tools::REPAIR_KEY
-                };
-                photo.tool_state[key] != before[key]
-            }
-            Activity::AiRemove { before } => {
-                photo.tool_state[tools::REPAIR_KEY] != before[tools::REPAIR_KEY]
-            }
-        }
-    }
-
-    pub(in crate::app) fn tool_in_progress(&self) -> bool {
-        self.editor.is_modal_busy()
-            || self.editor.tools.stroke_active()
-            || self.editor.ai_remove.gesture_active()
-    }
-
-    pub(in crate::app) fn has_tool_draft(&self) -> bool {
-        self.editor.activity.is_ai_removing() && self.editor.ai_remove.has_selection()
-            || self.has_tool_edits()
-    }
-
-    // Navigation never resolves an uncommitted Compose/AI selection on the user's behalf.
-    // Manual tools (Liquify/Stamp/Repair) already record every stroke in photo.history, so
-    // switching away auto-applies in 1 click instead of blocking behind a confirmation loop.
-    pub(in crate::app) fn finish_exclusive_activity(&mut self, accept: bool) -> bool {
-        if self.editor.activity.manual().is_some() {
-            if self.editor.tools.stroke_active() {
-                if accept {
-                    self.notify(tr("请先完成当前笔触"));
-                    return false;
-                }
-                self.editor.tools.cancel_stroke();
-            }
-            if self.editor.tool_pending {
-                self.close_tool(accept);
-                self.notify(if accept {
-                    tr("正在提交上一笔，完成后自动关闭")
-                } else {
-                    tr("正在取消当前修改…")
-                });
-                return false;
-            }
-            self.finish_manual(accept);
-            return true;
-        }
-        if self.editor.activity.is_composing() {
-            if self.tool_in_progress() {
-                self.notify(tr("请先完成当前工具操作"));
-                return false;
-            }
-            return self.complete_tool(accept && self.has_tool_edits());
-        }
-        if self.tool_in_progress() {
-            self.notify(tr("请先完成当前工具操作"));
-            return false;
-        }
-        if self.has_tool_draft() {
-            self.workspace.folded = false;
-            self.workspace.tool_exit = true;
-            self.workspace.tool_discard = false;
-            return false;
-        }
-        // An untouched composition may have normalized its default aspect on entry.
-        self.complete_tool(accept && !self.editor.activity.is_composing())
-    }
-
-    pub(in crate::app) fn request_tool_exit(&mut self) {
-        if self.editor.activity.manual().is_some() {
-            self.close_tool(false);
-            return;
-        }
-        if self.workspace.tool_exit {
-            self.dismiss_tool_exit();
-        } else {
-            self.finish_exclusive_activity(false);
-        }
-    }
-
-    pub(in crate::app) fn complete_tool(&mut self, accept: bool) -> bool {
-        if self.tool_in_progress() {
-            self.notify(tr("请先完成当前工具操作"));
-            return false;
-        }
-        let accept = if self.editor.activity.is_composing() {
-            accept && self.has_tool_edits()
-        } else {
-            accept
-        };
-        if accept && self.workspace.tool_discard {
-            self.dismiss_tool_exit();
-            return false;
-        }
-        self.dismiss_tool_exit();
-        match &self.editor.activity {
-            Activity::Adjust => true,
-            Activity::Compose(_) => self.finish_crop(accept),
-            Activity::Manual { .. } => {
-                self.finish_manual(accept);
-                true
-            }
-            Activity::AiRemove { .. } => self.finish_ai_remove(accept),
-        }
-    }
-
     pub(in crate::app) fn apply_tool(&mut self, ctx: &egui::Context) {
         if self.editor.activity.manual().is_some() {
-            self.close_tool(true);
+            self.close_tool(ToolDecision::Apply);
             ctx.request_repaint();
             return;
         }
@@ -159,7 +40,7 @@ impl Desktop {
                 self.submit_ai_remove(ctx, spec);
             }
         } else {
-            self.complete_tool(true);
+            self.complete_tool(ToolDecision::Apply);
         }
         ctx.request_repaint();
     }
@@ -229,36 +110,25 @@ impl Desktop {
                 p.text,
             );
             let [stay, discard, apply] = cells(bar);
-            if button_with_id(
-                ui,
-                ui.id().with("tool-exit-stay"),
-                stay,
-                "",
-                "继续编辑",
-                "保留当前修改并继续编辑 (Esc)",
-                Look::Box,
-            )
-            .clicked()
+            if Btn::new("继续编辑")
+                .id(ui.id().with("tool-exit-stay"))
+                .show(ui, stay, Look::Box)
+                .clicked()
             {
                 self.dismiss_tool_exit();
                 ui.ctx().request_repaint();
-            } else if button_with_id(
-                ui,
-                ui.id().with("tool-exit-discard"),
-                discard,
-                "",
-                if selection {
-                    "放弃选区"
-                } else {
-                    "放弃修改"
-                },
-                if selection {
-                    "放弃当前选区，保留已完成的消除"
-                } else {
-                    "放弃本次修改并关闭工具"
-                },
-                Look::Box,
-            )
+            } else if Btn::new(if selection {
+                "放弃选区"
+            } else {
+                "放弃修改"
+            })
+            .id(ui.id().with("tool-exit-discard"))
+            .hint(if selection {
+                "放弃当前选区，保留已完成的消除"
+            } else {
+                "放弃本次修改并关闭工具"
+            })
+            .show(ui, discard, Look::Box)
             .clicked()
             {
                 if selection {
@@ -269,19 +139,13 @@ impl Desktop {
                         self.workspace.tool_exit = true;
                     }
                 } else {
-                    self.complete_tool(false);
+                    self.complete_tool(ToolDecision::Discard);
                 }
                 ui.ctx().request_repaint();
-            } else if button_with_id(
-                ui,
-                ui.id().with("tool-exit-apply"),
-                apply,
-                "",
-                label,
-                "执行当前操作 (Enter)",
-                primary,
-            )
-            .clicked()
+            } else if Btn::new(label)
+                .id(ui.id().with("tool-exit-apply"))
+                .show(ui, apply, primary)
+                .clicked()
             {
                 self.apply_tool(ui.ctx());
             }
@@ -344,16 +208,12 @@ impl Desktop {
         } else {
             "trash-2"
         };
-        if button_with_id(
-            ui,
-            ui.id().with("tool-footer-reset"),
-            reset_rect,
-            reset_icon,
-            reset_label,
-            reset_hint,
-            reset_look,
-        )
-        .clicked()
+        if Btn::new(reset_label)
+            .leading(reset_icon)
+            .id(ui.id().with("tool-footer-reset"))
+            .hint(reset_hint)
+            .show(ui, reset_rect, reset_look)
+            .clicked()
         {
             if self.editor.activity.is_composing() {
                 self.edit_crop_history(false, false);
@@ -380,25 +240,14 @@ impl Desktop {
             } else {
                 "处理中…"
             };
-            button_with_id(
-                ui,
-                ui.id().with("tool-footer-apply"),
-                apply_rect,
-                "",
-                busy_lbl,
-                "",
-                Look::Off,
-            );
-            if button_with_id(
-                ui,
-                ui.id().with("tool-footer-cancel"),
-                cancel_rect,
-                "",
-                "取消任务",
-                "停止当前操作并保留编辑 (Esc)",
-                Look::Box,
-            )
-            .clicked()
+            Btn::new(busy_lbl)
+                .id(ui.id().with("tool-footer-apply"))
+                .show(ui, apply_rect, Look::Off);
+            if Btn::new("取消任务")
+                .id(ui.id().with("tool-footer-cancel"))
+                .hint(&Cmd::ToolCancel.hint(tr("停止当前操作并保留编辑")))
+                .show(ui, cancel_rect, Look::Box)
+                .clicked()
             {
                 if ai {
                     self.handle_ai_remove_event(ui.ctx(), PanelEvent::CancelTask);
@@ -414,47 +263,37 @@ impl Desktop {
                 "取消"
             };
             let cancel_hint = if manual.is_some() {
-                "放弃本次修改并关闭工具 (Esc)，Ctrl+Z 可恢复"
+                tr("放弃本次修改并关闭工具")
             } else {
-                "取消本次工具编辑 (Esc)"
+                tr("取消")
             };
             let cancel_look = if matches!(manual_exit, Some(tools::PendingManualExit::Cancel)) {
                 Look::Active
             } else {
                 Look::Box
             };
-            if button_with_id(
-                ui,
-                ui.id().with("tool-footer-cancel"),
-                cancel_rect,
-                "",
-                cancel_label,
-                cancel_hint,
-                cancel_look,
-            )
-            .clicked()
+            if Btn::new(cancel_label)
+                .id(ui.id().with("tool-footer-cancel"))
+                .hint(&Cmd::ToolCancel.hint(cancel_hint))
+                .show(ui, cancel_rect, cancel_look)
+                .clicked()
             {
                 self.request_tool_exit();
                 ui.ctx().request_repaint();
                 return;
             }
             let hint = if paused {
-                "重新恢复上次选区 (Enter)"
+                tr("恢复上次选区")
             } else if selection {
-                "按当前选区执行消除 (Enter)"
+                tr("按当前选区执行消除")
             } else {
-                "应用并关闭工具 (Enter)"
+                tr("应用")
             };
-            if button_with_id(
-                ui,
-                ui.id().with("tool-footer-apply"),
-                apply_rect,
-                "",
-                label,
-                hint,
-                primary,
-            )
-            .clicked()
+            if Btn::new(label)
+                .id(ui.id().with("tool-footer-apply"))
+                .hint(&Cmd::ToolApply.hint(hint))
+                .show(ui, apply_rect, primary)
+                .clicked()
             {
                 self.apply_tool(ui.ctx());
             }

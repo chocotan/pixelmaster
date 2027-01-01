@@ -46,14 +46,11 @@ pub mod sony_look;
 pub mod sony_sr2;
 pub mod wb_ohno;
 pub mod wb_presets;
-pub mod visual_regression;
-
+#[cfg(feature = "wgpu-backend")]
+pub mod white_balance;
 
 pub mod render_types;
 pub mod render_params;
-// Data-only compatibility path; no worker or IPC implementation is registered.
-pub use render_params as halide_params;
-pub use render_params::{HalideParameterSnapshot, HalideSidecarDescriptor, HALIDE_PARAMETER_SCHEMA_REVISION};
 pub use render_types::*;
 pub use backend::RenderBackend;
 #[cfg(feature = "wgpu-backend")]

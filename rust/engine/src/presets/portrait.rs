@@ -277,6 +277,10 @@ fn is_eyes_teeth(key: &str) -> bool {
             | "eyelightOffsetX"
             | "eyelightOffsetY"
             | "eyelightFlip"
+            | "eyelightRotationSides"
+            | "eyelightOffsetXSides"
+            | "eyelightOffsetYSides"
+            | "eyelightFlipSides"
     )
 }
 
@@ -309,6 +313,7 @@ fn is_makeup_hair(key: &str) -> bool {
             | "retouchHairStrand"
             | "retouchHairFlyaway"
             | "retouchHairSmooth"
+            | "retouchHairRemoveFrizzy"
             | "retouchHairGloss"
             | "retouchHairGray"
             | "retouchHairColorUnify"
@@ -340,7 +345,11 @@ fn is_body(key: &str) -> bool {
             | "slimNeck"
             | "swanNeck"
             | "rightShoulder"
+            | "rightShoulderLeft"
+            | "rightShoulderRight"
             | "shoulderWidth"
+            | "shoulderWidthLeft"
+            | "shoulderWidthRight"
             | "slimArm"
             | "chestEnlarge"
             | "chestLift"
@@ -349,10 +358,6 @@ fn is_body(key: &str) -> bool {
             | "pregnantProtect"
             | "bodyBgProtect"
     )
-}
-
-pub(super) fn is_optional_beauty_key(key: &str) -> bool {
-    matches!(key, "makeupPresets" | clothes::V2) || RESHAPE_SIDE_KEYS.contains(&key)
 }
 
 const LEGACY_MAKEUP_KEYS: [&str; 8] = [
@@ -364,18 +369,6 @@ const LEGACY_MAKEUP_KEYS: [&str; 8] = [
     "makeupBlushAmount",
     "makeupContactPreset",
     "makeupContactAmount",
-];
-
-const RESHAPE_SIDE_KEYS: [&str; 9] = [
-    "reshapeSidesVersion",
-    "eyeDistLeft",
-    "eyeDistRight",
-    "foreheadWidthLeft",
-    "foreheadWidthRight",
-    "foreheadHeightLeft",
-    "foreheadHeightRight",
-    "browDistLeft",
-    "browDistRight",
 ];
 
 pub(super) fn validate_beauty_number(key: &str, number: f64) -> Result<()> {
@@ -428,6 +421,8 @@ pub(super) fn validate_beauty_number(key: &str, number: f64) -> Result<()> {
         | "slimNeck"
         | "neckLen"
         | "shoulderWidth"
+        | "shoulderWidthLeft"
+        | "shoulderWidthRight"
         | "slimArm"
         | "chestEnlarge" => (-100.0, 100.0, false),
         _ => (0.0, 100.0, false),
@@ -471,9 +466,36 @@ pub(super) fn merge(
     beauty: &Map<String, Value>,
 ) -> Result<()> {
     clothes::prepare_merge(base, values, beauty)?;
-    if touches_reshape(beauty) {
-        for key in RESHAPE_SIDE_KEYS {
-            values.remove(key);
+    // Older presets stored only the parent. Never inherit a stale reduced
+    // replacement opacity on a destination that already used Hair Smooth.
+    if beauty.contains_key("retouchHairSmooth") && !beauty.contains_key("retouchHairRemoveFrizzy") {
+        values.insert("retouchHairRemoveFrizzy".into(), Value::from(100.0));
+    }
+    // A linked pose in a saved preset replaces both eyes for that axis.
+    // Sparse presets changing only intensity must keep the existing pose.
+    for (master, sides) in [
+        ("eyelightRotation", "eyelightRotationSides"),
+        ("eyelightOffsetX", "eyelightOffsetXSides"),
+        ("eyelightOffsetY", "eyelightOffsetYSides"),
+        ("eyelightFlip", "eyelightFlipSides"),
+    ] {
+        if beauty.contains_key(master) {
+            values.remove(sides);
+        }
+    }
+    // Replace both deviations only when that axis has a new linked value.
+    // A sparse preset touching another axis must keep this pair intact.
+    for [master, left, right] in [
+        ["rightShoulder", "rightShoulderLeft", "rightShoulderRight"],
+        ["shoulderWidth", "shoulderWidthLeft", "shoulderWidthRight"],
+        ["eyeDist", "eyeDistLeft", "eyeDistRight"],
+        ["foreheadWidth", "foreheadWidthLeft", "foreheadWidthRight"],
+        ["foreheadHeight", "foreheadHeightLeft", "foreheadHeightRight"],
+        ["browDist", "browDistLeft", "browDistRight"],
+    ] {
+        if beauty.contains_key(master) {
+            values.remove(left);
+            values.remove(right);
         }
     }
     let has_v2_makeup = beauty.contains_key("makeupPresets");

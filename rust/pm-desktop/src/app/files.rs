@@ -74,6 +74,10 @@ fn poll<T>(op: &mut Option<mpsc::Receiver<Result<T>>>) -> Option<Result<T>> {
     Some(result)
 }
 
+fn open_project(path: &std::path::Path) -> Result<Document> {
+    Document::open(path).with_context(|| format!("{} {}", tr("打开项目失败"), path.display()))
+}
+
 fn import_on_worker(paths: Vec<PathBuf>, append: bool) -> Result<FileResult> {
     let report = library::scan_import(paths).context(tr("导入失败"))?;
     if append {
@@ -162,15 +166,7 @@ impl Desktop {
                 Command::Create(name) => FileResult::Open(Box::new(
                     Document::create(&name, Vec::new()).context(tr("新建项目失败"))?,
                 )),
-                Command::Open(path) => FileResult::Open(Box::new(
-                    Document::open(&path).with_context(|| {
-                        if is_en() {
-                            format!("Failed to open project {}", path.display())
-                        } else {
-                            format!("打开项目失败 {}", path.display())
-                        }
-                    })?,
-                )),
+                Command::Open(path) => FileResult::Open(Box::new(open_project(&path)?)),
                 Command::Import(paths) => import_on_worker(paths, append)?,
                 Command::PickFiles => {
                     let paths = library::pick_files();
@@ -191,15 +187,7 @@ impl Desktop {
                 Command::RescanFolders(dirs) => import_on_worker(dirs, true)?,
                 Command::PickProject => {
                     if let Some(path) = library::pick_project() {
-                        FileResult::Open(Box::new(
-                            Document::open(&path).with_context(|| {
-                                if is_en() {
-                                    format!("Failed to open project {}", path.display())
-                                } else {
-                                    format!("打开项目失败 {}", path.display())
-                                }
-                            })?,
-                        ))
+                        FileResult::Open(Box::new(open_project(&path)?))
                     } else {
                         FileResult::Refresh
                     }
@@ -209,19 +197,9 @@ impl Desktop {
                         return Ok(FileResult::Refresh);
                     };
                     stamp.check_project(&path)?;
-                    let mut doc = Document::open(&path).with_context(|| {
-                        if is_en() {
-                            format!("Failed to open project {}", path.display())
-                        } else {
-                            format!("打开项目失败 {}", path.display())
-                        }
-                    })?;
+                    let mut doc = open_project(&path)?;
                     let relinked = doc.relink_folder(&chosen_dir).with_context(|| {
-                        if is_en() {
-                            format!("Failed to relink source folder {}", chosen_dir.display())
-                        } else {
-                            format!("重新定位原片失败 {}", chosen_dir.display())
-                        }
+                        format!("{} {}", tr("重新定位原片失败"), chosen_dir.display())
                     })?;
                     anyhow::ensure!(
                         relinked > 0,
@@ -233,11 +211,7 @@ impl Desktop {
                         }
                     );
                     doc.clone().save().with_context(|| {
-                        if is_en() {
-                            format!("Failed to save relinked project {}", path.display())
-                        } else {
-                            format!("保存重新关联结果失败 {}", path.display())
-                        }
+                        format!("{} {}", tr("保存重新关联结果失败"), path.display())
                     })?;
                     set_op_report(OpReport::Message(if is_en() {
                         format!("Relinked {relinked} source photo(s)")
@@ -253,11 +227,7 @@ impl Desktop {
                 Command::Rename(path, name, stamp) => {
                     stamp.check_project(&path)?;
                     let renamed = project::rename_project(&path, &name).with_context(|| {
-                        if is_en() {
-                            format!("Failed to rename project {}", path.display())
-                        } else {
-                            format!("重命名项目失败 {}", path.display())
-                        }
+                        format!("{} {}", tr("重命名项目失败"), path.display())
                     })?;
                     library::rename_autosave_for(&path, &renamed);
                     let new_stamp = std::fs::symlink_metadata(&renamed)
@@ -268,11 +238,7 @@ impl Desktop {
                 Command::Delete(path, stamp) => {
                     stamp.check_project(&path)?;
                     project::remove_project(&path).with_context(|| {
-                        if is_en() {
-                            format!("Failed to delete project {}", path.display())
-                        } else {
-                            format!("删除项目失败 {}", path.display())
-                        }
+                        format!("{} {}", tr("删除项目失败"), path.display())
                     })?;
                     if let Err(err) = library::remove_autosave_for(&path) {
                         set_op_report(OpReport::Message(format!("{err:#}")));
@@ -297,11 +263,7 @@ impl Desktop {
             Err(e) => {
                 self.file_op_quiet = false;
                 self.leave = None;
-                self.error = Some(if is_en() {
-                    format!("Failed to start file operation · {e}")
-                } else {
-                    format!("无法启动文件操作 · {e}")
-                });
+                self.error = Some(format!("{} · {e}", tr("无法启动文件操作")));
             }
         }
     }
@@ -336,11 +298,7 @@ impl Desktop {
                 Err(e) => {
                     self.queued_save = None;
                     self.leave = None;
-                    self.save_error = Some(if is_en() {
-                        format!("Project not saved. Current edits are preserved. {e:#}")
-                    } else {
-                        format!("未保存工程，当前编辑仍保留。{e:#}")
-                    });
+                    self.save_error = Some(format!("{}{e:#}", tr("未保存工程，当前编辑仍保留。")));
                     // A disconnected worker may have exited before requesting a repaint.
                     ctx.request_repaint();
                 }
@@ -612,6 +570,7 @@ impl Desktop {
             Ok(FileResult::Open(mut doc)) => {
                 cancel_neighbor_prefetch();
                 let recovered = doc.recovered_from_autosave;
+                let can_save_recovery = recovered && doc.allows_autosave();
                 let warnings = std::mem::take(&mut doc.recovered_warnings);
                 let (missing_count, _) = doc.initial_missing;
                 let index = (doc.project.current.max(0) as usize)
@@ -633,8 +592,8 @@ impl Desktop {
                 self.notice.clear();
                 self.select(index);
 
-                if recovered {
-                    self.notify(tr("已从异常退出前的自动备份恢复修图进度，按 Ctrl+S 正式保存"));
+                if can_save_recovery {
+                    self.notify(crate::shortcuts::CommandId::Save.hint(tr("已从异常退出前的自动备份恢复修图进度")));
                 } else if let Some(OpReport::Message(msg)) = report {
                     self.notify(msg);
                 }
@@ -710,11 +669,7 @@ impl Desktop {
                         }
                     }
                     (false, Some(notes)) => {
-                        if is_en() {
-                            format!("None added · {notes}")
-                        } else {
-                            format!("未新增 · {notes}")
-                        }
+                        format!("{} · {notes}", tr("未新增"))
                     }
                     (false, None) => tr("所选照片已在项目中").into(),
                 };
@@ -749,11 +704,7 @@ impl Desktop {
             Ok(rx) => self.save_op = Some(rx),
             Err(e) => {
                 self.leave = None;
-                self.save_error = Some(if is_en() {
-                    format!("Failed to start project save · {e}")
-                } else {
-                    format!("无法启动项目保存 · {e}")
-                });
+                self.save_error = Some(format!("{} · {e}", tr("无法启动项目保存")));
             }
         }
     }
@@ -763,7 +714,7 @@ impl Desktop {
             self.error = Some(tr("请等待当前任务完成后再关闭或切换").into());
             return;
         }
-        if !self.finish_exclusive_activity(true) {
+        if !self.settle_activity() {
             if self.workspace.tool_exit {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new(DEFERRED_LEAVE_KEY), leave));
                 ctx.request_repaint();

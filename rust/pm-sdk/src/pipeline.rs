@@ -1,4 +1,8 @@
 use super::*;
+mod analysis_upload;
+pub(crate) use analysis_upload::{retry_analysis_rollback, sync_portrait, AnalysisWrites};
+use crate::retouch::makeup_protect::PortraitProtection;
+use pm_render_contract::semantics::ActiveFace;
 #[cfg(feature = "wgpu-backend")]
 #[path = "raw_owned/mod.rs"]
 pub(crate) mod raw_owned;
@@ -9,29 +13,17 @@ pub(crate) fn uses_wgpu_backend(session: &Session) -> bool {
 
 /// WGPU receives native controls only; the SDK composes model stages and overlays separately.
 pub(crate) fn backend_params(session: &Session, params: &AdjustParams) -> AdjustParams {
+    // Body height and leg length already contribute to the uploaded warp.
+    let params = masks::without_fixed_stretch(params);
     if !cfg!(feature = "wgpu-backend") || !uses_wgpu_backend(session) {
-        return *params;
+        return params;
     }
-    let d = AdjustParams::default();
-    let params = retouch::without_retouch_model_params(*params, false, false, false, false);
-    let relight_anchor = if params.is_relight_active() {
-        params.relight_anchor.or(session.sync.active_relight_anchor)
-    } else {
-        params.relight_anchor
-    };
-    AdjustParams {
-        relight_anchor,
-        hair_color_catalog: d.hair_color_catalog,
-        hair_color_preset: d.hair_color_preset, hair_color_amount: d.hair_color_amount,
-        skin_picker_amount: d.skin_picker_amount, skin_picker_r: d.skin_picker_r,
-        skin_picker_g: d.skin_picker_g, skin_picker_b: d.skin_picker_b,
-        makeup_presets: None,
-        makeup_lip_color: d.makeup_lip_color, makeup_lip_amount: d.makeup_lip_amount,
-        makeup_blush_color: d.makeup_blush_color, makeup_blush_amount: d.makeup_blush_amount,
-        makeup_contact_preset: d.makeup_contact_preset, makeup_contact_amount: d.makeup_contact_amount,
-        makeup_theme: d.makeup_theme, makeup_theme_amount: d.makeup_theme_amount,
-        ..params
+    let mut params = retouch::without_retouch_model_params(params, |_| false);
+    params.reset_sdk_overlays();
+    if params.is_relight_active() {
+        params.relight_anchor = params.relight_anchor.or(session.sync.active_relight_anchor);
     }
+    params
 }
 
 pub(crate) fn ensure_denoise_prepared(
@@ -146,6 +138,7 @@ fn ensure_denoise_prepared_inner(
 fn recover_headless_renderer_after_device_loss(
     guard: &mut Session,
     gen_before: u64,
+    params: &AdjustParams,
 ) -> anyhow::Result<()> {
     let gpu = guard.cache_hub.gpu_coordinator();
     if gpu.device_generation() == gen_before {
@@ -174,19 +167,21 @@ fn recover_headless_renderer_after_device_loss(
     // Rehydrate verified host materials only (never borrow old-generation GPU state).
     let saved_dcp = guard.sync.active_dcp_key.clone();
     let saved_dcp_wb = guard.sync.active_dcp_wb;
+    // Backend parameters already omit the SDK modifiers. Only the accepted
+    // selection and protection state describes the face planes being retried.
+    let portrait = guard.sync.last_active_face.zip(guard.sync.last_face_protection);
+    let optical = guard.sync.active_optical_lut.clone().zip(guard.sync.last_optical_request.clone());
+    let relight = guard.sync.last_relight_sig;
     guard.sync.active_dcp_key = None;
     guard.sync.active_dcp_wb = None;
     guard.sync.active_dcp_stamp = None;
     guard.sync.denoise_ready = None;
-    guard.sync.base_preview_cache = None;
-    guard.sync.last_active_face = -2.0;
-    guard.sync.last_makeup_protect = false;
+    guard.sync.invalidate_source_sidecars();
+    guard.sync.last_active_face = None;
+    guard.sync.last_face_protection = None;
     guard.sync.last_geometry_sig.clear();
     guard.sync.body_support_sig.clear();
     guard.sync.gpu_warp_deferred = false;
-    guard.sync.last_optical_lut_sig = None;
-    guard.sync.last_optical_request = None;
-    guard.sync.active_optical_lut = None;
     guard.sync.last_curves_sig.clear();
     guard.sync.active_luts = Default::default();
     guard.sync.last_local_pro_grading_sig = None;
@@ -199,7 +194,7 @@ fn recover_headless_renderer_after_device_loss(
         let (k_ov, t_ov) = saved_dcp_wb
             .map(|(k, t)| (Some(k as f32), Some(t as f32)))
             .unwrap_or((None, None));
-        let _ = apply_dcp_to_session_with_wb(guard, Some(&dcp_path), dcp_amt as f32, k_ov, t_ov)?;
+        apply_dcp_with_portrait(guard, Some(&dcp_path), dcp_amt as f32, k_ov, t_ov, portrait)?;
         if let Some(engine) = guard.engine.as_ref() {
             engine.set_creative_look_source(
                 guard.doc.path.as_deref(),
@@ -218,9 +213,20 @@ fn recover_headless_renderer_after_device_loss(
         )?;
         #[cfg(feature = "wgpu-backend")]
         guard.sync.raw_owned.source_loaded(decoded);
-        if let Some(analysis) = guard.doc.analysis.clone() {
-            upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref())?;
-        }
+        restore_source_portrait(guard, portrait)?;
+    }
+    // The retry below renders an already prepared recipe. Republish the
+    // accepted optical data and rebuild lighting for the new device first.
+    if let Some((lut, request)) = optical {
+        guard.cancel.check()?;
+        guard.engine.as_deref().context("renderer missing after recovery")?
+            .set_optical_lut(Some(&lut))?;
+        guard.sync.last_optical_lut_sig = Some(lut.content_hash());
+        guard.sync.last_optical_request = Some(request);
+        guard.sync.active_optical_lut = Some(lut);
+    }
+    if let Some((_, has_real_depth, _, _)) = relight {
+        guard.sync_relight_sidecar(params, !has_real_depth)?;
     }
     pm_ai::portrait_trace::event("renderer_device_loss_recovery", || {
         serde_json::json!({
@@ -261,7 +267,7 @@ pub(crate) fn run_with_renderer_retry<T>(
                 && uses_wgpu_backend(guard)
                 && pm_ai::session::is_cuda_device_loss_message(&format!("{err:#}"))
             {
-                recover_headless_renderer_after_device_loss(guard, gen_before)?;
+                recover_headless_renderer_after_device_loss(guard, gen_before, params)?;
                 true
             } else {
                 return Err(err);
@@ -306,7 +312,7 @@ pub(crate) fn run_with_renderer_retry<T>(
             || pm_ai::session::is_cuda_device_loss_message(&format!("{retry_err:#}"))
             || guard.cache_hub.gpu_coordinator().device_generation() != gen_before;
         if guard.owns_renderer && uses_wgpu_backend(guard) && device_lost {
-            recover_headless_renderer_after_device_loss(guard, gen_before)
+            recover_headless_renderer_after_device_loss(guard, gen_before, params)
                 .map_err(|rec_err| anyhow!("{first_err}; retry failed: {rec_err}"))?;
         } else {
             return Err(anyhow!("{first_err}; retry failed: {retry_err}"));
@@ -570,77 +576,52 @@ fn restore_skin_texture(guard: &Session) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Return whether the portrait resource was replaced. S6 still needs a face
-/// binding for landmark-only analysis, but that must not invent skin coverage.
-pub(crate) fn upload_selected_portrait(
-    engine: &dyn RenderBackend,
-    analysis: &PhotoAnalysis,
-    active_face: f32,
-    decoded: Option<&pm_engine::DecodedImage>,
-    makeup_protect: bool,
-) -> anyhow::Result<bool> {
-    let eyes = masks::build_eyelight_bank(analysis);
-    let mask =
-        masks::build_portrait_mask_rgba_protected(analysis, active_face, decoded, makeup_protect);
-    if let Some((w, h, rgba)) = &mask {
-        engine.set_selected_face_mask_rgba(*w, *h, rgba, active_face)?;
-    } else if eyes.is_some() {
-        engine.set_selected_face_mask_rgba(1, 1, &[0; 4], active_face)?;
-    }
-    engine.set_eyelight_bank(eyes.as_ref())?;
-    Ok(mask.is_some() || eyes.is_some())
-}
+#[cfg(all(test, feature = "wgpu-backend"))]
+pub(crate) use analysis_upload::upload_selected_portrait;
 
+#[cfg(test)]
 pub(crate) fn upload_analysis_to_engine(
     engine: &dyn RenderBackend,
     analysis: &PhotoAnalysis,
     active_face: f32,
     decoded: Option<&pm_engine::DecodedImage>,
 ) -> anyhow::Result<()> {
-    let atlas = masks::build_hlf_atlas(analysis, active_face, decoded, false);
-    upload_analysis_with_atlas(engine, analysis, active_face, decoded, atlas.as_ref())
+    let active_face = ActiveFace::try_from(active_face).map_err(anyhow::Error::msg)?;
+    upload_analysis_with_protection(engine, analysis, active_face, decoded, PortraitProtection::default())
 }
 
-fn upload_analysis_with_atlas(
+/// The new renderer must own the source before it can accept any face planes.
+/// A profile edit starts at all faces, while a device retry restores a completed
+/// selection without recomputing it from stripped backend parameters.
+fn restore_source_portrait(
+    guard: &mut Session,
+    previous: Option<(ActiveFace, PortraitProtection)>,
+) -> anyhow::Result<()> {
+    let (Some(analysis), Some(engine)) = (guard.doc.analysis.as_ref(), guard.engine.as_deref()) else {
+        return Ok(());
+    };
+    // load_source has already committed. Complete its mandatory sidecars
+    // before the caller checks cancellation again.
+    let (target, protection) = previous.unwrap_or_default();
+    upload_analysis_with_protection(engine, analysis, target, guard.doc.decoded.as_deref(), protection)?;
+    guard.sync.last_active_face = Some(target);
+    guard.sync.last_face_protection = Some(protection);
+    Ok(())
+}
+
+fn upload_analysis_with_protection(
     engine: &dyn RenderBackend,
     analysis: &PhotoAnalysis,
-    active_face: f32,
+    active_face: ActiveFace,
     decoded: Option<&pm_engine::DecodedImage>,
-    atlas: Option<&masks::HlfAtlas>,
+    protection: PortraitProtection,
 ) -> anyhow::Result<()> {
-    if let (Some(bank), w, h) = (
-        analysis.local_tone_bank.as_deref(),
-        analysis.proxy_width,
-        analysis.proxy_height,
-    ) {
-        if w > 0 && h > 0 {
-            let layout = analysis.bank().context("invalid semantic bank")?.channels();
-            engine.set_local_mask_bank(w, h, layout as u16, bank)?;
-        }
-    }
-    upload_selected_portrait(engine, analysis, active_face, decoded, false)?;
-    if let Some(atlas) = atlas {
-        engine.set_hlf_data(atlas.width, atlas.height, &atlas.rgba, &atlas.regions, true)?;
-    }
-    if let Some(decoded) = decoded {
-        // Catchlight ROIs are resolution independent: preview and tiled export share one bank.
-        let bank = masks::build_eye_highlight_bank(analysis, decoded);
-        engine.set_eye_highlight_bank(bank.as_ref())?;
-    }
-    if !analysis.retouch_patches.is_empty() {
-        let patches: Vec<_> = analysis
-            .retouch_patches
-            .iter()
-            .map(|patch| (patch.source_rect, patch.rgba.as_slice()))
-            .collect();
-        engine.replace_automatic_inpaint_patches(&patches)?;
-    }
-    Ok(())
+    let atlas = masks::build_hlf_atlas(analysis, active_face, decoded, protection);
+    AnalysisWrites::default().upload(engine, analysis, None, active_face, decoded, atlas.as_ref(), protection)
 }
 
 pub(crate) fn analysis_summary(analysis: &PhotoAnalysis, from_cache: bool) -> AnalysisSummary {
     let face_roles = pm_ai::person_role::roles_for_analysis(analysis);
-    pm_ai::person_role::record_active_photo_roles(face_roles.clone());
     let active_relight_anchor = (!analysis.context.faces.is_empty())
         .then(|| crate::overlays::relight::relight_anchor_for_analysis(Some(analysis), -1.0));
     AnalysisSummary {
@@ -680,6 +661,7 @@ pub(crate) fn install_analysis_with_payload_key(
     publish: impl FnOnce() -> Result<()>,
 ) -> anyhow::Result<()> {
     guard.cancel.check()?;
+    retry_analysis_rollback(guard)?;
     pm_ai::warp::register_analysis_warp_identity(&analysis);
     crate::overlays::register_analysis_handle(&analysis);
     if let (Some(models_dir), Some(decoded)) = (
@@ -689,8 +671,7 @@ pub(crate) fn install_analysis_with_payload_key(
         if let Some(ort_lib) = guard.config.ort_library.as_deref() {
             let _ = pm_ai::session::configure_ort_library(ort_lib);
         }
-        let roles = pm_ai::person_role::ensure_analysis_roles(models_dir, decoded, &analysis);
-        pm_ai::person_role::record_active_photo_roles(roles);
+        pm_ai::person_role::ensure_analysis_roles(models_dir, decoded, &analysis);
     }
     let gingiva = guard.new_gingiva_install(analysis.context.faces.len())?;
     if guard.doc.analysis.is_some() && guard.doc.analysis_payload_key.as_ref()==Some(&analysis_payload_key) {
@@ -711,9 +692,9 @@ pub(crate) fn install_analysis_with_payload_key(
         let atlas = guard.sync.preview_hlf.get(&analysis).cloned().or_else(|| {
             let atlas = Arc::new(masks::build_hlf_atlas(
                 &analysis,
-                -1.0,
+                ActiveFace::All,
                 guard.doc.decoded.as_deref(),
-                false,
+                PortraitProtection::default(),
             )?);
             let bytes = atlas.rgba.capacity() + atlas.regions.capacity() * std::mem::size_of::<pm_render_contract::semantics::FaceHlfRegion>();
             if guard.config.pipeline_cache_slot == Some(PipelineCacheSlotKind::Ui)
@@ -723,22 +704,16 @@ pub(crate) fn install_analysis_with_payload_key(
             }
             Some(atlas)
         });
-        let upload = upload_analysis_with_atlas(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref(), atlas.as_deref());
-        let upload = upload.and_then(|()| engine.set_skin_texture_bank(None));
-        if let Err(error) = upload.and_then(|()| publish()) {
-            if let Some(old) = guard.doc.analysis.as_ref() {
-                if let Err(restore) = upload_analysis_to_engine(engine.as_ref(), old, guard.sync.last_active_face, guard.doc.decoded.as_deref()) {
-                    eprintln!("[pm-sdk] restore previous analysis sidecars: {restore:#}");
-                }
-            }
-            if let Err(restore) = restore_skin_texture(guard) {
-                guard.sync.skin_texture = None;
-                return Err(anyhow!("{error}; skin texture rollback failed: {restore}"));
-            }
-            return Err(error);
+        let mut writes = AnalysisWrites::default();
+        let upload = writes.upload(
+            engine.as_ref(), &analysis, guard.doc.analysis.as_deref(), ActiveFace::All,
+            guard.doc.decoded.as_deref(), atlas.as_deref(), PortraitProtection::default(),
+        );
+        if let Err(error) = upload.and_then(|()| writes.clear_skin(engine.as_ref())).and_then(|()| publish()) {
+            return Err(writes.reject(guard, error));
         }
-        guard.sync.last_active_face = -1.0;
-        guard.sync.last_makeup_protect = false;
+        guard.sync.last_active_face = Some(ActiveFace::All);
+        guard.sync.last_face_protection = Some(Default::default());
     } else {
         publish()?;
     }
@@ -764,6 +739,7 @@ pub(crate) fn install_analysis_with_payload_key(
     guard.doc.analysis = Some(analysis);
     guard.doc.analysis_payload_key = Some(analysis_payload_key);
     guard.sync.base_preview_cache = None;
+    guard.sync.base_preview_artifact = None;
     schedule_installed_analysis_prepare(guard);
     Ok(())
 }
@@ -774,6 +750,7 @@ fn schedule_installed_analysis_prepare(guard: &mut Session) {
         guard.materials.cache.invalidate_analysis(source_id);
     }
     if let Some(analysis) = guard.doc.analysis.as_ref() {
+        pm_ai::person_role::record_active_photo_roles(pm_ai::person_role::roles_for_analysis(analysis));
         guard.cache_hub.analysis_component_digest_cached(analysis);
     }
     if let Some(recipe) = guard.latest_recipe.as_ref() {
@@ -785,21 +762,23 @@ fn schedule_installed_analysis_prepare(guard: &mut Session) {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn apply_dcp_to_session(
-    guard: &mut Session,
-    dcp_path: Option<&str>,
-    amount: f32,
-) -> anyhow::Result<bool> {
-    apply_dcp_to_session_with_wb(guard, dcp_path, amount, None, None)
-}
-
 pub(crate) fn apply_dcp_to_session_with_wb(
     guard: &mut Session,
     dcp_path: Option<&str>,
     amount: f32,
     kelvin_override: Option<f32>,
     tint_override: Option<f32>,
+) -> anyhow::Result<bool> {
+    apply_dcp_with_portrait(guard, dcp_path, amount, kelvin_override, tint_override, None)
+}
+
+fn apply_dcp_with_portrait(
+    guard: &mut Session,
+    dcp_path: Option<&str>,
+    amount: f32,
+    kelvin_override: Option<f32>,
+    tint_override: Option<f32>,
+    previous: Option<(ActiveFace, PortraitProtection)>,
 ) -> anyhow::Result<bool> {
     let amt_i = amount.round().clamp(0.0, 200.0) as i32;
     let cleaned = dcp_path.map(str::trim).filter(|s| !s.is_empty());
@@ -946,15 +925,12 @@ pub(crate) fn apply_dcp_to_session_with_wb(
     guard.sync.active_dcp_wb = applied_wb;
     guard.sync.active_dcp_stamp = target_stamp;
     guard.sync.denoise_ready = None;
-    guard.sync.base_preview_cache = None;
-    guard.sync.last_active_face = -2.0;
-    guard.sync.last_makeup_protect = false;
+    guard.sync.invalidate_source_sidecars();
+    guard.sync.last_active_face = None;
+    guard.sync.last_face_protection = None;
     guard.sync.last_geometry_sig.clear();
     guard.sync.body_support_sig.clear();
     guard.sync.gpu_warp_deferred = false;
-    guard.sync.last_optical_lut_sig = None;
-    guard.sync.last_optical_request = None;
-    guard.sync.active_optical_lut = None;
     guard.sync.last_curves_sig.clear();
     // load_source resets both curve banks. Invalidate the per-channel cache too,
     // or unchanged user curves are skipped on the newly developed DCP source.
@@ -964,12 +940,9 @@ pub(crate) fn apply_dcp_to_session_with_wb(
     guard.sync.last_local_pro_grading_sig = None;
     guard.sync.last_global_lut_path = None;
     guard.sync.last_ai_color_match_key = None;
-    if let Some(analysis) = guard.doc.analysis.clone() {
-        if let Some(engine) = guard.engine.as_ref() {
-            upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref())?;
-        }
-    }
-    if guard.sync.skin_texture.is_some() {
+    restore_source_portrait(guard, previous)?;
+    // The retry caller reinstalls its accepted skin bank after the portrait.
+    if previous.is_none() && guard.sync.skin_texture.is_some() {
         guard.engine.as_ref().context("renderer unavailable")?.set_skin_texture_bank(None)?;
         guard.sync.skin_texture = None;
     }
@@ -977,34 +950,6 @@ pub(crate) fn apply_dcp_to_session_with_wb(
         reason: "dcp_profile_changed",
     });
     Ok(true)
-}
-
-#[inline]
-fn f32_to_f16_bits(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let frac = bits & 0x007f_ffff;
-    if exp == 255 {
-        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
-    }
-    let e = exp - 127 + 15;
-    if e >= 31 {
-        return sign | 0x7bff;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        let m = (frac | 0x0080_0000) >> (1 - e + 13);
-        return sign | (m as u16);
-    }
-    let mant = (frac + 0x0000_1000) >> 13;
-    if mant == 0x0400 {
-        sign | (((e + 1) as u16) << 10)
-    } else {
-        sign | ((e as u16) << 10) | (mant as u16)
-    }
 }
 
 /// Fast multi-threaded linear f16 blend `base + (dcp_100 - base) * k` for `profile_amount` drag.
@@ -1039,7 +984,8 @@ fn blend_linear_f16_decoded(
                         let i = c * 2;
                         let a = crate::decoded_pixels::read_f16_le([pa[i], pa[i + 1]]);
                         let b = crate::decoded_pixels::read_f16_le([pb[i], pb[i + 1]]);
-                        let out = f32_to_f16_bits((a + (b - a) * k).max(0.0)).to_le_bytes();
+                        let value = (a + (b - a) * k).clamp(0.0, f32::from(half::f16::MAX));
+                        let out = half::f16::from_f32(value).to_le_bytes();
                         pd[i] = out[0];
                         pd[i + 1] = out[1];
                     }

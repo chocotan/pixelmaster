@@ -1,9 +1,13 @@
 //! Publish RAW observations without changing prepare/native/backend aggregate definitions.
 use crate::*;
-use pm_render_contract::raw_timing::{RawProfileCounters, RawProviderTiming};
+use pm_render_contract::raw_timing::RawProfileCounters;
+#[cfg(any(test, feature = "wgpu-backend"))]
+use pm_render_contract::raw_timing::RawProviderTiming;
 
 impl Session {
-    pub(crate) fn record_raw_prepare_timings(&mut self, mut timing: RawProfileCounters) {
+    pub(crate) fn record_raw_prepare_timings(&mut self, timing: RawProfileCounters) {
+        #[cfg(feature = "wgpu-backend")]
+        let mut timing = timing;
         #[cfg(feature = "wgpu-backend")]
         if timing.provider.is_none() && timing.success {
             timing.provider = self.sync.raw_owned.accepted_snapshot()

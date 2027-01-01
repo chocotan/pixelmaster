@@ -15,7 +15,26 @@ struct BatchRequest<'a> {
 }
 
 impl Desktop {
+    pub(in crate::app) fn request_sync(&mut self, blocked_message: Option<&'static str>) {
+        if self.prepare_command(Cmd::SyncSettings) {
+            self.workspace.open_sync();
+        } else if let Some(message) = blocked_message {
+            self.notify(message);
+        }
+    }
+
+    pub(in crate::app) fn paste_from_menu(&mut self) {
+        if self.prepare_command(Cmd::PasteSettings) {
+            self.paste_settings();
+        } else {
+            self.notify(crate::i18n::tr("当前工具有未应用的修改，请先「应用」或「放弃」后再粘贴参数"));
+        }
+    }
+
     pub(in crate::app) fn copy_settings(&mut self) {
+        if !self.prepare_command(Cmd::CopySettings) {
+            return;
+        }
         self.workspace.deferred_commit_at = None;
         self.commit(None);
         let Some(source) = self.photo() else { return };
@@ -62,9 +81,9 @@ impl Desktop {
             summary: summary.clone(),
         });
         self.notify(if crate::i18n::is_en() {
-            format!("Copied settings ({summary}) · {COMMAND_KEY}+Shift+V to paste")
+            format!("Copied settings ({summary}) · {} to paste", Cmd::PasteSettings.label())
         } else {
-            format!("已复制参数（{summary}）· {COMMAND_KEY}+Shift+V 粘贴")
+            format!("已复制参数（{summary}）· {} 粘贴", Cmd::PasteSettings.label())
         });
     }
 
@@ -74,7 +93,7 @@ impl Desktop {
             return;
         }
         let Some(copied) = self.workspace.copied.clone() else {
-            self.notify(shortcut_label("剪贴板暂无参数，请先按 Ctrl+Shift+C 复制"));
+            self.notify(Cmd::CopySettings.hint(crate::i18n::tr("剪贴板暂无参数")));
             return;
         };
         let Some(total) = self.doc.as_ref().map(|d| d.project.photos.len()) else {

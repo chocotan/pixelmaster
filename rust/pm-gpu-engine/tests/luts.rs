@@ -11,14 +11,13 @@ fn project() -> PathBuf {
 }
 
 #[test]
-fn migration_snapshot_and_catalog_match_public_assets() {
+fn inventory_and_catalog_match_public_assets() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/luts");
-    // The migration inventory records historical upload sizes (including 33³).
-    // Pin its source hashes and provenance independently of today's runtime edges.
+    // Pin the inventory independently of each asset and its embedded byte count.
     let manifest = include_str!("../assets/luts/manifest.json").replace("\r\n", "\n");
     assert_eq!(
         format!("{:x}", Sha256::digest(manifest.as_bytes())),
-        "df90993b933352fb866026676a0bca2617ca156e6d620da12fb0d8c112f825ac",
+        "c5fa0cdd553a61d821beb3545d145e3dd09b0a7133afb6b61a785c52171227e8",
         "audit the public LUT inventory and provenance if the snapshot changes"
     );
     assert_eq!(ALL_LUTS.len(), 32);

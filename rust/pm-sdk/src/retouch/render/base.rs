@@ -1,4 +1,6 @@
 use super::*;
+use pm_engine::backend::RegionReader;
+use pm_render_contract::{RenderExtent, ViewportRect};
 
 impl Session {
     /// A containing region with complete endpoints can skip base and model production.
@@ -11,7 +13,6 @@ impl Session {
             l1_p,
             has_l3,
             rect: req_rect,
-            halo_pad,
             ..
         } = *plan;
         let pm_render_contract::ViewportRect {
@@ -67,30 +68,14 @@ impl Session {
                 self.diagnostics.timings.cache_status = "region_l2_hit".into();
                 return Ok(Some(idx));
             }
-            let carried = if !matches!(view, View::Region { .. }) {
-                self.retouch.caches[slot]
-                    .take()
-                    .filter(|old| old.mask_key == plan.mask_key)
-            } else {
-                self.retouch
-                    .region_caches
-                    .iter()
-                    .rposition(|old| old.mask_key == plan.mask_key)
-                    .map(|idx| self.retouch.region_caches.remove(idx))
-            };
+            let operation = self.cancel.operation_stamp();
             self.notify("render", "retouch-base", 0.1);
             if has_l3 {
                 let neutral_curves = Recipe::default().curves;
                 let empty_local = HashMap::new();
                 apply_curves_if_changed(self, &neutral_curves, &empty_local)?;
             }
-            let l1_hp = backend_params(
-                self,
-                &crate::masks::strip_halide_vertical_stretch_if_pose(
-                    self.doc.analysis.as_deref(),
-                    &l1_p,
-                ),
-            );
+            let l1_hp = backend_params(self, &l1_p);
             let l1_started = Instant::now();
             let base = run_with_renderer_retry(self, &l1_hp, |engine| match view {
                 View::Full => render_full_base(engine, &l1_hp),
@@ -102,7 +87,24 @@ impl Session {
             let l1_elapsed = l1_started.elapsed().as_secs_f64() * 1000.0;
             self.diagnostics.timings.l1_ms += l1_elapsed;
             self.diagnostics.detailed.l1_ms += l1_elapsed;
-            self.cancel.check()?;
+            // Keep the accepted view and its coverage until the replacement
+            // succeeds. No renderer call or pixel-buffer drop holds the cancel lock.
+            self.cancel.check_stamp(&operation)?;
+            let carried = if matches!(view, View::Region { .. }) {
+                self.retouch
+                    .region_caches
+                    .iter()
+                    .rposition(|old| old.mask_key == plan.mask_key)
+                    .map(|idx| self.retouch.region_caches.remove(idx))
+            } else {
+                match self.retouch.caches[slot].take() {
+                    Some(old) if old.mask_key != plan.mask_key => {
+                        self.retouch.clear_cache_metadata(&old.key);
+                        None
+                    }
+                    other => other,
+                }
+            };
             let mut carried_stages: [Option<Stage>; COUNT] = std::array::from_fn(|_| None);
             let mut carried_cov: [Option<pm_render_contract::StageCoverage>; COUNT] =
                 std::array::from_fn(|_| None);
@@ -110,7 +112,9 @@ impl Session {
                 FeatureDeltaKey,
                 Vec<features::CachedFeatureDelta512>,
             )> = Vec::new();
-            let (carried_features, carried_skin_masks, carried_roi_masks) = match carried {
+            #[cfg(test)]
+            let mut carried_skin_masks = [None, None];
+            let (carried_features, carried_roi_masks) = match carried {
                 Some(mut old) => {
                     let delta_mask = self
                         .retouch
@@ -143,7 +147,7 @@ impl Session {
                             &old,
                             i,
                             req_rect,
-                            halo_pad,
+                            ROI_STAGE_HALO,
                             &expected_up,
                         );
                         let dom = stage_domains(i);
@@ -157,14 +161,19 @@ impl Session {
                             && cov_ok
                             && old.stages[i].as_ref().is_some_and(|s| s.upstream == expected_up)
                         {
-                            let mut preview = old.stages[i].take().unwrap();
+                            let mut preview = old.stages[i].take().context("missing carried flyaway stage")?;
                             preview.quality = StageQuality::InteractiveApprox;
                             carried_stages[i] = Some(preview);
                             carried_cov[i] = self.retouch.coverage_for(&old.key, i);
                             dirty_domains = dirty_domains.union(dom);
                             continue;
                         }
-                        let invariant = i != StageId::FaceTexturedSmooth.index()
+                        // Any active wrinkle control can become the owner of the
+                        // entire joint face correction on the next slider edit.
+                        let wrinkle_invariant = old.geom_key == plan.geom_key
+                            || !matches!(old.stages[i].as_ref().map(|s| &s.data), Some(StageData::Wrinkles323(_)));
+                        let invariant = wrinkle_invariant
+                            && i != StageId::FaceTexturedSmooth.index()
                             && i != StageId::HairSmooth.index()
                             && i != StageId::JawlineEnhance.index()
                             && !matches!(old.stages[i].as_ref().map(|s| &s.data), Some(StageData::Teeth(_) | StageData::Glasses(_)))
@@ -211,12 +220,16 @@ impl Session {
                     }
                     self.retouch.clear_cache_metadata(&old.key);
                     if delta_mask == WarpZoneMask::NONE && old.geom_key == plan.geom_key {
-                        (old.features, old.skin_masks, old.roi_masks)
+                        #[cfg(test)]
+                        {
+                            carried_skin_masks = old.skin_masks;
+                        }
+                        (old.features, old.roi_masks)
                     } else {
-                        (None, [None, None], HashMap::new())
+                        (None, HashMap::new())
                     }
                 }
-                None => (None, [None, None], HashMap::new()),
+                None => (None, HashMap::new()),
             };
             for (dk, d) in carried_delta_pairs {
                 self.retouch.insert_feature_delta(dk, d);
@@ -231,6 +244,7 @@ impl Session {
                 base,
                 stages: carried_stages,
                 features: carried_features,
+                #[cfg(test)]
                 skin_masks: carried_skin_masks,
                 composed_l2_id: 0,
                 composed_l2: None,
@@ -295,86 +309,12 @@ impl Session {
         );
         // Lazily initialize semantic feature context ONLY when this cache lacks one.
         let mask_roi_started = Instant::now();
-        if self.retouch.cache_mut(view).unwrap().features.is_none() {
-            let feature_context = if any_features {
-                Some(self.retouch_feature_context_with_optical(params, canvas, optical.clone())?)
-            } else if strengths.iter().any(|&d| d != 0.0) {
-                self.doc
-                    .analysis
-                    .as_ref()
-                    .and_then(|_| {
-                        self.retouch_feature_context_with_optical(params, canvas, optical.clone())
-                            .ok()
-                    })
-            } else {
-                None
-            };
-            if let Some(mut context) = feature_context {
-                let cache = self.retouch.cache_mut(view).unwrap();
-                context.origin = [x, y];
-                cache.features = Some(context);
-            }
+        if any_features && self.retouch.cache(view).context("missing base for portrait masks")?.features.is_none() {
+            let mut context = self.retouch_feature_context_with_optical(params, canvas, optical.clone())?;
+            context.origin = [x, y];
+            self.retouch.cache_mut(view).context("missing base for portrait masks")?.features = Some(context);
         }
         self.bind_retouch_preprocess_with_optical(view, params, canvas, optical)?;
-        {
-            let cache = self.retouch.cache_mut(view).unwrap();
-            let need_all = (0..COUNT).any(|i| {
-                strengths[i] != 0.0
-                    && matches!(
-                        StageId::from_index(i).map(|s| s.spec().exec),
-                        Some(ExecKind::TiledFullFrame {
-                            mask_slot: SkinMaskSlot::AllSkin
-                        })
-                    )
-            }) && cache.skin_masks[SkinMaskSlot::AllSkin.index()].is_none();
-            let need_face = (0..COUNT).any(|i| {
-                strengths[i] != 0.0
-                    && matches!(
-                        StageId::from_index(i).map(|s| s.spec().exec),
-                        Some(ExecKind::TiledFullFrame {
-                            mask_slot: SkinMaskSlot::FaceSkin
-                        })
-                    )
-            }) && cache.skin_masks[SkinMaskSlot::FaceSkin.index()].is_none();
-            if (need_all || need_face) && cache.features.is_some() {
-                let [all_m, face_m] = cache.features.as_ref().unwrap().skin_masks_for(
-                    cache.base.width,
-                    cache.base.height,
-                    params.active_face,
-                    need_all,
-                    need_face,
-                )?;
-                if need_all {
-                    cache.skin_masks[SkinMaskSlot::AllSkin.index()] = all_m;
-                }
-                if need_face {
-                    let mut face_m = face_m;
-                    if let Some(Pixels::Memory(ref mut buf)) = face_m {
-                        let face_rects: Vec<[u32; 4]> = cache
-                            .features
-                            .as_ref()
-                            .unwrap()
-                            .rois(StageId::FaceBlemish.index())
-                            .iter()
-                            .map(|r| r.rect)
-                            .collect();
-                        if !face_rects.is_empty() {
-                            let mut owned = buf.to_vec();
-                            crate::retouch::refiners::face_skin_guard::attenuate_face_skin_mask_for_paint(
-                                &cache.base.rgba,
-                                cache.base.width as usize,
-                                cache.base.height as usize,
-                                &face_rects,
-                                cache.origin,
-                                &mut owned,
-                            );
-                            *buf = owned.into();
-                        }
-                    }
-                    cache.skin_masks[SkinMaskSlot::FaceSkin.index()] = face_m;
-                }
-            }
-        }
         self.diagnostics.detailed.mask_and_roi_ms += mask_roi_started.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
@@ -397,39 +337,7 @@ pub(in crate::retouch) fn render_base_region(
     height: u32,
     params: &AdjustParams,
 ) -> Result<Frame> {
-    if width <= 2560
-        && height <= 2560
-        && pm_render_contract::RenderExtent::preview(width, height).is_ok()
-    {
-        return engine.render_region_rgba(x, y, width, height, params);
-    }
-    let mut rgba = vec![0; width as usize * height as usize * 4];
-    let mut gpu_ms = 0.0;
-    for top in (0..height).step_by(1024) {
-        for left in (0..width).step_by(1024) {
-            let tile = engine.render_region_rgba(
-                x + left,
-                y + top,
-                (width - left).min(1024),
-                (height - top).min(1024),
-                params,
-            )?;
-            gpu_ms += tile.gpu_ms;
-            for row in 0..tile.height {
-                let to = ((top + row) as usize * width as usize + left as usize) * 4;
-                let from = row as usize * tile.width as usize * 4;
-                rgba[to..to + tile.width as usize * 4]
-                    .copy_from_slice(&tile.rgba[from..from + tile.width as usize * 4]);
-            }
-        }
-    }
-    Ok(Frame {
-        width,
-        height,
-        rgba,
-        gpu_ms,
-        mip: 0,
-    })
+    read_base_region(engine, ViewportRect::new(x, y, width, height), None, params)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -443,39 +351,50 @@ pub(super) fn render_base_scaled_region(
     height: u32,
     params: &AdjustParams,
 ) -> Result<Frame> {
-    if width <= 2560
-        && height <= 2560
-        && pm_render_contract::RenderExtent::preview(width, height).is_ok()
+    read_base_region(
+        engine,
+        ViewportRect::new(x, y, width, height),
+        Some([canvas_w, canvas_h]),
+        params,
+    )
+}
+
+pub(super) const DIRECT_REGION_EDGE: u32 = 2560;
+
+/// Native and scaled reads share exactly the same tiling and row layout.
+/// Always keep the original display canvas when advancing a tile origin.
+pub(super) fn read_base_region(
+    reader: &(impl RegionReader + ?Sized),
+    rect: ViewportRect,
+    canvas: Option<[u32; 2]>,
+    params: &AdjustParams,
+) -> Result<Frame> {
+    const TILE_EDGE: u32 = 1024;
+    let ViewportRect { x, y, width, height } = rect;
+    if width <= DIRECT_REGION_EDGE
+        && height <= DIRECT_REGION_EDGE
+        && RenderExtent::preview(width, height).is_ok()
     {
-        return engine.render_scaled_region_rgba(canvas_w, canvas_h, x, y, width, height, params);
+        return reader.read_region(rect, canvas, params);
     }
-    let mut rgba = vec![0; width as usize * height as usize * 4];
+    let extent = RenderExtent::unchecked(width, height);
+    let mut rgba = vec![0; extent.rgba8_bytes()?];
     let mut gpu_ms = 0.0;
-    for top in (0..height).step_by(1024) {
-        for left in (0..width).step_by(1024) {
-            let tile = engine.render_scaled_region_rgba(
-                canvas_w,
-                canvas_h,
-                x + left,
-                y + top,
-                (width - left).min(1024),
-                (height - top).min(1024),
-                params,
-            )?;
+    for top in (0..height).step_by(TILE_EDGE as usize) {
+        for left in (0..width).step_by(TILE_EDGE as usize) {
+            let part = ViewportRect::new(
+                x.checked_add(left).context("region tile x overflow")?,
+                y.checked_add(top).context("region tile y overflow")?,
+                (width - left).min(TILE_EDGE),
+                (height - top).min(TILE_EDGE),
+            );
+            let tile = reader.read_region(part, canvas, params)?;
             gpu_ms += tile.gpu_ms;
-            for row in 0..tile.height {
-                let to = ((top + row) as usize * width as usize + left as usize) * 4;
-                let from = row as usize * tile.width as usize * 4;
-                rgba[to..to + tile.width as usize * 4]
-                    .copy_from_slice(&tile.rgba[from..from + tile.width as usize * 4]);
+            for (row, src) in tile.rgba.chunks_exact(part.width as usize * 4).enumerate() {
+                let to = ((top as usize + row) * width as usize + left as usize) * 4;
+                rgba[to..to + src.len()].copy_from_slice(src);
             }
         }
     }
-    Ok(Frame {
-        width,
-        height,
-        rgba,
-        gpu_ms,
-        mip: 0,
-    })
+    Ok(Frame { width, height, rgba, gpu_ms, mip: 0 })
 }

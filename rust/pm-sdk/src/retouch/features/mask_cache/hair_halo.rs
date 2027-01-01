@@ -38,6 +38,9 @@ pub(super) fn hair_mask_channels(context: &Context, x: f64, y: f64, slot: usize)
 
 /// Convert the face-scaled halo radius to model-grid pixels.
 fn halo_radius(context: &Context, roi: Roi, rect: [u32; 4], edge: usize) -> usize {
+    const HALO_FACE_RATIO: f64 = 0.28;
+    const MIN_ROI_RATIO: f64 = 0.06;
+    const MAX_ROI_RATIO: f64 = 0.22;
     let cw_f = context.canvas.0.max(1) as f64;
     let ch_f = context.canvas.1.max(1) as f64;
     let gl = (rect[0] + context.origin[0]) as f64;
@@ -59,9 +62,10 @@ fn halo_radius(context: &Context, roi: Roi, rect: [u32; 4], edge: usize) -> usiz
             let fh = (f.bbox[3] - f.bbox[1]).abs() as f64;
             (fw > 1.0 && fh > 1.0 && fw.is_finite() && fh.is_finite()).then_some(fw.max(fh))
         })
-        .unwrap_or(roi_src_edge / 1.45);
+        .unwrap_or(roi_src_edge / super::super::flyaway::HEAD_TO_FACE_RATIO);
 
-    let halo_src = (face_size_src * 0.28).clamp(roi_src_edge * 0.06, roi_src_edge * 0.22);
+    let halo_src = (face_size_src * HALO_FACE_RATIO)
+        .clamp(roi_src_edge * MIN_ROI_RATIO, roi_src_edge * MAX_ROI_RATIO);
     (halo_src * edge as f64 / roi_src_edge)
         .round()
         .clamp(20.0, 96.0) as usize

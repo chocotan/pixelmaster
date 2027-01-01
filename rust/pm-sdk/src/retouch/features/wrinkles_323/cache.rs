@@ -1,12 +1,11 @@
 //! The request cache can reuse an entire native crop. The aligned-input
 //! cache may reuse only model results: different crops and protection masks
 //! can produce the same four input planes after resampling.
-use super::{alignment::Alignment, Points194, POU_ZONE_COUNT};
-use anyhow::{ensure, Context as _, Result};
+use super::{alignment::Alignment, overlap::SoftMasks, Points194};
+use anyhow::{Context as _, Result};
 use pm_ai::{portrait_trace, wrinkles_323};
 use pm_cache::SmallLru;
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -14,8 +13,7 @@ const TEMPLATE_SHA: &str = "a3e2cb86380cf5050eac56c0430296f97be033de3f00fbbc8f53
 const SHARED_CACHE_CAP: usize = 4;
 
 pub(super) struct Prediction {
-    /// Anatomical ownership × neural envelope × organ protection.
-    pub zone_masks_q16: [Vec<u16>; POU_ZONE_COUNT],
+    pub masks: SoftMasks,
     /// Native RGB units, interleaved in the aligned 1024 grid.
     pub residual: Vec<f32>,
 }
@@ -89,12 +87,12 @@ impl FaceKey {
 
     pub fn request(
         self,
-        signature: Option<u64>,
+        signature: u64,
         slot: usize,
         build: impl FnOnce() -> Result<FaceRun>,
     ) -> Result<Arc<FaceRun>> {
-        let key = signature.map(|s| Key::Request(self, s, slot));
-        let cached = key.as_ref().and_then(lookup);
+        let key = Key::Request(self, signature, slot);
+        let cached = lookup(&key);
         portrait_trace::event(
             "wrinkles_native_cache",
             || serde_json::json!({"slot": slot, "hit": cached.is_some(), "extent": [self.rect[2]-self.rect[0], self.rect[3]-self.rect[1]]}),
@@ -103,9 +101,7 @@ impl FaceKey {
             return Ok(hit);
         }
         let run = Arc::new(build()?);
-        if let Some(key) = key {
-            store(key, Entry::Request(Arc::clone(&run)));
-        }
+        store(key, Entry::Request(Arc::clone(&run)));
         Ok(run)
     }
 
@@ -141,10 +137,6 @@ impl FaceKey {
 static TEMPLATE_CACHE: std::sync::OnceLock<
     Mutex<Option<(std::path::PathBuf, pm_cache::FileStamp, Points194)>>,
 > = std::sync::OnceLock::new();
-fn digest_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 pub(super) fn load_template(dir: &Path) -> Result<Points194> {
     let path =
         wrinkles_323::template_path(dir).context("missing WrinklesMain323 LM194 template")?;
@@ -157,20 +149,12 @@ pub(super) fn load_template(dir: &Path) -> Result<Points194> {
             }
         }
     }
-    let raw = fs::read(&path)?;
-    ensure!(
-        raw.len() == 194 * 8 && digest_hex(&raw) == TEMPLATE_SHA,
-        "WrinklesMain323 requires pinned 1536 LM194 template ({})",
-        path.display()
-    );
-    let mut pts = [[0.0_f32; 2]; 194];
-    for (v, bytes) in pts.iter_mut().flatten().zip(raw.chunks_exact(4)) {
-        *v = f32::from_le_bytes(bytes.try_into().unwrap());
-    }
-    ensure!(
-        pts.iter().flatten().all(|v| v.is_finite()),
-        "WrinklesMain323 non-finite template"
-    );
+    let pts = pm_ai::model_paths::load_pinned_lm194(&path, TEMPLATE_SHA).with_context(|| {
+        format!(
+            "WrinklesMain323 requires pinned 1536 LM194 template ({})",
+            path.display()
+        )
+    })?;
     if let Ok(mut g) = cache.lock() {
         *g = Some((path, stamp, pts));
     }

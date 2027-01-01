@@ -434,24 +434,9 @@ fn convert_srgb_rgba8(frame: &Frame, target: ExportColorSpace) -> Option<Vec<u8>
             [0.0000000, 0.0411600, 0.9588400],
         ],
     };
-    let srgb_lin: [f32; 256] = std::array::from_fn(|i| {
-        let u = i as f32 / 255.0;
-        if u <= 0.04045 {
-            u / 12.92
-        } else {
-            ((u + 0.055) / 1.055).powf(2.4)
-        }
-    });
+    let srgb_lin = pm_render_contract::color::srgb8_to_linear_lut();
     let encode_fn: fn(f32) -> u8 = match target {
-        ExportColorSpace::DisplayP3 => |x: f32| {
-            let x = x.clamp(0.0, 1.0);
-            let e = if x <= 0.0031308 {
-                12.92 * x
-            } else {
-                1.055 * x.powf(1.0 / 2.4) - 0.055
-            };
-            (e * 255.0).round().clamp(0.0, 255.0) as u8
-        },
+        ExportColorSpace::DisplayP3 => pm_render_contract::color::linear_to_srgb_u8,
         ExportColorSpace::AdobeRgb => |x: f32| {
             let x = x.clamp(0.0, 1.0);
             let e = x.powf(1.0 / 2.19921875);

@@ -72,13 +72,9 @@ pub(super) fn apply_adaptive_luma_grain(
     }
 
     let bank = extract_grain_bank_16x16(original, core_mask, protect_mask, &dist_sq, src_std);
-    let to_linear_luma = |u8_luma: f32| -> f32 {
-        let s = (u8_luma / 255.0).clamp(0.0, 1.0);
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
+    // Interpolated luma is continuous even though its unit is one 8-bit level.
+    let to_linear_luma = |u8_luma: f32| {
+        pm_render_contract::color::srgb_to_linear_clamped(u8_luma / 255.0)
     };
 
     if !bank.is_empty() {

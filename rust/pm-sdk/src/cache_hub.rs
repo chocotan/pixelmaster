@@ -21,7 +21,6 @@ use pm_cache::{CacheStore, FileStamp, RamLruBudgets, SourceFileStat, SpoolBudget
 #[cfg(test)]
 use pm_cache::{CachePartition, PinLevel, PutBlobRequest};
 use pm_engine::raw_decode_cache::RawDecodeCoordinator;
-use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -159,12 +158,6 @@ impl SessionCacheHub {
         self.sparse_persistence.as_ref()
     }
 
-    /// Cumulative async work can cross render boundaries; never sum it into foreground wall time.
-    #[cfg(test)]
-    pub(crate) fn request_cache_write_stats(&self) -> crate::retouch::RequestCacheWriteStats {
-        self.sparse_persistence.as_ref().map(|writer| writer.stats()).unwrap_or_default()
-    }
-
     pub fn raw_coordinator(&self) -> Option<&Arc<RawDecodeCoordinator>> {
         self.raw_coordinator.as_ref()
     }
@@ -179,11 +172,6 @@ impl SessionCacheHub {
 
     pub const fn ram_budgets(&self) -> RamLruBudgets {
         self.ram_budgets
-    }
-
-    #[cfg(test)]
-    pub(crate) fn modelset_digest_verified(&self, path: &Path) -> Option<[u8; 32]> {
-        self.modelset_digest_verified_for_scope(path, pm_ai::analyzer::AnalysisScope::Full)
     }
 
     #[cfg(test)]
@@ -338,14 +326,11 @@ mod tests {
 #[path = "cache_hub_effect_tests.rs"]
 mod effect_dependency_tests;
 
-#[allow(dead_code)]
-fn _check_gpu_budget_trait_link(c: &dyn GpuBudgetCoordinator) {
-    let _ = c.snapshot();
-}
-
+#[cfg(feature = "wgpu-backend")]
 #[derive(Debug)]
 struct SpoolExternalAdapter(Arc<SpoolBudget>);
 
+#[cfg(feature = "wgpu-backend")]
 impl pm_render_contract::gpu_budget::ExternalDiskBudget for SpoolExternalAdapter {
     fn try_reserve_spool(
         &self,
@@ -360,6 +345,7 @@ impl pm_render_contract::gpu_budget::ExternalDiskBudget for SpoolExternalAdapter
     }
 }
 
+#[cfg(feature = "wgpu-backend")]
 pub(crate) fn spool_external_adapter(
     budget: &Arc<SpoolBudget>,
 ) -> Arc<dyn pm_render_contract::gpu_budget::ExternalDiskBudget> {

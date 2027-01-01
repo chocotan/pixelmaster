@@ -16,7 +16,7 @@ pub fn run(ctx: &GpuContext) {
     io::upload(ctx, &guide, &[0.25, 1., 0., 0.]);
     io::upload(ctx, &fields, &[0.5, 0.5, 0., 0.]);
     io::upload(ctx, &local, &[0.; 16]);
-    let p = DenoiseParams::from_halide(&[0.; 1920], [4, 4]);
+    let p = DenoiseParams { input_origin: [4, 4], ..Default::default() };
     let f32 = DenoiseDehazePass::new_f32(&ctx.device);
     let f16 = DenoiseDehazePass::new(&ctx.device);
     for input in [&input32, &input16] {

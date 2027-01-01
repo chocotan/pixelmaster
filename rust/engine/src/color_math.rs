@@ -43,7 +43,7 @@ pub(crate) fn calibration_matrix(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
         [0.0556434, -0.2040259, 1.0572252],
     ];
     let hs = [p.calib_rh, p.calib_gh, p.calib_bh];
-    // Primary saturations (calib_rs/gs/bs) are executed directly in Halide via
+    // Primary saturations (calib_rs/gs/bs) are applied by the GPU via
     // exact native ETEffect_11_1_0_LrCalibration pass 2 (HSV primary weighting);
     // keep the linear-RGB chromaticity matrix focused on primary hue rotations.
     if hs.iter().all(|v| v.abs() < 1e-4) {
@@ -224,4 +224,41 @@ mod tests {
             assert!((row_sum - 1.0).abs() < 1e-5, "white row {r} drifted: {row_sum}");
         }
     }
+}
+
+/// Luminance-preserving linear-RGB white-balance gains calibrated to match
+/// Native / Lightroom / Reference temperature (-100..100) and tint (-100..100) strength
+/// without negative-channel clipping at extreme corners.
+pub fn wb_linear_gains(temperature: f32, tint: f32) -> [f32; 3] {
+    let t = (temperature / 100.0).clamp(-1.0, 1.0);
+    let g = (tint / 100.0).clamp(-1.0, 1.0);
+    let rr = (0.62 * t + 0.30 * g).exp();
+    let gr = (0.04 * t - 0.34 * g).exp();
+    let br = (-0.88 * t + 0.28 * g).exp();
+    let norm = 1.0 / (0.2126 * rr + 0.7152 * gr + 0.0722 * br);
+    [rr * norm, gr * norm, br * norm]
+}
+
+// LightCraft wheel() (MIT, b70ae174): resolve HSV -> OkLCh hue once per render,
+// using the same sRGB matrices as the GPU color stage.
+pub fn grading_wheel([hue, sat, lum]: [f32; 3]) -> [f32; 3] {
+    let h = hue.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h.rem_euclid(2.0) - 1.0).abs();
+    let rgb = match h as u32 {
+        0 => [1.0, x, 0.0],
+        1 => [x, 1.0, 0.0],
+        2 => [0.0, 1.0, x],
+        3 => [0.0, x, 1.0],
+        4 => [x, 0.0, 1.0],
+        _ => [1.0, 0.0, x],
+    }
+    .map(pm_render_contract::color::srgb_to_linear_unbounded);
+    let [_, a, b] = pm_render_contract::color::linear_to_oklab(rgb);
+    let angle = b.atan2(a);
+    let strength = sat.clamp(0.0, 100.0) / 100.0 * 0.09;
+    [
+        strength * angle.cos(),
+        strength * angle.sin(),
+        lum.clamp(-100.0, 100.0) / 100.0 * 0.12,
+    ]
 }

@@ -27,12 +27,8 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
  let sw=max(1,i32(floor(f32(u.source.x)*scale+0.5)));
  let sh=max(1,i32(floor(f32(u.source.y)*scale+0.5)));
  let inside=i32(x)>=ox && i32(y)>=oy && i32(x)<ox+sw && i32(y)<oy+sh;
- var sx=clamp(i32(divide(f32(i32(x)-ox)+0.5,max(scale,0.000001))),0,i32(u.source.x)-1);
- var sy=clamp(i32(divide(f32(i32(y)-oy)+0.5,max(scale,0.000001))),0,i32(u.source.y)-1);
- if(model==4u) {
-  sx=clamp(i32(floor(divide(fma(f32(x)+0.5,f32(u.source.x),0.0),f32(u.output.x)))),0,i32(u.source.x)-1);
-  sy=clamp(i32(floor(divide(fma(f32(y)+0.5,f32(u.source.y),0.0),f32(u.output.y)))),0,i32(u.source.y)-1);
- }
+ let sx=clamp(i32(divide(f32(i32(x)-ox)+0.5,max(scale,0.000001))),0,i32(u.source.x)-1);
+ let sy=clamp(i32(divide(f32(i32(y)-oy)+0.5,max(scale,0.000001))),0,i32(u.source.y)-1);
  for(var c=0u;c<3u;c++) {
   var raw=at(sx,sy,c);
   if(u.params.y==1u) {
@@ -41,7 +37,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
    let ay=fma(1.0,fma(1.0,fma(u.row1.x,px,0.0),fma(u.row1.y,py,0.0)),u.row1.z);
    let ix=i32(floor(ax)); let iy=i32(floor(ay)); let fx=ax-floor(ax); let fy=ay-floor(ay);
    raw=linear(linear(at(ix,iy,c),at(ix+1,iy,c),fx),linear(at(ix,iy+1,c),at(ix+1,iy+1,c),fx),fy);
-  } else if(!inside && model!=4u && model!=5u) {
+  } else if(!inside && model!=5u) {
    raw=0.0;
   }
   var v=raw/255.0;
@@ -52,7 +48,6 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
   } else if(model==1u) {v=raw;}
   else if(model==2u) {v=(round(raw)-vec3f(123.675,116.28,103.53)[c])/vec3f(58.395,57.12,57.375)[c];}
   else if(model==3u) {v=(v-mean[c])/stddev[c];}
-  else if(model==4u) {v=(v-mean[2u-c])/stddev[2u-c];}
   tensor[c*plane+y*u.output.x+x]=finite(v);
  }
  if(model==5u) {

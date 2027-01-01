@@ -1,12 +1,12 @@
 #[path = "callback_renderer.rs"]
 mod callback_renderer;
 use crate::export::*;
-use crate::streaming::{descriptor, parameters, snapshot};
+use crate::streaming::{descriptor, output_contract, snapshot};
 use anyhow::{ensure, Result};
 use callback_renderer::CallbackRenderer;
 use pm_gpu_engine::GpuContext;
 use pm_render_contract::{ElementType, RenderExtent};
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf};
 
 struct BytesSink {
     width: u32,
@@ -14,7 +14,7 @@ struct BytesSink {
     bytes: Vec<u8>,
 }
 impl TileSink for BytesSink {
-    fn write_tile(&mut self, r: &TileRequest<'_>, output: &RenderedTile) -> Result<()> {
+    fn write_tile(&mut self, r: &TileRequest, output: &RenderedTile) -> Result<()> {
         let bytes = match &output.pixels {
             TilePixels::Rgba8(v) => v.clone(),
             TilePixels::Rgba32Float(v) => v.iter().flat_map(|v| v.to_ne_bytes()).collect(),
@@ -50,7 +50,7 @@ fn run(
         plan,
         source,
         snapshot(),
-        parameters(hdr, ev),
+        output_contract(hdr, ev)?,
         384 << 20,
         1 << 30,
     )?;
@@ -89,7 +89,7 @@ fn callback_shader_variants_validate_without_hidden_fragments() {
 }
 
 #[test]
-#[ignore = "real GPU + native CPU JIT reference; run ml/tools/verify_export.sh with PM_GPU_INDEX=0, single-threaded"]
+#[ignore = "real GPU and saved affine export references, PM_GPU_INDEX=0, single-threaded"]
 fn real_gpu_callback_tiles_match_whole_frame_and_native_cpu_reference() -> Result<()> {
     ensure!(
         std::env::var("PM_GPU_INDEX").as_deref() == Ok("0"),
@@ -97,11 +97,6 @@ fn real_gpu_callback_tiles_match_whole_frame_and_native_cpu_reference() -> Resul
     );
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out = root.join("ml/qa/wgpu-phase3/export");
-    let reference = out.join(crate::reference_fixture::name("export-reference"));
-    ensure!(
-        reference.is_file(),
-        "build native reference with ml/tools/verify_export.sh"
-    );
     fs::create_dir_all(&out)?;
     let ctx = GpuContext::new()?;
     let cases = [
@@ -168,17 +163,6 @@ fn real_gpu_callback_tiles_match_whole_frame_and_native_cpu_reference() -> Resul
                     "{label}: tile seams differ from same GPU whole-frame callback"
                 );
                 let reference_path = out.join(format!("{label}.reference"));
-                let status = Command::new(&reference)
-                    .arg(&path)
-                    .args(["127", "91"])
-                    .args(size.map(|v| v.to_string()))
-                    .args(affine.map(|v| v.to_string()))
-                    .arg(if hdr { "1" } else { "0" })
-                    .arg(ev.to_string())
-                    .arg(&reference_path)
-                    .env("HL_NUM_THREADS", "4")
-                    .status()?;
-                ensure!(status.success(), "native reference failed for {label}");
                 let reference = fs::read(&reference_path)?;
                 ensure!(
                     reference.len() == tiled.bytes.len(),

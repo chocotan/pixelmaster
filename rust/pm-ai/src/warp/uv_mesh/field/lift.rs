@@ -18,6 +18,11 @@ pub(super) struct LiftInput<'a> {
 // small portraits. Contact translation and contour gains are independent.
 struct JawProjection;
 
+enum RimFit {
+    Initial,
+    SmallFaceResidual,
+}
+
 impl JawProjection {
     const KERNEL_WIDTH_RATIO: f32 = 0.35;
     const BAND_WIDTH_RATIO: f32 = 0.17;
@@ -264,7 +269,7 @@ impl UvMeshField {
                 }
             });
 
-        self.fair_sampling(jaw, g, scale, width);
+        self.fair_sampling(jaw, g, scale, width, RimFit::Initial);
         if let Some(limits) = limits {
             self.constrain_lift(limits, scale);
         }
@@ -309,7 +314,7 @@ impl UvMeshField {
         // On small faces a single field cell covers more than one landmark.
         // Re-evaluate the residual after projecting the neighbouring samples.
         if face_width_grid_px < 48. {
-            self.fair_sampling(jaw, g, scale, width);
+            self.fair_sampling(jaw, g, scale, width, RimFit::SmallFaceResidual);
         }
         if let Some(limits) = limits {
             self.constrain_lift(limits, scale);
@@ -341,6 +346,7 @@ impl UvMeshField {
         guard: &SemanticWarpGuard,
         (sx, sy): (f32, f32),
         width: f32,
+        fit: RimFit,
     ) {
         let mut offsets = [[0.; 2]; 33];
         let mut lengths = [0.; 32];
@@ -374,6 +380,8 @@ impl UvMeshField {
         if !need.iter().any(|&v| v > 0.) {
             return;
         }
+        const RELAX: f32 = 0.54;
+        let fraction = |i: usize| lengths[i - 1] / (lengths[i - 1] + lengths[i]);
         let mut target = offsets;
         for _ in 0..4 {
             let prev = target;
@@ -381,17 +389,44 @@ impl UvMeshField {
                 if need[i] == 0. || offsets[i] == [0.; 2] {
                     continue;
                 }
-                let u = lengths[i - 1] / (lengths[i - 1] + lengths[i]);
+                let u = fraction(i);
                 for k in 0..2 {
                     let mean = (1. - u) * prev[i - 1][k] + u * prev[i + 1][k];
-                    target[i][k] += need[i] * 0.54 * (mean - prev[i][k]);
+                    target[i][k] += need[i] * RELAX * (mean - prev[i][k]);
                 }
             }
         }
         // Project the corrections back onto just the local interpolation
         // footprint. Alternate traversal to avoid a left/right bias.
         let radius = (0.054 * width * (sx + sy) * 0.5).max(1.5);
-        for pass in 0..6 {
+        const SWEEPS: usize = 6;
+        for pass in 0..SWEEPS {
+            if matches!(fit, RimFit::SmallFaceResidual) && pass == SWEEPS - 2 {
+                // A partly pinned bilinear footprint may never reach its target.
+                // For the last sweep in each direction, send the unmet correction
+                // to the neighbours with the opposite sign and the same weights
+                // as the arc-length mean. This reduces the bend at a fixed rim
+                // without unlocking a single cell or changing the cheek gain.
+                let prev = target;
+                for i in 1..32 {
+                    if need[i] == 0. {
+                        continue;
+                    }
+                    let t = fraction(i);
+                    let [a, b] = prev[i];
+                    let (u, v) = self.eval(jaw[i][0] + a, jaw[i][1] + b, sx, sy);
+                    for (k, error) in [a + u, b + v].into_iter().enumerate() {
+                        // A fully fixed sample skipped the mean fit above.
+                        let residual = if offsets[i] == [0.; 2] {
+                            need[i] * RELAX * ((1. - t) * prev[i - 1][k] + t * prev[i + 1][k])
+                        } else {
+                            error
+                        };
+                        target[i - 1][k] -= (1. - t) * residual;
+                        target[i + 1][k] -= t * residual;
+                    }
+                }
+            }
             for j in 1..32 {
                 let i = if pass % 2 == 0 { j } else { 32 - j };
                 if need[i] == 0. || offsets[i] == [0.; 2] {

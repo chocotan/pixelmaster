@@ -1,23 +1,36 @@
 # pm-gpu-engine
 
-In-process Rust/WGSL rendering used by the default `pm-engine::WgpuBackend`. This delivery is validated on Linux/Vulkan. Other platforms are unverified; private file-backed export currently requires Linux.
+The default `pm-engine::WgpuBackend` runs Rust and WGSL rendering in process.
+The [engine](../engine/src/backend/wgpu_backend/README.md) and
+[SDK](../pm-sdk/src/lib.rs) own the application interfaces. Model sessions run
+in `pm-ai`.
 
-The crate owns GPU context selection, the texture/staging/LUT budget, the S0–S7 render graph, sidecar revisions, auxiliary tools and bounded file export. Public application and SDK contracts belong to `pm-engine` and `pm-sdk`; this crate does not start a rendering worker or run model inference.
+- [Device selection](src/context.rs), [texture pool](src/texture_pool.rs),
+  [staging ring](src/staging_ring.rs) and [LUT registry](src/lut_registry.rs)
+  manage GPU resources.
+- `graph/`, `passes/` and `shaders/` define node keys, cached outputs and the
+  S0–S7 render stages.
+- `sidecars/` and `auxiliary/` supply masks, curves, geometry, repair and
+  regional tensor preparation.
+- [Bounded export](src/export/README.md) handles source windows, non-local
+  checkpoints, tile coverage and temporary storage.
 
-- `context.rs`, `texture_pool.rs`, `staging_ring.rs`: device resources and reservations.
-- `graph/`, `passes/`, `shaders/`: node keys, transactional cache outputs and compute stages.
-- `sidecars/`, `auxiliary/`: masks, curves, geometry, repair and owned regional tensor preparation.
-- `export/`: source windows, non-local checkpoints, tile coverage and owned temporary storage.
+The interactive pool tracks live allocations and evicts idle resources above
+a 384 MiB cache watermark. Explicit `TexturePool::new(limit)` pools enforce a
+hard budget. Adapter limits still apply to textures, buffers and dispatches.
+Host and disk leases have separate accounting. Driver allocations fall outside
+the tracked pool.
 
-Interactive rendering tracks live GPU reservations without a fixed total allocation cap; reusable idle textures are evicted above a 384MiB cache watermark, and graph caches retain at most one entry per node. Actual adapter texture, dispatch and buffer limits still apply. Explicit bounded export and `TexturePool::new(limit)` retain their strict budgets; host and disk leases have separate accounting. Driver allocations are outside the tracked pool. Float export uses actual RGBA32F readback; preview pixels remain straight-alpha encoded sRGB RGBA8. Unsupported compositions return errors instead of dropping effects.
+Float export reads RGBA32F. Preview pixels use straight-alpha encoded sRGB
+RGBA8. Unsupported compositions return errors.
 
-CPU checks and shader layout validation can run without a device:
+Run the library and shader checks from the workspace root with
 
 ```sh
-cargo test --manifest-path rust/Cargo.toml -p pm-gpu-engine --lib -- --test-threads=1
-cargo test --manifest-path rust/Cargo.toml -p pm-gpu-engine --test shaders
+cargo test --locked -p pm-gpu-engine --lib -- --test-threads=1
+cargo test --locked -p pm-gpu-engine --test shaders
 ```
 
-Explicit GPU or external-reference tests remain marked as such; ignored tests are not evidence of execution. Private reference bundles, model weights and local validation outputs are not distributed with this crate.
-
-See the [public documentation](../../docs/README.md), [SDK contract](../../sdk/README.md) and [project directory rules](../../AGENTS.md).
+Ignored GPU and fixture-dependent cases require separate runs. See the
+[public documentation](../../docs/README.md) and
+[project directory rules](../../AGENTS.md).

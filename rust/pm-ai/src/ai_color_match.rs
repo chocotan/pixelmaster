@@ -19,7 +19,8 @@ use ort::{
     session::{builder::GraphOptimizationLevel, Session},
     value::{TensorElementType, ValueType},
 };
-use pm_engine::{color_match::AiColorMatchData, decode::linear_to_srgb_clamped, DecodedImage, SourceEncoding};
+use pm_engine::{color_match::AiColorMatchData, DecodedImage, SourceEncoding};
+use pm_render_contract::color::linear_to_srgb_clamped;
 
 pub const MODEL_FILENAME: &str = "ai_color_match.onnx";
 pub const INPUT_SIZE: usize = 256;

@@ -4,13 +4,27 @@
 //! into a canonical frame, predicts pixel-space backward displacement fields, and projects
 //! displacements cleanly back into source-image coordinates.
 
-use anyhow::{Context, Result};
-use ndarray::Array4;
-use ort::session::Session;
-
+use crate::anatomy::{lm106, lm194};
 use crate::Face;
+use anyhow::{ensure, Context, Result};
+use ort::{
+    session::Session,
+    value::{Tensor, TensorElementType, ValueType},
+};
+use pm_render_contract::math::bilinear_mix_f32;
+use std::path::Path;
 
+/// Compatibility grid for existing geometric fields, independent of ONNX resolution.
 pub const FLOW_SIZE: u32 = 256;
+pub const MODEL_FILENAME: &str = "face_fluency_flow.onnx";
+pub(crate) const TEMPLATE_FILENAME: &str = "face_fluency_flow.template.bin";
+
+const EDGE: usize = 512;
+const PLANE: usize = EDGE * EDGE;
+const INPUT: &str = "input";
+const OUTPUT: &str = "flow";
+const INPUT_SHAPE: [i64; 4] = [1, 4, EDGE as i64, EDGE as i64];
+const OUTPUT_SHAPE: [i64; 4] = [1, 2, EDGE as i64, EDGE as i64];
 
 /// Symmetric canonical 5-point template in 256×256 aligned face space.
 #[cfg(test)]
@@ -22,17 +36,12 @@ const CANONICAL_5PT: [[f32; 2]; 5] = [
     [155.2, 185.0], // right mouth corner
 ];
 
-/// Symmetric canonical 5-point template in 256×256 aligned face space for
-/// legacy 256×256 neural contour smoothing fallback.
-const CANONICAL_5PT_SMOOTH: [[f32; 2]; 5] = [
-    [95.7, 119.0],  // left eye
-    [160.3, 119.0], // right eye
-    [128.0, 157.9], // nose tip
-    [98.7, 185.7],  // left mouth corner
-    [157.3, 185.7], // right mouth corner
+/// Five-point alignment in 512 px crop coordinates when a face lacks LM194.
+const FALLBACK_5PT: [[f32; 2]; 5] = [
+    [191.4, 238.0], [320.6, 238.0], [256.0, 315.8], [197.4, 371.4], [314.6, 371.4],
 ];
 
-/// Cached per-face dense backward optical flow field in canonical 256×256 space.
+/// Per-face backward displacement in aligned flow pixels.
 #[derive(Debug, Clone)]
 pub struct FaceFlowField {
     pub width: u32,
@@ -65,7 +74,7 @@ impl FaceFlowField {
         self.source_from_flow_rot[3] *= scale_y;
     }
 
-    /// Bounding box of the 256×256 aligned flow domain in source pixels `[x0, y0, x1, y1]`.
+    /// Bounding box of the aligned flow domain in source pixels `[x0, y0, x1, y1]`.
     pub fn source_bounds(&self) -> [f32; 4] {
         let [a, b, tx, c, d, ty] = self.flow_from_source;
         let det = a * d - b * c;
@@ -435,107 +444,87 @@ pub fn fit_similarity_2d(src: &[[f32; 2]; 5], dst: &[[f32; 2]; 5]) -> Option<([f
 }
 
 fn face_five_points(face: &Face) -> Option<[[f32; 2]; 5]> {
-    let kps = face.kps;
-    let iod = (kps[1][0] - kps[0][0]).hypot(kps[1][1] - kps[0][1]);
-    if iod > 4.0 && kps.iter().flatten().all(|v| v.is_finite()) {
-        return Some(kps);
+    let valid = |pts: &[[f32; 2]; 5]| {
+        const MIN_EYE_SPAN_PX: f32 = 4.0;
+        (pts[1][0] - pts[0][0]).hypot(pts[1][1] - pts[0][1]) > MIN_EYE_SPAN_PX
+            && pts.iter().flatten().all(|v| v.is_finite())
+    };
+    if valid(&face.kps) {
+        return Some(face.kps);
     }
     if let Some(lm) = face
         .landmarks_194
         .as_deref()
-        .filter(|p| p.len() >= crate::anatomy::lm194::BASE_142)
+        .filter(|p| p.len() >= lm194::BASE_142)
     {
         let pts = [
-            lm[crate::anatomy::lm194::LEFT_PUPIL],
-            lm[crate::anatomy::lm194::RIGHT_PUPIL],
-            lm[crate::anatomy::lm194::NOSE_TIP],
-            lm[crate::anatomy::lm194::MOUTH_LEFT_CORNER],
-            lm[crate::anatomy::lm194::MOUTH_RIGHT_CORNER],
+            lm[lm194::LEFT_PUPIL],
+            lm[lm194::RIGHT_PUPIL],
+            lm[lm194::NOSE_TIP],
+            lm[lm194::MOUTH_LEFT_CORNER],
+            lm[lm194::MOUTH_RIGHT_CORNER],
         ];
-        if (pts[1][0] - pts[0][0]).hypot(pts[1][1] - pts[0][1]) > 4.0
-            && pts.iter().flatten().all(|v| v.is_finite())
-        {
+        if valid(&pts) {
             return Some(pts);
         }
     }
-    if face.landmarks.len() == crate::anatomy::lm106::COUNT {
-        let lm = &face.landmarks;
-        let mean_range = |r: std::ops::Range<usize>| -> [f32; 2] {
-            let n = r.len() as f32;
-            let mut acc = [0.0f32; 2];
-            for i in r {
-                acc[0] += lm[i][0] / n;
-                acc[1] += lm[i][1] / n;
-            }
-            acc
-        };
-        let le = mean_range(crate::anatomy::lm106::LEFT_EYE);
-        let re = mean_range(crate::anatomy::lm106::RIGHT_EYE);
-        let nose = lm[crate::anatomy::lm106::NOSE_TIP];
-        let ml = lm[crate::anatomy::lm106::MOUTH_LEFT_CORNER];
-        let mr = lm[crate::anatomy::lm106::MOUTH_RIGHT_CORNER];
-        let pts = [le, re, nose, ml, mr];
-        if (re[0] - le[0]).hypot(re[1] - le[1]) > 4.0
-            && pts.iter().flatten().all(|v| v.is_finite())
-        {
-            return Some(pts);
-        }
+    let lm = &face.landmarks;
+    if lm.len() != lm106::COUNT {
+        return None;
     }
-    None
+    let eye_center = |range: std::ops::Range<usize>| {
+        let count = range.len() as f32;
+        let mut center = [0.0; 2];
+        for i in range {
+            center[0] += lm[i][0] / count;
+            center[1] += lm[i][1] / count;
+        }
+        center
+    };
+    let pts = [
+        eye_center(lm106::LEFT_EYE),
+        eye_center(lm106::RIGHT_EYE),
+        lm[lm106::NOSE_TIP],
+        lm[lm106::MOUTH_LEFT_CORNER],
+        lm[lm106::MOUTH_RIGHT_CORNER],
+    ];
+    valid(&pts).then_some(pts)
 }
 
 const FLUENCY_TEMPLATE_SHA256: &str =
     "b35c16b1bc6a6555553f6c59e24796d38700f81054f235de8970c299bd4a7d49";
 
-fn load_fluency_template(model_path: &std::path::Path) -> Result<Option<[[f32; 2]; 194]>> {
-    use sha2::{Digest, Sha256};
-    let tpl_path = model_path.with_extension("template.bin");
-    if !tpl_path.is_file() {
-        return Ok(None);
-    }
-    let raw = std::fs::read(&tpl_path)
-        .with_context(|| format!("read fluency template {}", tpl_path.display()))?;
-    anyhow::ensure!(
-        raw.len() == 194 * 8,
-        "face_fluency_flow template size mismatch: got {}, expected 1552",
-        raw.len()
+fn check_contract(session: &Session) -> Result<()> {
+    ensure!(
+        session.inputs().len() == 1 && session.outputs().len() == 1,
+        "face_fluency_flow requires one input and one flow output"
     );
-    let sha = format!("{:x}", Sha256::digest(&raw));
-    anyhow::ensure!(
-        sha == FLUENCY_TEMPLATE_SHA256,
-        "face_fluency_flow template SHA-256 mismatch: {sha}"
-    );
-    let mut pts = [[0.0f32; 2]; 194];
-    for (i, chunk) in raw.chunks_exact(8).enumerate() {
-        pts[i][0] = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
-        pts[i][1] = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+    for (port, name, expected) in [
+        (&session.inputs()[0], INPUT, INPUT_SHAPE),
+        (&session.outputs()[0], OUTPUT, OUTPUT_SHAPE),
+    ] {
+        ensure!(
+            port.name() == name
+                && matches!(port.dtype(),
+                ValueType::Tensor { ty: TensorElementType::Float32, shape, .. }
+                    if shape[..] == expected),
+            "face_fluency_flow requires {name} FP32 {expected:?}, got {} {:?}",
+            port.name(),
+            port.dtype()
+        );
     }
-    Ok(Some(pts))
+    Ok(())
 }
 
-fn detect_smooth_flow_contract(session: &Session) -> (String, usize) {
-    if let Some(inp) = session.inputs().first() {
-        let name = inp.name().to_string();
-        if let ort::value::ValueType::Tensor { shape, .. } = inp.dtype() {
-            if let Some(&h) = shape.get(2) {
-                if h == 512 {
-                    return (name, 512);
-                }
-            }
-        }
-        return (name, FLOW_SIZE as usize);
-    }
-    ("rgb_mask".to_string(), FLOW_SIZE as usize)
-}
-
-/// Rasterize the 45-point contour ring (`P159..164` + `P109..147`, radius=26, thickness=26)
-/// into a 512×512 `[0, 1]` mask matching the 1:1 512² training contract.
-fn rasterize_contour_band_512(pts194: &[[f32; 2]], m: &[f32; 6]) -> Vec<f32> {
-    let sz = 512usize;
-    let mut band = vec![0.0f32; sz * sz];
-    let r_in_sq = 13.0f32 * 13.0f32;
-    let r_out_sq = 39.5f32 * 39.5f32;
-    let indices = (159..165).chain(109..148);
+/// Rasterize 45 annuli at the two temple arcs and the jaw. Centres are
+/// truncated to integer pixels. Include the outside half-pixel of the stroke.
+fn rasterize_contour_band(band: &mut [f32], pts194: &[[f32; 2]], m: &[f32; 6]) {
+    const INNER_PX: f32 = 13.0;
+    const OUTER_PX: f32 = 39.5;
+    let search_px = OUTER_PX.ceil() as i32;
+    let radii_sq = (INNER_PX * INNER_PX)..=(OUTER_PX * OUTER_PX);
+    let indices = (lm194::FOREHEAD_LEFT + 1..lm194::FOREHEAD_ARCH.end)
+        .chain(lm194::JAW.start..lm194::FOREHEAD_RIGHT);
     for idx in indices {
         let [px, py] = pts194[idx];
         let cx_f = m[0] * px + m[1] * py + m[2];
@@ -545,255 +534,234 @@ fn rasterize_contour_band_512(pts194: &[[f32; 2]], m: &[f32; 6]) -> Vec<f32> {
         }
         let cx = cx_f.clamp(-1e6, 1e6) as i32;
         let cy = cy_f.clamp(-1e6, 1e6) as i32;
-        let y0 = (cy - 40).max(0);
-        let y1 = (cy + 40).min(sz as i32 - 1);
-        let x0 = (cx - 40).max(0);
-        let x1 = (cx + 40).min(sz as i32 - 1);
+        let y0 = (cy - search_px).max(0);
+        let y1 = (cy + search_px).min(EDGE as i32 - 1);
+        let x0 = (cx - search_px).max(0);
+        let x1 = (cx + search_px).min(EDGE as i32 - 1);
         if y0 > y1 || x0 > x1 {
             continue;
         }
         for y in (y0 as usize)..=(y1 as usize) {
             let dy = (y as i32 - cy) as f32;
             let dy2 = dy * dy;
-            let row = y * sz;
+            let row = y * EDGE;
             for x in (x0 as usize)..=(x1 as usize) {
                 let dx = (x as i32 - cx) as f32;
                 let d2 = dx * dx + dy2;
-                if (r_in_sq..=r_out_sq).contains(&d2) {
+                if radii_sq.contains(&d2) {
                     band[row + x] = 1.0;
                 }
             }
         }
     }
-    band
 }
 
-/// Separable Gaussian blur (`sigma = 1.5`, constant zero border) on a square `[sz × sz]` mask.
-fn gaussian_blur_mask_sigma15(mask: &mut [f32], sz: usize) {
-    const RADIUS: usize = 5;
-    // Normalized exp(-k^2 / (2 * 1.5^2)) for k = -5..=5
+/// Separable Gaussian blur (`sigma = 1.5` crop pixels, constant zero border).
+fn gaussian_blur_mask_sigma15(mask: &mut [f32]) {
+    use pm_render_contract::raster::{Border, SeparableKernel};
+
     const K: [f32; 11] = [
-        0.00102838, 0.00759876, 0.03600077, 0.10936069, 0.21300544, 0.26601192,
-        0.21300544, 0.10936069, 0.03600077, 0.00759876, 0.00102838,
+        0.001_028_38,
+        0.007_598_76,
+        0.036_000_77,
+        0.109_360_69,
+        0.213_005_44,
+        0.266_011_92,
+        0.213_005_44,
+        0.109_360_69,
+        0.036_000_77,
+        0.007_598_76,
+        0.001_028_38,
     ];
-    let mut tmp = vec![0.0f32; sz * sz];
-    for y in 0..sz {
-        let row = y * sz;
-        for x in 0..sz {
-            let mut acc = 0.0f32;
-            for (ki, &w) in K.iter().enumerate() {
-                let sx = x as isize + ki as isize - RADIUS as isize;
-                if sx >= 0 && (sx as usize) < sz {
-                    acc += mask[row + sx as usize] * w;
-                }
-            }
-            tmp[row + x] = acc;
-        }
-    }
-    for y in 0..sz {
-        let row = y * sz;
-        for x in 0..sz {
-            let mut acc = 0.0f32;
-            for (ki, &w) in K.iter().enumerate() {
-                let sy = y as isize + ki as isize - RADIUS as isize;
-                if sy >= 0 && (sy as usize) < sz {
-                    acc += tmp[sy as usize * sz + x] * w;
-                }
-            }
-            mask[row + x] = acc.clamp(0.0, 1.0);
-        }
+    SeparableKernel::new(&K, Border::Zero).apply(mask, EDGE);
+    for value in mask {
+        *value = value.clamp(0.0, 1.0);
     }
 }
 
-/// Neural dense contour-smoothing optical flow (`face_fluency_flow.onnx`).
-///
-/// Auto-detects the canonical 512×512 1:1 model (`[-1, 1]` RGB + 45-pt contour ring × foreground
-/// mask with 142/194-pt Umeyama alignment) vs legacy 256×256 `[0, 1]` RGB + face-skin mask,
-/// outputting a 2-channel half-canvas normalized backward displacement field (`flow * 0.5 * W`).
+/// Soft foreground estimate in crop pixels when semantic analysis is unavailable.
+fn fallback_foreground(x: usize, y: usize) -> f32 {
+    const CENTER: [f32; 2] = [256., 280.];
+    const RADII: [f32; 2] = [152., 192.];
+    const SOLID_RADIUS: f32 = 0.85;
+    const FEATHER: f32 = 0.15;
+    let nx = (x as f32 - CENTER[0]) / RADII[0];
+    let ny = (y as f32 - CENTER[1]) / RADII[1];
+    let radius = (nx * nx + ny * ny).sqrt();
+    (1.0 - ((radius - SOLID_RADIUS) / FEATHER).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+/// The RGB planes replicate the border, while the foreground mask reads
+/// zero outside the source. Normalize RGB after interpolation and mask before.
+fn aligned_input(
+    proxy: &image::RgbImage,
+    fg: Option<&[u8]>,
+    points: Option<&[[f32; 2]]>,
+    affine: [f32; 6],
+) -> Result<Vec<f32>> {
+    const RGB_MID: f32 = 127.5;
+    let (w, h) = (proxy.width() as i32, proxy.height() as i32);
+    ensure!(
+        w > 0 && h > 0,
+        "face_fluency_flow requires a nonempty proxy"
+    );
+    let fg = fg.filter(|mask| mask.len() == w as usize * h as usize);
+    let [a, b, tx, c, d, ty] = affine;
+    let det = a * d - b * c;
+    let mut input = vec![0.0; 4 * PLANE];
+    let (rgb, mask) = input.split_at_mut(3 * PLANE);
+    if let Some(points) = points {
+        rasterize_contour_band(mask, points, &affine);
+    }
+    for y in 0..EDGE {
+        for x in 0..EDGE {
+            let idx = y * EDGE + x;
+            let qx = x as f32 - tx;
+            let qy = y as f32 - ty;
+            let sx = (d * qx - b * qy) / det;
+            let sy = (-c * qx + a * qy) / det;
+            let (ix, iy) = (sx.floor() as i32, sy.floor() as i32);
+            let (fx, fy) = (sx - ix as f32, sy - iy as f32);
+            let (nx, ny) = (ix.saturating_add(1), iy.saturating_add(1));
+            let taps = [(ix, iy), (nx, iy), (ix, ny), (nx, ny)];
+            let sample = |[p, q, r, s]: [f32; 4]| bilinear_mix_f32(p, q, r, s, fx, fy);
+            let colors = taps
+                .map(|(u, v)| proxy.get_pixel(u.clamp(0, w - 1) as u32, v.clamp(0, h - 1) as u32));
+            for ch in 0..3 {
+                let value = sample(colors.map(|pixel| pixel[ch] as f32));
+                rgb[ch * PLANE + idx] = (value - RGB_MID) * (1.0 / RGB_MID);
+            }
+            let alpha = match fg {
+                Some(data) => sample(taps.map(|(u, v)| {
+                    if u < 0 || v < 0 || u >= w || v >= h {
+                        0.0
+                    } else {
+                        data[v as usize * w as usize + u as usize] as f32 * (1.0 / 255.0)
+                    }
+                })),
+                None => fallback_foreground(x, y),
+            };
+            let weight = if points.is_some() {
+                mask[idx] * alpha
+            } else {
+                alpha
+            };
+            mask[idx] = weight.clamp(0.0, 1.0);
+        }
+    }
+    if points.is_some() {
+        gaussian_blur_mask_sigma15(mask);
+    }
+    Ok(input)
+}
+
+/// Both registered releases use a single 512² FP32 contract and one pinned template.
 pub struct FaceSmoothFlow {
     session: Session,
-    input_name: String,
-    size: usize,
-    template_194: Option<[[f32; 2]; 194]>,
+    template: [[f32; 2]; lm194::TOTAL],
 }
 
 impl FaceSmoothFlow {
-    pub(crate) fn from_session_with_path(
-        session: Session,
-        model_path: &std::path::Path,
-    ) -> Result<Self> {
-        let (input_name, size) = detect_smooth_flow_contract(&session);
-        let template_194 = load_fluency_template(model_path)?;
-        Ok(Self {
-            session,
-            input_name,
-            size,
-            template_194,
-        })
+    pub(crate) fn from_session_with_path(session: Session, model_path: &Path) -> Result<Self> {
+        check_contract(&session)?;
+        let path = model_path.with_file_name(TEMPLATE_FILENAME);
+        let template = crate::model_paths::load_pinned_lm194(&path, FLUENCY_TEMPLATE_SHA256)
+            .with_context(|| {
+                format!(
+                    "face_fluency_flow requires the verified template {}",
+                    path.display()
+                )
+            })?;
+        Ok(Self { session, template })
     }
 
-    pub(crate) fn session(&self) -> &Session { &self.session }
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
 
     pub fn new(model_path: &str) -> Result<Self> {
-        let session = crate::session::pm_session(model_path)?;
-        Self::from_session_with_path(session, std::path::Path::new(model_path))
+        Self::from_session_with_path(
+            crate::session::pm_session(model_path)?,
+            Path::new(model_path),
+        )
     }
 
     pub fn new_cpu(model_path: &str) -> Result<Self> {
-        let session = crate::session::pm_session_cpu(model_path)?;
-        Self::from_session_with_path(session, std::path::Path::new(model_path))
+        Self::from_session_with_path(
+            crate::session::pm_session_cpu(model_path)?,
+            Path::new(model_path),
+        )
     }
 
-    /// Infer the dense contour-smoothing backward flow field for one face in `proxy` space.
-    /// `fg_mask` is an optional single-channel proxy-sized `u8` foreground mask (person minus hands
-    /// for the 512² 1:1 model, or face skin for legacy 256²).
+    /// Predict backward displacements for one face in the proxy coordinate system.
     pub fn infer(
         &mut self,
         proxy: &image::RgbImage,
         face: &Face,
         fg_mask: Option<&[u8]>,
     ) -> Result<FaceFlowField> {
-        let sz = self.size;
-        let is_512 = sz == 512;
-        let (flow_from_source, source_from_flow_rot) = if is_512 {
-            if let (Some(pts194), Some(tpl194)) = (
-                face.landmarks_194.as_deref().filter(|p| p.len() == 194),
-                self.template_194.as_ref(),
-            ) {
-                let left = (pts194[109][0] - pts194[54][0]).hypot(pts194[109][1] - pts194[54][1]);
-                let right = (pts194[141][0] - pts194[54][0]).hypot(pts194[141][1] - pts194[54][1]);
-                let n = if 0.33 * right <= left && left <= 3.0 * right { 142 } else { 194 };
-                fit_similarity_2d_slice(&pts194[..n], &tpl194[..n])
-                    .context("degenerate 142/194-point Umeyama similarity fit for face_fluency_flow")?
+        let points = face
+            .landmarks_194
+            .as_deref()
+            .filter(|p| p.len() == lm194::TOTAL);
+        let (flow_from_source, source_from_flow_rot) = if let Some(pts) = points {
+            // A strongly foreshortened side needs the additional forehead landmarks.
+            let span = |index: usize| {
+                let [x, y] = pts[lm194::NOSE_BRIDGE_TOP];
+                (pts[index][0] - x).hypot(pts[index][1] - y)
+            };
+            let left = span(lm194::LEFT_TEMPLE);
+            let right = span(lm194::RIGHT_TEMPLE);
+            const FRONTAL_RATIO_MIN: f32 = 0.33;
+            const FRONTAL_RATIO_MAX: f32 = 3.0;
+            let n = if FRONTAL_RATIO_MIN * right <= left && left <= FRONTAL_RATIO_MAX * right {
+                lm194::BASE_142
             } else {
-                let kps = face_five_points(face)
-                    .context("missing valid landmarks for face_fluency_flow")?;
-                let dst512 = CANONICAL_5PT_SMOOTH.map(|[x, y]| [x * 2.0, y * 2.0]);
-                fit_similarity_2d(&kps, &dst512)
-                    .context("degenerate 5-point similarity fit for face_fluency_flow")?
-            }
+                lm194::TOTAL
+            };
+            fit_similarity_2d_slice(&pts[..n], &self.template[..n])
+                .context("degenerate 142/194-point Umeyama similarity fit for face_fluency_flow")?
         } else {
-            let kps = face_five_points(face)
-                .context("missing valid 5-point landmarks for face_fluency_flow")?;
-            fit_similarity_2d(&kps, &CANONICAL_5PT_SMOOTH)
+            let kps =
+                face_five_points(face).context("missing valid landmarks for face_fluency_flow")?;
+            fit_similarity_2d(&kps, &FALLBACK_5PT)
                 .context("degenerate 5-point similarity fit for face_fluency_flow")?
         };
 
-        let [a, b, tx, c, d, ty] = flow_from_source;
-        let det = a * d - b * c;
-        let w_img = proxy.width() as i32;
-        let h_img = proxy.height() as i32;
-        let expected_mask = (proxy.width() as usize) * (proxy.height() as usize);
-        let valid_mask = fg_mask.filter(|m| m.len() == expected_mask);
-
-        let band_512 = if is_512 {
-            face.landmarks_194
-                .as_deref()
-                .filter(|p| p.len() == 194)
-                .map(|pts| rasterize_contour_band_512(pts, &flow_from_source))
-        } else {
-            None
-        };
-
-        let mut input = Array4::<f32>::zeros((1, 4, sz, sz));
-        let mut mask_plane = vec![0.0f32; sz * sz];
-        let coord_scale = sz as f32 / FLOW_SIZE as f32;
-
-        for y in 0..sz {
-            for x in 0..sz {
-                let qx = x as f32 - tx;
-                let qy = y as f32 - ty;
-                let sx = (d * qx - b * qy) / det;
-                let sy = (-c * qx + a * qy) / det;
-                let ix = sx.floor() as i32;
-                let iy = sy.floor() as i32;
-                let fx = sx - ix as f32;
-                let fy = sy - iy as f32;
-                let at = |xx: i32, yy: i32, ch: usize| -> f32 {
-                    let cx = xx.clamp(0, w_img - 1) as u32;
-                    let cy = yy.clamp(0, h_img - 1) as u32;
-                    proxy.get_pixel(cx, cy)[ch] as f32
-                };
-                for ch in 0..3 {
-                    let top = at(ix, iy, ch) * (1.0 - fx) + at(ix + 1, iy, ch) * fx;
-                    let bot = at(ix, iy + 1, ch) * (1.0 - fx) + at(ix + 1, iy + 1, ch) * fx;
-                    let val = top * (1.0 - fy) + bot * fy;
-                    input[[0, ch, y, x]] = if is_512 {
-                        (val - 127.5) * (1.0 / 127.5)
-                    } else {
-                        val * (1.0 / 255.0)
-                    };
-                }
-                let fg_val = if let Some(mask) = valid_mask {
-                    let at_m = |xx: i32, yy: i32| -> f32 {
-                        if xx < 0 || yy < 0 || xx >= w_img || yy >= h_img {
-                            return 0.0;
-                        }
-                        mask[yy as usize * (w_img as usize) + xx as usize] as f32 * (1.0 / 255.0)
-                    };
-                    let top = at_m(ix, iy) * (1.0 - fx) + at_m(ix + 1, iy) * fx;
-                    let bot = at_m(ix, iy + 1) * (1.0 - fx) + at_m(ix + 1, iy + 1) * fx;
-                    top * (1.0 - fy) + bot * fy
-                } else {
-                    // Soft canonical oval fallback when semantic foreground parsing is unavailable.
-                    let nx = (x as f32 - 128.0 * coord_scale) / (76.0 * coord_scale);
-                    let ny = (y as f32 - 140.0 * coord_scale) / (96.0 * coord_scale);
-                    let r = (nx * nx + ny * ny).sqrt();
-                    (1.0 - ((r - 0.85) / 0.15).clamp(0.0, 1.0)).clamp(0.0, 1.0)
-                };
-                mask_plane[y * sz + x] = if let Some(ref band) = band_512 {
-                    (band[y * sz + x] * fg_val).clamp(0.0, 1.0)
-                } else {
-                    fg_val.clamp(0.0, 1.0)
-                };
-            }
-        }
-
-        if is_512 && band_512.is_some() {
-            gaussian_blur_mask_sigma15(&mut mask_plane, sz);
-        }
-        for y in 0..sz {
-            let row = y * sz;
-            for x in 0..sz {
-                input[[0, 3, y, x]] = mask_plane[row + x];
-            }
-        }
-
+        let input = aligned_input(proxy, fg_mask, points, flow_from_source)?;
         let value =
-            ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let input_name = self.input_name.as_str();
-        let data = crate::session::SessionRunExt::run_shrunk(
+            Tensor::from_array((INPUT_SHAPE, input)).context("face_fluency_flow input tensor")?;
+        let mut primary_xy = crate::session::SessionRunExt::run_shrunk(
             &mut self.session,
-            ort::inputs![input_name => value],
+            ort::inputs![INPUT => value],
             |e| anyhow::anyhow!("face_fluency_flow infer failed: {e:?}"),
             |outputs| {
-                let (shape, data) = outputs[0]
+                let (shape, data) = outputs
+                    .get(OUTPUT)
+                    .context("face_fluency_flow missing flow")?
                     .try_extract_tensor::<f32>()
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                let channels = shape.get(1).copied().unwrap_or(0) as usize;
-                let plane = sz * sz;
-                if channels != 2 || data.len() < 2 * plane {
-                    anyhow::bail!("unexpected face_fluency_flow output shape: {shape:?}");
+                    .context("face_fluency_flow output must be FP32")?;
+                ensure!(
+                    shape[..] == OUTPUT_SHAPE && data.len() == 2 * PLANE,
+                    "face_fluency_flow expected {OUTPUT_SHAPE:?}, got {shape:?}"
+                );
+                let mut xy = Vec::with_capacity(data.len());
+                let (dx, dy) = data.split_at(PLANE);
+                for (&x, &y) in dx.iter().zip(dy) {
+                    xy.extend_from_slice(&[x, y]);
                 }
-                Ok(data.to_vec())
+                Ok(xy)
             },
         )?;
-        let plane = sz * sz;
-
-        // Convert half-canvas normalized displacement units (`1.0 = 0.5 * sz`, i.e. 256 px512
-        // or 128 px256) into canonical flow-grid pixel displacement units.
-        let scale = 0.5 * sz as f32;
-        let mut primary_xy = vec![0.0f32; plane * 2];
-        for i in 0..plane {
-            let dx = data[i] * scale;
-            let dy = data[plane + i] * scale;
-            primary_xy[i * 2] = if dx.is_finite() { dx } else { 0.0 };
-            primary_xy[i * 2 + 1] = if dy.is_finite() { dy } else { 0.0 };
+        // Scale after leaving ORT's denormal mode, as in the original sampler.
+        const HALF_CANVAS_PX: f32 = 0.5 * EDGE as f32;
+        for component in &mut primary_xy {
+            let pixels = *component * HALF_CANVAS_PX;
+            *component = if pixels.is_finite() { pixels } else { 0.0 };
         }
-
         Ok(FaceFlowField {
-            width: sz as u32,
-            height: sz as u32,
+            width: EDGE as u32,
+            height: EDGE as u32,
             flow_from_source,
             source_from_flow_rot,
             primary_xy,

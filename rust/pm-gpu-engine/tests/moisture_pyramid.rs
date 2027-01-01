@@ -1,8 +1,7 @@
 //! Main public API check; actual 100MP execution is a separate product gate.
 use engine::{export::moisture_pyramid::*, texture_pool::DEFAULT_TEXTURE_BUDGET};
 use pm_gpu_engine as engine;
-#[allow(dead_code)]
-#[path = "moisture_pyramid/support.rs"]
+#[path = "moisture_pyramid/planning.rs"]
 mod support;
 
 #[test]

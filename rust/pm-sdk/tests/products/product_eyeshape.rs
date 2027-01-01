@@ -4,7 +4,7 @@ use crate::qa;
 use anyhow::{ensure, Result};
 use image::{Rgba, RgbaImage};
 use pm_engine::presets::{EditPreset, PresetGroups};
-use pm_sdk::{ExportOptions, Recipe};
+use pm_sdk::Recipe;
 use serde_json::json;
 use std::path::Path;
 
@@ -209,16 +209,7 @@ impl Scene {
             let original = qa::preview(&mut session, &Recipe::default(), edge)?;
             let preview = qa::preview(&mut session, &combo, edge)?;
             let file = out.join("DSC01881-mixed.png");
-            session.export(
-                &combo,
-                ExportOptions {
-                    path: file.clone(),
-                    format: "png".into(),
-                    include_metadata: false,
-                    ..Default::default()
-                },
-            )?;
-            let exported = image::open(file)?.into_rgba8();
+            let exported = qa::export_png(&mut session, &combo, &file)?;
             let mismatch = preview
                 .pixels()
                 .zip(exported.pixels())

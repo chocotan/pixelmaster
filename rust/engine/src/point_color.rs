@@ -3,8 +3,6 @@
 //! See docs/technical/licenses/algorithm-MIT.txt.
 use serde::{Deserialize, Serialize};
 pub const MAX_POINTS: usize = 8;
-pub const POINT_COUNT: usize = 1634;
-pub const POINT_BASE: usize = 1635;
 pub const POINT_WORDS: usize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -56,37 +54,57 @@ impl PointColor {
             && self.lum_shift == 0.0
             && self.variance == 0.0
     }
-    pub fn words(self) -> [f32; POINT_WORDS] {
-        let k = (self.range.clamp(0.0, 100.0) / 50.0).max(0.05);
+    /// Half widths of the Oklab selection, in radians, chroma and lightness.
+    pub fn widths(self) -> [f32; 3] {
+        const RANGE_AT_UNIT_SCALE: f32 = 50.;
+        const MIN_SCALE: f32 = 0.05;
+        let scale = (self.range.clamp(0., 100.) / RANGE_AT_UNIT_SCALE).max(MIN_SCALE);
+        let width = |value: f32, min: f32, span: f32| {
+            (min + span * value.clamp(0., 100.) / 100.) * scale
+        };
         [
-            self.lum,
-            self.chroma.max(0.0),
-            self.hue.to_radians(),
-            self.hue_shift.clamp(-100.0, 100.0) / 100.0 * 0.5,
-            self.sat_shift.clamp(-100.0, 100.0) / 100.0,
-            self.lum_shift.clamp(-100.0, 100.0) / 100.0 * 0.2,
-            self.variance.clamp(-100.0, 100.0) / 100.0 * 0.8,
-            (0.1 + 0.6 * self.hue_range.clamp(0.0, 100.0) / 100.0) * k,
-            (0.02 + 0.12 * self.sat_range.clamp(0.0, 100.0) / 100.0) * k,
-            (0.05 + 0.4 * self.lum_range.clamp(0.0, 100.0) / 100.0) * k,
+            width(self.hue_range, 0.10, 0.60),
+            width(self.sat_range, 0.02, 0.12),
+            width(self.lum_range, 0.05, 0.40),
         ]
     }
-    /// A single already Halide-rendered probe colour, used only to choose controls.
+
+    /// cbindgen:ignore
+    pub const MAX_HUE_SHIFT_RAD: f32 = 0.5;
+    /// cbindgen:ignore
+    pub const MAX_LIGHTNESS_SHIFT: f32 = 0.2;
+    const MAX_VARIANCE: f32 = 0.8;
+
+    fn shifts(self) -> [f32; 4] {
+        let signed = |value: f32| value.clamp(-100., 100.) / 100.;
+        [
+            signed(self.hue_shift) * Self::MAX_HUE_SHIFT_RAD,
+            signed(self.sat_shift),
+            signed(self.lum_shift) * Self::MAX_LIGHTNESS_SHIFT,
+            signed(self.variance) * Self::MAX_VARIANCE,
+        ]
+    }
+
+    pub fn words(self) -> [f32; POINT_WORDS] {
+        let [dh, dc, dl, variance] = self.shifts();
+        let [hue, chroma, lightness] = self.widths();
+        [self.lum, self.chroma.max(0.), self.hue.to_radians(), dh, dc, dl, variance,
+         hue, chroma, lightness]
+    }
+
+    /// Local point adjustments carry an active bit. The global pass compacts
+    /// neutral samples away and leaves that lane reserved.
+    pub(crate) fn gpu_vectors(self, local_active: bool) -> [[f32; 4]; 3] {
+        let [l, c, h, dh, dc, dl, variance, wh, wc, wl] = self.words();
+        [[l, c, h, variance], [dh, dc, dl, u8::from(local_active) as f32], [wh, wc, wl, 0.]]
+    }
+
+    /// Display-encoded probe colour used only to choose controls.
     pub fn from_encoded(rgb: [f32; 3]) -> Self {
-        let [r, g, b] = rgb.map(|v| {
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        });
-        let l = (0.4121764600 * r + 0.5362739563 * g + 0.05144037306 * b).cbrt();
-        let m = (0.2119092047 * r + 0.6807178855 * g + 0.1073998436 * b).cbrt();
-        let s = (0.08834481239 * r + 0.2818539739 * g + 0.6302809119 * b).cbrt();
-        let a = 1.977998495 * l - 2.428592205 * m + 0.4505937099 * s;
-        let bb = 0.02590403706 * l + 0.7827717662 * m - 0.8086757660 * s;
+        use pm_render_contract::color::{linear_to_oklab, srgb_to_linear_unbounded};
+        let [lum, a, bb] = linear_to_oklab(rgb.map(srgb_to_linear_unbounded));
         Self {
-            lum: 0.2104542553 * l + 0.7936177850 * m - 0.004072046839 * s,
+            lum,
             chroma: a.hypot(bb),
             hue: bb.atan2(a).to_degrees().rem_euclid(360.0),
             ..Default::default()
@@ -139,13 +157,48 @@ impl PointColor {
 
     /// Display-encoded sRGB `[u8; 3]` after applying this swatch's hue/sat/lum shifts.
     pub fn shifted_srgb8(self) -> [u8; 3] {
-        let w = self.words();
-        let h = w[2] + w[3];
-        let c = (w[1] * (1.0 + w[4])).max(0.0);
-        let l = (w[0] + w[5]).clamp(0.0, 1.0);
+        let [dh, dc, dl, _] = self.shifts();
+        let h = self.hue.to_radians() + dh;
+        let c = (self.chroma.max(0.) * (1.0 + dc)).max(0.0);
+        let l = (self.lum + dl).clamp(0.0, 1.0);
         Self::oklab_lch_to_srgb8(l, c, h)
     }
 }
+
+/// The serialized count is a float for legacy hosts. Use bounded integer
+/// indices for all operations and write back only when the list changes.
+impl crate::AdjustParams {
+    pub fn point_samples(&self) -> &[PointColor] {
+        &self.point_colors[..(self.point_count as usize).min(MAX_POINTS)]
+    }
+
+    pub(crate) fn active_points(&self) -> impl Iterator<Item = PointColor> + '_ {
+        self.point_samples().iter().copied().filter(|p| !p.is_neutral())
+    }
+
+    pub fn push_point_color(&mut self, point: PointColor) -> bool {
+        let index = self.point_samples().len();
+        let Some(slot) = self.point_colors.get_mut(index) else { return false };
+        *slot = point;
+        self.point_count = (index + 1) as f32;
+        true
+    }
+
+    pub fn remove_point_color(&mut self, index: usize) -> bool {
+        let count = self.point_samples().len();
+        if index >= count { return false; }
+        self.point_colors.copy_within(index + 1..count, index);
+        self.point_colors[count - 1] = PointColor::default();
+        self.point_count = (count - 1) as f32;
+        true
+    }
+
+    pub fn clear_point_colors(&mut self) {
+        self.point_colors.fill(PointColor::default());
+        self.point_count = 0.;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

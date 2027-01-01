@@ -1,4 +1,5 @@
 use super::{smoothstep, SemanticWarpGuard};
+use crate::warp::kernel::{binomial3, Bilinear, LocalFrame};
 
 const FLUENCY_STATIONS: usize = 49;
 
@@ -16,9 +17,7 @@ pub(super) struct CheekFluencySide {
 impl CheekFluencySide {
     pub(super) fn build(
         raw_pts: &[[f32; 2]],
-        origin: [f32; 2],
-        ex: [f32; 2],
-        ey: [f32; 2],
+        LocalFrame { origin, ex, ey }: LocalFrame,
         bw: f32,
         side_sign: f32,
         fluency_t: f32,
@@ -206,12 +205,7 @@ impl CheekFluencySide {
                 seg_d[0] = 0.0;
                 seg_d[seg_len - 1] = 0.0;
                 if seg_len >= 5 {
-                    for _ in 0..2 {
-                        let prev = seg_d.clone();
-                        for j in 1..(seg_len - 1) {
-                            seg_d[j] = 0.25 * prev[j - 1] + 0.50 * prev[j] + 0.25 * prev[j + 1];
-                        }
-                    }
+                    binomial3(&mut seg_d, 2);
                 }
                 for j in 0..seg_len {
                     disp[seg_a + j] = seg_d[j];
@@ -446,20 +440,8 @@ impl FluencyGrid {
         if fx < 0.0 || fx > (self.gw - 1) as f32 || fy < 0.0 || fy > (self.gh - 1) as f32 {
             return (0.0, 0.0);
         }
-        let x0 = (fx.floor() as usize).min(self.gw - 2);
-        let y0 = (fy.floor() as usize).min(self.gh - 2);
-        let x1 = x0 + 1;
-        let y1 = y0 + 1;
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let i00 = (y0 * self.gw + x0) * 2;
-        let i10 = (y0 * self.gw + x1) * 2;
-        let i01 = (y1 * self.gw + x0) * 2;
-        let i11 = (y1 * self.gw + x1) * 2;
-        let dx_t = self.xy[i00] + (self.xy[i10] - self.xy[i00]) * tx;
-        let dx_b = self.xy[i01] + (self.xy[i11] - self.xy[i01]) * tx;
-        let dy_t = self.xy[i00 + 1] + (self.xy[i10 + 1] - self.xy[i00 + 1]) * tx;
-        let dy_b = self.xy[i01 + 1] + (self.xy[i11 + 1] - self.xy[i01 + 1]) * tx;
-        (dx_t + (dx_b - dx_t) * ty, dy_t + (dy_b - dy_t) * ty)
+        let [dx, dy] = Bilinear::last_interval([self.gw, self.gh], [fx, fy])
+            .interleaved(&self.xy, self.gw);
+        (dx, dy)
     }
 }

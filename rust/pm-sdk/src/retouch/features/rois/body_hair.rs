@@ -384,8 +384,8 @@ impl Context {
         })
     }
 
-    /// Build `StageId::HairFlyaway` ROIs in source space:
-    /// 1. Primary `hair_head` block aligned with `ml/models/qsf/README.md` (`1.45x` face bbox shifted up 5%).
+    /// Shared source crops for hair_flyaway (background) and hair_strand (person):
+    /// 1. A face-scaled head crop shifted upward to include the crown.
     /// 2. Overlapping source-density outer-silhouette perimeter blocks (`<= 1280px` edge -> `<= 2.5x`
     ///    downscale at 512px) covering hanging hair & crown outside `hair_head`'s safe interior so thin
     ///    flyaway strands stay resolvable on large/tall portraits.
@@ -394,6 +394,8 @@ impl Context {
         owner: &OwnerBounds,
         face_id: i32,
     ) -> Vec<[u32; 4]> {
+        const CENTER_LIFT_FACE_HEIGHT: f64 = 0.05;
+        const CROWN_PAD_FACE_RATIO: f64 = 0.25;
         let slot = owner.slot();
         let [hl, ht, hr, hb] = owner.rect(BoundsClass::Hair).edges();
         let a = &self.analysis;
@@ -418,10 +420,10 @@ impl Context {
         let mut head_box_opt = None;
         if let Some([fl, ft, fr, fb]) = face_src {
             let (fw, fh) = ((fr - fl).max(1.0), (fb - ft).max(1.0));
-            let (cx, cy) = (0.5 * (fl + fr), 0.5 * (ft + fb) - fh * 0.05);
-            let base_side = fw.max(fh) * 1.45;
-            // Expand head box upward cleanly when tall hair/crown flyaway halo rises above 1.45x face bbox.
-            let crown_pad = (fw.max(fh) * 0.25).clamp(24.0, 200.0);
+            let cx = 0.5 * (fl + fr);
+            let cy = 0.5 * (ft + fb) - fh * CENTER_LIFT_FACE_HEIGHT;
+            let base_side = fw.max(fh) * super::super::flyaway::HEAD_TO_FACE_RATIO;
+            let crown_pad = (fw.max(fh) * CROWN_PAD_FACE_RATIO).clamp(24.0, 200.0);
             let top = (cy - base_side * 0.5).min((hair_src[1] - crown_pad).max(0.0));
             let bottom = cy + base_side * 0.5;
             let head_side = base_side.max(bottom - top);

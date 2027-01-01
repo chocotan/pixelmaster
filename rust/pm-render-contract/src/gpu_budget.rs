@@ -1,5 +1,5 @@
 //! Backend-agnostic physical-device GPU memory & concurrency budget contract.
-//! Shared across UI Bridge, persistent worker Bridge, pm-gpu-engine, pm-ai, and pm-sdk
+//! Shared by interactive rendering, batch export and inference
 //! without introducing reverse dependencies from lower crates onto pm-ai or pm-sdk.
 
 use serde::{Deserialize, Serialize};

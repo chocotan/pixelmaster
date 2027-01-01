@@ -1,4 +1,4 @@
-// Native portrait.h: original byte references -> Hessian -> Spotless -> pouch.
+// Process byte references in order through Hessian, spot and under-eye correction.
 struct Params { size:vec4u, degrees:vec4f, blur:vec4u }
 @group(0) @binding(0) var original:texture_2d<f32>;
 @group(0) @binding(1) var face_mask:texture_2d<f32>;
@@ -20,7 +20,7 @@ fn edge(xy:vec2i)->vec2i {return clamp(xy,vec2i(0),vec2i(p.size.xy)-1);}
 fn encode(v:vec3f)->vec3f {let x=max(v,vec3f(0.));return select(1.055*pow(x,vec3f(1./2.4))-0.055,x*12.92,x<=vec3f(0.0031308));}
 fn decode(v:vec3f)->vec3f {let value=select(pow((v+0.055)/1.055,vec3f(2.4)),v/12.92,v<=vec3f(0.04045));return select(value,vec3f(1.),v>=vec3f(1.));}
 fn bytes(v:vec3f)->vec3u {return vec3u(round(clamp(v,vec3f(0.),vec3f(1.))*255.));}
-// Original SSE4.1 AOT rounds each mul/add separately, including encode then *255.
+// Round each multiply and add separately, including the final encoding and scale by 255.
 fn s3_source_mul(a:f32,b:f32)->f32 {return fma(a,b,0.);}
 fn s3_source_add(a:f32,b:f32)->f32 {return fma(1.,a,b);}
 fn s3_source_encode255(value:f32)->f32 {
@@ -75,9 +75,12 @@ fn prepare_pixel(xy:vec2i,patched:bool) {
 }
 @compute @workgroup_size(8,8)
 fn prepare(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);let dims=vec2i(textureDimensions(inpaint_occupancy));
+    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);
+    /*@occupancy-sample*/
+    let dims=vec2i(textureDimensions(inpaint_occupancy));
     let coord=vec2i(floor(textureLoad(source_fields,xy,0).rg*vec2f(dims)));
     let covered=textureLoad(inpaint_occupancy,clamp(coord,vec2i(0),dims-1),0).r>0u;
+    /*@end*/
     prepare_pixel(xy,covered);
 }
 @compute @workgroup_size(8,8)

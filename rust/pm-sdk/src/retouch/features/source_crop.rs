@@ -6,8 +6,15 @@ use rayon::prelude::*;
 
 use crate::retouch::dsp::{bilinear, resize_roi_from_rgb};
 use crate::retouch::gpu_compose::{add_hd_roi_hf_into_patch, high_res_stage_detail};
-use crate::retouch::registry::{has_active_earlier_dep, StageId, COUNT};
-use crate::retouch::{stage_input_ordered, Cache, SparseSubParams, DELTA_MEMORY_BYTES};
+use crate::retouch::registry::{input_anchor, stage_exec_pos, StageId, COUNT};
+use crate::retouch::{stage_input_ordered, Cache, SparseSubParams};
+use crate::CancellationToken;
+
+/// A missing source means the consumer has no active input dependency.
+pub(in crate::retouch) enum OrderedInput<'a> {
+    Resident(&'a [f32]),
+    Rows(&'a CancellationToken),
+}
 
 /// Fast bilinear crop+resize of an ROI from the live cascaded `running_rgb` buffer,
 /// shared zero-dependency ROI cache, or streaming ordered fallback for giant >20MP exports.
@@ -16,7 +23,7 @@ pub(in crate::retouch) fn resized_source_for_stage(
     stage: usize,
     strengths: &[f32; COUNT],
     sub: SparseSubParams,
-    running_rgb: Option<&[f32]>,
+    source: Option<OrderedInput<'_>>,
     rect: [u32; 4],
     edge: usize,
 ) -> Result<Arc<SourceRgb>> {
@@ -25,7 +32,7 @@ pub(in crate::retouch) fn resized_source_for_stage(
     let hd = StageId::from_index(stage)
         .filter(|id| id.supports_native_hd_roi())
         .and_then(|_| cache.native_hd_roi_inputs.get(&(rect, edge)));
-    if let Some(full_rgb) = running_rgb {
+    if let Some(OrderedInput::Resident(full_rgb)) = source {
         let full_w = cache.base.width as usize;
         if let (Some(hd_base), Some(base_rgb)) = (hd, cache.base_rgb_f32.as_deref()) {
             return Ok(Arc::new(compose_hd_running_roi_with_sub(
@@ -34,8 +41,7 @@ pub(in crate::retouch) fn resized_source_for_stage(
         }
         return Ok(Arc::new(resize_roi_from_rgb(full_rgb, full_w, rect, edge)?));
     }
-    let has_dep = has_active_earlier_dep(stage, strengths);
-    if !has_dep {
+    let Some(OrderedInput::Rows(cancel)) = source else {
         if let Some(hd) = hd {
             return Ok(hd.clone());
         }
@@ -45,22 +51,20 @@ pub(in crate::retouch) fn resized_source_for_stage(
         let input = if let Some(base_rgb) = &cache.base_rgb_f32 {
             resize_roi_from_rgb(base_rgb, cache.base.width as usize, rect, edge)?
         } else {
-            let len = (cache.base.width as usize)
-                .saturating_mul(cache.base.height as usize)
-                .saturating_mul(3);
-            resize_base_roi(cache, rect, edge, len.saturating_mul(4) <= DELTA_MEMORY_BYTES)?
+            resize_base_roi(cache, rect, edge, cache.base_rgb_f32_len().is_some())?
         };
         let arc = Arc::new(input);
         cache.roi_inputs.insert((rect, edge), arc.clone());
         return Ok(arc);
-    }
+    };
 
-    // Streaming ordered cascade fallback for giant >20MP exports where full-frame f32 RGB
-    // exceeds DELTA_MEMORY_BYTES. Applies every earlier stage in `EXEC_ORDER` (both Tiled
-    // and Sparse ROI stages) row-by-row.
+    // Replay only the earlier contributors for these rows when a full-frame
+    // float buffer would exceed DELTA_MEMORY_BYTES.
     let [l, t, r, b] = rect;
     let rw = (r - l) as usize;
     let rh = (b - t) as usize;
+    let stop = stage_exec_pos(input_anchor(stage));
+    let mut rows_rgb = vec![0.0; rw * 3 * 2];
     let mut pixels = vec![0.0f32; edge * edge * 3];
     let mut out_idx = 0usize;
     for y in 0..edge {
@@ -68,19 +72,10 @@ pub(in crate::retouch) fn resized_source_for_stage(
         let iy = fy.floor() as u32;
         let row_y0 = t + iy;
         let row_y1 = (row_y0 + 2).min(b);
-        let rows_rgb = stage_input_ordered(
-            &cache.base,
-            cache.features.as_ref(),
-            &mut cache.stages,
-            &mut cache.skin_masks,
-            strengths,
-            sub,
-            stage,
-            [l, row_y0, r, row_y1],
-        )?
-        .pixels()
-        .to_vec();
         let row_height = (row_y1 - row_y0) as usize;
+        for (dy, row) in rows_rgb.chunks_exact_mut(rw * 3).take(row_height).enumerate() {
+            stage_input_ordered(cache, strengths, sub, stop, [l, row_y0 + dy as u32], row, cancel)?;
+        }
         for x in 0..edge {
             let fx = (x as f64 + 0.5) * rw as f64 / edge as f64 - 0.5;
             for c in 0..3 {
@@ -91,11 +86,7 @@ pub(in crate::retouch) fn resized_source_for_stage(
             }
         }
     }
-    let arc = Arc::new(SourceRgb::new(edge, edge, pixels)?);
-    if !has_dep {
-        cache.roi_inputs.insert((rect, edge), arc.clone());
-    }
-    Ok(arc)
+    Ok(Arc::new(SourceRgb::new(edge, edge, pixels)?))
 }
 
 #[allow(clippy::too_many_arguments)]

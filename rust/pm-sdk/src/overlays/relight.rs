@@ -16,9 +16,14 @@ use rayon::prelude::*;
 use crate::masks::{semantic_bank, slot_pixels};
 
 pub(crate) struct RelightSidecarOwned {
+    // Only the GPU upload and its contract tests retain the source planes.
+    #[cfg(any(feature = "wgpu-backend", test))]
     pub width: u32,
+    #[cfg(any(feature = "wgpu-backend", test))]
     pub height: u32,
+    #[cfg(any(feature = "wgpu-backend", test))]
     pub depth_r32f: Vec<f32>,
+    #[cfg(any(feature = "wgpu-backend", test))]
     pub lm194_normal: Vec<u8>,
     pub material_mask: Vec<u8>,
     pub content_hash: u64,
@@ -35,6 +40,7 @@ impl RelightSidecarOwned {
         Ok(())
     }
 
+    #[cfg(any(feature = "wgpu-backend", test))]
     pub(crate) fn as_input(&self) -> pm_engine::backend::RelightSidecarInput<'_> {
         pm_engine::backend::RelightSidecarInput {
             width: self.width,
@@ -341,15 +347,14 @@ fn material_source(
     active_face: f32,
 ) -> Option<(Bank<'_>, Option<usize>)> {
     let bank = semantic_bank(analysis)?;
-    if active_face == -1.0 {
-        return Some((bank, None));
-    }
-    selected_faces(analysis, active_face).first()?;
+    let selected = ActiveFace::try_from(active_face).ok()?;
+    let Some(index) = selected.index() else { return Some((bank, None)) };
+    analysis.context.faces.get(index)?;
     let slot = analysis
         .slot_faces()
         .iter()
         .take(bank.slots())
-        .position(|&face| face == active_face as i32)?;
+        .position(|&face| selected.includes_owner(face))?;
     Some((bank, Some(slot)))
 }
 
@@ -563,9 +568,13 @@ pub(crate) fn build_relight_sidecar(
     let content_hash = hasher.finish();
 
     RelightSidecarOwned {
+        #[cfg(any(feature = "wgpu-backend", test))]
         width: w,
+        #[cfg(any(feature = "wgpu-backend", test))]
         height: h,
+        #[cfg(any(feature = "wgpu-backend", test))]
         depth_r32f,
+        #[cfg(any(feature = "wgpu-backend", test))]
         lm194_normal,
         material_mask,
         content_hash,

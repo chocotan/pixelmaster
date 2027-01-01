@@ -4,14 +4,13 @@ pub use pm_gpu_engine::uniforms::skin;
 use pm_gpu_engine::{aux, graph, lut_registry, texture_pool, GpuContext};
 use skin_tone::*;
 mod skin_tone_tests {
-    pub mod bins;
     pub mod fixtures;
     pub mod formats;
     pub mod gpu;
     pub mod precision;
     pub mod statistics;
 }
-use std::{path::PathBuf, process::Command};
+use std::path::PathBuf;
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }

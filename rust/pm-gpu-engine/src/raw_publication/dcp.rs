@@ -1,4 +1,5 @@
 //! Read-only prepared profile assets and a full F32 DCP transform. No image CPU evaluator.
+use crate::passes::compute;
 use anyhow::{ensure, Context, Result};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -104,8 +105,7 @@ impl DcpPass {
         ensure!(profile.payload_bytes()<=u64::from(device.limits().max_storage_buffer_binding_size),"DCP payload exceeds device typed storage limit");
         let source=actual_shader_source();
         let module=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("complete RAW DCP"),source:wgpu::ShaderSource::Wgsl(source.into())});
-        let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("complete RAW DCP"),layout:None,module:&module,
-            entry_point:Some("main"),compilation_options:Default::default(),cache});
+        let pipeline = compute::pipeline(device, &module, None, "complete RAW DCP", "main", cache);
         let payload=device.create_buffer(&wgpu::BufferDescriptor{label:Some("budgeted DCP typed storage"),size:profile.payload_bytes(),
             usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         queue.write_buffer(&payload,0,bytemuck::cast_slice(&profile.payload));
@@ -119,10 +119,12 @@ impl DcpPass {
         let uniform=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("DCP 160-byte uniform"),contents:bytemuck::bytes_of(&params),usage:wgpu::BufferUsages::UNIFORM});
         let buffers=[&uniform,&self.payload,pixels];
         let entries:Vec<_>=buffers.iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry{binding:i as u32,resource:b.as_entire_binding()}).collect();
-        let bindings=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("DCP typed bindings"),layout:&self.pipeline.get_bind_group_layout(0),entries:&entries});
+        let bindings = compute::bind_group(device, &self.pipeline, Some("DCP typed bindings"), &entries);
         let mut encoder=device.create_command_encoder(&Default::default());
-        {let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("DCP before RAW blend"),timestamp_writes:None});
-            pass.set_pipeline(&self.pipeline);pass.set_bind_group(0,&bindings,&[]);pass.dispatch_workgroups(count.div_ceil(64),1,1);}
+        compute::dispatch(
+            &mut encoder, &self.pipeline, &bindings, Some("DCP before RAW blend"),
+            [count.div_ceil(64), 1, 1],
+        );
         queue.submit([encoder.finish()]);Ok(())
     }
 }

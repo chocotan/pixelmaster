@@ -26,7 +26,7 @@ impl SavedSidecarCache {
         let mut witness = live.revision_witness();
         (witness.analysis_key, witness.statistics_key) = self.portrait.analysis_keys();
         witness.custom_key = self.custom.as_ref().map(|r| r.key);
-        witness.local_data_key = self.color.data_key;
+        witness.local_data_key = self.color.data_key();
         witness.local_curve = self.color.revision;
         witness
     }

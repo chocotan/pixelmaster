@@ -1,6 +1,6 @@
 // Source-space coordinates are shared by the full and tiled S6 kernels.
 struct IrisMesh {
-    bounds:vec4f, scale:vec4f, transform:vec4f,
+    bounds:vec4f, scale:vec4f, transform:vec4f, mirror:vec4u,
     vertices:array<vec4f,49>, lid:array<vec2f,24>, triangles:array<u32,72>,
 }
 @group(0) @binding(11) var<storage,read> irises:array<IrisMesh>;
@@ -34,15 +34,15 @@ fn lid_mask(id:u32, pos:vec2f)->f32 {
 }
 
 // Evaluate a texel of the rotated, optionally mirrored intermediate. No wrapping at edges.
-fn rotated_texel(xy:vec2f, size:f32, lod:f32, cs:vec2f)->vec4f {
+fn rotated_texel(xy:vec2f, size:f32, lod:f32, cs:vec2f, mirror:bool)->vec4f {
     if any(xy<vec2f(0.)) || any(xy>=vec2f(size)) { return vec4f(0.); }
     var q = (xy+0.5)/size-0.5;
-    if p.eye_hl.w!=0u { q.x = -q.x; }
+    if mirror { q.x = -q.x; }
     let uv = vec2f(cs.x*q.x-cs.y*q.y, cs.y*q.x+cs.x*q.y)+0.5;
     if any(uv<vec2f(0.)) || any(uv>vec2f(1.)) { return vec4f(0.); }
     return textureSampleLevel(light_map,light_sampler,uv,lod);
 }
-fn catchlight(uv:vec2f, lod:f32, transform:vec4f)->vec4f {
+fn catchlight(uv:vec2f, lod:f32, transform:vec4f, mirror:bool)->vec4f {
     // Forward order: rotation, U mirror, translation. Reconstruct the four taps of
     // the intermediate on demand rather than allocate two full-size warp textures.
     let size = f32(textureDimensions(light_map,u32(lod)).x);
@@ -50,8 +50,8 @@ fn catchlight(uv:vec2f, lod:f32, transform:vec4f)->vec4f {
     let cs = transform.xy;
     let base = floor(pos);
     let f = pos-base;
-    let top = mix(rotated_texel(base,size,lod,cs),rotated_texel(base+vec2f(1,0),size,lod,cs),f.x);
-    let bottom = mix(rotated_texel(base+vec2f(0,1),size,lod,cs),rotated_texel(base+1.,size,lod,cs),f.x);
+    let top = mix(rotated_texel(base,size,lod,cs,mirror),rotated_texel(base+vec2f(1,0),size,lod,cs,mirror),f.x);
+    let bottom = mix(rotated_texel(base+vec2f(0,1),size,lod,cs,mirror),rotated_texel(base+1.,size,lod,cs,mirror),f.x);
     let v = mix(top,bottom,f.y);
     if v.a <= 0. { return vec4f(0.); }
     return vec4f(gamma(v.rgb/v.a),v.a);
@@ -82,7 +82,8 @@ fn eyelight(d:vec4f, xy:vec2i, source_uv:vec2f)->vec4f {
             let dx = length((geometry_uv(xy+vec2i(1,0))-source_uv)*scale.xy);
             let dy = length((geometry_uv(xy+vec2i(0,1))-source_uv)*scale.xy);
             let lod = clamp(round(log2(max(1.,max(dx,dy)*scale.z*1024./300.))),0.,10.);
-            return apply_eyelight(d,catchlight(uv,lod,irises[id].transform),scale.w,1.,lid,pupil,false);
+            let color = catchlight(uv,lod,irises[id].transform,irises[id].mirror.x != 0u);
+            return apply_eyelight(d,color,scale.w,1.,lid,pupil,false);
         }
     }
     return d;

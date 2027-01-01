@@ -1,4 +1,4 @@
-use crate::protocol::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_SEMANTICS};
+use crate::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_SEMANTICS};
 use crate::semantics::{CustomMaskKindCode, CustomMaskOpCode};
 use crate::{ElementType,MappingDescriptor,MappingRole,ProtocolError,ProtocolResult,RenderExtent,MAX_SOURCE_DIMENSION};
 use serde::{Deserialize,Serialize};
@@ -109,8 +109,8 @@ pub enum MaskSyncMode {
 #[derive(Clone,Copy,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(rename_all="kebab-case")]
 pub enum CustomMaskOperation { Add,Subtract,Intersect }
-/// Source-normalized controls; brush radius uses the shorter edge. Pixel work
-/// belongs to Halide. Color ranges sample immutable scene-linear sRGB (D65).
+/// Source-normalized controls. Brush radius uses the shorter edge.
+/// Color ranges sample immutable scene-linear sRGB (D65).
 #[derive(Clone,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(tag="kind",rename_all="kebab-case",deny_unknown_fields)]
 pub enum CustomMaskGeometry {
@@ -467,18 +467,13 @@ mod tests {
             diagnostic_slot:Some(0),document,diagnostic_transform:None}
     }
     #[test]
-    fn custom_mask_wire_is_bounded_sealed_and_source_relative() {
+    fn custom_mask_controls_are_bounded_and_source_relative() {
         let request=request();request.validate().unwrap();
         let extent=request.proxy_extent();assert_eq!((extent.width,extent.height),(1024,512));
         let controls=request.document.pack_controls().unwrap();
         assert_eq!(controls.records.len(),2);
         assert_eq!(controls.records[0][2],0.0);assert_eq!(controls.records[1][2],1.0);
         assert_eq!(controls.slots[0][0],0.0);assert_eq!(controls.slots[0][1],2.0);
-        let input=crate::Message::RasterizeCustomMask {request:request.clone()};
-        assert_eq!(input.expected_fds(),0);input.validate().unwrap();
-        let output=crate::Message::CustomMaskReady {request:request.clone(),bank:request.bank_descriptor().unwrap(),overlay:request.overlay_descriptor().unwrap()};
-        assert_eq!(output.expected_fds(),2);output.validate().unwrap();
-        assert_eq!(serde_json::from_slice::<crate::Message>(&serde_json::to_vec(&output).unwrap()).unwrap(),output);
         let mut bad=request.bank_descriptor().unwrap();bad.source_id=9;
         assert!(request.validate_outputs(bad,request.overlay_descriptor().unwrap()).is_err());
     }

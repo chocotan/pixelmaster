@@ -7,6 +7,7 @@
 //! Ready to execute between S5/S6 and S7 on `Rgba16Float` linear sRGB frames (or standalone
 //! in display sRGB mode with `linear_io = false`). Zero cost when `records.is_empty()`.
 
+use crate::passes::compute;
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
 
@@ -92,7 +93,7 @@ impl LocalProGradingPass {
         cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let source = if format == wgpu::TextureFormat::Rgba32Float {
-            SHADER_SOURCE.replace("rgba16float", "rgba32float")
+            super::precision::storage_format(SHADER_SOURCE, &["output_tex"], format)
         } else {
             SHADER_SOURCE.to_string()
         };
@@ -156,14 +157,10 @@ impl LocalProGradingPass {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("LocalProGrading compute pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::pipeline(
+            device, &module, Some(&pipeline_layout),
+            "LocalProGrading compute pipeline", "main", cache,
+        );
         Self {
             pipeline,
             layout,
@@ -293,13 +290,10 @@ impl LocalProGradingPass {
             ],
         });
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("LocalProGrading"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(output.width().div_ceil(8), output.height().div_ceil(8), 1);
+        compute::dispatch(
+            encoder, &self.pipeline, &bind_group, Some("LocalProGrading"),
+            compute::groups_8x8([output.width(), output.height()]),
+        );
         Ok(())
     }
 }

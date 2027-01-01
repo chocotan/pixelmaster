@@ -5,6 +5,7 @@
 //! - Executes GPU Vogel golden-angle disk gather via `RenderBackend::run_lens_blur_rgba8`
 //!   with transparent `rayon` CPU fallback for headless/non-GPU contexts.
 
+use pm_render_contract::math::smoothstep_rising as smoothstep;
 use std::sync::Arc;
 
 use image::RgbImage;
@@ -14,6 +15,7 @@ use pm_ai::{
     depth::{DepthEstimator, DepthMap},
 };
 use pm_engine::AdjustParams;
+use pm_render_contract::color::{linear_to_srgb_u8, srgb8_to_linear as srgb_u8_to_lin};
 use rayon::prelude::*;
 
 pub(crate) fn resolve_depth_model_path(models_dir: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -28,12 +30,6 @@ pub(crate) fn resolve_depth_model_path(models_dir: &std::path::Path) -> Option<s
         }
     }
     candidates.into_iter().find(|p| p.is_file())
-}
-
-#[inline]
-fn linear_to_srgb_u8(v: f32) -> u8 {
-    let enc = pm_engine::decode::linear_to_srgb_clamped(v);
-    (enc * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 pub(crate) fn build_depth_probe_rgb(
@@ -648,22 +644,6 @@ pub(crate) fn apply_lens_blur_overlay(
 
     // Parallel CPU Vogel golden-angle bokeh fallback (for headless / CPU tests).
     cpu_lens_blur(rgba, frame_w, frame_h, &dm, controls, region, max_radius_px);
-}
-
-#[inline]
-fn srgb_u8_to_lin(c: u8) -> f32 {
-    let v = f32::from(c) / 255.0;
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-#[inline]
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 #[inline]

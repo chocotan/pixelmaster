@@ -5,7 +5,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -340,16 +340,7 @@ fn portrait(out: &Path, id: &str, targets: &[Rect], guards: &[Rect], native: boo
         }
         orientations(out, &mut s, &base, &full)?;
         let path = out.join(format!("{id}_export.png"));
-        s.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let actual = image::open(path)?.to_rgba8();
+        let actual = qa::export_png(&mut s, &recipe(100.), &path)?;
         qa::record(
             out,
             &format!("{id}.export"),

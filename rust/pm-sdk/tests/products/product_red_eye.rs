@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{Backend, ExportOptions, Recipe, SdkConfig, Session};
+use pm_sdk::{Backend, Recipe, SdkConfig, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -341,16 +341,7 @@ fn scene(out: &Path, s: &Scene, gpu_only: bool) -> Result<()> {
         let off = qa::preview(&mut session, &neutral, width.max(height))?;
         let preview = qa::preview(&mut session, &edit, width.max(height))?;
         let path = out.join(if gpu_only { "gpu.png" } else { "turned.png" });
-        session.export(
-            &edit,
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let png = image::open(path)?.into_rgba8();
+        let png = qa::export_png(&mut session, &edit, &path)?;
         let peak = preview
             .as_raw()
             .iter()

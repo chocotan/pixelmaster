@@ -2,7 +2,7 @@
 use super::groups::applies_to_photo;
 use super::interpolation::{interpolate_curves, interpolate_params};
 use super::{adjustment_members, portrait, AdjustParams, CurveBank, EditPreset};
-use crate::project::RAW_COLOR_NOISE;
+use crate::project::{default_color_noise, RAW_COLOR_NOISE};
 use anyhow::Result;
 use serde_json::{Map, Value};
 
@@ -18,15 +18,20 @@ impl EditPreset {
         match projection {
             Projection::Exact => values.extend(self.adjustments.clone()),
             Projection::Transfer { is_raw } => {
-                values.extend(
-                    self.adjustments
-                        .iter()
-                        .filter(|(key, _)| applies_to_photo(key, is_raw))
-                        .map(|(key, value)| (key.clone(), value.clone())),
-                );
+                for (key, value) in &self.adjustments {
+                    if include_adjustment(key, value, self.source_is_raw, is_raw) {
+                        values.insert(key.clone(), value.clone());
+                    }
+                }
             }
             Projection::AdaptToPhoto { is_raw } => {
-                merge_adjustments_smart(&mut values, &self.adjustments, base, is_raw);
+                merge_adjustments_smart(
+                    &mut values,
+                    &self.adjustments,
+                    base,
+                    self.source_is_raw,
+                    is_raw,
+                );
             }
         }
         if let Some(beauty) = &self.beauty {
@@ -34,8 +39,10 @@ impl EditPreset {
         }
 
         let mut params: AdjustParams = serde_json::from_value(Value::Object(values))?;
-        if self.beauty.as_ref().is_some_and(portrait::touches_reshape) {
-            params.normalize_reshape_key();
+        if let Some(beauty) = &self.beauty {
+            if portrait::touches_reshape(beauty) {
+                params.normalize_reshape_key();
+            }
         }
         Ok(params)
     }
@@ -50,7 +57,7 @@ impl EditPreset {
     }
 
     /// A cross-photo copy preserves the target's unsupported sensor controls.
-    /// White balance and chroma noise are handled by the caller's sync plan.
+    /// The caller chooses white balance. Chroma defaults follow the source metadata.
     pub fn apply_for_transfer(
         &self,
         current: AdjustParams,
@@ -81,17 +88,12 @@ impl EditPreset {
             return Ok((base_params, base_curves.clone()));
         }
 
-        let mut full = self.project(
+        let full = self.project(
             &base_params,
             Projection::AdaptToPhoto {
                 is_raw: dest_is_raw,
             },
         )?;
-        // Never allow a preset to enable blocked/disabled endpoints on the destination.
-        full.retouch_eyelid_tape = base_params.retouch_eyelid_tape;
-        full.retouch_eyelid_tape_left = base_params.retouch_eyelid_tape_left;
-        full.retouch_eyelid_tape_right = base_params.retouch_eyelid_tape_right;
-
         let target_curves = if self.has_curves() {
             &self.curves
         } else {
@@ -115,6 +117,7 @@ fn merge_adjustments_smart(
     values: &mut Map<String, Value>,
     adjustments: &Map<String, Value>,
     base_params: &AdjustParams,
+    source_is_raw: Option<bool>,
     dest_is_raw: bool,
 ) {
     let preset_kelvin = adjustments
@@ -131,13 +134,13 @@ fn merge_adjustments_smart(
         .unwrap_or(0.0) as f32;
 
     for (key, value) in adjustments {
-        if !applies_to_photo(key, dest_is_raw) {
+        if !include_adjustment(key, value, source_is_raw, dest_is_raw) {
             continue;
         }
         match key.as_str() {
-            // Avoid RAW<->JPEG chroma noise baseline clobbering (25.0 on RAW vs 0.0 on JPEG).
-            "colorNoise" => {
+            "colorNoise" if source_is_raw.is_none() => {
                 let cn = value.as_f64().unwrap_or(0.0) as f32;
+                // Only presets written before source metadata need this heuristic.
                 if dest_is_raw
                     && cn == 0.0
                     && (base_params.color_noise - RAW_COLOR_NOISE).abs() < 1e-3
@@ -186,5 +189,15 @@ fn merge_adjustments_smart(
                 values.insert(key.clone(), value.clone());
             }
         }
+    }
+}
+
+fn include_adjustment(key: &str, value: &Value, source: Option<bool>, raw: bool) -> bool {
+    if !applies_to_photo(key, raw) {
+        return false;
+    }
+    match (key, source, value.as_f64()) {
+        ("colorNoise", Some(src), Some(v)) => src == raw || v as f32 != default_color_noise(src),
+        _ => true,
     }
 }

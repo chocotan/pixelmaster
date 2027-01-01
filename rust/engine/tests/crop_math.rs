@@ -1,6 +1,4 @@
-#[path = "../src/crop.rs"]
-mod crop;
-use crop::*;
+use pm_engine::crop::*;
 fn source() -> SourceSize {
     SourceSize {
         width: 600,
@@ -98,14 +96,8 @@ fn flips_rotation_inverse_and_preview_export_match() {
                     let export = f.pixel_to_source(499.5, 299.5, 1000, 600).unwrap();
                     close(preview[0], export[0]);
                     close(preview[1], export[1]);
-                    let mut block = pm_render_contract::RenderParameterBlock::default();
-                    block.set(CROP_ACTIVE, 1.0);
-                    for (i, v) in f.halide_affine().into_iter().enumerate() {
-                        block.set(CROP_AFFINE + i, v);
-                    }
-                    assert_eq!(block.get(CROP_ACTIVE), 1.0);
-                    for i in 0..6 {
-                        assert!((block.get(CROP_AFFINE + i) as f64 - f.affine[i]).abs() < 0.0001);
+                    for (actual, expected) in f.sampling_affine().into_iter().zip(f.affine) {
+                        assert!((actual as f64 - expected).abs() < 0.0001);
                     }
                 }
             }

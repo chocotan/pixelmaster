@@ -11,6 +11,12 @@ pub(crate) use crate::backend::validate_face_selection as active_face;
 
 pub(crate) fn pack(p: &AdjustParams) -> Result<PortraitParams> {
     crate::render_params::validate_finite_params(p)?;
+    pack_validated(p)
+}
+
+/// RecipeValidator has checked the original controls. Validate the actual
+/// portrait uniforms here before a profile can adjust any color controls.
+pub(super) fn pack_validated(p: &AdjustParams) -> Result<PortraitParams> {
     ensure!(
         p.skin_tone_preset.fract() == 0. && (0.0..=8.0).contains(&p.skin_tone_preset),
         "skinTonePreset must be an integer 0..8"

@@ -4,7 +4,6 @@ struct Params {
     eye_hl:vec4u,eye_rects:array<vec4f,PM_PERSON_SLOTS*2u>,eye_owners:array<vec4u,(PM_PERSON_SLOTS*2u+3u)/4u>,
 }
 @group(0) @binding(0) var source:texture_2d<f32>;
-@group(0) @binding(1) var output:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(2) var geometry:texture_2d<f32>;
 @group(0) @binding(3) var<uniform> p:Params;
 @group(0) @binding(4) var<storage,read> face_bytes:array<u32>;
@@ -22,15 +21,23 @@ fn gamma(v0:vec3f)->vec3f {
     return clamp(select(1.055*pow(v,vec3f(1./2.4))-0.055,v*12.92,v<=vec3f(0.0031308)),vec3f(0.),vec3f(1.));
 }
 fn linear(v:vec3f)->vec3f {return select(pow((v+0.055)/1.055,vec3f(2.4)),v/12.92,v<=vec3f(0.04045));}
+/*@s6-domain*/
+@group(0) @binding(1) var output:texture_storage_2d<rgba16float,write>;
 fn input_display(v:vec3f)->vec3f {return gamma(v);}
 fn output_rgb(rgb:vec3f,original:vec3f)->vec3f {
     let value=linear(clamp(clean(rgb),vec3f(0.),vec3f(1.)))+max(original-1.,vec3f(0.));
     return max(clean(value),vec3f(0.));
 }
+/*@end*/
+/*@s6-addressing*/
+fn canvas_size()->vec2u {return textureDimensions(source);}
+fn canvas_xy(id:vec2u)->vec2i {return vec2i(id);}
+fn source_xy(xy:vec2i)->vec2i {return clamp(xy,vec2i(0),vec2i(canvas_size())-1);}
+/*@end*/
 fn mix_rgb(a:vec3f,b:vec3f,t:f32)->vec3f {return a*(1.-t)+b*t;}
 fn lerp_rgb(a:vec3f,b:vec3f,t:f32)->vec3f {return a+(b-a)*t;}
 fn smooth_unit(x:f32)->f32 {let v=clamp(x,0.,1.);return v*v*(3.-2.*v);}
-fn pixel(xy:vec2i)->vec3f {return input_display(textureLoad(source,clamp(xy,vec2i(0),vec2i(textureDimensions(source))-1),0).rgb);}
+fn pixel(xy:vec2i)->vec3f {return input_display(textureLoad(source,source_xy(xy),0).rgb);}
 fn pixel_bilinear(xy:vec2f)->vec3f {
     let b=vec2i(floor(xy));let f=xy-floor(xy);
     return lerp_rgb(lerp_rgb(pixel(b),pixel(b+vec2i(1,0)),f.x),lerp_rgb(pixel(b+vec2i(0,1)),pixel(b+1),f.x),f.y);

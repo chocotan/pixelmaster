@@ -20,6 +20,13 @@ pub enum Tool {
     Repair,
 }
 
+/// Explicit user choice for a tool's current edits, independent of pending work.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ToolDecision {
+    Apply,
+    Discard,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum PendingManualExit {
     Apply,

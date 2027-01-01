@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe};
+use pm_sdk::Recipe;
 use serde_json::json;
 use std::path::Path;
 
@@ -187,16 +187,7 @@ fn scene(
         let r = recipe([100., 55., 50.]);
         let preview = qa::preview(&mut s, &r, w.max(h))?;
         let file = out.join(format!("{name}-export.png"));
-        s.export(
-            &r,
-            ExportOptions {
-                path: file.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let png = image::open(file)?.into_rgba8();
+        let png = qa::export_png(&mut s, &r, &file)?;
         let changed = neutral
             .pixels()
             .zip(preview.pixels())

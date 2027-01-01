@@ -63,7 +63,7 @@ pub struct PartitionStats {
 
 pub struct CacheStore {
     root: PathBuf,
-    #[allow(dead_code)]
+    #[cfg(test)]
     db_path: PathBuf,
     conn: Arc<Mutex<Connection>>,
     space_probe: Arc<dyn VolumeSpaceProbe>,
@@ -85,6 +85,7 @@ impl CacheStore {
         let conn = Self::open_conn_at(&db_path)?;
         let store = Self {
             root: root.to_path_buf(),
+            #[cfg(test)]
             db_path,
             conn: Arc::new(Mutex::new(conn)),
             space_probe,

@@ -1,5 +1,6 @@
-//! Cached GPU pass for 2.5D Depth-Aware Lens Blur.
+//! Depth-aware lens blur. Only the pipeline and layout outlive a frame.
 
+use crate::passes::compute;
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
 
@@ -21,6 +22,44 @@ unsafe impl bytemuck::Pod for LensBlurUniform {}
 pub struct LensBlurPass {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+}
+
+pub(crate) struct LensBlurFrame<'a> {
+    rgba: &'a mut [u8],
+    frame_size: [u32; 2],
+    depth_size: [u32; 2],
+    depth_values: &'a [f32],
+    uniform: LensBlurUniform,
+}
+
+impl<'a> LensBlurFrame<'a> {
+    pub(crate) fn new(
+        rgba: &'a mut [u8],
+        frame_size: [u32; 2],
+        depth_size: [u32; 2],
+        depth_values: &'a [f32],
+        uniform: LensBlurUniform,
+    ) -> Result<Self> {
+        let pixels = |[w, h]: [u32; 2]| (w as usize).checked_mul(h as usize);
+        ensure!(
+            !frame_size.contains(&0)
+                && pixels(frame_size)
+                    .and_then(|n| n.checked_mul(4))
+                    .is_some_and(|n| n <= rgba.len()),
+            "invalid lens blur RGBA8 frame"
+        );
+        ensure!(
+            !depth_size.contains(&0) && pixels(depth_size) == Some(depth_values.len()),
+            "invalid lens blur depth map"
+        );
+        Ok(Self {
+            rgba,
+            frame_size,
+            depth_size,
+            depth_values,
+            uniform,
+        })
+    }
 }
 
 impl LensBlurPass {
@@ -71,17 +110,15 @@ impl LensBlurPass {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("LensBlur compute pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::pipeline(
+            device, &module, Some(&pipeline_layout),
+            "LensBlur compute pipeline", "main", cache,
+        );
         Self { pipeline, layout }
     }
 
+    /// One-shot entry for callers with raw device handles. Repeated product
+    /// renders use the validated pass retained by WgpuRenderEngine instead.
     pub fn run_rgba8_in_place(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -94,10 +131,29 @@ impl LensBlurPass {
         depth_values: &[f32],
         uniform: LensBlurUniform,
     ) -> Result<()> {
-        ensure!(frame_w > 0 && frame_h > 0 && rgba.len() >= (frame_w as usize * frame_h as usize * 4));
-        ensure!(depth_w > 0 && depth_h > 0 && depth_values.len() == (depth_w as usize * depth_h as usize));
+        let frame = LensBlurFrame::new(
+            rgba,
+            [frame_w, frame_h],
+            [depth_w, depth_h],
+            depth_values,
+            uniform,
+        )?;
+        Self::new(device, cache).dispatch(device, queue, frame)
+    }
 
-        let pass = Self::new(device, cache);
+    pub(crate) fn dispatch(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: LensBlurFrame<'_>,
+    ) -> Result<()> {
+        let LensBlurFrame {
+            rgba,
+            frame_size: [frame_w, frame_h],
+            depth_size: [depth_w, depth_h],
+            depth_values,
+            uniform,
+        } = frame;
         let src_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("LensBlur src"),
             size: wgpu::Extent3d {
@@ -180,7 +236,7 @@ impl LensBlurPass {
         let dst_view = dst_tex.create_view(&Default::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("LensBlur bg"),
-            layout: &pass.layout,
+            layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -212,15 +268,10 @@ impl LensBlurPass {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("LensBlur encoder"),
         });
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("LensBlur"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&pass.pipeline);
-            cpass.set_bind_group(0, &bg, &[]);
-            cpass.dispatch_workgroups(frame_w.div_ceil(8), frame_h.div_ceil(8), 1);
-        }
+        compute::dispatch(
+            &mut encoder, &self.pipeline, &bg, Some("LensBlur"),
+            compute::groups_8x8([frame_w, frame_h]),
+        );
         encoder.copy_texture_to_buffer(
             dst_tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -251,7 +302,8 @@ impl LensBlurPass {
         for y in 0..frame_h as usize {
             let src_off = y * padded_bpr as usize;
             let dst_off = y * row_bytes;
-            rgba[dst_off..dst_off + row_bytes].copy_from_slice(&mapped[src_off..src_off + row_bytes]);
+            rgba[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&mapped[src_off..src_off + row_bytes]);
         }
         drop(mapped);
         readback.unmap();

@@ -75,24 +75,25 @@ pub(in crate::retouch::features) fn geometry_digest_with_optical(
         warp.iter().chain(&lens).all(|v| v.is_finite()),
         "non-finite semantic warp parameter"
     );
-    let active_face = (params.active_face >= 0.0).then_some(params.active_face as i32);
+    // Keep the existing Option<i32> cache representation and resolve roles separately.
+    let active_face = params.face_selection()?.index().map(|id| id as i32);
     let optical_hash = optical
         .filter(|lut| lut.has_geometry_warp())
         .map(pm_render_contract::OpticalCorrectionLut::content_hash);
     Ok(crate::structured_hash::fast_digest_32(
-        "semantic-roi-prepare-v4-s1-geometry",
-        4,
+        "semantic-roi-prepare-v6-s1-geometry",
+        6,
         &(
             crop.affine.map(f64::to_bits),
             lens.map(f32::to_bits),
             warp.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
             shape_warp_active(params) || optical_hash.is_some(),
-            crate::masks::effective_leg_k_for_analysis(analysis, params).to_bits(),
             active_face,
             // Context stores both the role policy and its resolved per-person geometry.
             // Changing a filter or manual role must invalidate both, even on the same face.
             crate::retouch::role_routing::role_policy_key(params),
             params.makeup_protect > 0.5,
+            crate::retouch::makeup_protect::beard_enabled(params),
             optical_hash,
         ),
     )?)

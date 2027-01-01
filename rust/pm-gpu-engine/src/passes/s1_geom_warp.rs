@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use pm_render_contract::SourceEncoding;
 use wgpu::util::DeviceExt;
 
@@ -54,14 +55,10 @@ impl BasicSampler {
                 include_str!("../shaders/s1_basic_sample.wgsl").into(),
             ),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("S1 basic sampler"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::pipeline(
+            device, &module, Some(&pipeline_layout),
+            "S1 basic sampler", "main", cache,
+        );
         Self { pipeline, layout }
     }
 
@@ -108,15 +105,10 @@ impl BasicSampler {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("S1 preview encoder"),
         });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("S1 center bilinear"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
-        }
+        compute::dispatch(
+            &mut encoder, &self.pipeline, &bindings, Some("S1 center bilinear"),
+            compute::groups_8x8([width, height]),
+        );
         encoder
     }
 }

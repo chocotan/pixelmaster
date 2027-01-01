@@ -1,7 +1,7 @@
 use super::*;
-#[path="support.rs"] mod support;
+#[path="backing.rs"] mod support;
 use support::*;
-use std::sync::{Arc,Barrier};
+use std::sync::Barrier;
 #[test]
 fn parent_short_file_is_irreversible_and_dup_fd_holds_credit_through_swap_drop() {
  let _fork=crate::private_spool::test_fork::no_fork();

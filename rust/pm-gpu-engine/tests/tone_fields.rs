@@ -273,10 +273,8 @@ fn gpu_tone_fields_use_original_halo_source_coordinates_and_guide_pixel_taps() {
 }
 
 #[test]
-#[ignore = "requires prebuilt CPU AOT probe; set PM_TONE_STATISTICS_PROBE"]
+#[ignore = "requires saved histogram reference fixtures in PM_TONE_FIELDS_OUTPUT"]
 fn source_statistics_match_native_source_build_analysis_and_histogram() {
-    let probe =
-        std::env::var("PM_TONE_STATISTICS_PROBE").expect("set PM_TONE_STATISTICS_PROBE to the prelinked diagnostic");
     let dir = std::env::var_os("PM_TONE_FIELDS_OUTPUT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ml/qa/wgpu-phase1/fields"));
@@ -323,17 +321,6 @@ fn source_statistics_match_native_source_build_analysis_and_histogram() {
                 "linear"
             };
             let output = dir.join(format!("{name}-{label}-native.f32"));
-            assert!(std::process::Command::new(&probe)
-                .args([
-                    w.to_string(),
-                    h.to_string(),
-                    label.into(),
-                    input.display().to_string(),
-                    output.display().to_string()
-                ])
-                .status()
-                .unwrap()
-                .success());
             let native = std::fs::read(output).unwrap();
             assert_eq!(native.len(), 12);
             let native: [f32; 3] =

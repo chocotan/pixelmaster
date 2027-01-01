@@ -1,19 +1,12 @@
 //! Native SXB v2 decoupled 384x576 double-chin ONNX inference (`FoldNet` pure-A + `ShadowNet` B+C).
 use crate::inference_cancellation::InferenceRun;
-use crate::session::{
-    accelerated_providers_for_device, active_cuda_device_id,
-    apply_shared_session_options_for_device, configured_conv_algo_search, ensure_ort_dylib,
-    record_session_cuda_shrink_device, standalone_cpu_forced, CudaExecutionPolicy,
-};
+use crate::session::{native::load_native, slots::ManagedOrtSession};
 use anyhow::{ensure, Context, Result};
 use ort::{
     session::Session,
     value::{TensorElementType, TensorRef, ValueType},
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
+use std::path::{Path, PathBuf};
 
 pub const SXB_V2_H: usize = 384;
 pub const SXB_V2_W: usize = 576;
@@ -46,16 +39,10 @@ const SPECS: [RoleSpec; 2] = [
     },
 ];
 
-struct CachedSession {
-    stamp: [u8; 32],
-    provider: &'static str,
-    session: Session,
-}
-
-static SESSIONS: [Mutex<Option<CachedSession>>; 2] = [const { Mutex::new(None) }; 2];
+static SESSIONS: [ManagedOrtSession; 2] = [const { ManagedOrtSession::new() }; 2];
 
 pub fn provider_label(role: Role) -> &'static str {
-    crate::session::slots::provider_label(&SESSIONS[role as usize], |cached| cached.provider)
+    SESSIONS[role as usize].provider().unwrap_or("CPU")
 }
 
 pub fn model_path(models_dir: &Path, role: Role) -> Option<PathBuf> {
@@ -119,66 +106,6 @@ fn validate_io(session: &Session, spec: &RoleSpec) -> Result<()> {
     Ok(())
 }
 
-fn load_session(path: &Path, spec: &RoleSpec) -> Result<(Session, &'static str)> {
-    use ort::session::builder::GraphOptimizationLevel;
-    ensure_ort_dylib()?;
-    if !standalone_cpu_forced() {
-        let policy = CudaExecutionPolicy {
-            conv_algo_search: configured_conv_algo_search(),
-            conv_max_workspace: false,
-            strict_fp32: true,
-        };
-        for (kind, cuda_dev, ep) in
-            accelerated_providers_for_device(policy, active_cuda_device_id(), None)
-        {
-            let attempt = Session::builder()
-                .map_err(|e| anyhow::anyhow!("sxb_v2 builder: {e:?}"))
-                .and_then(|b| apply_shared_session_options_for_device(b, cuda_dev))
-                .and_then(|b| {
-                    b.with_optimization_level(GraphOptimizationLevel::Level3)
-                        .map_err(|e| anyhow::anyhow!("sxb_v2 opt: {e:?}"))
-                })
-                .and_then(|b| {
-                    b.with_intra_threads(1)
-                        .map_err(|e| anyhow::anyhow!("sxb_v2 intra: {e:?}"))
-                })
-                .and_then(|b| {
-                    b.with_execution_providers([ep])
-                        .map_err(|e| anyhow::anyhow!("sxb_v2 EP {}: {e:?}", kind.label()))
-                })
-                .and_then(|mut b| {
-                    b.commit_from_file(path)
-                        .map_err(|e| anyhow::anyhow!("sxb_v2 load {}: {e:?}", path.display()))
-                });
-            if let Ok(session) = attempt {
-                if validate_io(&session, spec).is_ok() {
-                    record_session_cuda_shrink_device(&session, cuda_dev);
-                    return Ok((session, kind.label()));
-                }
-            }
-        }
-    }
-    let cpu_ep = ort::ep::CPU::default().build().error_on_failure();
-    let mut builder = apply_shared_session_options_for_device(
-        Session::builder().map_err(|e| anyhow::anyhow!("sxb_v2 CPU builder: {e:?}"))?,
-        None,
-    )?
-    .with_optimization_level(GraphOptimizationLevel::Level3)
-    .map_err(|e| anyhow::anyhow!("sxb_v2 CPU opt: {e:?}"))?
-    .with_intra_threads(6)
-    .map_err(|e| anyhow::anyhow!("sxb_v2 intra threads: {e:?}"))?
-    .with_inter_threads(1)
-    .map_err(|e| anyhow::anyhow!("sxb_v2 inter threads: {e:?}"))?
-    .with_execution_providers([cpu_ep])
-    .map_err(|e| anyhow::anyhow!("sxb_v2 CPU EP: {e:?}"))?;
-    let session = builder
-        .commit_from_file(path)
-        .map_err(|e| anyhow::anyhow!("sxb_v2 CPU load {}: {e:?}", path.display()))?;
-    validate_io(&session, spec)?;
-    record_session_cuda_shrink_device(&session, None);
-    Ok((session, "CPU"))
-}
-
 /// Run SXB v2 (`Fold` or `Shadow`) on a 5-channel FP32 NCHW `[1,5,384,576]` aligned tensor.
 /// Returns NCHW `[3,384,576]` signed residual delta in `[-1, 1]`.
 pub fn infer_in(models_dir: &Path, role: Role, input_nchw: &[f32]) -> Result<Vec<f32>> {
@@ -190,18 +117,9 @@ pub fn infer_in(models_dir: &Path, role: Role, input_nchw: &[f32]) -> Result<Vec
     );
     let path = model_path(models_dir, role)
         .with_context(|| format!("missing SXB v2 model {}", spec.filename))?;
-    let stamp = pm_cache::FileStamp::from_path(&path)?.digest();
-    let mut slot = SESSIONS[role as usize]
-        .lock()
-        .map_err(|_| anyhow::anyhow!("sxb_v2 session lock poisoned"))?;
-    if slot.as_ref().is_none_or(|c| c.stamp != stamp) {
-        let (session, provider) = load_session(&path, spec)?;
-        *slot = Some(CachedSession {
-            stamp,
-            provider,
-            session,
-        });
-    }
+    let mut slot = SESSIONS[role as usize].acquire(&path, "sxb_v2", || {
+        load_native(&path, "sxb_v2", |session| validate_io(session, spec))
+    })?;
     let cached = slot.as_mut().context("missing sxb_v2 session")?;
     let value = TensorRef::from_array_view(([1, 5, SXB_V2_H, SXB_V2_W], input_nchw))?;
     let run = InferenceRun::new()?;

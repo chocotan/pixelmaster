@@ -3,8 +3,13 @@ use super::*;
 
 #[test]
 fn retry_requires_admitted_native_work_and_never_retries_stale_or_cancellation() -> Result<()> {
-    let backend = pm_engine::backend::snapshot::BackendRevisionSnapshot::Halide {
-        accepted: pm_render_contract::RevisionSnapshot::default(),
+    let backend = pm_engine::backend::snapshot::BackendRevisionSnapshot::Wgpu {
+        source_content: (0, 0, 0),
+        sidecars: Default::default(),
+        accepted_graph: Vec::new(),
+        curves: Default::default(),
+        local_curves: Vec::new(),
+        raw_amount: None,
     };
     assert!(retry_backend(&anyhow::anyhow!("actual shared budget exceeded")).is_none());
     assert!(retry_backend(&anyhow::anyhow!("stale native bounded export witness")

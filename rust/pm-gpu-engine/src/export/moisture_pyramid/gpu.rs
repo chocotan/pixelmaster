@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{plan::GatherWindow, NativeYuv, PyramidStage};
 use crate::{
     export::SourceWindow,
@@ -38,16 +39,8 @@ impl PyramidGpu {
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
             let cache = ctx.pipeline_cache();
-            let pipelines = ["build", "down"].map(|entry| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache,
-                })
-            });
+            let pipelines = ["build", "down"]
+                .map(|entry| compute::entry_pipeline(device, &module, entry, cache));
             Ok(Self { pipelines })
         })?;
         ctx.mark_pipeline_cache_dirty();
@@ -192,22 +185,12 @@ impl PyramidGpu {
                 });
             }
             let pipeline = &self.pipelines[usize::from(stage.entry == "down")];
-            let bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(stage.entry),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &entries,
-            });
+            let bind = compute::bind_group(&ctx.device, pipeline, Some(stage.entry), &entries);
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(
-                    core.extent.width.div_ceil(8),
-                    core.extent.height.div_ceil(8),
-                    1,
-                );
-            }
+            compute::dispatch(
+                &mut encoder, pipeline, &bind, None,
+                compute::groups_8x8([core.extent.width, core.extent.height]),
+            );
             encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, output_bytes);
             check()?;
             ctx.queue.submit(Some(encoder.finish()));

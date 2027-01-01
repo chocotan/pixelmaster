@@ -1,6 +1,7 @@
 //! Byte-pinned Jawline v4.1 RGB3 roles with named mask and unclamped RGB heads.
 use crate::{
     inference_cancellation::InferenceRun, model_manifest, model_paths::ModelCatalogSnapshot,
+    session::slots::{first_provider_label, ManagedOrtSession},
 };
 use anyhow::{ensure, Context, Result};
 use ort::{
@@ -8,7 +9,7 @@ use ort::{
     value::{TensorElementType, TensorRef, ValueType},
 };
 use sha2::{Digest, Sha256};
-use std::{borrow::Cow, path::Path, sync::Mutex};
+use std::{borrow::Cow, path::Path};
 
 #[cfg(feature = "local-retouch")]
 pub(crate) static SIDE_OVERRIDE: std::sync::OnceLock<(
@@ -87,17 +88,10 @@ const LEGACY_SIDE: Role = Role {
     batch: -1,
 };
 
-struct CachedSession {
-    spec: &'static Role,
-    stamp: [u8; 32],
-    provider: &'static str,
-    session: Session,
-}
-
-static SESSIONS: [Mutex<Option<CachedSession>>; 3] = [const { Mutex::new(None) }; 3];
+static SESSIONS: [ManagedOrtSession<&'static Role>; 3] = [const { ManagedOrtSession::new() }; 3];
 
 pub fn provider_label() -> &'static str {
-    crate::session::slots::first_provider_label(&SESSIONS, |cached| cached.provider)
+    first_provider_label(&SESSIONS)
 }
 
 /// Run front_155 (0), side_318 (1), or side_377 (2) on native-sized interleaved RGB8.
@@ -115,15 +109,9 @@ pub fn infer_with_input<'a>(
     let id = spec.id;
     let catalog = ModelCatalogSnapshot::capture_runtime()?;
     let path = &catalog.jawline_paths(models_dir)?[role];
-    let stamp = pm_cache::FileStamp::from_path(path)?.digest();
-    let mut slot = SESSIONS[role]
-        .lock()
-        .map_err(|_| anyhow::anyhow!("{id}: session lock poisoned"))?;
-    if slot.as_ref().is_none_or(|c| c.stamp != stamp) {
-        *slot = Some(load(path, spec, stamp)?);
-    }
+    let mut slot = SESSIONS[role].acquire(path, format_args!("{id}:"), || load(path, spec))?;
     let cached = slot.as_mut().context("missing Jawline session")?;
-    let spec = cached.spec;
+    let spec = cached.metadata;
     let input = prepare(spec.width, spec.height);
     let pixels = spec.height * spec.width;
     ensure!(
@@ -178,7 +166,7 @@ pub fn infer_with_input<'a>(
     })
 }
 
-fn load(path: &Path, spec: &'static Role, stamp: [u8; 32]) -> Result<CachedSession> {
+fn load(path: &Path, spec: &'static Role) -> Result<(Session, &'static str, &'static Role)> {
     let id = spec.id;
     let model = model_manifest::find_by_filename(&format!("{id}.onnx"))?;
     let artifact = &model.artifact;
@@ -239,10 +227,5 @@ fn load(path: &Path, spec: &'static Role, stamp: [u8; 32]) -> Result<CachedSessi
             "{id}: invalid {name} tensor contract"
         );
     }
-    Ok(CachedSession {
-        spec,
-        stamp,
-        provider,
-        session,
-    })
+    Ok((session, provider, spec))
 }

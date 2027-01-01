@@ -6,8 +6,7 @@ use crate::analyzer::PhotoAnalysis;
 use crate::warp::{
     add2,
     dense::{cranial_mesh_common::TriangleGridIndex, SemanticWarpGuard},
-    dot, len, mul, sub, FaceFrame, LiquifyParams, WarpOp, PROTECT_EYES, PROTECT_NOSE,
-    PROTECT_SEM_HEAD, PROTECT_SEM_TEETH,
+    dot, len, mul, sub, FaceFrame, LiquifyParams, Protect, WarpOp,
 };
 use crate::Face;
 use pm_render_contract::semantics::LocalToneSemantic;
@@ -268,7 +267,7 @@ pub(super) fn collect_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: &mut Vec<
                 0.75 * half,
                 0.75 * half,
                 mul(target.delta(m.frame, side, 0.), half),
-                PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH | PROTECT_SEM_HEAD,
+                Protect::EYES | Protect::NOSE | Protect::SEM_TEETH | Protect::SEM_HEAD,
             ));
         }
     }

@@ -364,7 +364,7 @@ pub struct BayerRaw {
     /// describe the active origin: do NOT shift these by the sensor margins again.
     pub cfa_channels: [[u8; 2]; 2],
     /// Active-window parity [x, y] in model plane order R, G on R's row,
-    /// G on B's row, B. Halide uses these to pack RGGB regardless of sensor CFA.
+    /// G on B's row, B. The sensor preparation pass uses these to pack RGGB regardless of sensor CFA.
     pub rggb_offsets: [[u8; 2]; 4],
     /// Common black plus channel offsets plus the repeating pattern is the
     /// effective black. These are copied separately, without LibRaw adjust_bl().
@@ -616,7 +616,7 @@ unsafe fn copy_unpacked_bayer(raw: &ffi::libraw_rawdata_t) -> Result<BayerRaw> {
 /// Requires an even, rectangular RGB Bayer active area and valid daylight color
 /// metadata. XTrans, float, multi-plane, Fuji diagonal and specialized Phase One
 /// black correction are rejected. RawSpeed/DNG SDK routes are disabled; LibRaw
-/// alone unpacks the sensor. Halide must perform all later pixel processing.
+/// alone unpacks the sensor. Later processing belongs to the RAW graph.
 pub fn acquire_bayer(path: &Path) -> Result<BayerRaw> {
     (|| {
         let handle = RawHandle::open(path, |raw| {
@@ -760,7 +760,7 @@ fn camera_illuminant_xy(cam_mul: [f32; 4], cam_xyz: [[f32; 3]; 4]) -> Option<[f3
             + camera_to_xyz[2][1] * camera_neutral[1]
             + camera_to_xyz[2][2] * camera_neutral[2],
     ];
-    // cam_xyz is D65-referenced and the Halide CAT consumes Kelvin/tint in
+    // cam_xyz is D65-referenced and the chromatic adaptation matrix consumes Kelvin/tint in
     // that same D65 colorimetric domain. Solving after a D65->D50 PCS
     // conversion produced a valid D50 number but then mislabelled it as D65,
     // causing a second, excessive blue correction in the renderer.

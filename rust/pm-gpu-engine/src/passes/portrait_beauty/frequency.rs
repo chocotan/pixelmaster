@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{composition::{self, Operation, TextureRef}, resource_plan::{BeautyResourcePlan, BeautyResources}, BeautyDispatch, BeautyInputs};
 use crate::uniforms::beauty::BeautyParams;
 use anyhow::{ensure, Result};
@@ -13,19 +14,34 @@ pub struct FrequencyPass {
 impl FrequencyPass {
     pub fn new(device: &wgpu::Device) -> Result<Self> { Self::new_cached(device, None) }
     pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Result<Self> {
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let sources = composition::shader_sources(wgpu::TextureFormat::Rgba32Float)?;
+        let (_, exit) = composition::shader_sources(wgpu::TextureFormat::Rgba16Float)?
+            .into_iter()
+            .find(|(name, _)| *name == "exit")
+            .ok_or_else(|| anyhow::anyhow!("HLF F16 exit shader missing"))?;
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut pipelines = HashMap::new();
-        let pipeline = |name: &str, source: &str, entry: &str| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(source.into()) });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label: Some(entry), layout: None, module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache})
-        };
-        for (name, source) in &sources {
-            let entries: &[&'static str] = match *name { "prepare" => &["prepare"], "frequency" => composition::hlf::ENTRIES, "exit" => &["finish"], _ => continue };
-            for &entry in entries { pipelines.insert((*name, entry), pipeline(name, source, entry)); }
+        for (name, source) in sources {
+            let entries: &[&'static str] = match name {
+                "prepare" => &["prepare"],
+                "frequency" => composition::hlf::ENTRIES,
+                "exit" => &["finish"],
+                _ => continue,
+            };
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            for &entry in entries {
+                let pipeline = compute::entry_pipeline(device, &module, entry, cache);
+                pipelines.insert((name, entry), pipeline);
+            }
         }
-        let f16 = composition::shader_sources(wgpu::TextureFormat::Rgba16Float)?;
-        let finish_f16 = pipeline("HLF explicit F16 exit", &f16.iter().find(|(name, _)| *name == "exit").unwrap().1, "finish");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("HLF explicit F16 exit"),
+            source: wgpu::ShaderSource::Wgsl(exit.into()),
+        });
+        let finish_f16 = compute::entry_pipeline(device, &module, "finish", cache);
         if let Some(error) = pollster::block_on(device.pop_error_scope()) { anyhow::bail!("prepared HLF pipeline validation: {error}"); }
         Ok(Self { pipelines, finish_f16, lut: std::sync::OnceLock::new() })
     }
@@ -56,8 +72,8 @@ impl FrequencyPass {
                 TextureRef::Occupancy => images.get(&plan, plan.dag.images.len()),
                 TextureRef::Image(id) | TextureRef::Write(id) => images.get(&plan, *id),
             })).collect();
-            let views: Vec<_> = textures.iter().map(|(binding, t)| (*binding, t.create_view(&Default::default()))).collect();
-            let mut entries: Vec<_> = views.iter().map(|(binding, view)| wgpu::BindGroupEntry {binding: *binding, resource: wgpu::BindingResource::TextureView(view)}).collect();
+            let views = compute::texture_views(&textures);
+            let mut entries: Vec<_> = compute::texture_entries(&views).collect();
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label: Some(op.entry), contents: &op.uniform, usage: wgpu::BufferUsages::UNIFORM});
             entries.push(wgpu::BindGroupEntry {binding: op.uniform_binding, resource: uniform.as_entire_binding()});
             let data = (!op.data.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label: Some("HLF exact resize axes"), contents: &op.data, usage: wgpu::BufferUsages::STORAGE}));
@@ -66,9 +82,11 @@ impl FrequencyPass {
                 let lut = self.lut.get_or_init(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label: Some("HLF natural cubic LOW8 LUT"), contents: bytemuck::cast_slice(super::hlf_math::packed_brightness_lut()), usage: wgpu::BufferUsages::STORAGE}));
                 entries.push(wgpu::BindGroupEntry {binding: 14, resource: lut.as_entire_binding()});
             }
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {label: Some(op.entry), layout: &pipeline.get_bind_group_layout(0), entries: &entries});
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label: Some(op.entry), timestamp_writes: None});
-            pass.set_pipeline(pipeline); pass.set_bind_group(0, &bind, &[]); pass.dispatch_workgroups(op.workgroups[0], op.workgroups[1], 1);
+            let bind = compute::bind_group(device, pipeline, Some(op.entry), &entries);
+            compute::dispatch(
+                encoder, pipeline, &bind, Some(op.entry),
+                [op.workgroups[0], op.workgroups[1], 1],
+            );
         }
         Ok(BeautyDispatch::Encoded {dispatches: plan.dispatches})
     }

@@ -2,7 +2,7 @@ use super::{widgets::*, Action, Tool, Tools};
 use crate::{
     adjust::{slider, switch},
     tools::Mode,
-    widgets::{button, Look},
+    widgets::{Btn, Look},
 };
 use egui::{Key, Ui};
 
@@ -105,16 +105,25 @@ impl Tools {
                 (person, "保护人物", Action::FreezePerson),
                 (background, "保护背景", Action::FreezeBackground),
             ] {
-                if button(ui, rect, "", label, "", look(!freeze_busy && !visibly_busy)).clicked()
+                if Btn::new(label)
+                    .id_salt(std::mem::discriminant(&command))
+                    .show(ui, rect, look(!freeze_busy && !visibly_busy))
+                    .clicked()
                     && !busy
                 {
                     action = Some(command);
                 }
             }
-            if button(ui, invert, "", "反选冻结", "", look(!visibly_busy)).clicked() && !busy {
+            if Btn::new("反选冻结")
+                .show(ui, invert, look(!visibly_busy))
+                .clicked()
+                && !busy
+            {
                 action = Some(Action::InvertFreeze);
             }
-            if button(ui, clear, "", "清除冻结", "", look(frozen && !visibly_busy)).clicked()
+            if Btn::new("清除冻结")
+                .show(ui, clear, look(frozen && !visibly_busy))
+                .clicked()
                 && !busy
             {
                 action = Some(Action::ClearFreeze);
@@ -122,40 +131,23 @@ impl Tools {
         });
         ui.add_space(14.);
         let [restore, reduce, compare] = cells(ui, 30., 6.);
-        if button(
-            ui,
-            restore,
-            "",
-            "还原变形",
-            "仅还原变形，保留冻结区域和固定边缘",
-            look(active && !visibly_busy),
-        )
+        if Btn::new("还原变形")
+            .hint("仅还原变形，保留冻结区域和固定边缘")
+            .show(ui, restore, look(active && !visibly_busy))
         .clicked()
             && !busy
         {
             action = Some(Action::ScaleWarp { factor: 0. });
         }
-        if button(
-            ui,
-            reduce,
-            "",
-            "全局减弱 50%",
-            "将当前全部液化变形幅度等比减弱 50%",
-            look(active && !visibly_busy),
-        )
+        if Btn::new("全局减弱 50%").show(ui, reduce, look(active && !visibly_busy))
         .clicked()
             && !busy
         {
             action = Some(Action::ScaleWarp { factor: 0.5 });
         }
-        let held = button(
-            ui,
-            compare,
-            "",
-            "按住对比",
-            "按住仅隐藏手工液化，保留调色、修复和图章",
-            look(active),
-        );
+        let held = Btn::new("按住对比")
+            .hint("按住仅隐藏手工液化，保留调色、修复和图章")
+            .show(ui, compare, look(active));
         let down = held.is_pointer_button_down_on() || comparing;
         let focused = held.has_focus();
         self.comparing = active

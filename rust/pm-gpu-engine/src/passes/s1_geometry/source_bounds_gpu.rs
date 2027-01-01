@@ -1,4 +1,5 @@
 //! GPU-only all-pixel/all-integer-tap bounds. CPU reads 32 bytes, never renders an image.
+use crate::passes::compute;
 use super::{create_identity_optical_lut, window::*, GeometryTexture, OpticalLutBinding, WarpKernel};
 use crate::{export::{SourceDescriptor, SourceWindow}, texture_pool::TexturePool, GpuContext};
 use anyhow::{ensure, Context, Result};
@@ -15,13 +16,12 @@ pub fn shader_source() -> String {
         include_str!("../../shaders/s1_source_bounds.wgsl"))
 }
 pub fn shader_from_components(base: &str, bounds: &str) -> String {
-    let start = base.find("fn source_at(").expect("S1 integer consumer");
     // Strip the filtering sampler too. Each Catmull9 bilinear(tap) now visits four source_at calls.
-    let end = start + base[start..].find("fn bilinear(").expect("S1 bilinear caller");
     let entry = bounds.find("@compute").expect("S1 bounds entry");
     let render = base.find("@compute").expect("S1 render entry");
-    let mut source = base[..render].to_owned();
-    source.replace_range(start..end, &bounds[..entry]);
+    let mut source = crate::passes::shader_source::slot(&base[..render], "source-sampling")
+        .expect("S1 source sampling")
+        .bind(&bounds[..entry]);
     source.push_str(&bounds[entry..]);
     source
 }
@@ -46,10 +46,10 @@ impl SourceBoundsPipeline {
             label: Some("S1 all-tap bounds production composition"),
             source: wgpu::ShaderSource::Wgsl(shader_source().into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("S1 integer bounds reduction"), layout: None, module: &module,
-            entry_point: Some("bounds_main"), compilation_options: Default::default(), cache,
-        });
+        let pipeline = compute::pipeline(
+            device, &module, None,
+            "S1 integer bounds reduction", "bounds_main", cache,
+        );
         if let Some(error) = pollster::block_on(device.pop_error_scope()) { anyhow::bail!("S1 bounds shader: {error}"); }
         let zero = |format| device.create_texture(&wgpu::TextureDescriptor {
             label: Some("S1 bounds absent sidecar"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -188,22 +188,20 @@ impl<'a> SourceBoundsGpu<'a> {
         let optical_buffer = optical_lut.map_or(&self.identity_optical_lut, |o| o.buffer);
         ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let views = [flow, person].map(|t| t.create_view(&Default::default()));
-        let bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("S1 bounds sidecars, no source image"), layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &[
+        let bindings = compute::bind_group(
+            &ctx.device, &self.pipeline, Some("S1 bounds sidecars, no source image"), &[
                 wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[0]) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&views[1]) },
                 wgpu::BindGroupEntry { binding: 6, resource: scratch.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: optical_buffer.as_entire_binding() },
             ],
-        });
+        );
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline); pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(domain.render_extent[0].div_ceil(8), domain.render_extent[1].div_ceil(8), 1);
-        }
+        compute::dispatch(
+            &mut encoder, &self.pipeline, &bindings, None,
+            compute::groups_8x8(domain.render_extent),
+        );
         encoder.copy_buffer_to_buffer(&scratch, 0, &readback, 0, 32);
         if let Some(error) = pollster::block_on(ctx.device.pop_error_scope()) { anyhow::bail!("S1 bounds resources/device: {error}"); }
         check_cancel(cancelled)?;

@@ -3,7 +3,7 @@ use crate::{
     adjust::{slider, switch},
     i18n::is_en,
     tools::{Blend, RepairMode, Sample},
-    widgets::{button, Look},
+    widgets::{Btn, Look},
 };
 use egui::{Key, Ui};
 
@@ -129,14 +129,14 @@ impl Tools {
         if !self.picking
             && self.aligned
             && sample.offset.is_some()
-            && button(
-                ui,
-                right_button(if is_en() { 96. } else { 88. }),
-                "rotate-ccw",
-                "重置对齐",
-                "重置对齐偏移，下一笔从原取样点开始",
-                Look::Flat,
-            )
+            && Btn::new("重置对齐")
+                .leading("rotate-ccw")
+                .hint("重置对齐偏移，下一笔从原取样点开始")
+                .show(
+                    ui,
+                    right_button(if is_en() { 96. } else { 88. }),
+                    Look::Flat,
+                )
             .clicked()
         {
             sample.offset = None;
@@ -144,12 +144,9 @@ impl Tools {
         }
         if !stamp
             && sample.source.is_some()
-            && button(
+            && Btn::new("恢复自动").show(
                 ui,
                 right_button(if is_en() { 72. } else { 68. }),
-                "",
-                "恢复自动",
-                "",
                 Look::Flat,
             )
             .clicked()
@@ -181,12 +178,9 @@ impl Tools {
         } else {
             "涂抹目标区域，按 Alt 点击可重新取样。"
         };
-        let pick = button(
+        let pick = Btn::new(label).leading("crosshair").hint(hint).show(
             ui,
             main,
-            "crosshair",
-            label,
-            hint,
             if needed || self.picking {
                 Look::Active
             } else {

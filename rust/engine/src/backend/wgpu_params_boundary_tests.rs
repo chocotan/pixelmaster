@@ -47,7 +47,7 @@ fn invalid_metadata_nonfinite_values_and_deferred_auxiliary_settings_are_explici
         ..Default::default()
     };
     let gpu = pack(&p, source(), 300, 200).unwrap();
-    assert_eq!(gpu.tone.detail[1], 140.0, "Halide adds local clarity before clamping");
+    assert_eq!(gpu.tone.detail[1], 140.0, "local clarity must be added before clamping");
     assert_eq!(local_records(&p).unwrap()[0].values[8], -40.0);
     assert_eq!(gpu.denoise.input_origin, [4, 4]);
     let mut p = AdjustParams::default();

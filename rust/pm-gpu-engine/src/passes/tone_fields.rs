@@ -1,4 +1,5 @@
 //! Produces S5 ToneAux from pre-S2 S1 samples, never from the S4 beauty output.
+use crate::passes::compute;
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
 
@@ -64,14 +65,10 @@ impl ToneFieldsPass {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("S5 auxiliary fields"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::pipeline(
+            device, &module, Some(&pipeline_layout),
+            "S5 auxiliary fields", "main", cache,
+        );
         let empty_support = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("unused tone support binding"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -95,8 +92,8 @@ impl ToneFieldsPass {
     ///
     /// `source_guide`: original <=512 source-mip RGBA32Float DetailGuide. G is
     /// unclipped scene-linear luma. +/-3 and +/-6 taps are in GUIDE pixel units.
-    /// `repair_coverage`: optional core-sized RGBA16/32Float, R = Halide's
-    /// full-coordinate inpaint alpha * repair strength. None explicitly means
+    /// `repair_coverage` is an optional core-sized RGBA16/32Float texture.
+    /// R stores full-coordinate inpaint alpha times repair strength. None means
     /// no repairs; callers with active repairs must provide that prepared field.
     ///
     /// Both core-sized outputs are RGBA32Float. `detail` stores sampled luma,
@@ -214,13 +211,10 @@ impl ToneFieldsPass {
             layout: &self.layout,
             entries: &entries,
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("S5 sampled luma and source guide"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bindings, &[]);
-        pass.dispatch_workgroups(core[0].div_ceil(8), core[1].div_ceil(8), 1);
+        compute::dispatch(
+            encoder, &self.pipeline, &bindings, Some("S5 sampled luma and source guide"),
+            compute::groups_8x8(core),
+        );
         Ok(())
     }
 }

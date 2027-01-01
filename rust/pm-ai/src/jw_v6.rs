@@ -1,19 +1,12 @@
 //! Native dual-stage neck-wrinkle 1:1 ONNX inference (`neck_wrinkles_coarse.onnx` + `neck_wrinkles_detail.onnx`).
 use crate::inference_cancellation::InferenceRun;
-use crate::session::{
-    accelerated_providers_for_device, active_cuda_device_id,
-    apply_shared_session_options_for_device, configured_conv_algo_search, ensure_ort_dylib,
-    record_session_cuda_shrink_device, standalone_cpu_forced, CudaExecutionPolicy,
-};
+use crate::session::{native::{dim_matches, load_native}, slots::ManagedOrtSession};
 use anyhow::{ensure, Context, Result};
 use ort::{
-    session::{builder::GraphOptimizationLevel, Session},
+    session::Session,
     value::{TensorElementType, TensorRef, ValueType},
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
+use std::path::{Path, PathBuf};
 
 pub const JW_M1_H: usize = 640;
 pub const JW_M1_W: usize = 768;
@@ -35,14 +28,8 @@ pub struct JwM1Outputs {
     pub route: Vec<f32>,
 }
 
-struct CachedSession {
-    stamp: [u8; 32],
-    provider: &'static str,
-    session: Session,
-}
-
-static M1_SESSION: Mutex<Option<CachedSession>> = Mutex::new(None);
-static M2_SESSION: Mutex<Option<CachedSession>> = Mutex::new(None);
+static M1_SESSION: ManagedOrtSession = ManagedOrtSession::new();
+static M2_SESSION: ManagedOrtSession = ManagedOrtSession::new();
 
 pub fn m1_path(models_dir: &Path) -> Option<PathBuf> {
     crate::model_paths::native_model(models_dir, "neck_wrinkles", "neck_wrinkles_coarse.onnx")
@@ -61,27 +48,11 @@ pub fn is_installed(models_dir: &Path) -> bool {
 }
 
 pub fn provider_label() -> &'static str {
-    M1_SESSION
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|c| c.provider))
-        .unwrap_or("CPU")
+    M1_SESSION.provider().unwrap_or("CPU")
 }
 
 pub fn unload_idle_sessions() -> usize {
-    let mut unloaded = 0;
-    for slot in [&M1_SESSION, &M2_SESSION] {
-        if let Ok(mut guard) = slot.lock() {
-            if guard.take().is_some() {
-                unloaded += 1;
-            }
-        }
-    }
-    unloaded
-}
-
-fn dim_matches(actual: i64, expected: i64) -> bool {
-    actual == expected || actual < 0
+    usize::from(M1_SESSION.unload_idle()) + usize::from(M2_SESSION.unload_idle())
 }
 
 fn validate_m1_io(session: &Session) -> Result<()> {
@@ -193,69 +164,6 @@ fn validate_m2_io(session: &Session) -> Result<()> {
     Ok(())
 }
 
-fn load_session(
-    path: &Path,
-    tag: &str,
-    validate: impl Fn(&Session) -> Result<()>,
-) -> Result<(Session, &'static str)> {
-    ensure_ort_dylib()?;
-    if !standalone_cpu_forced() {
-        let policy = CudaExecutionPolicy {
-            conv_algo_search: configured_conv_algo_search(),
-            conv_max_workspace: false,
-            strict_fp32: true,
-        };
-        for (kind, cuda_dev, ep) in
-            accelerated_providers_for_device(policy, active_cuda_device_id(), None)
-        {
-            let attempt = Session::builder()
-                .map_err(|e| anyhow::anyhow!("{tag} builder: {e:?}"))
-                .and_then(|b| apply_shared_session_options_for_device(b, cuda_dev))
-                .and_then(|b| {
-                    b.with_optimization_level(GraphOptimizationLevel::Level3)
-                        .map_err(|e| anyhow::anyhow!("{tag} opt: {e:?}"))
-                })
-                .and_then(|b| {
-                    b.with_intra_threads(1)
-                        .map_err(|e| anyhow::anyhow!("{tag} intra: {e:?}"))
-                })
-                .and_then(|b| {
-                    b.with_execution_providers([ep])
-                        .map_err(|e| anyhow::anyhow!("{tag} EP {}: {e:?}", kind.label()))
-                })
-                .and_then(|mut b| {
-                    b.commit_from_file(path)
-                        .map_err(|e| anyhow::anyhow!("{tag} load {}: {e:?}", path.display()))
-                });
-            if let Ok(session) = attempt {
-                if validate(&session).is_ok() {
-                    record_session_cuda_shrink_device(&session, cuda_dev);
-                    return Ok((session, kind.label()));
-                }
-            }
-        }
-    }
-    let cpu_ep = ort::ep::CPU::default().build().error_on_failure();
-    let mut builder = apply_shared_session_options_for_device(
-        Session::builder().map_err(|e| anyhow::anyhow!("{tag} CPU builder: {e:?}"))?,
-        None,
-    )?
-    .with_optimization_level(GraphOptimizationLevel::Level3)
-    .map_err(|e| anyhow::anyhow!("{tag} CPU opt: {e:?}"))?
-    .with_intra_threads(6)
-    .map_err(|e| anyhow::anyhow!("{tag} intra threads: {e:?}"))?
-    .with_inter_threads(1)
-    .map_err(|e| anyhow::anyhow!("{tag} inter threads: {e:?}"))?
-    .with_execution_providers([cpu_ep])
-    .map_err(|e| anyhow::anyhow!("{tag} CPU EP: {e:?}"))?;
-    let session = builder
-        .commit_from_file(path)
-        .map_err(|e| anyhow::anyhow!("{tag} CPU load {}: {e:?}", path.display()))?;
-    validate(&session)?;
-    record_session_cuda_shrink_device(&session, None);
-    Ok((session, "CPU"))
-}
-
 /// Run Stage 1 `neck_wrinkles_coarse.onnx` on signed `[-1, 1]` NCHW `t100 [1,3,640,768]` and `t34 [1,1,640,768]`.
 pub fn infer_m1(models_dir: &Path, t100_nchw: &[f32], t34_nchw: &[f32]) -> Result<JwM1Outputs> {
     ensure!(
@@ -263,18 +171,9 @@ pub fn infer_m1(models_dir: &Path, t100_nchw: &[f32], t34_nchw: &[f32]) -> Resul
         "neck_wrinkles_coarse expects t100 [1,3,640,768] and t34 [1,1,640,768]"
     );
     let path = m1_path(models_dir).context("neck_wrinkles_coarse.onnx missing")?;
-    let stamp = pm_cache::FileStamp::from_path(&path)?.digest();
-    let mut slot = M1_SESSION
-        .lock()
-        .map_err(|_| anyhow::anyhow!("jw_m1 session lock poisoned"))?;
-    if slot.as_ref().is_none_or(|c| c.stamp != stamp) {
-        let (session, provider) = load_session(&path, "jw_m1", validate_m1_io)?;
-        *slot = Some(CachedSession {
-            stamp,
-            provider,
-            session,
-        });
-    }
+    let mut slot = M1_SESSION.acquire(&path, "jw_m1", || {
+        load_native(&path, "jw_m1", validate_m1_io)
+    })?;
     let cached = slot.as_mut().context("missing jw_m1 session")?;
     let v_img = TensorRef::from_array_view(([1, 3, JW_M1_H, JW_M1_W], t100_nchw))?;
     let v_mask = TensorRef::from_array_view(([1, 1, JW_M1_H, JW_M1_W], t34_nchw))?;
@@ -331,18 +230,9 @@ pub fn infer_m2_batch(
         "neck_wrinkles_detail expects t11 [B,3,128,128] and t2 [B,1,64,64]"
     );
     let path = m2_path(models_dir).context("neck_wrinkles_detail.onnx missing")?;
-    let stamp = pm_cache::FileStamp::from_path(&path)?.digest();
-    let mut slot = M2_SESSION
-        .lock()
-        .map_err(|_| anyhow::anyhow!("jw_m2 session lock poisoned"))?;
-    if slot.as_ref().is_none_or(|c| c.stamp != stamp) {
-        let (session, provider) = load_session(&path, "jw_m2", validate_m2_io)?;
-        *slot = Some(CachedSession {
-            stamp,
-            provider,
-            session,
-        });
-    }
+    let mut slot = M2_SESSION.acquire(&path, "jw_m2", || {
+        load_native(&path, "jw_m2", validate_m2_io)
+    })?;
     let cached = slot.as_mut().context("missing jw_m2 session")?;
     let v_tile = TensorRef::from_array_view(([batch, 3, JW_M2_TILE, JW_M2_TILE], t11_nchw))?;
     let v_att = TensorRef::from_array_view(([batch, 1, JW_M2_ATT, JW_M2_ATT], t2_nchw))?;

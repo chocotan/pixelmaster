@@ -1,6 +1,9 @@
 //! Immutable R8 (non-colour) skin material inputs. Only the global K uses full source UV.
 use std::sync::Arc;
 
+/// Side length in texels of each face-local highlight detection plane.
+pub const SKIN_HIGHLIGHT_EDGE: u32 = 1000;
+
 #[derive(Clone, Debug)]
 pub struct SkinPlane {
     pub size: [u32; 2],
@@ -88,7 +91,7 @@ impl SkinTextureBank {
             if f.highlights
                 .iter()
                 .flatten()
-                .any(|p| p.size != [1000, 1000])
+                .any(|p| p.size != [SKIN_HIGHLIGHT_EDGE; 2])
             {
                 return Err(format!("invalid highlight extent for face {}", f.face_id));
             }

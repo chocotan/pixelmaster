@@ -52,7 +52,7 @@ impl Library {
                     p.text,
                 );
                 close = p
-                    .icon_button(ui, rect(o, 318., 0., 24., 24.), "x", "关闭  Esc")
+                    .icon_button(ui, rect(o, 318., 0., 24., 24.), "x", "关闭")
                     .clicked();
                 let id = ui.id().with("项目名称");
                 if opening {

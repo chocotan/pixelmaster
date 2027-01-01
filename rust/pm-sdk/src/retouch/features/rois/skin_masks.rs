@@ -6,60 +6,10 @@ use rayon::prelude::*;
 
 use super::semantic_sample::FACIAL_FEATURE_PROTECTION;
 use crate::retouch::dsp::bilinear;
-use crate::retouch::features::{Context, PrebuiltSkinMasks};
+use crate::retouch::features::Context;
 use crate::retouch::Pixels;
 
 impl Context {
-    /// Background preparation: build both preview skin masks for the context's own geometry so the
-    /// first foreground request does not pay the per-pixel warped-source sampling.
-    pub(in crate::retouch) fn prebuild_skin_masks(
-        &self,
-        w: u32,
-        h: u32,
-        active_face: f32,
-    ) -> Result<()> {
-        let masks = self.build_skin_masks(w, h, active_face, true, true)?;
-        *self
-            .prebuilt_skin
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(PrebuiltSkinMasks {
-            width: w,
-            height: h,
-            active_face_bits: active_face.to_bits(),
-            masks,
-        });
-        Ok(())
-    }
-
-    /// Same result as `build_skin_masks`; reuses a matching background build (origin `[0, 0]` only,
-    /// identical canvas size and active face) exactly once, otherwise computes on the foreground.
-    pub(in crate::retouch) fn skin_masks_for(
-        &self,
-        w: u32,
-        h: u32,
-        active_face: f32,
-        need_all_skin: bool,
-        need_face_skin: bool,
-    ) -> Result<[Option<Pixels>; 2]> {
-        if self.origin == [0, 0] {
-            let prebuilt = self
-                .prebuilt_skin
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take();
-            if let Some(pre) = prebuilt.filter(|pre| {
-                pre.width == w && pre.height == h && pre.active_face_bits == active_face.to_bits()
-            }) {
-                let [all, face] = pre.masks;
-                return Ok([
-                    all.filter(|_| need_all_skin),
-                    face.filter(|_| need_face_skin),
-                ]);
-            }
-        }
-        self.build_skin_masks(w, h, active_face, need_all_skin, need_face_skin)
-    }
-
     fn warp_proxy_mask_into_memory(
         &self,
         out: &mut Option<Pixels>,
@@ -99,6 +49,8 @@ impl Context {
         if !need_all_skin && !need_face_skin {
             return Ok([None, None]);
         }
+        let selected = pm_render_contract::semantics::ActiveFace::try_from(active_face)
+            .map_err(anyhow::Error::msg)?;
         let a = &self.analysis;
         let pw = a.proxy_width as usize;
         let ph = a.proxy_height as usize;
@@ -107,7 +59,7 @@ impl Context {
         let mut protection = vec![0u8; pw * ph];
         for slot in 0..self.slot_count() {
             let face_id = self.slot_faces[slot];
-            if active_face >= 0.0 && face_id != active_face as i32 {
+            if !selected.includes_owner(face_id) {
                 continue;
             }
             if !self.face_selected(face_id) {

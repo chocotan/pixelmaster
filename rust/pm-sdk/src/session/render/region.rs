@@ -1,5 +1,6 @@
 //! Region commands share numerical components with viewport tiles and bounded exports.
 use crate::*;
+use pm_engine::backend::RegionReader;
 use execution::{command_completed, command_identity, CommandStage, StageState, TypedRenderCommand};
 
 // Keep the canvas and origin rounding identical for direct display and RGBA reads.
@@ -194,16 +195,12 @@ impl TypedRenderCommand for RegionRaster {
                 } else if self.retouch {
                     session.render_retouch_models_with_mode(recipe, &self.params,
                         retouch::View::Region { x: fx, y: fy, width: fw, height: fh }, self.interactive)?
-                } else if self.scaled {
-                    let native = session.retouch_native_params(&self.params);
-                    let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
-                    run_with_renderer_retry(session, &hp, |engine| {
-                        engine.render_scaled_region_rgba(self.full[0], self.full[1], fx, fy, fw, fh, &hp)
-                    })?
                 } else {
                     let native = session.retouch_native_params(&self.params);
-                    let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
-                    run_with_renderer_retry(session, &hp, |engine| engine.render_region_rgba(fx, fy, fw, fh, &hp))?
+                    let hp = backend_params(session, &native);
+                    let rect = ViewportRect::new(fx, fy, fw, fh);
+                    let canvas = self.scaled.then_some(self.full);
+                    run_with_renderer_retry(session, &hp, |engine| engine.read_region(rect, canvas, &hp))?
                 });
             }
             CommandStage::Overlays => {
@@ -266,6 +263,7 @@ impl TypedRenderCommand for RegionRaster {
 }
 
 impl Session {
+    #[cfg(feature = "wgpu-backend")]
     pub(crate) fn render_region_with_mode_inner(&mut self, recipe: &Recipe, origin_x: u32, origin_y: u32,
         width: u32, height: u32, neutral: bool, interactive: bool, manual: bool) -> Result<RegionFrame> {
         let registry = self.materials.registry.clone();

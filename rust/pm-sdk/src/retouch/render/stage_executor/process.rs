@@ -9,7 +9,6 @@ mod hd_inputs;
 mod native;
 mod pooled;
 mod roi;
-mod tiled;
 
 use native::{process_native, NativeModels};
 use pooled::process_once;

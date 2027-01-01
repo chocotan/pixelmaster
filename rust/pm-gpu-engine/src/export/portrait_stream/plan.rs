@@ -43,9 +43,9 @@ impl PortraitStreamPlan {
             "stream production plan/epoch controls mismatch"
         );
         if !native.skin_planes.is_empty() {
-            let revision = crate::graph::node::fingerprint(&(
-                epoch.prepared.prepared_revision, native.skin_revision, "S3-complete-output-f32",
-            )).max(1);
+            let revision = StreamEpoch::composition_revision(
+                epoch.prepared.prepared_revision, native.skin_revision,
+            );
             ensure!(epoch.output_revision == revision, "stale skin texture stream revision");
         }
         let has_moisture = native

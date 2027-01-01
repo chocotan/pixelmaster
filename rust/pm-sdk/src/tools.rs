@@ -170,10 +170,7 @@ impl Session {
             if full { Ok(rendered) } else { Ok(retouch::fit_frame_to(rendered, target_w, target_h)) }
         } else {
             let native_p = self.retouch_native_params(params);
-            let hp = backend_params(
-                self,
-                &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
-            );
+            let hp = backend_params(self, &native_p);
             run_with_renderer_retry(self, &hp, |engine| {
                 if full && pm_render_contract::RenderExtent::preview(target_w, target_h).is_err() {
                     engine.export_rgba(&hp)
@@ -226,10 +223,7 @@ impl Session {
             recipe.params.crop = crop;
             if let Ok(params) = self.prepare_materialized_recipe(&recipe, false) {
                 let native_p = self.retouch_native_params(&params);
-                let hp = backend_params(
-                    self,
-                    &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
-                );
+                let hp = backend_params(self, &native_p);
                 if let Ok(frame) =
                     run_with_renderer_retry(self, &hp, |engine| engine.render_preview_rgba(pw, ph, &hp))
                 {
@@ -285,10 +279,7 @@ impl Session {
     ) -> Result<image::RgbImage> {
         let params = self.prepare_materialized_recipe(recipe, false)?;
         let native_p = self.retouch_native_params(&params);
-        let hp = backend_params(
-            self,
-            &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
-        );
+        let hp = backend_params(self, &native_p);
         let (out_w, out_h) = self
             .engine
             .as_ref()
@@ -336,10 +327,7 @@ impl Session {
     ) -> Result<Option<image::RgbImage>> {
         let params = self.prepare_materialized_recipe(recipe, false)?;
         let native_p = self.retouch_native_params(&params);
-        let hp = backend_params(
-            self,
-            &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
-        );
+        let hp = backend_params(self, &native_p);
         let (full_w, full_h) = self
             .engine
             .as_ref()
@@ -486,8 +474,7 @@ fn fast_geometry_recipe(recipe: &Recipe) -> Recipe {
 fn pre_point_color_recipe(recipe: &Recipe) -> Recipe {
     let mut pre = recipe.clone();
     let defaults = Recipe::default();
-    pre.params.point_count = 0.0;
-    pre.params.point_colors = defaults.params.point_colors;
+    pre.params.clear_point_colors();
     pre.params.bw_enabled = 0.0;
     pre.params.color_grading = defaults.params.color_grading;
     pre.params.vignette = 0.0;

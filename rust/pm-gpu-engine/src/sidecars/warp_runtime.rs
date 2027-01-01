@@ -10,6 +10,7 @@ use crate::{
     GpuContext,
 };
 use anyhow::{ensure, Context, Result};
+use pm_render_contract::gpu_abi::warp_mode_b::AnchorTable;
 use pm_render_contract::geometry::{FaceSurgeryPlan, SubjectRegions, WarpFieldView, WarpSampling};
 use std::sync::Arc;
 
@@ -159,7 +160,7 @@ impl SidecarStore {
         ctx: &GpuContext,
         pool: &mut TexturePool,
         size: [u32; 2],
-        faces: &[[[f32; 4]; 64]],
+        faces: &[AnchorTable],
     ) -> Result<()> {
         let source = self
             .source

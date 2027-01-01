@@ -1,5 +1,5 @@
 use pm_gpu_engine::aux::{
-    ai_region::{AiTicket, HostTensorBridge, SourceEpoch},
+    ai_region::{HostTensorBridge, SourceEpoch},
     raw_denoise::PreparedRaw,
 };
 use pm_render_contract::{
@@ -12,11 +12,8 @@ pub struct Fixture {
     pub descriptor: MappingDescriptor,
     pub metadata: BayerMetadata,
     pub roi: [u32; 4],
-    pub raw: Vec<u16>,
-    pub original: Vec<f32>,
-    pub amount: f32,
 }
-pub fn fixture(cfa: usize, large: bool, amount: f32) -> Fixture {
+pub fn fixture(cfa: usize, large: bool) -> Fixture {
     let (w, h) = if large { (1102, 1030) } else { (34, 26) };
     let (rx, ry) = (cfa % 2, cfa / 2);
     let metadata = BayerMetadata {
@@ -54,18 +51,6 @@ pub fn fixture(cfa: usize, large: bool, amount: f32) -> Fixture {
     } else {
         [1, 1, 29, 20]
     };
-    let raw = (0..w * h)
-        .map(|j| (100 + j.wrapping_mul(1664525).wrapping_add(1013904223) % 4000) as u16)
-        .collect();
-    let original = (0..roi[2] * roi[3] * 4)
-        .map(|j| {
-            if j % 4 == 3 {
-                (j % 13) as f32 / 13.0
-            } else {
-                ((j * 29 + 17) % 997) as f32 / 997.0 * 8.0
-            }
-        })
-        .collect();
     Fixture {
         descriptor: MappingDescriptor::tight(
             MappingRole::Sidecar,
@@ -79,9 +64,6 @@ pub fn fixture(cfa: usize, large: bool, amount: f32) -> Fixture {
         .unwrap(),
         metadata,
         roi,
-        raw,
-        original,
-        amount,
     }
 }
 pub fn prepared(c: &Fixture) -> PreparedRaw {
@@ -113,40 +95,4 @@ pub fn bridge() -> HostTensorBridge {
         source_analysis_revision: 5,
     })
     .unwrap()
-}
-pub fn tickets(bridge: &HostTensorBridge, p: &PreparedRaw) -> Vec<AiTicket> {
-    p.tile_indices()
-        .iter()
-        .map(|i| bridge.begin(transaction(p, *i)).unwrap())
-        .collect()
-}
-pub fn original_descriptor(c: &Fixture) -> MappingDescriptor {
-    MappingDescriptor::tight(
-        MappingRole::Sidecar,
-        ElementType::F32,
-        c.roi[2],
-        c.roi[3],
-        4,
-        71,
-        9,
-    )
-    .unwrap()
-}
-/// Algorithm fixture only, deliberately NOT a trained model or accuracy oracle.
-pub fn prediction(input: &[f32]) -> Vec<f32> {
-    let mut out = vec![0.0; 3 * 1024 * 1024];
-    for c in 0..3 {
-        for y in 0..1024 {
-            for x in 0..1024 {
-                let q = y / 2 * 512 + x / 2;
-                let v = match c {
-                    0 => input[q],
-                    1 => (input[262144 + q] + input[524288 + q]) * 0.5,
-                    _ => input[786432 + q],
-                };
-                out[c * 1048576 + y * 1024 + x] = v * 1_000_000.0;
-            }
-        }
-    }
-    out
 }

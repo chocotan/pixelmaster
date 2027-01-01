@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{
     plan::{ConsumerStage, PlaneFootprint},
     ConsumerEpoch, MaskProjection,
@@ -65,7 +66,7 @@ impl Uniform {
                 } else {
                     0.
                 },
-                crate::passes::portrait_beauty::moisture::scale_step(w, h) as f32,
+                0.,
             ],
             windows: windows.map(|v| v.map_or([0; 4], |f| rect(f.primary))),
             tile: rect(core),
@@ -81,7 +82,7 @@ pub(super) struct TextureUpload<'a> {
     pub bytes: &'a [u8],
 }
 pub(crate) struct ConsumerGpu {
-    pipelines: Vec<(String, wgpu::ComputePipeline)>,
+    pipelines: Vec<(&'static str, wgpu::ComputePipeline)>,
 }
 impl ConsumerGpu {
     pub fn new(ctx: &GpuContext) -> Result<Self> {
@@ -99,18 +100,8 @@ impl ConsumerGpu {
                     label: Some("bounded native moisture consumer"),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
                 });
-                for entry in names {
-                    pipelines.push((
-                        entry.to_string(),
-                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                            label: Some(entry),
-                            layout: None,
-                            module: &module,
-                            entry_point: Some(entry),
-                            compilation_options: Default::default(),
-                            cache,
-                        }),
-                    ));
+                for &entry in names {
+                    pipelines.push((entry, compute::entry_pipeline(device, &module, entry, cache)));
                 }
             }
             Ok(Self { pipelines })
@@ -321,22 +312,16 @@ impl ConsumerGpu {
         let pipeline = &self
             .pipelines
             .iter()
-            .find(|(n, _)| n == entry)
+            .find(|(n, _)| *n == entry)
             .context("unknown consumer entry")?
             .1;
-        let bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(entry),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
+        let bind = compute::bind_group(&ctx.device, pipeline, Some(entry), &entries);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         check()?;
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(u.tile[2].div_ceil(8), u.tile[3].div_ceil(8), 1);
-        }
+        compute::dispatch(
+            &mut encoder, pipeline, &bind, None,
+            compute::groups_8x8([u.tile[2], u.tile[3]]),
+        );
         if let Some(b) = &output {
             encoder.copy_buffer_to_buffer(b, 0, &readback, 0, output_bytes);
         } else {

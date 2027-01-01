@@ -1,18 +1,18 @@
-//! Mouth landmark meshes and legacy analytic warp operations.
+//! Mouth landmark meshes and fallback analytic warp operations.
 
 use super::encode::{
     feature_rotate, op_push, op_scale, signed_gain, FaceMetrics, LM_MOUTH_CORNER_L,
     LM_MOUTH_CORNER_R, LM_MOUTH_LOWER_CENTER,
 };
 use crate::analyzer::PhotoAnalysis;
+use crate::anatomy::lm194;
 use crate::warp::dense::{
     cranial_mesh_common::{clamp_edge_factor, stabilize_triangles, TriangleGridIndex},
     SemanticWarpGuard,
 };
 use crate::warp::gingiva::source::{perimeter, side_ratios, subdivide};
 use crate::warp::{
-    add2, dot, len, mul, sub, subdiv2d, LiquifyParams, WarpOp, PROTECT_EYES, PROTECT_NOSE,
-    PROTECT_SEM_HEAD, PROTECT_SEM_TEETH,
+    add2, dot, len, mul, sub, subdiv2d, LiquifyParams, Protect, WarpOp,
 };
 use crate::Face;
 use pm_render_contract::semantics::LocalToneSemantic;
@@ -343,40 +343,27 @@ impl Lips {
     }
 
     fn shift(&self, p: &[Point], amount: f32) -> Option<MouthLayer> {
-        // A commissure close to the jaw has less room. Classify using the raw
-        // corner-to-jaw distance, normalized by the nose-root to chin length.
-        let jaw_gap = |corner: usize, start: usize| {
-            p[start..start + 10]
-                .iter()
-                .map(|&v| len(sub(v, p[corner])))
-                .fold(f32::INFINITY, f32::min)
-        };
-        let left = jaw_gap(73, 114);
-        let right = jaw_gap(83, 126);
-        let profile = left.min(right) < 0.1 * len(sub(p[54], p[125]));
+        // Horizontal travel as a fraction of the vertical subnasal-to-lip axis.
+        const SHIFT_AXIS_FRACTION: f32 = 0.150000095;
+        const PROFILE_TRAVEL: f32 = 0.45;
+        const LIP_GAIN: f32 = 1.2;
+        const FRONTAL_SUPPORT_GAIN: f32 = 0.6;
+        const PROFILE_SUPPORT_GAIN: f32 = 0.5;
+
+        let radii = shift_profile_radii(p);
         let mut src = self.source(1.)?;
-        if profile {
-            let upper = [
-                1., 1., 1., 1., 1., 1., 1., 1., 1., 1.2, 1.4, 1.6, 2., 2., 2., 2., 2.4,
-            ];
-            let lower = [
-                2., 2., 2., 1.8, 1.6, 1.4, 1.2, 1., 1., 1., 1., 1., 1., 1., 1.,
-            ];
-            for i in 0..32 {
-                let j = if left >= right {
-                    i
-                } else if i <= 16 {
-                    16 - i
-                } else {
-                    48 - i
-                };
-                let w = if j <= 16 { upper[j] } else { lower[j - 17] };
-                let ray = sub(src[28 + i], self.center);
-                for (k, gain, offset) in [(60, 0.6, 0.3), (92, 1.3, 0.8)] {
-                    src[k + i] = add2(src[28 + i], mul(ray, self.upper * gain * w / len(ray)));
+        let nose_gap_y = p[lm194::NOSE_SUBNASALE][1] - p[lm194::MOUTH_UPPER_CENTER][1];
+        if let Some(radii) = radii {
+            // Each ring stores its start index, radial gain and vertical offset
+            // in units of half the signed nose-to-upper-lip gap.
+            const PROFILE_RINGS: [(usize, f32, f32); 2] = [(60, 0.6, 0.3), (92, 1.3, 0.8)];
+            for (i, weight) in radii.into_iter().enumerate() {
+                let edge = src[28 + i];
+                let ray = sub(edge, self.center);
+                for (start, gain, offset) in PROFILE_RINGS {
+                    src[start + i] = add2(edge, mul(ray, self.upper * gain * weight / len(ray)));
                     if i <= 16 {
-                        src[k + i][1] +=
-                            offset * (p[58][1] - p[78][1]) * 0.5 * i.abs_diff(8) as f32 / 8.;
+                        src[start + i][1] += offset * nose_gap_y * 0.5 * i.abs_diff(8) as f32 / 8.;
                     }
                 }
             }
@@ -384,30 +371,52 @@ impl Lips {
             // Type 1017 follows the inner chin row, not the jaw perimeter of 1003.
             src[92..].copy_from_slice(&self.shift_boundary);
             for i in 0..=16usize {
-                src[60 + i][1] += 0.3 * (p[58][1] - p[78][1]) * i.abs_diff(8) as f32 / 8.;
+                src[60 + i][1] += 0.3 * nose_gap_y * i.abs_diff(8) as f32 / 8.;
             }
         }
-        let across = sub(p[83], p[73]);
-        let strength = amount * if profile { 0.45 } else { 1. };
-        let delta = mul(across, 0.150000095 * strength * len(self.up) / len(across));
+        let across = sub(p[lm194::MOUTH_RIGHT_CORNER], p[lm194::MOUTH_LEFT_CORNER]);
+        let (travel, support) = if radii.is_some() {
+            (PROFILE_TRAVEL, PROFILE_SUPPORT_GAIN)
+        } else {
+            (1., FRONTAL_SUPPORT_GAIN)
+        };
+        let strength = amount * travel;
+        let delta = mul(across, SHIFT_AXIS_FRACTION * strength * len(self.up) / len(across));
         let mut dst = src.to_vec();
         for (i, v) in dst[..92].iter_mut().enumerate() {
-            *v = add2(
-                *v,
-                mul(
-                    delta,
-                    if i < 60 {
-                        1.2
-                    } else if profile {
-                        0.5
-                    } else {
-                        0.6
-                    },
-                ),
-            );
+            *v = add2(*v, mul(delta, if i < 60 { LIP_GAIN } else { support }));
         }
         MouthLayer::new(&src, dst, Lock::None, None)
     }
+}
+
+/// Type 1017 chooses its radial support by the nearest jaw gap. The first
+/// 17 samples span the upper arc and the last 15 trace the lower arc back.
+/// Type 3 has only two doubled lower radii, so reversing type 2 is incorrect.
+fn shift_profile_radii(p: &[Point]) -> Option<[f32; 32]> {
+    const MAX_PROFILE_GAP_RATIO: f64 = 0.1;
+    const LEFT_NEAR: [f32; 32] = [
+        1., 1., 1., 1., 1., 1., 1., 1., 1., 1.2, 1.4, 1.6, 2., 2., 2., 2., 2.4,
+        2., 2., 2., 1.8, 1.6, 1.4, 1.2, 1., 1., 1., 1., 1., 1., 1., 1.,
+    ];
+    const RIGHT_NEAR: [f32; 32] = [
+        2.4, 2., 2., 2., 2., 1.6, 1.4, 1.2, 1., 1., 1., 1., 1., 1., 1., 1., 1.,
+        1., 1., 1., 1., 1., 1., 1., 1., 1., 1.2, 1.4, 1.6, 1.8, 2., 2.,
+    ];
+    let distance = |v: Point| dot(v, v).sqrt();
+    let jaw_gap = |corner: usize, arc: std::ops::Range<usize>| {
+        p[arc]
+            .iter()
+            .map(|&point| distance(sub(point, p[corner])))
+            .fold(f32::INFINITY, f32::min)
+    };
+    let left = jaw_gap(lm194::MOUTH_LEFT_CORNER, 114..124);
+    let right = jaw_gap(lm194::MOUTH_RIGHT_CORNER, 126..136);
+    let height = distance(sub(p[lm194::NOSE_BRIDGE_TOP], p[lm194::CHIN_TIP]));
+    // The ratios are rounded to f32 before the f64 threshold comparison.
+    let (dl, dr) = (left / height, right / height);
+    (f64::from(dl.min(dr)) < MAX_PROFILE_GAP_RATIO)
+        .then_some(if dl <= dr { LEFT_NEAR } else { RIGHT_NEAR })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -519,7 +528,7 @@ impl OralCoverage {
 }
 
 /// Mesh passes in backward sampling order. Positive M-lip remains a separate
-/// atlas operation. The old analytic path is retained for 106-point clients.
+/// atlas operation. Faces with only 106 landmarks use the analytic fallback.
 pub(in crate::warp) struct MouthField {
     layers: Vec<MouthLayer>,
     bounds: [f32; 4],
@@ -692,7 +701,7 @@ pub(super) fn collect_mouth_basic_ops(
     let frame = m.frame;
     let hw_m = frame.mouth_half_w;
     let hh_m = frame.mouth_half_h;
-    let protect_m = PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH | PROTECT_SEM_HEAD;
+    let protect_m = Protect::EYES | Protect::NOSE | Protect::SEM_TEETH | Protect::SEM_HEAD;
 
     let m_size_t = (p.mouth_size / 100.0).clamp(-1.0, 1.0);
     if m_size_t.abs() > 1e-4 {
@@ -757,7 +766,7 @@ pub(super) fn collect_mouth_extended_ops(
                 1.10 * hw_m,
                 m.mouth_apron_ry,
                 mul(ey, base_dy * w),
-                PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_HEAD,
+                Protect::EYES | Protect::NOSE | Protect::SEM_HEAD,
             ));
         }
     }
@@ -769,7 +778,7 @@ pub(super) fn collect_mouth_extended_ops(
             1.05 * hw_m,
             (1.55 * hh_m).max(0.45 * hw_m),
             mul(ey, -signed_gain(ul_t, 0.28, 0.12) * hh_m * frame.yaw_mid),
-            PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH,
+            Protect::EYES | Protect::NOSE | Protect::SEM_TEETH,
         ));
     }
 
@@ -780,7 +789,7 @@ pub(super) fn collect_mouth_extended_ops(
             1.05 * hw_m,
             (2.10 * hh_m).max(0.55 * hw_m),
             mul(ey, signed_gain(ll_t, 0.26, 0.18) * hh_m * frame.yaw_mid),
-            PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH | PROTECT_SEM_HEAD,
+            Protect::EYES | Protect::NOSE | Protect::SEM_TEETH | Protect::SEM_HEAD,
         ));
     }
 }
@@ -791,7 +800,7 @@ pub(super) fn collect_negative_m_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops
     if weight == 0.0 {
         return;
     }
-    let protect = PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH | PROTECT_SEM_HEAD;
+    let protect = Protect::EYES | Protect::NOSE | Protect::SEM_TEETH | Protect::SEM_HEAD;
     if let Some(pts) = m.face.landmarks_194.as_deref().filter(|pts| {
         pts.len() == crate::anatomy::lm194::TOTAL && pts.iter().flatten().all(|x| x.is_finite())
     }) {
@@ -835,7 +844,7 @@ pub(super) fn collect_negative_m_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops
             0.36 * hw,
             hh,
             mul(delta, gain),
-            PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH | PROTECT_SEM_HEAD,
+            Protect::EYES | Protect::NOSE | Protect::SEM_TEETH | Protect::SEM_HEAD,
         ));
     }
 }
@@ -850,7 +859,7 @@ pub(super) fn collect_mouth_shift_tilt_ops(
     let frame = m.frame;
     let hw_m = frame.mouth_half_w;
     let hh_m = frame.mouth_half_h;
-    let protect_m = PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_HEAD;
+    let protect_m = Protect::EYES | Protect::NOSE | Protect::SEM_HEAD;
 
     let msh_t = (p.mouth_shift / 100.0).clamp(-1.0, 1.0);
     if msh_t.abs() > 1e-4 {

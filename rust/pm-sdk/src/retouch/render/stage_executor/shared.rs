@@ -8,19 +8,7 @@ use std::sync::{OnceLock, Weak};
 type Key = [u8; 32];
 type Deltas = Vec<features::CachedFeatureDelta512>;
 
-enum Entry {
-    Tiled(Weak<Vec<f32>>),
-    Roi(Weak<Deltas>),
-}
-
-impl Entry {
-    fn live(&self) -> bool {
-        match self {
-            Self::Tiled(v) => v.strong_count() > 0,
-            Self::Roi(v) => v.strong_count() > 0,
-        }
-    }
-}
+type Entry = Weak<Deltas>;
 
 fn index() -> &'static Mutex<HashMap<Key, Entry>> {
     static INDEX: OnceLock<Mutex<HashMap<Key, Entry>>> = OnceLock::new();
@@ -92,40 +80,21 @@ pub(super) fn offer(session: &Session, frame: &FrameExchange<'_>, stage: &StageE
     let Some(key) = identity(session, frame, stage) else {
         return;
     };
-    let entry = match &material.data {
-        StageData::Full(Pixels::Memory(rgb)) => Entry::Tiled(Arc::downgrade(rgb)),
-        StageData::Full(_) => return,
-        _ => {
-            let dk = feature_delta_key_sub(
-                frame.geom_key,
-                frame.request.strengths,
-                frame.sub,
-                stage.index(),
-                StageQuality::Exact,
-            );
-            let Some(deltas) = rt.feature_delta_cache.get(&dk) else {
-                return;
-            };
-            Entry::Roi(Arc::downgrade(deltas))
-        }
+    let dk = feature_delta_key_sub(
+        frame.geom_key,
+        frame.request.strengths,
+        frame.sub,
+        stage.index(),
+        StageQuality::Exact,
+    );
+    let Some(deltas) = rt.feature_delta_cache.get(&dk) else {
+        return;
     };
+    let entry = Arc::downgrade(deltas);
     let mut entries = index().lock().unwrap_or_else(|e| e.into_inner());
-    entries.retain(|_, entry| entry.live());
+    entries.retain(|_, entry| entry.strong_count() > 0);
     entries.insert(key, entry);
     material.shared_offered.store(true, Ordering::Relaxed);
-}
-
-pub(super) fn tiled(
-    session: &Session,
-    frame: &FrameExchange<'_>,
-    stage: &StageExchange,
-) -> Option<Arc<Vec<f32>>> {
-    let key = identity(session, frame, stage)?;
-    let entries = index().lock().unwrap_or_else(|e| e.into_inner());
-    let Entry::Tiled(buf) = entries.get(&key)? else {
-        return None;
-    };
-    buf.upgrade()
 }
 
 pub(super) fn roi(
@@ -135,8 +104,5 @@ pub(super) fn roi(
 ) -> Option<Arc<Deltas>> {
     let key = identity(session, frame, stage)?;
     let entries = index().lock().unwrap_or_else(|e| e.into_inner());
-    let Entry::Roi(buf) = entries.get(&key)? else {
-        return None;
-    };
-    buf.upgrade()
+    entries.get(&key)?.upgrade()
 }

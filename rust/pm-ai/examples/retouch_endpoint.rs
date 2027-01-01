@@ -1,15 +1,14 @@
-//! Explicit JPEG/PNG CLI for the fixed strength100 retouch exports.
+//! Inspect an RGB retouch endpoint on a JPEG/PNG crop using CPU inference.
 //!
-//! Uses the library's CPU executor and fallible ORT loader. Blemish requires its
-//! reference manifest and hash-matching local qualification evidence.
-//!
+//! ```text
 //! cargo run --offline -p pm-ai --example retouch_endpoint -- \
-//!   --preset textured --model /path/textured.onnx \
-//!   --input portrait.png --output preview.png --degree 50 \
-//!   --reference-manifest /path/manifest.json --ort-library /path/libonnxruntime.so
+//!   --preset face_skin_unify --model models/retouch/face_skin_unify.onnx \
+//!   --input face.png --output preview.png --degree 50 \
+//!   --ort-library /path/to/libonnxruntime.so
+//! ```
 //!
-//! Optional --slider-dir DIR saves degree0/25/50/75/100 from one cached endpoint.
-//! Input is decoded ordinary RGB JPEG/PNG, not a qualified RAW/color-managed path.
+//! Optional --slider-dir DIR saves 0/25/50/75/100 from one prepared endpoint.
+//! This example omits the SDK's region selection, masks and feature protection.
 
 use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
@@ -18,6 +17,14 @@ use std::time::Instant;
 
 use pm_ai::retouch_endpoint::{RetouchEndpointModel, RetouchPaths, RetouchPreset, SourceRgb};
 use pm_ai::session;
+
+// Three input planes alone do not guarantee compatibility. Other presets
+// require a dedicated multi-head decoder or an additional mask.
+const RGB_ENDPOINTS: [RetouchPreset; 3] = [
+    RetouchPreset::FaceSkinUnify,
+    RetouchPreset::EyeRedness,
+    RetouchPreset::EyeWhiten,
+];
 
 fn save_rgb(path: &Path, image: &SourceRgb) -> Result<()> {
     let width = u32::try_from(image.width())?;
@@ -28,11 +35,18 @@ fn save_rgb(path: &Path, image: &SourceRgb) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let choices = RGB_ENDPOINTS.map(RetouchPreset::key).join("|");
     let mut flags = HashMap::<String, String>::new();
     let mut args = std::env::args().skip(1);
     while let Some(key) = args.next() {
         if key == "--help" || key == "-h" {
-            println!("retouch_endpoint --preset textured|neutral_gray|blemish --model MODEL.onnx --input IMAGE.png --output OUT.png [--degree 0..100] [--reference-manifest manifest.json] [--report EXPORT.json] [--ort-library libonnxruntime.so] [--slider-dir DIR]");
+            println!(
+                "retouch_endpoint --preset {choices} --model MODEL.onnx --input CROP.png \
+                 --output OUT.png [--degree 0..100] [--ort-library libonnxruntime.so] \
+                 [--slider-dir DIR]\n\
+                 CPU inference on an unmasked JPEG/PNG crop. Use the matching model for each preset.\n\
+                 --report and --reference-manifest are accepted as metadata only."
+            );
             return Ok(());
         }
         ensure!(["--preset","--model","--input","--output","--degree","--reference-manifest","--report","--ort-library","--slider-dir"].contains(&key.as_str()), "unknown flag {key}");
@@ -40,7 +54,11 @@ fn main() -> Result<()> {
         ensure!(flags.insert(key.clone(), value).is_none(), "duplicate flag {key}");
     }
     let required = |key: &str| flags.get(key).with_context(|| format!("required {key}; see --help"));
-    let preset = RetouchPreset::parse(required("--preset")?)?;
+    let key = required("--preset")?;
+    let preset = RGB_ENDPOINTS
+        .into_iter()
+        .find(|preset| preset.key() == key)
+        .with_context(|| format!("unsupported unmasked RGB preset '{key}', expected {choices}"))?;
     let degree: f32 = flags.get("--degree").map(String::as_str).unwrap_or("100").parse()?;
     ensure!(degree.is_finite() && (0.0..=100.0).contains(&degree), "degree must be finite in [0,100]");
     let input_path = PathBuf::from(required("--input")?);

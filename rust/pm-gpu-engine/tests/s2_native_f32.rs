@@ -1,4 +1,4 @@
-//! Independent S2 F32 factory contracts and real production-expression Halide JIT parity.
+//! S2 F32 factory contracts and saved reference comparisons.
 use pm_gpu_engine::{passes::s2_denoise_dehaze::DenoiseDehazePass, GpuContext};
 #[path = "s2_native_f32/io.rs"]
 mod io;
@@ -41,7 +41,7 @@ fn gpu_factory_precision_formats_alias_halo_and_budget() {
 }
 
 #[test]
-#[ignore = "requires exact production Halide JIT fixtures and selected GPU"]
+#[ignore = "requires saved S2 source, control and reference fixtures and a selected GPU"]
 fn gpu_matches_real_native_s2_float_and_original_mapped_gates() {
     let ctx = GpuContext::new().unwrap();
     native::run(&ctx);

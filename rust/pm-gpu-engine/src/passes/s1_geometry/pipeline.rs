@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::*;
 fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -88,31 +89,22 @@ impl GeometryPass {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("S1 complete geometry"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let pipeline = compute::pipeline(
+            device, &shader, Some(&pipeline_layout),
+            "S1 complete geometry", "main", cache,
+        );
         // Infer filtering only for the source/sampler pair used by textureSampleLevel.
-        let label = Some("S1 222 Catmull9 linear clamp");
-        assert_eq!(source.matches("bilinear(tap)").count(), 1);
+        let label = "S1 222 Catmull9 linear clamp";
+        let filtered = crate::passes::shader_source::slot(&source, "catmull-tap")
+            .expect("S1 Catmull9 tap")
+            .bind("filtered_tap(tap)");
         let linear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label,
-            source: wgpu::ShaderSource::Wgsl(source.replace("bilinear(tap)", "filtered_tap(tap)").into()),
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(filtered.into()),
         });
-        let catmull9_linear = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label,
-            layout: None,
-            module: &linear_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let catmull9_linear = compute::pipeline(device, &linear_shader, None, label, "main", cache);
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label,
+            label: Some(label),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,

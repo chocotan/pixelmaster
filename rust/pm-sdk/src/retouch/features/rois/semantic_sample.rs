@@ -63,6 +63,10 @@ impl Context {
         self.makeup_protect && !self.makeup_proxy.is_empty()
     }
 
+    pub(in crate::retouch) fn is_beard_protect_enabled(&self) -> bool {
+        !self.beard_proxy.is_empty()
+    }
+
     fn proxy_xy(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let a = &self.analysis;
         [
@@ -115,6 +119,13 @@ impl Context {
         let pw = self.analysis.proxy_width as usize;
         let ph = self.analysis.proxy_height as usize;
         bilinear(mx, my, pw, ph, |px, py| self.makeup_proxy[py * pw + px])
+    }
+
+    pub(in crate::retouch) fn beard_protection(&self, x: f64, y: f64) -> f32 {
+        if !self.is_beard_protect_enabled() {
+            return 0.;
+        }
+        self.semantic_point(x, y).interpolate(|i| f32::from(self.beard_proxy[i]) / 255.)
     }
 
     pub(in crate::retouch::features) fn allowed(&self, x: f64, y: f64, roi: Roi) -> f32 {
@@ -272,7 +283,7 @@ impl SemanticPoint<'_> {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(in crate::retouch::features) fn makeup_protection(&self) -> f32 {
         if self.context.is_makeup_protect_enabled() {
             self.interpolate(|p| self.context.makeup_proxy[p])

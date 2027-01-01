@@ -4,7 +4,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, RgbaImage};
 use pm_render_contract::semantics::LocalToneSemantic;
-use pm_sdk::{BgModify, ExportOptions, ModifyPlane, Recipe};
+use pm_sdk::{BgModify, ModifyPlane, Recipe};
 use serde_json::json;
 use std::path::Path;
 
@@ -215,16 +215,7 @@ fn portrait(out: &Path) -> Result<()> {
         json!({"excluded":excluded==base,"restored":restored==full}),
     )?;
     let path = out.join("full.png");
-    s.export(
-        &recipe,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let export = image::open(&path)?.to_rgba8();
+    let export = qa::export_png(&mut s, &recipe, &path)?;
     let native = qa::preview(&mut s, &recipe, a.source_width.max(a.source_height))?;
     ensure!(
         export.dimensions() == (a.source_width, a.source_height)

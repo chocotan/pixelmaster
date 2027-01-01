@@ -1,5 +1,6 @@
 //! GPU X-Trans Greycard pipeline (`[1, 1, 672, 672]` Anscombe VST -> `[1, 3, 672, 672]` -> 64px smoothstep feather & 3x3 clip blend).
 
+use crate::passes::compute;
 use bytemuck::{Pod, Zeroable};
 
 pub const XTRANS_TILE_EDGE: u32 = 672;
@@ -32,14 +33,7 @@ impl XTransDenoisePass {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache,
-            })
+            compute::pipeline(device, &module, None, label, "main", cache)
         };
         Self {
             prepare: mk("aux_raw_xtrans_prepare", PREPARE_WGSL),

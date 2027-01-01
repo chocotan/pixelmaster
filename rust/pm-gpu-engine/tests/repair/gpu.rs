@@ -7,7 +7,6 @@ use pm_render_contract::{build_inpaint_bundle_with_flags, InpaintBundlePatch};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 fn fixture(
@@ -133,10 +132,8 @@ fn readback(ctx: &GpuContext, buffer: &wgpu::Buffer, bytes: u64) -> Vec<u8> {
     bytes
 }
 #[test]
-#[ignore = "real GPU + existing CPU AOT; run ml/tools/verify_wgpu_repair.sh PM_GPU_INDEX=0 single-thread"]
-fn native_aot_parity_and_transaction_guards() {
-    let reference =
-        std::env::var_os("PM_REPAIR_REFERENCE").expect("run ml/tools/verify_wgpu_repair.sh");
+#[ignore = "selected GPU and saved repair references in PM_REPAIR_QA"]
+fn saved_repair_parity_and_transaction_guards() {
     let qa = std::env::var_os("PM_REPAIR_QA")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -185,15 +182,6 @@ fn native_aot_parity_and_transaction_guards() {
         let source = LinearSource::new(cases::EPOCH, c.width, c.height, &c.source).unwrap();
         let prefix = qa.join(&c.name);
         fixture(&prefix, &c, &p, &atlas);
-        assert!(
-            Command::new(&reference)
-                .arg(&prefix)
-                .status()
-                .unwrap()
-                .success(),
-            "reference {}",
-            c.name
-        );
         let mut pool = TexturePool::new(DEFAULT_TEXTURE_BUDGET);
         pool.reserve_sidecars(plan.total_bytes - plan.readback_bytes)
             .unwrap();
@@ -346,6 +334,6 @@ fn native_aot_parity_and_transaction_guards() {
         reports.push(format!("{{\"name\":\"{}\",\"max_lsb\":{max},\"psnr_db\":{psnr},\"score_max_abs\":{score_error},\"tracked_bytes\":{},\"width\":{},\"height\":{},\"kind\":{}}}",c.name,plan.total_bytes,p.output_extent()[0],p.output_extent()[1],p.uniforms().operation[3]));
         assert_eq!(source.epoch(), cases::EPOCH);
     }
-    fs::write(qa.join("report.json"),format!("{{\"component_only\":true,\"reference\":\"existing CPU Halide AOT\",\"sdr_psnr_gate\":54,\"neutral_psnr_gate\":65,\"max_lsb_gate\":1,\"peak_fixture_tracked_bytes\":{peak},\"cases\":[{}]}}\n",reports.join(","))).unwrap();
+    fs::write(qa.join("report.json"),format!("{{\"component_only\":true,\"reference\":\"saved repair reference fixtures\",\"sdr_psnr_gate\":54,\"neutral_psnr_gate\":65,\"max_lsb_gate\":1,\"peak_fixture_tracked_bytes\":{peak},\"cases\":[{}]}}\n",reports.join(","))).unwrap();
     fs::write(qa.join("adapter.txt"), format!("{:?}\n", ctx.identity)).unwrap();
 }

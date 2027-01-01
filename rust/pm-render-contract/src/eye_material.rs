@@ -5,6 +5,21 @@ use crate::semantics::PERSON_SLOTS;
 pub const EYE_MATERIAL_VERSION: u32 = 1;
 pub const EYELIGHT_MAX_EYES: usize = 2 * PERSON_SLOTS;
 
+/// A texture transform in the material's eye order, before display mirroring.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EyeTransform {
+    pub rotation: f32,
+    pub offset: [f32; 2],
+    pub mirror: bool,
+}
+
+impl EyeTransform {
+    fn valid(self) -> bool {
+        (-180.0..=180.0).contains(&self.rotation)
+            && self.offset.iter().all(|v| (-100.0..=100.0).contains(v))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EyeMaterialParams {
     pub version: u32,
@@ -18,6 +33,8 @@ pub struct EyeMaterialParams {
     /// Horizontal and vertical controls in -100..=100.
     pub offset: [f32; 2],
     pub mirror: bool,
+    /// Add to the shared controls. A true mirror delta reverses the shared flip.
+    pub side_adjustments: [EyeTransform; 2],
 }
 
 impl Default for EyeMaterialParams {
@@ -30,11 +47,20 @@ impl Default for EyeMaterialParams {
             rotation: 0.0,
             offset: [0.0; 2],
             mirror: false,
+            side_adjustments: [EyeTransform::default(); 2],
         }
     }
 }
 
 impl EyeMaterialParams {
+    pub fn transforms(&self) -> [EyeTransform; 2] {
+        self.side_adjustments.map(|side| EyeTransform {
+            rotation: self.rotation + side.rotation,
+            offset: [self.offset[0] + side.offset[0], self.offset[1] + side.offset[1]],
+            mirror: self.mirror ^ side.mirror,
+        })
+    }
+
     pub fn active(&self) -> bool {
         self.preset != 0
             && self.amount > 0.0
@@ -55,6 +81,9 @@ impl EyeMaterialParams {
             || !self.offset.iter().all(|v| (-100.0..=100.0).contains(v))
         {
             return Err("invalid eyelight rotation or offset".into());
+        }
+        if !self.side_adjustments.into_iter().chain(self.transforms()).all(EyeTransform::valid) {
+            return Err("invalid per-eye rotation or offset".into());
         }
         Ok(())
     }

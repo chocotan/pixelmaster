@@ -1,33 +1,20 @@
 //! Native QYG V2.1 direct signed-RGB residual inference (`rgb_skin [1,4,640,512] -> signed_residual [1,3,640,512]`).
-use crate::session::standalone::{StandaloneTarget, TargetKey};
+use crate::session::{slots::TargetSession, standalone::StandaloneTarget};
 use anyhow::{ensure, Context, Result};
 use ort::{
     session::Session,
     value::{TensorElementType, TensorRef, ValueType},
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
+use std::path::{Path, PathBuf};
 
 pub const QYG_V21_HEIGHT: usize = 640;
 pub const QYG_V21_WIDTH: usize = 512;
 pub const QYG_V21_PIXELS: usize = QYG_V21_HEIGHT * QYG_V21_WIDTH;
 
-struct CachedSession {
-    stamp: [u8; 32],
-    target: TargetKey,
-    session: Session,
-}
-
-static SESSION: Mutex<Option<CachedSession>> = Mutex::new(None);
+static SESSION: TargetSession = TargetSession::new();
 
 pub fn provider_label() -> &'static str {
-    SESSION
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|c| c.target.label()))
-        .unwrap_or("Cpu")
+    SESSION.provider().unwrap_or("Cpu")
 }
 
 /// Resolve the installed `face_deoil.onnx` model path under `models_dir`.
@@ -51,10 +38,7 @@ pub fn installed_files(models_dir: &Path) -> Option<[PathBuf; 2]> {
 
 /// Unload the cached QYG V2.1 ORT session to reclaim CUDA/host memory when idle.
 pub fn unload_idle_session() -> bool {
-    if let Ok(mut guard) = SESSION.lock() {
-        return guard.take().is_some();
-    }
-    false
+    SESSION.unload_idle()
 }
 
 fn validate_io(session: &Session) -> Result<()> {
@@ -97,27 +81,7 @@ pub fn infer_on(
         "qyg_v21 expects 4x640x512 NCHW input"
     );
     let path = model_path(models_dir).context("face_deoil.onnx missing")?;
-    let mut slot = SESSION
-        .lock()
-        .map_err(|_| anyhow::anyhow!("qyg_v21 session lock poisoned"))?;
-    let stamp = pm_cache::FileStamp::from_path(&path)?.digest();
-    if slot
-        .as_ref()
-        .is_none_or(|c| c.stamp != stamp || c.target != target.key)
-    {
-        *slot = None;
-        let session = target.load(&path)?;
-        validate_io(&session)?;
-        ensure!(
-            pm_cache::FileStamp::from_path(&path)?.digest() == stamp,
-            "model changed during load"
-        );
-        *slot = Some(CachedSession {
-            stamp,
-            target: target.key.clone(),
-            session,
-        });
-    }
+    let mut slot = SESSION.acquire_on(&path, "qyg_v21", target, validate_io)?;
     let cached = slot.as_mut().context("missing qyg_v21 session")?;
     let value = TensorRef::from_array_view((
         [1, 4, QYG_V21_HEIGHT, QYG_V21_WIDTH],

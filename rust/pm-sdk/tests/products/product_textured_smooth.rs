@@ -4,7 +4,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -316,16 +316,7 @@ fn scene(out: &Path, name: &str, face: Rect, cheek: Rect, protected: &[Rect]) ->
         let native_base = qa::preview(&mut s, &recipe(0.), w.max(h))?;
         let preview = qa::preview(&mut s, &recipe(100.), w.max(h))?;
         let path = out.join("export.png");
-        s.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let export = image::open(path)?.into_rgba8();
+        let export = qa::export_png(&mut s, &recipe(100.), &path)?;
         preview_consistency(out, &base, &full, &native_base, &export, face)?;
         let mismatch = preview
             .pixels()

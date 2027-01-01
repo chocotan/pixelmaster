@@ -8,15 +8,26 @@ impl WgpuBackend {
         rgba: &[u8],
         active_face: f32,
     ) -> Result<()> {
+        self.set_selected_face_mask_with_exclusion(w, h, rgba, active_face, None)
+    }
+    pub(crate) fn set_selected_face_mask_with_exclusion(
+        &self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        active_face: f32,
+        exclusion: Option<&[u8]>,
+    ) -> Result<()> {
         let state = self.state()?;
         state
             .source
             .context("portrait masks require active source")?;
-        self.engine.set_selected_face_mask_rgba(
+        self.engine.set_selected_face_mask_with_exclusion(
             w,
             h,
             rgba,
             wgpu_params::portrait::active_face(active_face)?,
+            exclusion,
         )
     }
     pub fn set_face_hlf_data(
@@ -120,7 +131,7 @@ impl WgpuBackend {
         state.local_curves = candidate;
         Ok(())
     }
-    pub(super) fn publish_anchors(&self, faces: &[[[f32; 4]; 64]]) -> Result<()> {
+    pub(super) fn publish_anchors(&self, faces: &[AnchorTable]) -> Result<()> {
         let state = self.state()?;
         state.source.context("geometry requires source")?;
         self.engine.set_geometry_anchors(faces)

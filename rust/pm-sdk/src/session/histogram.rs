@@ -88,15 +88,8 @@ impl Session {
 
         let hist_started = Instant::now();
         let params = self.prepare_recipe(recipe, false)?;
-        let hist_native =
-            retouch::without_retouch_model_params(params, true, true, true, true);
-        let hist_hp = pipeline::backend_params(
-            self,
-            &crate::masks::strip_halide_vertical_stretch_if_pose(
-                self.doc.analysis.as_deref(),
-                &hist_native,
-            ),
-        );
+        let hist_native = retouch::without_retouch_model_params(params, |_| true);
+        let hist_hp = pipeline::backend_params(self, &hist_native);
         pipeline::apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
         let (full_w, full_h) = self
             .engine

@@ -1,4 +1,5 @@
-use super::{validation, MakeupBoundary, MakeupDomain, MakeupNode};
+use crate::passes::compute;
+use super::{validation, MakeupBoundary, MakeupDomain, MakeupMasks, MakeupNode, MakeupResources};
 use crate::GpuContext;
 use anyhow::{ensure, Result};
 use std::borrow::Cow;
@@ -24,6 +25,11 @@ pub fn shader_source() -> &'static str {
 pub fn production_shader_source(boundary: MakeupBoundary) -> String {
     production_shader_from_components(boundary, shader_source())
 }
+
+const DISPLAY_DOMAIN: &str = r#"@group(0) @binding(1) var output:texture_storage_2d<rgba32float,write>;
+fn input_display(v:vec3f)->vec3f {return clamp(clean(v),vec3f(0.),vec3f(1.));}
+fn output_rgb(rgb:vec3f,original:vec3f)->vec3f {return clamp(clean(rgb),vec3f(0.),vec3f(1.));}"#;
+
 /// Pure composition hook: callers can validate the exact components loaded from disk.
 pub fn production_shader_from_components(boundary: MakeupBoundary, components: &str) -> String {
     let with_abi: Cow<'_, str> = if components.starts_with(SHARED_ABI_WGSL) {
@@ -34,19 +40,52 @@ pub fn production_shader_from_components(boundary: MakeupBoundary, components: &
     if boundary.domain() == MakeupDomain::LegacyLinear {
         return crate::passes::precision::nearest_even_fp16(&with_abi, "output");
     }
-    with_abi
-        .replace("texture_storage_2d<rgba16float,write>", "texture_storage_2d<rgba32float,write>")
-        .replace("fn input_display(v:vec3f)->vec3f {return gamma(v);}",
-                 "fn input_display(v:vec3f)->vec3f {return clamp(clean(v),vec3f(0.),vec3f(1.));}")
-        .replace("    let value=linear(clamp(clean(rgb),vec3f(0.),vec3f(1.)))+max(original-1.,vec3f(0.));\n    return max(clean(value),vec3f(0.));",
-                 "    return clamp(clean(rgb),vec3f(0.),vec3f(1.));")
+    crate::passes::shader_source::slot(&with_abi, "s6-domain")
+        .expect("S6 display domain")
+        .bind(DISPLAY_DOMAIN)
 }
 /// Entry-point order of `Pipelines::stages`.
+pub(super) const STAGE_ENTRIES: [&str; 3] = ["main", "probe_before_red", "probe_after_red"];
 pub(super) const STAGE_MAIN: usize = 0;
 pub(super) const STAGE_BEFORE_RED: usize = 1;
 pub(super) const STAGE_AFTER_RED: usize = 2;
+
+/// Both output domains use the same slots. The two diagnostic stages write
+/// their checkpoint at 21 and omit the contour asset.
+pub(super) fn stage_views(
+    stage: usize,
+    input: &wgpu::Texture,
+    output: &wgpu::Texture,
+    geometry: &wgpu::Texture,
+    resources: &MakeupResources<'_>,
+) -> Vec<(u32, wgpu::TextureView)> {
+    match stage {
+        STAGE_BEFORE_RED | STAGE_AFTER_RED => compute::texture_views(&[
+            (0, input), (2, geometry), (6, resources.curves), (21, output),
+        ]),
+        _ => compute::texture_views(&[
+            (0, input), (1, output), (2, geometry), (6, resources.curves), (7, resources.contour),
+        ]),
+    }
+}
+
+pub(super) fn stage_buffers<'a>(
+    uniform: &'a wgpu::Buffer,
+    masks: MakeupMasks<'a>,
+    highlights: &'a wgpu::Buffer,
+    luts: &'a wgpu::Buffer,
+) -> [wgpu::BindGroupEntry<'a>; 5] {
+    [
+        wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
+        wgpu::BindGroupEntry { binding: 4, resource: masks.face.binding() },
+        wgpu::BindGroupEntry { binding: 5, resource: masks.semantics.unwrap_or(masks.face).binding() },
+        wgpu::BindGroupEntry { binding: 9, resource: highlights.as_entire_binding() },
+        wgpu::BindGroupEntry { binding: 10, resource: luts.as_entire_binding() },
+    ]
+}
+
 pub struct Pipelines {
-    stages: [wgpu::ComputePipeline; 3],
+    stages: [wgpu::ComputePipeline; STAGE_ENTRIES.len()],
     domain: MakeupDomain,
 }
 impl Pipelines {
@@ -58,21 +97,7 @@ impl Pipelines {
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
             let cache = context.pipeline_cache();
-            Ok([
-                "main",
-                "probe_before_red",
-                "probe_after_red",
-            ]
-            .map(|entry| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache,
-                })
-            }))
+            Ok(STAGE_ENTRIES.map(|entry| compute::entry_pipeline(device, &module, entry, cache)))
         })?;
         context.mark_pipeline_cache_dirty();
         Ok(Self {
@@ -175,61 +200,24 @@ impl Pipelines {
             node.packed.eyes[0] > 0.,
             node.packed.face[1] > 0.001,
         );
-        let sampled = match finish {
-            STAGE_BEFORE_RED | STAGE_AFTER_RED => vec![
-                (0, input),
-                (2, geometry),
-                (6, r.curves),
-                (21, output),
-            ],
-            _ => vec![
-                (0, input),
-                (1, output),
-                (2, geometry),
-                (6, r.curves),
-                (7, r.contour),
-            ],
-        };
-        let views: Vec<_> = sampled
-            .iter()
-            .map(|(slot, t)| (*slot, t.create_view(&Default::default())))
-            .collect();
-        let mut entries: Vec<_> = views
-            .iter()
-            .map(|(slot, view)| wgpu::BindGroupEntry {
-                binding: *slot,
-                resource: wgpu::BindingResource::TextureView(view),
-            })
-            .collect();
-        entries.extend([
-            wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: masks.face.binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: masks.semantics.unwrap_or(masks.face).binding() },
-            wgpu::BindGroupEntry { binding: 9, resource: highlights.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 10, resource: luts.buffer.as_entire_binding() },
-        ]);
+        let views = stage_views(finish, input, output, geometry, r);
+        let mut entries: Vec<_> = compute::texture_entries(&views).collect();
+        entries.extend(stage_buffers(&uniform, masks, &highlights, luts.buffer));
         if finish == STAGE_MAIN {
             entries.extend(node.eyelight.as_ref().unwrap().entries());
         }
-        let layout = self.stages[finish].get_bind_group_layout(0);
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("S6 stage resources"),
-            layout: &layout,
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(
-                [
-                    "S6 ordered display beauty",
-                    "S6 pre-quantization checkpoint",
-                    "S6 post-quantization checkpoint",
-                ][finish],
-            ),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.stages[finish]);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+        let group = compute::bind_group(
+            device, &self.stages[finish], Some("S6 stage resources"), &entries,
+        );
+        let label = [
+            "S6 ordered display beauty",
+            "S6 pre-quantization checkpoint",
+            "S6 post-quantization checkpoint",
+        ][finish];
+        compute::dispatch(
+            encoder, &self.stages[finish], &group, Some(label),
+            compute::groups_8x8(extent),
+        );
         Ok(())
     }
 }

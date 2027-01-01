@@ -164,7 +164,6 @@ fn render_viewport_unified_path_handles_tiling_pan_overscan_and_never_wipes_glob
             compute_capability_minor: 0,
             cuda_driver_api_version: 0,
             nvidia_kernel_driver: String::new(),
-            halide_target: String::new(),
             ptx_target: String::new(),
             platform_name: String::new(),
             platform_vendor: String::new(),

@@ -23,7 +23,7 @@ pub(super) fn render_preset_card(
     let id = entry.id();
     let preset = entry.preset();
     let width = ui.available_width();
-    let height = 48.;
+    let height = if entry.is_builtin() { 40. } else { 48. };
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
 
     // Reserve right-hand non-overlapping action hitboxes (Favorite star + More menu).
@@ -44,6 +44,14 @@ pub(super) fn render_preset_card(
             Sense::click(),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
+    main_resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            active,
+            tr_str(&preset.name).as_ref(),
+        )
+    });
     let card_hovered = ui.rect_contains_pointer(rect);
 
     let bg = if active {
@@ -98,14 +106,14 @@ pub(super) fn render_preset_card(
     // Push per-card ID scope so `p.icon_button` (and popup IDs) never collide across cards.
     ui.push_id(&id, |ui| {
         // Favorite toggle button (always visible if favorited or hovered).
+        let favorite_label = if favorite { tr("取消收藏") } else { tr("收藏预设") };
         let fav_resp = ui
             .interact(fav_rect, ui.id().with("preset-fav"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(if favorite {
-                tr("取消收藏")
-            } else {
-                tr("收藏预设")
-            });
+            .on_hover_text(favorite_label);
+        fav_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), favorite_label)
+        });
         if favorite || card_hovered || fav_resp.hovered() {
             let star_color = if favorite {
                 p.gold
@@ -208,9 +216,19 @@ fn paint_card_text(
     favorite_left: f32,
 ) {
     let preset = entry.preset();
-    // Scope tag + Name + Subtitle
     let text_left = swatch_right + 9.;
     let text_right = favorite_left - 4.;
+    if entry.is_builtin() {
+        let name_rect = rect.with_min_x(text_left).with_max_x(text_right);
+        truncate(
+            ui,
+            name_rect,
+            tr_str(&preset.name).as_ref(),
+            FontId::proportional(12.5),
+            if active { p.accent } else { p.text },
+        );
+        return;
+    }
     let tag = if preset.has_color() && preset.has_beauty() {
         (tr("全能"), p.accent)
     } else if preset.has_beauty() {

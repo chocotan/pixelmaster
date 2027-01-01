@@ -13,135 +13,16 @@
 use super::affine::Affine2x3;
 use super::*;
 use crate::masks::hlf::fill_polygon_u8;
+use crate::retouch::dsp::morphology::{dilate_box_u8, erode_box_u8};
 use anyhow::ensure;
 use pm_ai::cw_v6::{self, CW_V6_H_SHORT, CW_V6_H_TALL, CW_V6_W};
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
-use sha2::{Digest, Sha256};
+
+mod projection;
+mod source_mip;
 
 const TEMPLATE_SHA: &str = "a70b1f67f9e89d48190644fe0b711c786e89fef56aa443caaba9b6ee371e978e";
 const VIS_IDX: [usize; 12] = [73, 75, 77, 78, 79, 81, 83, 85, 87, 89, 91, 93];
-
-type Points194 = [[f32; 2]; 194];
-
-fn digest_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn load_template(dir: &Path) -> Result<Points194> {
-    let path = cw_v6::template_path(dir).context("missing CW v6 LM194 template")?;
-    let raw = fs::read(&path)?;
-    ensure!(
-        raw.len() == 194 * 8 && digest_hex(&raw) == TEMPLATE_SHA,
-        "CW v6 requires pinned LiplineV0 194 template ({})",
-        path.display()
-    );
-    let mut pts = [[0.0_f32; 2]; 194];
-    for (v, bytes) in pts.iter_mut().flatten().zip(raw.chunks_exact(4)) {
-        *v = f32::from_le_bytes(bytes.try_into().unwrap());
-    }
-    ensure!(
-        pts.iter().flatten().all(|v| v.is_finite()),
-        "CW v6 non-finite template"
-    );
-    Ok(pts)
-}
-
-fn fit_similarity(src: &Points194, dst: &Points194, mirrored: bool) -> Result<Affine2x3> {
-    // LM194 indices retain their source-side identity. Undo the reflection
-    // for the fit and fold it into the affine used for both image warps.
-    let sign = if mirrored { -1.0 } else { 1.0 };
-    let mean = |p: &Points194, c: usize| {
-        p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.0
-    };
-    let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
-    let (mut xx, mut yy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0);
-    for (s, t) in src.iter().zip(dst) {
-        let (x, y) = (sign * (f64::from(s[0]) - sx), f64::from(s[1]) - sy);
-        let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
-        xx += x * x;
-        yy += y * y;
-        dot += x * u + y * v;
-        cross += x * v - y * u;
-    }
-    let var = xx + yy;
-    ensure!(var > 1e-8, "CW v6 degenerate 194 landmarks");
-    let (a, b) = (dot / var, cross / var);
-    let det = a * a + b * b;
-    ensure!(det.is_finite() && det > 1e-12, "CW v6 singular similarity");
-    let tx = dx - sign * a * sx + b * sy;
-    let ty = dy - sign * b * sx - a * sy;
-    Ok(Affine2x3 {
-        m: [[sign * a, -b, tx], [sign * b, a, ty]],
-    })
-}
-
-/// Grayscale `k x k` square dilation (`cv2.dilate(src, ones((k, k)))`).
-fn dilate_box_u8(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
-    let mut tmp = vec![0u8; w * h];
-    tmp.par_chunks_exact_mut(w)
-        .zip(src.par_chunks_exact(w))
-        .for_each(|(d, s)| {
-            for x in 0..w {
-                let lo = x.saturating_sub(r);
-                let hi = (x + r).min(w - 1);
-                let mut m = 0u8;
-                for &v in &s[lo..=hi] {
-                    if v > m {
-                        m = v;
-                    }
-                }
-                d[x] = m;
-            }
-        });
-    let mut out = vec![0u8; w * h];
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let lo = y.saturating_sub(r);
-        let hi = (y + r).min(h - 1);
-        for py in lo..=hi {
-            let s = &tmp[py * w..(py + 1) * w];
-            for x in 0..w {
-                if s[x] > row[x] {
-                    row[x] = s[x];
-                }
-            }
-        }
-    });
-    out
-}
-
-/// Grayscale `k x k` square erosion (`cv2.erode(src, ones((k, k)))`).
-fn erode_box_u8(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
-    let mut tmp = vec![255u8; w * h];
-    tmp.par_chunks_exact_mut(w)
-        .zip(src.par_chunks_exact(w))
-        .for_each(|(d, s)| {
-            for x in 0..w {
-                let lo = x.saturating_sub(r);
-                let hi = (x + r).min(w - 1);
-                let mut m = 255u8;
-                for &v in &s[lo..=hi] {
-                    if v < m {
-                        m = v;
-                    }
-                }
-                d[x] = m;
-            }
-        });
-    let mut out = vec![255u8; w * h];
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let lo = y.saturating_sub(r);
-        let hi = (y + r).min(h - 1);
-        for py in lo..=hi {
-            let s = &tmp[py * w..(py + 1) * w];
-            for x in 0..w {
-                if s[x] < row[x] {
-                    row[x] = s[x];
-                }
-            }
-        }
-    });
-    out
-}
 
 fn morph_close_5x5_u8(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     let d = dilate_box_u8(src, w, h, 2);
@@ -162,84 +43,6 @@ pub(in crate::retouch) struct CwV6 {
     full: [u32; 2],
     source_mip_axes: Option<[bool; 2]>,
     applied_degree: Option<u32>,
-}
-
-// S0 halves the source, repeating odd edges at each level. S1 then samples
-// that mip bilinearly. Keep the grid anchored at the source edge, including
-// when the crop reverses one of the axes. Outside the ROI the delta is zero.
-fn mip_taps(
-    source: u32,
-    target: u32,
-    mip: u32,
-    reverse: bool,
-    [lo, hi]: [u32; 2],
-) -> Vec<(usize, Vec<(usize, f32)>)> {
-    let step = 1 << mip;
-    let size = source.div_ceil(step);
-    let mut axis = Vec::new();
-    for i in 0..target {
-        let u = if reverse { target - 1 - i } else { i };
-        let p = ((u as f64 + 0.5) * size as f64 / target as f64 - 0.5)
-            .clamp(0.0, (size - 1) as f64);
-        let j = p.floor() as u32;
-        let t = (p - p.floor()) as f32;
-        let mut taps = Vec::new();
-        for (k, weight) in [(j, 1.0 - t), ((j + 1).min(size - 1), t)] {
-            let start = k * step;
-            let end = (start + step).min(source);
-            let (l, r) = if reverse { (source - end, source - start) } else { (start, end) };
-            if weight == 0.0 || l >= hi || r <= lo {
-                continue;
-            }
-            for offset in 0..step {
-                let mut x = start + offset;
-                if x >= source {
-                    x = k;
-                    for level in (0..mip).rev() {
-                        x = (x * 2 + ((offset >> level) & 1)).min(source.div_ceil(1 << level) - 1);
-                    }
-                }
-                if reverse {
-                    x = source - 1 - x;
-                }
-                if (lo..hi).contains(&x) {
-                    taps.push(((x - lo) as usize, weight / step as f32));
-                }
-            }
-        }
-        if !taps.is_empty() {
-            axis.push((i as usize, taps));
-        }
-    }
-    axis
-}
-
-fn project_source_mip(face: &FaceCwV6, full: [u32; 2], frame: &mut Frame, reversed: [bool; 2]) {
-    let [l, t, r, b] = face.rect;
-    let cols = mip_taps(full[0], frame.width, frame.mip, reversed[0], [l, r]);
-    let rows = mip_taps(full[1], frame.height, frame.mip, reversed[1], [t, b]);
-    let lin: [f32; 256] = std::array::from_fn(|i| pm_engine::srgb_to_linear(i as f32 / 255.0));
-    for (y, ys) in rows {
-        for (x, xs) in &cols {
-            let mut delta = [0.0; 3];
-            for &(iy, wy) in &ys {
-                for &(ix, wx) in xs {
-                    let i = (iy * (r - l) as usize + ix) * 3;
-                    for (c, channel) in delta.iter_mut().enumerate() {
-                        let src = lin[face.roi_src[i + c] as usize];
-                        let dst = lin[face.out_roi[i + c] as usize];
-                        *channel += (dst - src) * (wx * wy);
-                    }
-                }
-            }
-            for (c, d) in delta.into_iter().enumerate() {
-                if d != 0.0 {
-                    let value = &mut frame.rgba[(y * frame.width as usize + x) * 4 + c];
-                    *value = (pm_engine::linear_to_srgb(lin[*value as usize] + d) * 255.0).round() as u8;
-                }
-            }
-        }
-    }
 }
 
 impl CwV6 {
@@ -290,7 +93,12 @@ impl CwV6 {
             full.0 > 0 && full.1 > 0 && ctx.canvas.0 > 0 && ctx.canvas.1 > 0,
             "CW v6 requires nonempty native and semantic canvases"
         );
-        let tpl = load_template(dir)?;
+        let tpl = affine::load_template(
+            cw_v6::template_path(dir),
+            TEMPLATE_SHA,
+            "missing CW v6 LM194 template",
+            "CW v6 requires pinned LiplineV0 194 template",
+        )?;
         let orientation = ctx.orientation();
         // A reversed pixel centre maps to N-1-x, but a half-open ROI boundary
         // maps to N-x. Carry that one-pixel offset before clipping the bounds.
@@ -329,35 +137,18 @@ impl CwV6 {
                 continue;
             };
 
-            let mut pts: Points194 = [[0.0_f32; 2]; 194];
-            if ctx.geometry.is_identity() {
-                for i in 0..194 {
-                    pts[i] = [lm194[i][0] * sx, lm194[i][1] * sy];
-                }
-            } else {
-                let mut ok = true;
-                for i in 0..194 {
-                    if let Ok((u, v)) =
-                        ctx.geometry.source_to_output_norm(lm194[i][0] + 0.5, lm194[i][1] + 0.5)
-                    {
-                        pts[i] = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-            }
+            let Ok(pts) = affine::projected_lm194(ctx, full, [sx, sy], lm194) else {
+                continue;
+            };
             if !pts.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
 
-            let Ok(m_align) = fit_similarity(&pts, &tpl, orientation.mirrored()) else {
+            let Ok(fit) = affine::fit_horizontal(&pts, &tpl, orientation.mirrored(), "CW v6") else {
                 continue;
             };
-            let Some(m_inv) = m_align.try_inverse() else {
+            let m_align = fit.into_affine();
+            let Some(m_inv) = affine::inverse_lip_or_neck(m_align) else {
                 continue;
             };
 
@@ -423,7 +214,7 @@ impl CwV6 {
                 ],
             };
             let m_crop = t_pat.compose(&m_align.compose(&t_src));
-            let Some(m_crop_inv) = m_crop.try_inverse() else {
+            let Some(m_crop_inv) = affine::inverse_lip_or_neck(m_crop) else {
                 continue;
             };
 
@@ -664,396 +455,6 @@ impl CwV6 {
             applied_degree: Some(1.0_f32.to_bits()),
         }
     }
-
-    /// Build exact native-ROI signed deltas (in u8 units, matching [`Self::apply`] rounding)
-    /// for HD high-pass restoration under L3 grading or mixed-stage compositing.
-    pub(in crate::retouch) fn hd_face_deltas(&self, degree_01: f32) -> Vec<([u32; 4], Arc<[f32]>)> {
-        let strength = degree_01.clamp(0.0, 1.0);
-        let mut out = Vec::new();
-        for f in &self.faces {
-            let f_strength = strength * f.role_scale;
-            if f_strength <= 0.005 {
-                continue;
-            }
-            let mut any_nonzero = false;
-            let mut delta_u8 = vec![0.0_f32; f.roi_src.len()];
-            for (i, dst) in delta_u8.iter_mut().enumerate() {
-                let s = i32::from(f.roi_src[i]);
-                let out_u8 = (s as f32 + f.delta_roi[i] * f_strength)
-                    .round_ties_even()
-                    .clamp(0.0, 255.0) as i32;
-                let d = (out_u8 - s) as f32;
-                if d != 0.0 {
-                    any_nonzero = true;
-                    *dst = d;
-                }
-            }
-            if any_nonzero {
-                out.push((f.rect, Arc::from(delta_u8)));
-            }
-        }
-        out
-    }
-
-    /// Sample a native-ROI signed delta buffer (`rw * rh * 3`, u8 units) at global canvas pixel
-    /// `(gx, gy)` on `canvas`, using exact fractional area integration when downsampling
-    /// (`sx > 1.001 || sy > 1.001`) and bilinear interpolation at 1:1 or upsampling.
-    pub(in crate::retouch) fn sample_rect_delta_f32(
-        delta_u8: &[f32],
-        rect: [u32; 4],
-        full: [u32; 2],
-        canvas: [u32; 2],
-        gx: u32,
-        gy: u32,
-    ) -> [f32; 3] {
-        let [l, t, r, b] = rect;
-        let rw = r.saturating_sub(l) as usize;
-        let rh = b.saturating_sub(t) as usize;
-        if rw == 0 || rh == 0 || canvas[0] == 0 || canvas[1] == 0 {
-            return [0.0; 3];
-        }
-        let sx = full[0] as f64 / canvas[0] as f64;
-        let sy = full[1] as f64 / canvas[1] as f64;
-        if sx > 1.001 || sy > 1.001 {
-            let x_src0 = gx as f64 * sx - l as f64;
-            let x_src1 = x_src0 + sx;
-            let y_src0 = gy as f64 * sy - t as f64;
-            let y_src1 = y_src0 + sy;
-            if x_src1 <= 0.0 || x_src0 >= rw as f64 || y_src1 <= 0.0 || y_src0 >= rh as f64 {
-                return [0.0; 3];
-            }
-            let ix0 = x_src0.max(0.0).floor() as usize;
-            let ix1 = (x_src1.min(rw as f64).ceil() as usize).min(rw);
-            let iy0 = y_src0.max(0.0).floor() as usize;
-            let iy1 = (y_src1.min(rh as f64).ceil() as usize).min(rh);
-            let mut sum = [0.0_f64; 3];
-            for py in iy0..iy1 {
-                let wy = (y_src1.min(py as f64 + 1.0) - y_src0.max(py as f64)).max(0.0);
-                if wy <= 0.0 {
-                    continue;
-                }
-                let row = py * rw;
-                for px in ix0..ix1 {
-                    let wx = (x_src1.min(px as f64 + 1.0) - x_src0.max(px as f64)).max(0.0);
-                    if wx <= 0.0 {
-                        continue;
-                    }
-                    let w = wy * wx;
-                    let k = (row + px) * 3;
-                    sum[0] += w * f64::from(delta_u8[k]);
-                    sum[1] += w * f64::from(delta_u8[k + 1]);
-                    sum[2] += w * f64::from(delta_u8[k + 2]);
-                }
-            }
-            let inv_area = 1.0 / (sx * sy);
-            [
-                (sum[0] * inv_area) as f32,
-                (sum[1] * inv_area) as f32,
-                (sum[2] * inv_area) as f32,
-            ]
-        } else {
-            let px = (gx as f64 + 0.5) * sx - 0.5 - l as f64;
-            let py = (gy as f64 + 0.5) * sy - 0.5 - t as f64;
-            sample_delta_bilinear(rw, rh, px, py, |ix, iy, c| {
-                f64::from(delta_u8[(iy * rw + ix) * 3 + c])
-            })
-            .map(|v| v as f32)
-        }
-    }
-
-    pub(in crate::retouch) fn project(
-        &self,
-        frame: &mut Frame,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        ensure!(canvas[0] > 0 && canvas[1] > 0, "empty CW v6 canvas");
-        let (fw, fh) = (frame.width as usize, frame.height as usize);
-        let sx = self.full[0] as f64 / canvas[0] as f64;
-        let sy = self.full[1] as f64 / canvas[1] as f64;
-        let downsample = sx > 1.001 || sy > 1.001;
-        let inv_area = 1.0 / (sx * sy);
-        for f in &self.faces {
-            cancel.check()?;
-            // A native-frame area average has the wrong phase when composited
-            // over the preview pyramid. Keep ROI/export and cropped paths intact.
-            if downsample && canvas == [frame.width, frame.height] && origin == [0, 0] {
-                if let Some(axes) = self.source_mip_axes {
-                    project_source_mip(f, self.full, frame, axes);
-                    continue;
-                }
-            }
-            let [l, t, r, b] = f.rect;
-            let (rw, rh) = ((r - l) as usize, (b - t) as usize);
-            if rw == 0 || rh == 0 {
-                continue;
-            }
-            let (x0, x1, y0, y1) = if downsample {
-                (
-                    ((l as f64 / sx).floor() as isize - origin[0] as isize).clamp(0, fw as isize) as usize,
-                    ((r as f64 / sx).ceil() as isize - origin[0] as isize).clamp(0, fw as isize) as usize,
-                    ((t as f64 / sy).floor() as isize - origin[1] as isize).clamp(0, fh as isize) as usize,
-                    ((b as f64 / sy).ceil() as isize - origin[1] as isize).clamp(0, fh as isize) as usize,
-                )
-            } else {
-                (
-                    (((l as f64 - 0.5) / sx - 0.5).floor() as isize - origin[0] as isize).clamp(0, fw as isize) as usize,
-                    (((r as f64 + 0.5) / sx + 0.5).ceil() as isize - origin[0] as isize).clamp(0, fw as isize) as usize,
-                    (((t as f64 - 0.5) / sy - 0.5).floor() as isize - origin[1] as isize).clamp(0, fh as isize) as usize,
-                    (((b as f64 + 0.5) / sy + 0.5).ceil() as isize - origin[1] as isize).clamp(0, fh as isize) as usize,
-                )
-            };
-            if x1 <= x0 || y1 <= y0 {
-                continue;
-            }
-            if downsample {
-                let x_cols: Vec<(usize, usize, usize, Vec<f64>)> = (x0..x1)
-                    .filter_map(|x| {
-                        let x_src0 = (origin[0] as f64 + x as f64) * sx - l as f64;
-                        let x_src1 = x_src0 + sx;
-                        if x_src1 <= 0.0 || x_src0 >= rw as f64 {
-                            return None;
-                        }
-                        let ix0 = x_src0.max(0.0).floor() as usize;
-                        let ix1 = (x_src1.min(rw as f64).ceil() as usize).min(rw);
-                        let wxs = (ix0..ix1)
-                            .map(|px| (x_src1.min(px as f64 + 1.0) - x_src0.max(px as f64)).max(0.0))
-                            .collect();
-                        Some((x, ix0, ix1, wxs))
-                    })
-                    .collect();
-                for y in y0..y1 {
-                    let y_src0 = (origin[1] as f64 + y as f64) * sy - t as f64;
-                    let y_src1 = y_src0 + sy;
-                    if y_src1 <= 0.0 || y_src0 >= rh as f64 {
-                        continue;
-                    }
-                    let iy0 = y_src0.max(0.0).floor() as usize;
-                    let iy1 = (y_src1.min(rh as f64).ceil() as usize).min(rh);
-                    let wys: Vec<f64> = (iy0..iy1)
-                        .map(|py| (y_src1.min(py as f64 + 1.0) - y_src0.max(py as f64)).max(0.0))
-                        .collect();
-                    let row_out = y * fw;
-                    for (x, ix0, ix1, wxs) in &x_cols {
-                        let mut sum = [0.0_f64; 3];
-                        for (yi, py) in (iy0..iy1).enumerate() {
-                            let wy = wys[yi];
-                            let src_row = py * rw;
-                            for (xi, px) in (*ix0..*ix1).enumerate() {
-                                let w = wy * wxs[xi];
-                                let src_k = (src_row + px) * 3;
-                                for c in 0..3 {
-                                    let d = f64::from(f.out_roi[src_k + c]) - f64::from(f.roi_src[src_k + c]);
-                                    sum[c] += w * d;
-                                }
-                            }
-                        }
-                        let dst_k = (row_out + *x) * 4;
-                        for c in 0..3 {
-                            let d = sum[c] * inv_area;
-                            if d != 0.0 {
-                                frame.rgba[dst_k + c] =
-                                    (f64::from(frame.rgba[dst_k + c]) + d).round().clamp(0.0, 255.0) as u8;
-                            }
-                        }
-                    }
-                }
-            } else {
-                for y in y0..y1 {
-                    let py = (origin[1] as f64 + y as f64 + 0.5) * sy - 0.5 - t as f64;
-                    if py <= -1.0 || py >= rh as f64 {
-                        continue;
-                    }
-                    let row_out = y * fw;
-                    for x in x0..x1 {
-                        let px = (origin[0] as f64 + x as f64 + 0.5) * sx - 0.5 - l as f64;
-                        if px <= -1.0 || px >= rw as f64 {
-                            continue;
-                        }
-                        let d = sample_delta_bilinear(rw, rh, px, py, |ix, iy, c| {
-                            let k = (iy * rw + ix) * 3 + c;
-                            f64::from(f.out_roi[k]) - f64::from(f.roi_src[k])
-                        });
-                        let dst_k = (row_out + x) * 4;
-                        for c in 0..3 {
-                            if d[c] != 0.0 {
-                                frame.rgba[dst_k + c] =
-                                    (f64::from(frame.rgba[dst_k + c]) + d[c]).round().clamp(0.0, 255.0) as u8;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(in crate::retouch) fn project_rgb_f32(
-        &self,
-        rgb: &mut [f32],
-        width: usize,
-        y_start: usize,
-        rows: usize,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-    ) -> Result<()> {
-        ensure!(canvas[0] > 0 && canvas[1] > 0, "empty CW v6 canvas");
-        let sx = self.full[0] as f64 / canvas[0] as f64;
-        let sy = self.full[1] as f64 / canvas[1] as f64;
-        let downsample = sx > 1.001 || sy > 1.001;
-        let inv_area = 1.0 / (sx * sy);
-        let inv255 = 1.0_f32 / 255.0_f32;
-        for f in &self.faces {
-            let [l, t, r, b] = f.rect;
-            let (rw, rh) = ((r - l) as usize, (b - t) as usize);
-            if rw == 0 || rh == 0 {
-                continue;
-            }
-            let (x0, x1) = if downsample {
-                (
-                    ((l as f64 / sx).floor() as isize - origin[0] as isize).clamp(0, width as isize) as usize,
-                    ((r as f64 / sx).ceil() as isize - origin[0] as isize).clamp(0, width as isize) as usize,
-                )
-            } else {
-                (
-                    (((l as f64 - 0.5) / sx - 0.5).floor() as isize - origin[0] as isize).clamp(0, width as isize) as usize,
-                    (((r as f64 + 0.5) / sx + 0.5).ceil() as isize - origin[0] as isize).clamp(0, width as isize) as usize,
-                )
-            };
-            if x1 <= x0 {
-                continue;
-            }
-            if downsample {
-                let x_cols: Vec<(usize, usize, usize, Vec<f64>)> = (x0..x1)
-                    .filter_map(|x| {
-                        let x_src0 = (origin[0] as f64 + x as f64) * sx - l as f64;
-                        let x_src1 = x_src0 + sx;
-                        if x_src1 <= 0.0 || x_src0 >= rw as f64 {
-                            return None;
-                        }
-                        let ix0 = x_src0.max(0.0).floor() as usize;
-                        let ix1 = (x_src1.min(rw as f64).ceil() as usize).min(rw);
-                        let wxs = (ix0..ix1)
-                            .map(|px| (x_src1.min(px as f64 + 1.0) - x_src0.max(px as f64)).max(0.0))
-                            .collect();
-                        Some((x, ix0, ix1, wxs))
-                    })
-                    .collect();
-                for dy in 0..rows {
-                    let y = y_start + dy;
-                    let y_src0 = (origin[1] as f64 + y as f64) * sy - t as f64;
-                    let y_src1 = y_src0 + sy;
-                    if y_src1 <= 0.0 || y_src0 >= rh as f64 {
-                        continue;
-                    }
-                    let iy0 = y_src0.max(0.0).floor() as usize;
-                    let iy1 = (y_src1.min(rh as f64).ceil() as usize).min(rh);
-                    let wys: Vec<f64> = (iy0..iy1)
-                        .map(|py| (y_src1.min(py as f64 + 1.0) - y_src0.max(py as f64)).max(0.0))
-                        .collect();
-                    let row_out = dy * width;
-                    for (x, ix0, ix1, wxs) in &x_cols {
-                        let mut sum = [0.0_f64; 3];
-                        for (yi, py) in (iy0..iy1).enumerate() {
-                            let wy = wys[yi];
-                            let src_row = py * rw;
-                            for (xi, px) in (*ix0..*ix1).enumerate() {
-                                let w = wy * wxs[xi];
-                                let src_k = (src_row + px) * 3;
-                                for c in 0..3 {
-                                    let d = f64::from(f.out_roi[src_k + c]) - f64::from(f.roi_src[src_k + c]);
-                                    sum[c] += w * d;
-                                }
-                            }
-                        }
-                        let dst_k = (row_out + *x) * 3;
-                        for c in 0..3 {
-                            let d = (sum[c] * inv_area) as f32;
-                            if d != 0.0 {
-                                rgb[dst_k + c] = (rgb[dst_k + c] + d * inv255).clamp(0.0, 1.0);
-                            }
-                        }
-                    }
-                }
-            } else {
-                for dy in 0..rows {
-                    let y = y_start + dy;
-                    let py = (origin[1] as f64 + y as f64 + 0.5) * sy - 0.5 - t as f64;
-                    if py <= -1.0 || py >= rh as f64 {
-                        continue;
-                    }
-                    let row_out = dy * width;
-                    for x in x0..x1 {
-                        let px = (origin[0] as f64 + x as f64 + 0.5) * sx - 0.5 - l as f64;
-                        if px <= -1.0 || px >= rw as f64 {
-                            continue;
-                        }
-                        let d = sample_delta_bilinear(rw, rh, px, py, |ix, iy, c| {
-                            let k = (iy * rw + ix) * 3 + c;
-                            f64::from(f.out_roi[k]) - f64::from(f.roi_src[k])
-                        });
-                        let dst_k = (row_out + x) * 3;
-                        for c in 0..3 {
-                            let dc = d[c] as f32;
-                            if dc != 0.0 {
-                                rgb[dst_k + c] = (rgb[dst_k + c] + dc * inv255).clamp(0.0, 1.0);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[inline]
-fn sample_delta_bilinear(
-    rw: usize,
-    rh: usize,
-    px: f64,
-    py: f64,
-    get: impl Fn(usize, usize, usize) -> f64,
-) -> [f64; 3] {
-    if px <= -1.0 || px >= rw as f64 || py <= -1.0 || py >= rh as f64 {
-        return [0.0; 3];
-    }
-    let x0 = px.floor() as isize;
-    let y0 = py.floor() as isize;
-    let fx = px - x0 as f64;
-    let fy = py - y0 as f64;
-    let w00 = (1.0 - fx) * (1.0 - fy);
-    let w10 = fx * (1.0 - fy);
-    let w01 = (1.0 - fx) * fy;
-    let w11 = fx * fy;
-    let rw_i = rw as isize;
-    let rh_i = rh as isize;
-    let tap = |ix: isize, iy: isize, c: usize| -> f64 {
-        if ix >= 0 && ix < rw_i && iy >= 0 && iy < rh_i {
-            get(ix as usize, iy as usize, c)
-        } else {
-            0.0
-        }
-    };
-    let mut out = [0.0; 3];
-    for c in 0..3 {
-        let mut acc = 0.0;
-        if w00 > 0.0 {
-            acc += w00 * tap(x0, y0, c);
-        }
-        if w10 > 0.0 {
-            acc += w10 * tap(x0 + 1, y0, c);
-        }
-        if w01 > 0.0 {
-            acc += w01 * tap(x0, y0 + 1, c);
-        }
-        if w11 > 0.0 {
-            acc += w11 * tap(x0 + 1, y0 + 1, c);
-        }
-        out[c] = acc;
-    }
-    out
 }
 
 #[cfg(test)]

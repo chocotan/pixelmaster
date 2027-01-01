@@ -1,12 +1,12 @@
 //! Image boundary 80036000. Provider records belong to one oriented full-frame
 //! analysis install. In particular, face positions are not provider identities.
 use super::*;
-use pm_ai::person_role::{roles_for_analysis, RoleBeautyCategory};
 use pm_ai::warp::gingiva::{
     degrees, native_inputs, prepare_face, validate_input, validate_size, FaceOutcome, Landmarks,
 };
-use pm_ai::warp::{build_dense_warp_with_role_policy, DenseWarpField, LiquifyParams};
+use pm_ai::warp::{dense::WarpSelection, DenseWarpField, GingivaPrefix, LiquifyParams};
 use pm_render_contract::geometry::{GingivaPlan, UpperLipField};
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +45,7 @@ pub struct GingivaInput {
 pub(crate) struct GingivaState {
     install: u64,
     stage_rev: u64,
-    upper_lip: f32,
+    prefix: GingivaPrefix,
     inputs: Option<Records>,
 }
 
@@ -53,18 +53,77 @@ impl GingivaState {
     pub(crate) fn revision(&self) -> Option<u64> {
         self.inputs.as_ref().map(|records| records.revision)
     }
+
+    /// A recipe-only reader cannot reconstruct an external provider's draw
+    /// or its decision to gate the draw.
+    pub(super) fn uses_external_inputs(&self, params: &AdjustParams) -> bool {
+        self.inputs
+            .as_ref()
+            .is_some_and(|r| r.native_selection.is_none())
+            && degrees(
+                params.gum_reduce,
+                params.gum_reduce_left,
+                params.gum_reduce_right,
+            )
+            .is_ok_and(|d| d != [0.; 2])
+    }
 }
 
 struct Records {
     native_selection: Option<(f32, u64)>,
     verified_at: Option<GingivaSnapshot>,
     revision: u64,
-    faces: Vec<Option<Landmarks>>,
+    faces: Vec<Option<FaceInput>>,
+}
+
+struct FaceInput {
+    data: Landmarks,
+    digest: [u8; 32],
+}
+
+impl FaceInput {
+    /// Hash the immutable provider payload once, without copying the oral image.
+    fn new(data: Landmarks) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"gingiva/face/v1\0");
+        for v in data
+            .q
+            .iter()
+            .chain(&data.p)
+            .flatten()
+            .chain(&data.visibility)
+        {
+            hash.update(v.to_le_bytes());
+        }
+        hash.update(data.confidence.to_le_bytes());
+        hash.update(data.yaw_radians.to_le_bytes());
+        hash.update([u8::from(data.oral.is_some())]);
+        if let Some(mask) = &data.oral {
+            for dimension in mask.size {
+                hash.update(dimension.to_le_bytes());
+            }
+            for v in mask.uv_rows.iter().flatten() {
+                hash.update(v.to_le_bytes());
+            }
+            hash.update(mask.rgba.as_ref());
+        }
+        Self {
+            data,
+            digest: hash.finalize().into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GingivaKey {
+    // Local freshness and reusable content have different lifetimes.
+    revision: u64,
+    pub(crate) digest: [u8; 32],
 }
 
 // Invert src = dst + field(dst). Mesh points use edge-origin coordinates,
 // while sample_at_source takes integer texel centers.
-fn post_upper_lip(data: &Landmarks, field: &DenseWarpField) -> Result<Landmarks> {
+fn post_prefix(data: &Landmarks, field: &DenseWarpField) -> Result<Landmarks> {
     let mut moved = data.clone();
     for point in moved.q.iter_mut().chain(&mut moved.p) {
         let [x, y] = *point;
@@ -199,13 +258,17 @@ impl Session {
             native_selection,
             verified_at,
             revision,
-            faces,
+            faces: faces
+                .into_iter()
+                .map(|face| face.map(FaceInput::new))
+                .collect(),
         });
         self.invalidate_gingiva_caches();
         Ok(())
     }
 
     fn invalidate_gingiva_caches(&mut self) {
+        self.invalidate_global_histogram();
         self.sync.last_geometry_sig.clear();
         self.sync.base_preview_cache = None;
         self.sync.base_preview_artifact = None;
@@ -224,17 +287,26 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn prepare_gingiva(&mut self, p: &AdjustParams) -> Result<()> {
-        if self.doc.gingiva.upper_lip != p.upper_lip {
+    pub(super) fn prepare_gingiva(&mut self, p: &mut AdjustParams) -> Result<()> {
+        let prefix = GingivaPrefix::for_controls(&crate::masks::liquify_params_from_adjust(p));
+        if self.doc.gingiva.prefix != prefix {
             self.clear_gingiva_plan()?;
             self.doc.gingiva.stage_rev = reserve(1)?;
-            self.doc.gingiva.upper_lip = p.upper_lip;
+            self.doc.gingiva.prefix = prefix;
             self.doc.gingiva.inputs = None;
         }
         if let Err(error) = self.publish_gingiva(p) {
             self.clear_gingiva_plan()
                 .with_context(|| format!("{error:#}; failed to restore RemoveGingiva source"))?;
             return Err(error);
+        }
+        if self.sync.gingiva_key.is_none() {
+            // No G1 draw means no source replacement. Keep the early controls
+            // in the ordinary S1 inverse, even when nonzero trims were gated.
+            // This is the renderer's request copy, never the saved recipe.
+            p.gum_reduce = 0.0;
+            p.gum_reduce_left = 0.0;
+            p.gum_reduce_right = 0.0;
         }
         Ok(())
     }
@@ -250,14 +322,14 @@ impl Session {
             "RemoveGingiva requires a detected face"
         );
         let selected = p.active_face;
+        let active = p
+            .face_selection()
+            .with_context(|| format!("invalid RemoveGingiva face {selected}"))?
+            .index();
         anyhow::ensure!(
-            selected == -1.0
-                || (selected >= 0.0
-                    && selected.fract() == 0.0
-                    && (selected as usize) < at.face_ids.len()),
+            active.is_none_or(|i| i < at.face_ids.len()),
             "invalid RemoveGingiva face {selected}"
         );
-        let active = (selected != -1.0).then_some(selected as usize);
         let analysis = self
             .doc
             .analysis
@@ -265,24 +337,30 @@ impl Session {
             .context("RemoveGingiva requires analysis")?;
         let policy = crate::retouch::role_routing::policy_from_params(p);
         let role_key = crate::retouch::role_routing::role_policy_key(p);
-        let roles = policy.is_active().then(|| roles_for_analysis(&analysis));
-        let scale = |index| {
-            policy.face_scale(
-                index,
-                active.map(|i| i as i32),
-                roles.as_ref().and_then(|r| r.get(index).copied()),
-                RoleBeautyCategory::Reshape,
-            )
+        // Freeze the role sidecar once for the provider, G0 and G1. A later
+        // classification must not change the draw after its key was computed.
+        let warp = WarpSelection::resolve(&analysis, active, &policy);
+        let scale = |index| match warp.role_scales() {
+            Some(scales) => scales
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map_or(0., |&(_, s)| s),
+            None if active.is_some_and(|i| i != index) => 0.,
+            None => 1.,
         };
-        // The image-space pass owns both upper lip and gingiva. A role change
-        // can exclude every face even when both sliders are still nonzero.
+        // A role change can exclude every face while the sliders remain active.
         if (0..at.face_ids.len()).all(|i| scale(i) == 0.0) {
             return self.clear_gingiva_plan();
         }
         let selection = (selected, role_key);
         if self.doc.gingiva.inputs.as_ref().is_none_or(|r| {
-            r.native_selection
-                .is_some_and(|previous| previous != selection)
+            r.native_selection.is_some_and(|previous| {
+                previous != selection
+                    || r.faces
+                        .iter()
+                        .enumerate()
+                        .any(|(i, face)| face.is_none() && scale(i) != 0.)
+            })
         }) {
             let mut faces = vec![None; at.face_ids.len()];
             for (index, &face_id) in at.face_ids.iter().enumerate() {
@@ -307,26 +385,51 @@ impl Session {
                     at.face_ids[active.unwrap_or(0)]
                 )
             })?;
-        // The immutable provider batch has a fresh revision on every replacement.
-        let key = (
-            records.revision,
-            selected.to_bits(),
-            degree.map(f32::to_bits),
-            role_key,
-        );
+        // Face IDs and install revisions are process-local. Use analysis order
+        // and effective role scales for the reusable identity of the G0/G1 draw.
+        let prefix = self.doc.gingiva.prefix;
+        let mut hash = Sha256::new();
+        hash.update(b"gingiva/draw/v1\0");
+        hash.update(selected.to_le_bytes());
+        hash.update(role_key.to_le_bytes());
+        for v in degree
+            .into_iter()
+            .chain([prefix.smile, prefix.smile_3d, prefix.upper_lip])
+        {
+            hash.update(v.to_le_bytes());
+        }
+        let mut selected_faces = Vec::new();
+        for (index, id) in at.face_ids.iter().enumerate() {
+            let factor = scale(index);
+            if factor == 0. {
+                continue;
+            }
+            let face = records.faces[index]
+                .as_ref()
+                .with_context(|| format!("RemoveGingiva face {id}: missing verified Q/P inputs"))?;
+            hash.update((index as u64).to_le_bytes());
+            hash.update(factor.to_le_bytes());
+            hash.update(face.digest);
+            selected_faces.push((id, factor, &face.data));
+        }
+        let key = GingivaKey {
+            revision: records.revision,
+            digest: hash.finalize().into(),
+        };
         if self.sync.gingiva_key == Some(key) && !self.sync.last_geometry_sig.is_empty() {
             return Ok(());
         }
-        let upper_lip = if p.upper_lip != 0.0 {
+        // G0 composes smile before upper lip. G1 reads both post-G0 landmarks
+        // and source-space masks through this same inverse field.
+        let prefix_field = if prefix.active() {
             Some(
-                build_dense_warp_with_role_policy(
-                    &analysis,
+                warp.build(
                     &LiquifyParams {
-                        upper_lip: p.upper_lip,
+                        smile: prefix.smile,
+                        smile_3d: prefix.smile_3d,
+                        upper_lip: prefix.upper_lip,
                         ..Default::default()
                     },
-                    active,
-                    &policy,
                     768,
                 )?
                 .field,
@@ -335,17 +438,10 @@ impl Session {
             None
         };
         let mut faces = Vec::new();
-        for (index, id) in at.face_ids.iter().enumerate() {
-            let factor = scale(index);
-            if factor == 0.0 {
-                continue;
-            }
-            let data = records.faces[index]
+        for (id, factor, data) in selected_faces {
+            let moved = prefix_field
                 .as_ref()
-                .with_context(|| format!("RemoveGingiva face {id}: missing verified Q/P inputs"))?;
-            let moved = upper_lip
-                .as_ref()
-                .map(|field| post_upper_lip(data, field))
+                .map(|field| post_prefix(data, field))
                 .transpose()
                 .with_context(|| format!("RemoveGingiva face {id}: upper lip"))?;
             let data = moved.as_ref().unwrap_or(data);
@@ -363,12 +459,12 @@ impl Session {
                 }
             }
         }
-        if faces.is_empty() && upper_lip.is_none() {
+        if faces.is_empty() {
             return self.clear_gingiva_plan();
         }
         let plan = GingivaPlan {
             source_size: at.size,
-            upper_lip: upper_lip.map(|field| UpperLipField {
+            upper_lip: prefix_field.map(|field| UpperLipField {
                 size: [field.width, field.height],
                 xy: field.xy,
             }),

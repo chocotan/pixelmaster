@@ -1,4 +1,5 @@
 use super::Point;
+use crate::geometry::orient2d;
 use crate::warp::body_shaping_mesh::{
     self, solve_feasible_targets, FeasibleTargets, MeshPoint, PreparedBodyMesh, DEFAULT_MIN_AREA_RATIO,
 };
@@ -199,10 +200,10 @@ impl LocalMesh {
         for index in 0..candidates.map_or(self.triangles.len(), <[usize]>::len) {
             let triangle = &self.triangles[candidates.map_or(index, |indices| indices[index])];
             let [a, b, c] = triangle.map(|i| from[i].map(f64::from));
-            let [x, y] = point.map(f64::from);
-            let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            let u = ((b[0] - x) * (c[1] - y) - (b[1] - y) * (c[0] - x)) / det;
-            let v = ((c[0] - x) * (a[1] - y) - (c[1] - y) * (a[0] - x)) / det;
+            let p = point.map(f64::from);
+            let det = orient2d(a, b, c);
+            let u = orient2d(p, b, c) / det;
+            let v = orient2d(p, c, a) / det;
             let w = 1.0 - u - v;
             if u >= -1e-7 && v >= -1e-7 && w >= -1e-7 {
                 result = std::array::from_fn(|axis| {

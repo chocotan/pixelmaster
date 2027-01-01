@@ -27,9 +27,8 @@ inner-radius contraction/reassociation and used a GPU division without residual
 correction. A one-ulp endpoint error is observable because publication alpha is
 `coverage > 0`, not an approximate visual mask.
 
-The real dynamic Halide graph lowering is retained as
-`../component-review/native-ramp.ramp.stmt`; `ml/tools/repair_ramp_probe.cpp` is the
-small source probe. The shader now preserves f32 evaluation of the feather,
+The historical ramp was recorded in `../component-review/native-ramp.ramp.stmt`.
+The shader now preserves f32 evaluation of the feather,
 inner radius, differences and normalized ratio with explicit fma boundaries and
 a quotient-residual correction. The existing ramp helper is fixed in place;
 there is no duplicate math implementation, new epsilon, radius cutoff, special
@@ -43,12 +42,12 @@ PSNR>=54dB. The runner requires both subprocesses to exit zero, checks all 20
 records again and creates a new source/binary/fixture evidence manifest. It no
 longer treats an abort or a statistics-only sweep as success.
 
-## Required final verification
+## Historical verification and current replay
 
-`PM_GPU_INDEX=0 bash ml/tools/verify_wgpu_repair.sh` must pass after the last edit.
-It includes the 31 real CPU AOT core cases, nine real production-graph CPU JIT
-composition cases, four parent-added source-reader CPU tests, the isolated OOM
-injection, all 20 strict review cases and full-directory Naga validation. The
+The historical review covered 31 core and nine composition cases, four CPU
+source-reader tests, an isolated allocation failure, 20 boundary cases and
+full-directory Naga validation. The GPU checks now read saved pixel and coverage
+references from the repair QA directory selected by `PM_REPAIR_QA`. The
 original SDR gates remain Max<=1 LSB / PSNR>=54dB, neutral>=65dB; alpha and
 FLOAT32 geometry contracts are unchanged. `acceptance.json` and the logs contain
 the final measured results. Two regenerated long images include the core,
@@ -61,7 +60,7 @@ publish state. Native S1 composition remains after geometry/lens sampling and
 before S2, interpolating encoded patch bytes before decoding and preserving
 manual/AI strength and later-wins semantics.
 
-This closes component-level boundaries on the tested RTX5090/Vulkan device with
-real CPU Halide references. Full product wiring (Task40), other GPU vendors,
+The historical comparison covered the tested RTX 5090 Vulkan device.
+Full product wiring (Task40), other GPU vendors,
 real-photo corpus coverage, physical driver VRAM and the default-backend switch
-remain outside this component acceptance. Production remains Halide.
+remain outside this component acceptance.

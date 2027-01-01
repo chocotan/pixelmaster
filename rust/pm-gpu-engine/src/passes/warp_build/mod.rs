@@ -1,4 +1,4 @@
-//! Exact production warp_cache.cpp construction, emitted as S1-compatible RG32F.
+//! Build S1-compatible inverse warp coordinates in RG32F.
 #[path = "../../sidecars/warp.rs"]
 pub mod resources;
 mod pipeline;

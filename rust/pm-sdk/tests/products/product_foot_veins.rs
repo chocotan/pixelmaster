@@ -5,7 +5,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{Rgb, RgbImage};
 use pm_render_contract::semantics::FineSemantic;
-use pm_sdk::{ExportOptions, Recipe};
+use pm_sdk::Recipe;
 use serde_json::json;
 use std::path::Path;
 
@@ -258,16 +258,7 @@ fn scene(out: &Path, scene: Scene) -> Result<()> {
     if matches!(id, "foot_veins_01" | "foot_veins_44") {
         let native = qa::preview(&mut session, &recipe(100.), 1280)?;
         let path = out.join(format!("{id}_export.png"));
-        session.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let png = image::open(path)?.to_rgba8();
+        let png = qa::export_png(&mut session, &recipe(100.), &path)?;
         qa::record(
             out,
             &format!("{id}.export"),

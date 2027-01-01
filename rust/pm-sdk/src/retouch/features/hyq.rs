@@ -1,32 +1,20 @@
 //! Native dual-head HYQ. The pinned template beside the graph opts into this ABI.
+use super::affine::digest;
 use super::*;
 use crate::masks::hlf::{box_blur_reflect101, erode_rect_5x5, fill_polygon_u8};
 use anyhow::ensure;
 use geometry::{resize_gray, Eye, Geometry, Points};
 use pm_render_contract::semantics::LocalToneSemantic;
-use sha2::{Digest, Sha256};
 
 mod geometry;
 
 const TEMPLATE_SHA: &str = "a3e2cb86380cf5050eac56c0430296f97be033de3f00fbbc8f53d92ee386cd06";
 
-fn digest(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
-}
-
 fn template(path: &Path) -> Result<Points> {
     let template = pm_ai::model_paths::eye_dark_circles_template(path)
         .context("missing HYQ alignment template")?;
-    let raw = fs::read(template)?;
-    ensure!(
-        raw.len() == 194 * 8 && digest(&raw) == TEMPLATE_SHA,
-        "HYQ requires the pinned 1536 LM194 template"
-    );
-    let mut points = [[0.; 2]; 194];
-    for (v, bytes) in points.iter_mut().flatten().zip(raw.chunks_exact(4)) {
-        *v = f32::from_le_bytes(bytes.try_into().unwrap());
-    }
-    Ok(points)
+    pm_ai::model_paths::load_pinned_lm194(&template, TEMPLATE_SHA)
+        .context("HYQ requires the pinned 1536 LM194 template")
 }
 
 fn protection(
@@ -187,12 +175,7 @@ impl Hyq {
                 points.iter().flatten().all(|v| v.is_finite()),
                 "invalid HYQ landmarks for face {id}"
             );
-            if !ctx.geometry.is_identity() {
-                for p in &mut points {
-                    let (u, v) = ctx.geometry.source_to_output_norm(p[0] + 0.5, p[1] + 0.5)?;
-                    *p = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
-                }
-            }
+            affine::map_native_points(ctx, full, &mut points)?;
             let Some(geo) = Geometry::new(&points, &target, full)? else {
                 pm_ai::portrait_trace::event("hyq_empty_roi", || serde_json::json!({"face":id}));
                 continue;
@@ -293,49 +276,15 @@ impl Hyq {
         self.applied = Some(d);
         Ok(())
     }
+}
 
-    pub(in crate::retouch) fn project(
-        &self,
-        frame: &mut Frame,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        ensure!(self.applied.is_some(), "missing native HYQ material");
-        super::project_native(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            frame,
-            canvas,
-            origin,
-            cancel,
-        )
-    }
-
-    pub(in crate::retouch) fn full_extent(&self) -> [u32; 2] {
+impl NativePatches for Hyq {
+    fn full_extent(&self) -> [u32; 2] {
         [self.full.0, self.full.1]
     }
 
-    pub(in crate::retouch) fn project_rgb_f32(
-        &self,
-        rgb: &mut [f32],
-        width: usize,
-        y_offset: usize,
-        height: usize,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-    ) -> Result<()> {
+    fn patches(&self) -> Result<impl Iterator<Item = ([u32; 4], &[i16])>> {
         ensure!(self.applied.is_some(), "missing native HYQ material");
-        super::project_native_rgb_f32(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            rgb,
-            width,
-            y_offset,
-            height,
-            canvas,
-            origin,
-        );
-        Ok(())
+        Ok(self.faces.iter().map(|f| (f.rect, f.delta.as_slice())))
     }
 }

@@ -1,8 +1,5 @@
 //! Verify the storage conversion rounding mode separately from pipeline math.
-#[path = "../src/passes/precision.rs"]
-mod precision;
-
-use pm_gpu_engine::GpuContext;
+use pm_gpu_engine::{passes::precision, GpuContext};
 use wgpu::util::DeviceExt;
 
 #[test]

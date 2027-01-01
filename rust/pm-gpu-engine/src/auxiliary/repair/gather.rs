@@ -63,13 +63,9 @@ pub fn gather(
                 let sy = (y as f32 + 0.5) * source.height as f32 / p.extent[1] as f32;
                 let mut pixel = bilinear(source, accepted, sx, sy)?;
                 for value in &mut pixel[..3] {
-                    let v = value.max(0.0);
-                    *value = (if v <= 0.0031308 {
-                        v * 12.92
-                    } else {
-                        1.055 * v.powf(1.0 / 2.4) - 0.055
-                    })
-                    .clamp(0.0, 1.0);
+                    // Clip highlights after the transfer, as in the repair source path.
+                    *value = pm_render_contract::color::linear_to_srgb_nonnegative(*value)
+                        .clamp(0.0, 1.0);
                 }
                 pixel
             } else {

@@ -1323,11 +1323,7 @@ impl AiRemove {
                     self.status_note.clear();
                 }
                 DeliveryEffect {
-                    error: Some(if is_en() {
-                        format!("AI Remove failed · {err:#}")
-                    } else {
-                        format!("AI 消除失败 · {err:#}")
-                    }),
+                    error: Some(format!("{} · {err:#}", tr("AI 消除失败"))),
                     commit_repair: None,
                     follow_up: None,
                 }

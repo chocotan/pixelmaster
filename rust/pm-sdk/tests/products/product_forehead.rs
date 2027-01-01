@@ -1,5 +1,5 @@
 //! Real portrait, absolute side overrides, and protected areas for forehead geometry.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as changed};
 
 use anyhow::{ensure, Context, Result};
 use image::{Rgba, RgbaImage};
@@ -34,13 +34,6 @@ fn controls(height: bool, master: f32, sides: [Option<f32>; 2]) -> (Recipe, Liqu
 
 fn delta(a: &Rgba<u8>, b: &Rgba<u8>) -> u8 {
     (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap()
-}
-
-fn changed(a: &RgbaImage, b: &RgbaImage, [l, t, r, bottom]: Rect) -> usize {
-    (t..bottom)
-        .flat_map(|y| (l..r).map(move |x| (x, y)))
-        .filter(|&(x, y)| delta(a.get_pixel(x, y), b.get_pixel(x, y)) >= 3)
-        .count()
 }
 
 fn corner_minimum(f: &DenseWarpField) -> f32 {

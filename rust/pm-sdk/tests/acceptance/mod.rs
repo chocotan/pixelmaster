@@ -1,7 +1,7 @@
 //! Shared helpers for local black-box SDK acceptance. Each test owns a fresh directory.
 use anyhow::{ensure, Context, Result};
 use image::{Rgb, RgbImage, RgbaImage};
-use pm_sdk::{Backend, PreviewOptions, Recipe, SdkConfig, Session};
+use pm_sdk::{Backend, ExportOptions, PreviewOptions, Recipe, SdkConfig, Session};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::{fs, io::Write};
@@ -58,6 +58,19 @@ pub fn preview(session: &mut Session, recipe: &Recipe, edge: u32) -> Result<imag
     image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba).context("invalid preview")
 }
 
+pub fn export_png(session: &mut Session, recipe: &Recipe, path: &Path) -> Result<RgbaImage> {
+    session.export(
+        recipe,
+        ExportOptions {
+            path: path.to_path_buf(),
+            format: "png".into(),
+            include_metadata: false,
+            ..Default::default()
+        },
+    )?;
+    Ok(image::open(path)?.into_rgba8())
+}
+
 pub fn data_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -98,6 +111,14 @@ pub fn photo(filename: &str) -> Result<PathBuf> {
 /// Pixel annotations are half-open [left, top, right, bottom] bounds.
 pub fn contains([l, t, r, b]: [u32; 4], x: u32, y: u32) -> bool {
     (l..r).contains(&x) && (t..b).contains(&y)
+}
+
+/// Count pixels in a half-open rectangle where any RGB channel changes by at least 3.
+pub fn changed_rgb_ge3(base: &RgbaImage, edit: &RgbaImage, [l, t, r, b]: [u32; 4]) -> usize {
+    (t..b)
+        .flat_map(|y| (l..r).map(move |x| (x, y)))
+        .filter(|&p| (0..3).any(|c| base[p][c].abs_diff(edit[p][c]) >= 3))
+        .count()
 }
 
 /// Display-only RGB columns: base, edits, then each absolute difference ×8.
@@ -150,16 +171,7 @@ pub fn native_jaw_region(out: &Path, session: &mut Session, recipe: &Recipe) -> 
     let region = session.render_region(recipe, x, y, w, h, false)?;
     let neutral = session.render_region(&Recipe::default(), x, y, w, h, false)?;
     let path = out.join("DSC07526.export.png");
-    session.export(
-        recipe,
-        pm_sdk::ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(path)?.into_rgba8();
+    let exported = export_png(session, recipe, &path)?;
     ensure!(exported.dimensions() == (4649, 6974));
     let crop = image::imageops::crop_imm(&exported, x, y, w, h).to_image();
     let changed = neutral

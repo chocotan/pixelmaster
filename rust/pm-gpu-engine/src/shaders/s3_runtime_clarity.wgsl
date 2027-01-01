@@ -1,4 +1,4 @@
-// portraiture_water.h runtime clarity: grouped Gaussian, raw mask and lround.
+// Runtime clarity uses a grouped Gaussian, the raw mask and nearest rounding.
 struct U {size:vec4u,controls:vec4f}
 @group(0) @binding(0) var current:texture_2d<u32>;
 @group(0) @binding(1) var face_mask:texture_2d<f32>;

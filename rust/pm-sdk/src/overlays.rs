@@ -176,7 +176,7 @@ pub(crate) fn apply_frame_overlays_with_optical_mode(
         return Ok(());
     }
     use pm_render_contract::semantics::ActiveFace;
-    let selection = match ActiveFace::try_from(params.active_face).map_err(anyhow::Error::msg)? {
+    let selection = match params.face_selection()? {
         ActiveFace::All => SlotSelection::All,
         ActiveFace::Index(id) => analysis.slot_faces().iter()
             .take(bank.slots())

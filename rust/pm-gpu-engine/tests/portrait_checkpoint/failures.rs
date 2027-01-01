@@ -218,7 +218,7 @@ fn run_failure(
     Ok(())
 }
 #[test]
-#[ignore = "real selected GPU; use ml/tools/verify_portrait_checkpoint.sh"]
+#[ignore = "requires a selected GPU and writable checkpoint output directory"]
 fn real_gpu_errors_budgets_cancellation_and_old_checkpoint_are_transactional() -> Result<()> {
     let ctx = GpuContext::new()?;
     let e = epoch(17, 13);

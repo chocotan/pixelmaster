@@ -1,8 +1,7 @@
 use crate::export::*;
 use anyhow::Result;
 use pm_render_contract::{
-    render_parameter_index as idx, ElementType, RenderExtent, RenderParameterBlock,
-    RevisionSnapshot, SourceEncoding, AOT_PIPELINE_REVISION, RENDER_SCHEMA_REVISION,
+    ElementType, RenderExtent, RevisionSnapshot, SourceEncoding, RENDER_SCHEMA_REVISION,
 };
 
 pub fn snapshot() -> RevisionSnapshot {
@@ -11,7 +10,6 @@ pub fn snapshot() -> RevisionSnapshot {
         source_revision: 7,
         source_analysis_revision: 1,
         schema_revision: RENDER_SCHEMA_REVISION,
-        aot_revision: AOT_PIPELINE_REVISION,
         params_revision: 5,
         generation: 10,
         ..Default::default()
@@ -25,22 +23,20 @@ pub fn descriptor(size: [u32; 2]) -> SourceDescriptor {
         element_type: ElementType::F32,
     }
 }
-pub fn parameters(hdr: bool, ev: f32) -> RenderParameterBlock {
-    let mut p = RenderParameterBlock::default();
-    p.set(idx::HDR_ENABLED, 1.);
-    p.set(idx::EXPORT_HDR, if hdr { 1. } else { 0. });
-    p.set(idx::HDR_MAX_EV, ev);
-    p
+pub fn output_contract(hdr: bool, ev: f32) -> Result<OutputContract> {
+    let format = if hdr {
+        ExportFormat::HdrRgba32Float
+    } else {
+        ExportFormat::SdrRgba8
+    };
+    OutputContract::from_controls(format, true, ev, [0.; 6])
 }
 
 #[test]
 fn native_float_headroom_metadata_and_sdr_rendition_are_strictly_isolated() {
     for ev in [0., 0.5, 1., 3., 5.] {
-        let mut p = parameters(true, ev);
-        for i in 0..6 {
-            p.set(idx::SDR_RENDITION_BASE + i, (i as f32 + 1.) * 10.);
-        }
-        let hdr = OutputContract::from_parameters(&p).unwrap();
+        let rendition = [10., 20., 30., 40., 50., 60.];
+        let hdr = OutputContract::from_controls(ExportFormat::HdrRgba32Float, true, ev, rendition).unwrap();
         assert_eq!(hdr.sdr_rendition(), [0.; 6]);
         let meta: HdrColorMetadata = hdr.hdr().unwrap();
         assert_eq!(meta.peak_linear, 2.0f32.powf(ev));
@@ -76,22 +72,20 @@ fn native_float_headroom_metadata_and_sdr_rendition_are_strictly_isolated() {
         assert!(hdr
             .validate_pixels(&TilePixels::Rgba32Float(vec![]), u64::MAX)
             .is_err());
-        p.set(idx::EXPORT_HDR, 0.);
-        let sdr = OutputContract::from_parameters(&p).unwrap();
+        let sdr = OutputContract::from_controls(ExportFormat::SdrRgba8, true, ev, rendition).unwrap();
         assert_eq!(sdr.sdr_rendition(), [10., 20., 30., 40., 50., 60.]);
         assert_eq!(sdr.hdr(), None);
-        p.set(idx::HDR_ENABLED, 0.);
         assert_eq!(
-            OutputContract::from_parameters(&p).unwrap().sdr_rendition(),
+            OutputContract::from_controls(ExportFormat::SdrRgba8, false, ev, rendition)
+                .unwrap()
+                .sdr_rendition(),
             [0.; 6]
         );
     }
     for ev in [f32::NAN, -0.1, 5.0001] {
-        assert!(OutputContract::from_parameters(&parameters(true, ev)).is_err());
+        assert!(output_contract(true, ev).is_err());
     }
-    let mut p = parameters(true, 3.);
-    p.set(idx::HDR_ENABLED, 0.);
-    assert!(OutputContract::from_parameters(&p).is_err());
+    assert!(OutputContract::from_controls(ExportFormat::HdrRgba32Float, false, 3., [0.; 6]).is_err());
 }
 
 // CPU-only orchestration fixture. It is never presented as a production GPU renderer.
@@ -101,7 +95,7 @@ struct CpuCoordinateRenderer {
     over_budget: bool,
 }
 impl TileRenderer for CpuCoordinateRenderer {
-    fn resources(&self, r: &TileRequest<'_>) -> Result<ResourceRequirements> {
+    fn resources(&self, r: &TileRequest) -> Result<ResourceRequirements> {
         Ok(ResourceRequirements {
             working_gpu_bytes: if self.over_budget { u64::MAX } else { 0 },
             working_host_bytes: r.tile.render_extent.pixels() * 16,
@@ -110,10 +104,9 @@ impl TileRenderer for CpuCoordinateRenderer {
     }
     fn render(
         &mut self,
-        r: &TileRequest<'_>,
+        r: &TileRequest,
         source: SourceWindowData<'_>,
     ) -> Result<RenderedTile> {
-        r.parameters.validate()?;
         assert_eq!(
             source.bytes.len(),
             source.window.byte_len(source.descriptor)?
@@ -147,7 +140,7 @@ struct Sink {
     fail: bool,
 }
 impl TileSink for Sink {
-    fn write_tile(&mut self, r: &TileRequest<'_>, tile: &RenderedTile) -> Result<()> {
+    fn write_tile(&mut self, r: &TileRequest, tile: &RenderedTile) -> Result<()> {
         anyhow::ensure!(!self.fail, "test sink failure");
         let TilePixels::Rgba32Float(values) = &tile.pixels else {
             panic!()
@@ -173,7 +166,7 @@ fn streaming_crops_real_halo_stitches_exactly_and_freezes_revisions() {
         TilePlan::new(source.extent, 13, Halo::new(7).unwrap()).unwrap(),
         source,
         snapshot(),
-        parameters(true, 3.),
+        output_contract(true, 3.).unwrap(),
         384 << 20,
         1 << 20,
     )
@@ -213,7 +206,7 @@ fn streaming_crops_real_halo_stitches_exactly_and_freezes_revisions() {
         TilePlan::roi(source.extent, [5, 7], roi_extent, 13, Halo::new(7).unwrap()).unwrap(),
         source,
         snapshot(),
-        parameters(true, 3.),
+        output_contract(true, 3.).unwrap(),
         384 << 20,
         1 << 20,
     )
@@ -262,7 +255,7 @@ fn streaming_crops_real_halo_stitches_exactly_and_freezes_revisions() {
         job.plan(),
         source,
         stale,
-        parameters(true, 3.),
+        output_contract(true, 3.).unwrap(),
         384 << 20,
         1 << 20
     )
@@ -273,7 +266,7 @@ fn streaming_crops_real_halo_stitches_exactly_and_freezes_revisions() {
         job.plan(),
         source,
         overflow,
-        parameters(true, 3.),
+        output_contract(true, 3.).unwrap(),
         384 << 20,
         1 << 20
     )
@@ -299,7 +292,7 @@ fn source_revision_change_during_gather_never_reaches_renderer_or_sink() {
         TilePlan::new(source.extent, 2, Halo::new(1).unwrap()).unwrap(),
         source,
         snapshot(),
-        parameters(true, 3.),
+        output_contract(true, 3.).unwrap(),
         384 << 20,
         1 << 20,
     )
@@ -333,8 +326,7 @@ fn crop_rejects_forged_tile_geometry_and_inexact_length() {
         .unwrap()
         .tile(0)
         .unwrap();
-    let p = parameters(true, 3.);
-    let output = OutputContract::from_parameters(&p).unwrap();
+    let output = output_contract(true, 3.).unwrap();
     let w = SourceWindow {
         origin: [0, 0],
         extent: source.extent,
@@ -344,7 +336,6 @@ fn crop_rejects_forged_tile_geometry_and_inexact_length() {
         source,
         window: w,
         snapshot: snapshot(),
-        parameters: &p,
         output,
     };
     assert!(RenderedTile::crop(&request(tile), TilePixels::Rgba32Float(vec![0.; 7])).is_err());

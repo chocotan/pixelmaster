@@ -179,21 +179,6 @@ fn logc3_encode_ch(v: f32) -> f32 {
 }
 
 #[inline]
-fn linear_to_oklab_cpu(v: [f32; 3]) -> [f32; 3] {
-    let l = 0.41217646 * v[0] + 0.53627396 * v[1] + 0.051440373 * v[2];
-    let m = 0.21190920 * v[0] + 0.68071789 * v[1] + 0.10739984 * v[2];
-    let s = 0.08834481 * v[0] + 0.28185397 * v[1] + 0.63028091 * v[2];
-    let l_ = l.signum() * l.abs().cbrt();
-    let m_ = m.signum() * m.abs().cbrt();
-    let s_ = s.signum() * s.abs().cbrt();
-    [
-        0.21045426 * l_ + 0.79361779 * m_ - 0.004072047 * s_,
-        1.9779985 * l_ - 2.4285922 * m_ + 0.45059371 * s_,
-        0.025904037 * l_ + 0.78277177 * m_ - 0.80867577 * s_,
-    ]
-}
-
-#[inline]
 fn oklab_to_linear_raw_cpu(v: [f32; 3]) -> [f32; 3] {
     let l_ = v[0] + 0.39633778 * v[1] + 0.21580376 * v[2];
     let m_ = v[0] - 0.10556135 * v[1] - 0.063854173 * v[2];
@@ -217,7 +202,7 @@ fn fit_linear_srgb_gamut_cpu(lin: [f32; 3]) -> [f32; 3] {
     if in_gamut(lin) {
         return lin;
     }
-    let ok = linear_to_oklab_cpu(lin);
+    let ok = pm_render_contract::color::linear_to_oklab_gamut(lin);
     let raw = oklab_to_linear_raw_cpu(ok);
     if in_gamut(raw) {
         return raw;

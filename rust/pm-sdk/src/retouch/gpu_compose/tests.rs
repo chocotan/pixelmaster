@@ -85,7 +85,7 @@ mod display_residual_tests {
         assert_eq!(cache.stages[idx].as_ref().unwrap().gpu_tag, tag);
         materialize_gpu512_stages(cache, &strengths, None, &cancel)?;
         let mut reference = original;
-        apply_single_stage_mem(&mut reference, 96, idx, &mut cache.stages[idx], &mut cache.skin_masks,
+        apply_single_stage_mem(&mut reference, 96, idx, &mut cache.stages[idx],
             &strengths, sub, View::Preview, true)?;
         assert_eq!(first.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             reference.iter().map(|x| x.to_bits()).collect::<Vec<_>>());

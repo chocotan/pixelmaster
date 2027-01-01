@@ -1,6 +1,6 @@
 //! Source-domain robust statistics. Never run this on S1-warped/S3-modified pixels.
 mod measure;
-mod colour;
+mod skin_owners;
 pub use measure::measure_portrait_statistics;
 use crate::{passes::skin_tone::SkinMeanSource,uniforms::skin::{ActiveFace,SkinToneStats}};
 use anyhow::{ensure,Result};
@@ -38,7 +38,9 @@ impl PortraitStatistics {
         self.semantic_layout.map_or(0, |(_, _, slots)| slots)
     }
     pub fn key(&self)->StatisticsKey {self.key}
-    pub fn mean(&self)->SkinToneStats {self.mean}
+    pub fn mean(&self) -> SkinToneStats {
+        self.mean
+    }
     pub fn body_deltas(&self)->&[[f32;4];PERSON_SLOTS+1] {&self.deltas}
     pub fn sample_counts(&self)->&[[u32;2];PERSON_SLOTS+1] {&self.counts}
     pub fn require_key(&self,key:StatisticsKey)->Result<()> {self.key.validate()?;key.validate()?;ensure!(self.key==key,"stale portrait statistics source/mask/selection/denoise key");Ok(())}

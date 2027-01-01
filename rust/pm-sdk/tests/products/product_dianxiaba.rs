@@ -1,6 +1,6 @@
 //! Signed chin projection. Measure the visible chin separately from the nearest
 //! finger or held object. No ground truth is derived from the warp implementation.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as delta};
 use anyhow::{ensure, Context, Result};
 use image::{Rgb, RgbImage, RgbaImage};
 use pm_sdk::{Recipe, Session};
@@ -63,13 +63,6 @@ const FIXTURES: &[Fixture] = &[
         fixed_label: "红帽白色蕾丝",
     },
 ];
-
-fn delta(a: &RgbaImage, b: &RgbaImage, [x0, y0, x1, y1]: Rect) -> usize {
-    (y0..y1)
-        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-        .filter(|&(x, y)| (0..3).any(|i| a.get_pixel(x, y)[i].abs_diff(b.get_pixel(x, y)[i]) >= 3))
-        .count()
-}
 
 fn gray(im: &RgbaImage, x: i32, y: i32) -> i32 {
     let [r, g, b, _] = im.get_pixel(x as u32, y as u32).0.map(i32::from);

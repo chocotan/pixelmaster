@@ -857,7 +857,7 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
             "keep_texture=100 must restore high-frequency texture on NeutralGray"
         );
 
-        // Preview dimension parity: both Halide and AI retouch use `preview_dimensions`
+        // Preview dimension parity: both the GPU and AI retouch use `preview_dimensions`
         for (ow, oh) in [(4688, 7028), (6000, 4000), (4032, 3024)] {
             let opts = PreviewOptions {
                 max_width: 900,

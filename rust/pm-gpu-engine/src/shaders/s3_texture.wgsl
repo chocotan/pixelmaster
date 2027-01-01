@@ -1,4 +1,4 @@
-// portrait.h tex_sb_h/tex_soft/tex_hp_h/tex_sharp and tex_out, in byte sRGB.
+// Compute soft and sharpened texture in byte sRGB before mixing.
 struct Params {size:vec4u,controls:vec4f,reserved:array<vec4u,2>}
 @group(0) @binding(0) var original:texture_2d<f32>;
 @group(0) @binding(3) var horizontal_image:texture_2d<u32>;

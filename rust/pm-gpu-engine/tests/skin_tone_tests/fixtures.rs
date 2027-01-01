@@ -1,5 +1,4 @@
 use super::super::*;
-use std::io::Write;
 
 pub struct Fixture {
     pub name: String,
@@ -113,43 +112,6 @@ impl Fixture {
             local,
             has_skin: true,
         }
-    }
-    pub fn write(&self, directory: &std::path::Path, index: usize) {
-        let mut file =
-            std::fs::File::create(directory.join(format!("case-{index}.input"))).unwrap();
-        for v in [
-            self.width,
-            self.height,
-            self.face_extent[0],
-            self.face_extent[1],
-            self.local_extent[0],
-            self.local_extent[1],
-        ] {
-            file.write_all(&v.to_le_bytes()).unwrap();
-        }
-        let p = self.params;
-        for v in [
-            p.whiten,
-            p.ruddy,
-            p.temperature,
-            p.tint,
-            p.face_bright,
-            p.translucency,
-            p.preset as u8 as f32,
-            p.preset_amount,
-            self.mean,
-        ] {
-            file.write_all(&v.to_le_bytes()).unwrap();
-        }
-        for values in [&self.pixels, &self.coordinates] {
-            for pixel in values {
-                for v in pixel {
-                    file.write_all(&v.to_le_bytes()).unwrap();
-                }
-            }
-        }
-        file.write_all(&self.face).unwrap();
-        file.write_all(&self.local).unwrap();
     }
 }
 

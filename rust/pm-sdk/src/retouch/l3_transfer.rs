@@ -2,27 +2,13 @@
 use super::*;
 use pm_render_contract::gpu_abi::retouch_constants as transfer;
 
-static SRGB_TO_LIN: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
-    std::array::from_fn(|i| {
-        let v = i as f32 / 255.0;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    })
-});
-
+// L3 reconstruction quantizes to 4096 intervals before converting to u8.
+// Keep this separate from direct per-component display encoding.
 const LIN_LUT_LEN: usize = 4096;
 
 static LIN_TO_SRGB: std::sync::LazyLock<[u8; LIN_LUT_LEN + 1]> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|i| {
-        let v = (i as f32 / LIN_LUT_LEN as f32).clamp(0.0, 1.0);
-        let s = if v <= 0.0031308 {
-            v * 12.92
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        };
+        let s = pm_render_contract::color::linear_to_srgb_clamped(i as f32 / LIN_LUT_LEN as f32);
         (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
     })
 });
@@ -82,7 +68,7 @@ pub(super) fn transfer_l3_after_l2_slices(
         (-16, 0), (16, 0), (0, -16), (0, 16),
         (-11, -11), (11, -11), (-11, 11), (11, 11),
     ];
-    let srgb_to_lin = &*SRGB_TO_LIN;
+    let srgb_to_lin = pm_render_contract::color::srgb8_to_linear_lut();
     let base_stride = base_w * 4;
     let out_stride = out_w * 4;
     let use_clean_nb = !fast_interactive && out_w >= MIN_EDGE && out_h >= MIN_EDGE;

@@ -35,6 +35,7 @@ use super::body_shaping_geometry::{
     GeometryError, HorizontalControlLine, LegOrientation, LongLegBudget, LongLegGeometry,
     LongLegStripMesh,
 };
+use super::kernel::{distance, sub};
 use super::LiquifyParams;
 use crate::{pose::PoseInstance, Face};
 use std::fmt;
@@ -334,16 +335,8 @@ impl PreparedLegWarp {
     }
 }
 
-fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
-}
-
 fn mid(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [(a[0] + b[0]) * 0.5_f32, (a[1] + b[1]) * 0.5_f32]
-}
-
-fn sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [a[0] - b[0], a[1] - b[1]]
 }
 
 fn angle_deg(u: [f32; 2], v: [f32; 2]) -> f32 {

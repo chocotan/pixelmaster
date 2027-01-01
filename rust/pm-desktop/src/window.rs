@@ -1,3 +1,4 @@
+use crate::shortcuts::CommandId as Cmd;
 use crate::{app::Desktop, style};
 use anyhow::{ensure, Context, Result};
 use egui::{ViewportCommand, ViewportId};
@@ -248,14 +249,14 @@ impl Studio {
         use winit::keyboard::{Key, KeyCode, PhysicalKey};
         let modifiers = self.input.egui_input().modifiers;
         if !event.state.is_pressed()
-            || !modifiers.matches_exact(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)
+            || !modifiers.matches_exact(Cmd::CopySettings.binding().modifiers)
         {
             return false;
         }
         // Match egui-winit's logical-first mapping before it converts the press to Copy/Paste.
         let physical_key = match event.physical_key {
-            PhysicalKey::Code(KeyCode::KeyC) => Some(egui::Key::C),
-            PhysicalKey::Code(KeyCode::KeyV) => Some(egui::Key::V),
+            PhysicalKey::Code(KeyCode::KeyC) => Some(Cmd::CopySettings.key()),
+            PhysicalKey::Code(KeyCode::KeyV) => Some(Cmd::PasteSettings.key()),
             _ => None,
         };
         let key = match &event.logical_key {
@@ -263,7 +264,7 @@ impl Studio {
             Key::Unidentified(_) => physical_key,
             _ => None,
         };
-        let Some(key @ (egui::Key::C | egui::Key::V)) = key else {
+        let Some(key) = key.filter(|&k| k == Cmd::CopySettings.key() || k == Cmd::PasteSettings.key()) else {
             return false;
         };
         if !self.desktop.accepts_settings_shortcuts(self.input.egui_ctx()) {

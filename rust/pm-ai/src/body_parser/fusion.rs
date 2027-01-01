@@ -357,6 +357,14 @@ impl ParsedPersons {
                 neck_owned: self.neck_owned[slot],
             };
             output.write_owner(&sampler, &mut fine)?;
+            if let Some(face) = sampler.face {
+                fine_masks.beards[slot] = beard::project(face, &mut remaining, |x, y| {
+                    if !winners.is_empty() && winners[(y * self.width + x) as usize] != slot as u8 {
+                        return 0.0;
+                    }
+                    ownership.as_ref().map_or(1.0, |map| map.sample_weight(slot, x, y))
+                })?.map(Into::into);
+            }
             *fine_mask = Some(fine.into());
         }
         // All original person masks must be available before attributing extra clothing.

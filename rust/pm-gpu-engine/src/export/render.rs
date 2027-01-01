@@ -3,31 +3,30 @@ use super::{
     SourceWindow, SourceWindowData, SourceWindowPlanner, Tile, TilePixels, TilePlan,
 };
 use anyhow::{ensure, Context, Result};
-use pm_render_contract::{RenderParameterBlock, RevisionSnapshot};
+use pm_render_contract::RevisionSnapshot;
 
-pub struct TileRequest<'a> {
+pub struct TileRequest {
     pub tile: Tile,
     pub source: SourceDescriptor,
     pub window: SourceWindow,
     pub snapshot: RevisionSnapshot,
-    pub parameters: &'a RenderParameterBlock,
     pub output: OutputContract,
 }
 
 /// Implement with the real GPU pipeline. A CPU implementation is a test renderer only.
 pub trait TileRenderer {
     /// Must include every retained allocation; checked before gather, GPU upload, or dispatch.
-    fn resources(&self, request: &TileRequest<'_>) -> Result<ResourceRequirements>;
+    fn resources(&self, request: &TileRequest) -> Result<ResourceRequirements>;
     fn render(
         &mut self,
-        request: &TileRequest<'_>,
+        request: &TileRequest,
         source: SourceWindowData<'_>,
     ) -> Result<RenderedTile>;
 }
 
 pub trait TileSink {
     /// Core pixels only, in row-major tile order. Sink retention belongs in the host ledger.
-    fn write_tile(&mut self, request: &TileRequest<'_>, tile: &RenderedTile) -> Result<()>;
+    fn write_tile(&mut self, request: &TileRequest, tile: &RenderedTile) -> Result<()>;
 }
 
 pub struct RenderedTile {
@@ -37,7 +36,7 @@ pub struct RenderedTile {
 
 impl RenderedTile {
     /// Crop the real halo, with no quantization, gamma conversion, or alpha replacement.
-    pub fn crop(request: &TileRequest<'_>, padded: TilePixels) -> Result<Self> {
+    pub fn crop(request: &TileRequest, padded: TilePixels) -> Result<Self> {
         request.tile.validate()?;
         request
             .output
@@ -82,7 +81,6 @@ pub struct ExportJob {
     plan: TilePlan,
     source: SourceDescriptor,
     snapshot: RevisionSnapshot,
-    parameters: RenderParameterBlock,
     output: OutputContract,
     gpu_limit: u64,
     host_limit: u64,
@@ -102,7 +100,7 @@ impl ExportJob {
         plan: TilePlan,
         source: SourceDescriptor,
         snapshot: RevisionSnapshot,
-        parameters: RenderParameterBlock,
+        output: OutputContract,
         gpu_limit: u64,
         host_limit: u64,
     ) -> Result<Self> {
@@ -122,12 +120,10 @@ impl ExportJob {
                 && host_limit > 0,
             "invalid export budget"
         );
-        let output = OutputContract::from_parameters(&parameters)?;
         Ok(Self {
             plan,
             source,
             snapshot,
-            parameters,
             output,
             gpu_limit,
             host_limit,
@@ -165,7 +161,6 @@ impl ExportJob {
                 source: self.source,
                 window,
                 snapshot,
-                parameters: &self.parameters,
                 output: self.output,
             };
             let resources = renderer.resources(&request)?;

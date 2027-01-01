@@ -51,10 +51,9 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             Some(Stage::new(vec![50.0], StageData::Full(Pixels::Memory(b.into())))),
             None,
         ];
-        let mut no_masks = [None, None];
-        assert_eq!(compose(&base, &mut stages, &mut no_masks, [0.0; 3]).unwrap(), base);
+        assert_eq!(compose(&base, &mut stages, [0.0; 3]).unwrap(), base);
         assert_eq!(
-            compose(&base, &mut stages, &mut no_masks, [50.0, 100.0, 0.0]).unwrap(),
+            compose(&base, &mut stages, [50.0, 100.0, 0.0]).unwrap(),
             vec![90, 115, 150, 17, 10, 20, 30, 255]
         );
         let frame = Frame {
@@ -64,15 +63,15 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             gpu_ms: 0.0,
             mip: 0,
         };
-        let input = stage_input(&frame, &mut stages[..1], &mut no_masks, &[50.0], [0, 0, 2, 1]).unwrap();
+        let input = stage_input(&frame, &mut stages[..1], &[50.0], [0, 0, 2, 1]).unwrap();
         assert!((input.pixels()[0] - 110.0 / 255.0).abs() < 1e-7);
         assert!((input.pixels()[1] - 115.0 / 255.0).abs() < 1e-7);
-        assert!(compose(&base, &mut stages, &mut no_masks, [25.0, 100.0, 0.0])
+        assert!(compose(&base, &mut stages, [25.0, 100.0, 0.0])
             .unwrap_err()
             .to_string()
             .contains("stale downstream"));
-        assert!(compose(&base, &mut stages, &mut no_masks, [0.0, 0.0, 1.0]).is_err());
-        assert!(compose(&base, &mut stages, &mut no_masks, [f32::NAN, 0.0, 0.0]).is_err());
+        assert!(compose(&base, &mut stages, [0.0, 0.0, 1.0]).is_err());
+        assert!(compose(&base, &mut stages, [f32::NAN, 0.0, 0.0]).is_err());
     }
     #[test]
     fn stage_cache_tracks_only_earlier_strengths() {
@@ -115,7 +114,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
                 RetouchPreset::EyeRedness,
             ]
         );
-        // Verify eye-bag / silkworm-keep & beard screen-blend semantics.
+        // Eye-bag protection stays passive. Beard children scale the master.
         let eye_beard = AdjustParams {
             retouch_eye_bag: 80.0,
             retouch_aegyosal_keep: 100.0,
@@ -128,8 +127,8 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
         assert_eq!(d[StageId::FaceMole.index()], 100.0); // quzhi switch
         assert_eq!(d[StageId::EyeBag.index()], 80.0); // qyd
         assert_eq!(d[StageId::EyeAegyosalRemove.index()], 0.0); // protection never enables a second model
-        assert!((d[StageId::BeardShadow.index()] - 75.0).abs() < 1e-4); // qhq screen(50, 50) = 75
-        assert!((d[StageId::BeardStubble.index()] - 50.0).abs() < 1e-4); // qhz screen(50, 0) = 50
+        assert!((d[StageId::BeardShadow.index()] - 25.0).abs() < 1e-4);
+        assert!((d[StageId::BeardStubble.index()] - 50.0).abs() < 1e-4);
     }
     #[test]
     fn large_endpoint_cache_spills_and_reads_without_precision_loss() {
@@ -297,8 +296,8 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             l1_cache_key(&a.params, a.dcp_profile_path.as_deref(), a.lens_profile_override.as_deref()).unwrap(),
             l1_cache_key(&b.params, b.dcp_profile_path.as_deref(), b.lens_profile_override.as_deref()).unwrap(),
         );
-        assert!(recipe_has_l3_grading(&b, &b.params, false, false, false, false).unwrap());
-        assert!(!recipe_has_l3_grading(&a, &a.params, false, false, false, false).unwrap());
+        assert!(recipe_has_l3_grading(&b, &native_params(&b.params, None)).unwrap());
+        assert!(!recipe_has_l3_grading(&a, &native_params(&a.params, None)).unwrap());
 
         b.params.face_slim = 25.0;
         assert_ne!(

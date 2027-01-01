@@ -1,4 +1,4 @@
-//! Read-only native identities. These are independent producer domains, never AOT epochs.
+//! Source, sidecar and graph producers advance their revisions independently.
 use crate::{
     aux::custom_mask::MaskKey, graph::node::NodeKey,
     passes::portrait_beauty::statistics::StatisticsKey, WgpuRenderEngine,

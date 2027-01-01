@@ -55,26 +55,6 @@ impl<'a> RenderPlan<'a> {
                     }
                 }
             }
-            // An interactive approximation may track a moving slider, but cannot
-            // retain a disabled predecessor or ignore a newly required halo.
-            if let Some(cache) = resident {
-                for &i in &EXEC_ORDER {
-                    if !is_tiled_stage(i) || strengths[i] == 0.0 {
-                        continue;
-                    }
-                    let Some(old) = &cache.stages[i] else { continue };
-                    let expected = feature_upstream_for_view_mode_sub(
-                        strengths, SparseSubParams::from_params(params), i, view, true,
-                    );
-                    if old.upstream.len() != expected.len()
-                        || old.upstream.iter().zip(&expected).any(|(a, b)| (*a == 0.0) != (*b == 0.0))
-                    {
-                        for &prev in &EXEC_ORDER[..=stage_exec_pos(i)] {
-                            exact_activation[prev] = strengths[prev] != 0.0;
-                        }
-                    }
-                }
-            }
             if exact_activation.contains(&true) {
                 let path = session.doc.path.as_ref().context("no photo loaded")?;
                 if Some(source_stamp(path)?) != session.doc.source_stamp {
@@ -95,10 +75,6 @@ impl<'a> RenderPlan<'a> {
             recipe.dcp_profile_path.as_deref(),
             recipe.lens_profile_override.as_deref(),
         )?);
-        let halo_pad = HALO
-            * (0..COUNT)
-                .filter(|&i| is_tiled_stage(i) && strengths[i] != 0.0)
-                .count() as u32;
         let (x, y, width, height) = match view {
             View::Full => (0, 0, full_w, full_h),
             View::Preview | View::Comparison => {
@@ -111,17 +87,14 @@ impl<'a> RenderPlan<'a> {
                 width,
                 height,
             } => {
-                // Only expand by HALO per active whole-image tiled stage so single-stage
-                // presets (e.g. blemish only) avoid 3x padding overhead. Feature stages (3..41)
-                // project cached 512x512 ROI deltas directly onto this clipped region instead of
-                // ballooning the region bbox to cover whole-head/body ROIs.
-                let left = x.saturating_sub(halo_pad) / 16 * 16;
-                let top = y.saturating_sub(halo_pad) / 16 * 16;
+                // The clipped ROI origin remains aligned to the existing 16-pixel grid.
+                let left = x / 16 * 16;
+                let top = y / 16 * 16;
                 (
                     left,
                     top,
-                    (x + width + halo_pad).min(full_w) - left,
-                    (y + height + halo_pad).min(full_h) - top,
+                    (x + width).min(full_w) - left,
+                    (y + height).min(full_h) - top,
                 )
             }
         };
@@ -134,18 +107,7 @@ impl<'a> RenderPlan<'a> {
             recipe.lens_profile_override.as_deref(),
         )?, canvas);
         let mask_key = scope.mask(req_rect, params);
-        let hyq_active = strengths[StageId::EyeDarkCircles.index()] > 0.0;
-        let qyg_active = strengths[StageId::FaceDeoil.index()] > 0.0;
-        let eye_whiten_active = strengths[StageId::EyeWhiten.index()] > 0.0;
-        let body_skin_unify_active = strengths[StageId::BodySkinUnify.index()] > 0.0;
-        let has_l3 = recipe_has_l3_grading(
-            recipe,
-            &native_p,
-            hyq_active,
-            qyg_active,
-            eye_whiten_active,
-            body_skin_unify_active,
-        )?;
+        let has_l3 = recipe_has_l3_grading(recipe, &native_p)?;
         Ok(Self {
             recipe,
             request,
@@ -153,7 +115,6 @@ impl<'a> RenderPlan<'a> {
             sub: SparseSubParams::from_params(params),
             l1_p,
             rect: req_rect,
-            halo_pad,
             exact_activation,
             has_l3,
             key,
@@ -181,7 +142,7 @@ impl<'a> RenderPlan<'a> {
             self.request.view,
             exact || route == StageRoute::StripCandidate,
         );
-        rt.stage_coverage_valid(cache, i, self.rect, self.halo_pad, &expected)
+        rt.stage_coverage_valid(cache, i, self.rect, ROI_STAGE_HALO, &expected)
             && (stage_matches(&cache.stages[i], &expected)
                 || (!exact && can_reuse_interactive(&cache.stages[i], route, &expected)))
     }

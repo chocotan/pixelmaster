@@ -1,6 +1,10 @@
-use super::codec::{sparse_payload_bytes, tiled_payload_bytes};
+use super::codec::sparse_payload_bytes;
+#[cfg(test)]
+use super::codec::tiled_payload_bytes;
 use super::identity::{PayloadKind, PersistentRetouchKey, REQUEST_BLOB_KEY_LEN};
-use super::store::{put_sparse_feature_deltas, put_tiled};
+use super::store::put_sparse_feature_deltas;
+#[cfg(test)]
+use super::store::put_tiled;
 use super::CachedFeatureDelta512;
 use anyhow::{bail, ensure, Context, Result};
 use pm_cache::{CachePartition, CacheStore, PinLevel};
@@ -46,11 +50,13 @@ impl Drop for PendingCompressLease {
 
 pub(super) enum WritePayload {
     Sparse(Vec<CachedFeatureDelta512>),
+    #[cfg(test)]
     TiledFull {
         width: u32,
         height: u32,
         rgb: Arc<Vec<f32>>,
     },
+    #[cfg(test)]
     TiledBlock {
         width: u32,
         height: u32,
@@ -72,6 +78,7 @@ impl WritePayload {
                     .context("sparse snapshot size overflow")?;
                 Ok((PayloadKind::FeatureDelta512, bytes, retained))
             }
+            #[cfg(test)]
             Self::TiledFull { width, height, rgb } | Self::TiledBlock { width, height, rgb } => {
                 let bytes = tiled_payload_bytes(*width, *height, rgb.len())?;
                 let retained = (rgb.capacity() as u64)
@@ -105,7 +112,7 @@ enum SparseWriteMessage {
 
 /// Cumulative per-hub worker counters; background work is never attributed to a foreground render.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RequestCacheWriteStats {
+struct RequestCacheWriteStats {
     pub accepted: u64,
     pub rejected: u64,
     pub completed: u64,
@@ -116,7 +123,7 @@ pub(crate) struct RequestCacheWriteStats {
     pub last_error: Option<String>,
 }
 
-/// One worker per cache hub; queued + active sparse/tiled snapshots share the process-wide RAM cap.
+/// One worker per cache hub; pending and active writes share the process-wide RAM cap.
 /// Closing the sender drains accepted writes and joins the worker before the hub is destroyed.
 pub(crate) struct SparseDeltaPersistence {
     sender: Option<mpsc::SyncSender<SparseWriteMessage>>,
@@ -167,9 +174,11 @@ impl SparseDeltaPersistence {
                                 WritePayload::Sparse(entries) => put_sparse_feature_deltas(
                                     &worker_store, &job.key, entries, PinLevel::SoftProject, &check,
                                 ),
+                                #[cfg(test)]
                                 WritePayload::TiledFull { width, height, rgb } => put_tiled(PayloadKind::EndpointRgb,
                                     &worker_store, &job.key, *width, *height, rgb, PinLevel::SoftProject, &check,
                                 ),
+                                #[cfg(test)]
                                 WritePayload::TiledBlock { width, height, rgb } => put_tiled(PayloadKind::TiledBlockRgb,
                                     &worker_store, &job.key, *width, *height, rgb, PinLevel::SoftProject, &check,
                                 ),
@@ -195,10 +204,16 @@ impl SparseDeltaPersistence {
                                     outcome
                                 }
                             };
+                            // A slow logger must not block foreground queue admission.
+                            let diagnostic = if outcome == "completed" {
+                                String::new()
+                            } else {
+                                format!(" error={}", stats.last_error.as_deref().unwrap_or(""))
+                            };
+                            drop(stats);
                             eprintln!(
-                                "[pm-sdk] requestCache background kind={:?} outcome={outcome} queue_ms={queue_ms:.3} background_ms={background_ms:.3}{}",
+                                "[pm-sdk] requestCache background kind={:?} outcome={outcome} queue_ms={queue_ms:.3} background_ms={background_ms:.3}{diagnostic}",
                                 job.key.payload_kind,
-                                if outcome == "completed" { String::new() } else { format!(" error={}", stats.last_error.as_deref().unwrap_or("")) },
                             );
                         }
                         #[cfg(test)]
@@ -219,7 +234,7 @@ impl SparseDeltaPersistence {
     }
 
     #[cfg(test)]
-    pub(crate) fn stats(&self) -> RequestCacheWriteStats {
+    fn stats(&self) -> RequestCacheWriteStats {
         self.stats.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
@@ -276,11 +291,11 @@ impl SparseDeltaPersistence {
                 "requestCache payload/key kind mismatch"
             );
             let worker_bytes = pm_cache::blob::estimate_streaming_ram_bytes(payload_bytes);
-            // Sparse streams directly; tiled payloads still retain their encoded Vec while writing.
-            let encoded_bytes = if matches!(payload, WritePayload::Sparse(_)) {
-                0
-            } else {
-                payload_bytes as u64
+            // Sparse writes stream directly. The legacy fixtures retain an encoded buffer.
+            let encoded_bytes = match &payload {
+                WritePayload::Sparse(_) => 0,
+                #[cfg(test)]
+                WritePayload::TiledFull { .. } | WritePayload::TiledBlock { .. } => payload_bytes as u64,
             };
             let ram_bytes = retained_bytes
                 .checked_add(encoded_bytes)

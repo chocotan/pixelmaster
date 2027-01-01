@@ -1,6 +1,7 @@
 //! Pure 2D geometry helpers, COCO-17 pose/limb constants, validators, and mesh point constructors.
 
 pub(super) use crate::geometry::{lerp2 as mix, smoothstep as smoothstep_unit};
+pub(super) use crate::warp::kernel::{add2 as add, dot, len, mul, normal, sub};
 use crate::warp::body_shaping_mesh::{MeshPoint, PointKind};
 use crate::{pose::PoseInstance, Face};
 
@@ -55,26 +56,6 @@ pub(super) const LOCAL_FOREARM_PAIR: [u8; 2] = [2, 4];
 pub(super) const LOCAL_THIGH_PAIR: [u8; 2] = [7, 9];
 pub(super) const LOCAL_CALF_PAIR: [u8; 2] = [8, 10];
 
-pub(super) fn add(a: P, b: P) -> P {
-    [a[0] + b[0], a[1] + b[1]]
-}
-
-pub(super) fn sub(a: P, b: P) -> P {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-pub(super) fn mul(a: P, k: f32) -> P {
-    [a[0] * k, a[1] * k]
-}
-
-pub(super) fn dot(a: P, b: P) -> f32 {
-    a[0] * b[0] + a[1] * b[1]
-}
-
-pub(super) fn len(a: P) -> f32 {
-    a[0].hypot(a[1])
-}
-
 pub(super) fn center(p: P) -> P {
     add(p, [0.5, 0.5])
 }
@@ -82,10 +63,6 @@ pub(super) fn center(p: P) -> P {
 pub(super) fn unit(a: P) -> Option<P> {
     let l = len(a);
     (l >= 2.0 && l.is_finite()).then(|| mul(a, 1.0 / l))
-}
-
-pub(super) fn normal(a: P) -> P {
-    [-a[1], a[0]]
 }
 
 pub(super) fn distance_segment(p: P, a: P, b: P) -> f32 {

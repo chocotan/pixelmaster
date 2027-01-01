@@ -1,5 +1,6 @@
 //! GPU S0 21-tap Zhang-Wu LMMSE Bayer demosaic + HCG highlight reconstruction + RGBA-f16 output (#1/#2B).
 
+use crate::passes::compute;
 use crate::GpuContext;
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
@@ -109,16 +110,7 @@ impl RawDemosaicPass {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let mk = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pl),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            })
-        };
+        let mk = |entry: &str| compute::pipeline(device, &module, Some(&pl), entry, entry, cache);
         Self {
             encode: mk("lmmse_encode"),
             diff: mk("lmmse_diff"),
@@ -283,34 +275,21 @@ impl RawDemosaicPass {
 
         let mut enc = device.create_command_encoder(&Default::default());
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("s0_raw_demosaic_encode"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.encode);
-            pass.set_bind_group(0, &bg, &[]);
             let groups = (word_len as u32).div_ceil(256);
             let rows = groups.div_ceil(limits.max_compute_workgroups_per_dimension);
-            pass.dispatch_workgroups(groups.div_ceil(rows), rows, 1);
+            compute::dispatch(
+                &mut enc, &self.encode, &bg, Some("s0_raw_demosaic_encode"),
+                [groups.div_ceil(rows), rows, 1],
+            );
         }
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("s0_raw_demosaic_diff"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.diff);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(cells_x.div_ceil(16), cells_y.div_ceil(16), 1);
-        }
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("s0_raw_demosaic_develop"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.develop);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(ow.div_ceil(16), oh.div_ceil(16), 1);
-        }
+        compute::dispatch(
+            &mut enc, &self.diff, &bg, Some("s0_raw_demosaic_diff"),
+            [cells_x.div_ceil(16), cells_y.div_ceil(16), 1],
+        );
+        compute::dispatch(
+            &mut enc, &self.develop, &bg, Some("s0_raw_demosaic_develop"),
+            [ow.div_ceil(16), oh.div_ceil(16), 1],
+        );
         enc.copy_buffer_to_buffer(&out_buf, 0, &readback, 0, out_bytes);
         queue.submit([enc.finish()]);
 

@@ -34,13 +34,8 @@ pub unsafe extern "C" fn pm_engine_free(handle: *mut PmEngine) {
 /// `handle` must be a live engine handle.
 #[no_mangle]
 pub unsafe extern "C" fn pm_engine_last_error(handle: *mut PmEngine) -> *const c_char {
-    if handle.is_null() {
-        return std::ptr::null();
-    }
-    let boxed = engine_mut!(handle);
-    boxed
-        .last_error
-        .as_ref()
+    handle.cast::<EngineBox>().as_ref()
+        .and_then(|boxed| boxed.last_error.as_ref())
         .map_or(std::ptr::null(), |message| message.as_ptr())
 }
 
@@ -52,21 +47,13 @@ pub unsafe extern "C" fn pm_engine_last_error(handle: *mut PmEngine) -> *const c
 /// `handle` must be live; `json` must be a valid NUL-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn pm_engine_set_params_json(handle: *mut PmEngine, json: *const c_char) -> i32 {
-    if handle.is_null() || json.is_null() {
+    if json.is_null() {
         return -1;
     }
-    let boxed = engine_mut!(handle);
-    match normalized_params_json(CStr::from_ptr(json).to_bytes()) {
-        Ok(document) => {
-            boxed.parameters = document;
-            boxed.last_error = None;
-            0
-        }
-        Err(error) => {
-            store_error(boxed, error);
-            -1
-        }
-    }
+    let Some(boxed) = engine_mut(handle) else { return -1 };
+    let result = normalized_params_json(CStr::from_ptr(json).to_bytes())
+        .map(|document| boxed.parameters = document);
+    boxed.document_status(result)
 }
 
 /// Return the full UTF-8 parameter JSON (not NUL-terminated). Free with pm_bytes_free.
@@ -75,14 +62,13 @@ pub unsafe extern "C" fn pm_engine_set_params_json(handle: *mut PmEngine, json: 
 /// `handle` must be live or NULL. Calls on one handle must be serialized.
 #[no_mangle]
 pub unsafe extern "C" fn pm_engine_get_params_json(handle: *mut PmEngine) -> *mut PmBytes {
-    if handle.is_null() {
+    let Some(boxed) = engine_mut(handle) else {
         return std::ptr::null_mut();
-    }
-    let boxed = engine_mut!(handle);
+    };
     match serde_json::to_vec(&boxed.parameters) {
         Ok(bytes) => owned_bytes(bytes),
         Err(error) => {
-            store_error(boxed, error.into());
+            boxed.store_error(error.into());
             std::ptr::null_mut()
         }
     }
@@ -98,23 +84,21 @@ pub unsafe extern "C" fn pm_source_open(
     handle: *mut PmEngine,
     path: *const c_char,
 ) -> *mut PmSource {
-    if handle.is_null() || path.is_null() {
+    if path.is_null() {
         return std::ptr::null_mut();
     }
-    let boxed = engine_mut!(handle);
-    let path = match CStr::from_ptr(path).to_str() {
-        Ok(path) => PathBuf::from(path),
-        Err(error) => {
-            store_error(boxed, error.into());
-            return std::ptr::null_mut();
-        }
+    let Some(boxed) = engine_mut(handle) else {
+        return std::ptr::null_mut();
     };
-    match crate::decode::decode_file(&path) {
+    let decoded = CStr::from_ptr(path).to_str()
+        .map_err(anyhow::Error::from)
+        .and_then(|path| crate::decode::decode_file(Path::new(path)));
+    match decoded {
         Ok(decoded) => Box::into_raw(Box::new(SourceBox {
             decoded: Arc::new(decoded),
         })) as *mut PmSource,
         Err(error) => {
-            store_error(boxed, error);
+            boxed.store_error(error);
             std::ptr::null_mut()
         }
     }
@@ -164,14 +148,12 @@ pub unsafe extern "C" fn pm_source_dimensions(
     width: *mut u32,
     height: *mut u32,
 ) {
-    if handle.is_null() || width.is_null() || height.is_null() {
+    if width.is_null() || height.is_null() {
         return;
     }
-    let source = (handle as *mut SourceBox)
-        .as_ref()
-        .expect("null source handle");
-    *width = source.decoded.width;
-    *height = source.decoded.height;
+    let Some(source) = decoded_source(handle) else { return };
+    *width = source.width;
+    *height = source.height;
 }
 
 /// As-shot white balance. Returns 0 and writes Kelvin/tint when the source
@@ -185,13 +167,10 @@ pub unsafe extern "C" fn pm_source_white_balance(
     kelvin: *mut f32,
     tint: *mut f32,
 ) -> i32 {
-    if handle.is_null() || kelvin.is_null() || tint.is_null() {
+    if kelvin.is_null() || tint.is_null() {
         return 1;
     }
-    let source = (handle as *mut SourceBox)
-        .as_ref()
-        .expect("null source handle");
-    match source.decoded.as_shot_wb {
+    match decoded_source(handle).and_then(|source| source.as_shot_wb) {
         Some(wb) => {
             *kelvin = wb.kelvin;
             *tint = wb.tint;
@@ -210,21 +189,9 @@ pub unsafe extern "C" fn pm_engine_load_source(
     handle: *mut PmEngine,
     source: *mut PmSource,
 ) -> i32 {
-    if handle.is_null() || source.is_null() {
-        return -1;
-    }
-    let boxed = engine_mut!(handle);
-    let source = (source as *mut SourceBox)
-        .as_ref()
-        .expect("null source handle");
-    let decoded = source.decoded.as_ref();
-    match boxed.engine.load_source(decoded) {
-        Ok(()) => 0,
-        Err(error) => {
-            store_error(boxed, error);
-            -1
-        }
-    }
+    let Some(boxed) = engine_mut(handle) else { return -1 };
+    let Some(decoded) = decoded_source(source) else { return -1 };
+    boxed.backend_status(boxed.engine.load_source(decoded))
 }
 
 /// Request explicit renderer recovery; returns an error if unsupported by the backend.
@@ -234,15 +201,6 @@ pub unsafe extern "C" fn pm_engine_load_source(
 /// `handle` must be a live engine.
 #[no_mangle]
 pub unsafe extern "C" fn pm_engine_retry_renderer(handle: *mut PmEngine) -> i32 {
-    if handle.is_null() {
-        return -1;
-    }
-    let boxed = engine_mut!(handle);
-    match boxed.engine.explicit_retry_renderer() {
-        Ok(()) => 0,
-        Err(error) => {
-            store_error(boxed, error);
-            -1
-        }
-    }
+    let Some(boxed) = engine_mut(handle) else { return -1 };
+    boxed.backend_status(boxed.engine.explicit_retry_renderer())
 }

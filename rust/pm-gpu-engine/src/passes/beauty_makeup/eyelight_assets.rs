@@ -100,14 +100,7 @@ fn upload(queue: &wgpu::Queue, texture: &wgpu::Texture, bytes: &[u8]) -> Result<
             == (SIZE, SIZE, png::ColorType::Rgba, png::BitDepth::Eight),
         "invalid S6 eyelight asset"
     );
-    let linear: [f32; 256] = std::array::from_fn(|i| {
-        let x = i as f32 / 255.;
-        if x <= 0.04045 {
-            x / 12.92
-        } else {
-            ((x + 0.055) / 1.055).powf(2.4)
-        }
-    });
+    let linear = pm_render_contract::color::srgb8_to_linear_lut();
     let mut pixels: Vec<[u16; 4]> = rgba
         .chunks_exact(4)
         .map(|p| {

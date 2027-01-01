@@ -6,12 +6,11 @@ use crate::warp::{
     add2,
     dense::{
         cranial_mesh_common::{clamp_edge_factor, stabilize_triangles, TriangleGridIndex},
-        eval_mode_b_tables, SemanticWarpGuard,
+        SemanticWarpGuard,
     },
     dot,
     gingiva::source::subdivide,
-    len, mul, sub, subdiv2d, FaceFrame, LiquifyParams, WarpOp, PROTECT_EYES, PROTECT_MOUTH,
-    PROTECT_SEM_EYES, PROTECT_SEM_GLASSES, PROTECT_SEM_TEETH,
+    len, mul, sub, subdiv2d, FaceFrame, LiquifyParams, AnalyticWarp, Protect, WarpOp,
 };
 use crate::Face;
 
@@ -379,7 +378,7 @@ fn nasal_mesh(
 
 pub(in crate::warp) struct NoseField {
     mesh: Option<TriangleGridIndex>,
-    radix: Vec<[[f32; 4]; 64]>,
+    radix: AnalyticWarp,
     bounds: [f32; 4],
     size: [f32; 2],
     scale: [f32; 2],
@@ -452,7 +451,7 @@ impl NoseField {
             ],
             TriangleGridIndex::bounds,
         );
-        let mut radix = Vec::new();
+        let mut radix = AnalyticWarp::default();
         // The PM-only radix keeps its Mode B kernel. Evaluate it within this
         // organ so its footprint obeys the same eye and contour protection.
         if p.nose_root.abs() > 0.01 {
@@ -467,7 +466,7 @@ impl NoseField {
                         bounds[j + 2] = bounds[j + 2].max(op.center[j] + radius);
                     }
                 }
-                radix = super::encode_ops_chunks(&ops, frame, size[0] as u32, size[1] as u32);
+                radix = AnalyticWarp::prepare(ops, frame, size);
             }
         }
         if mesh.is_none() && radix.is_empty() {
@@ -537,7 +536,7 @@ impl NoseField {
         }
         let [sx, sy] = self.scale;
         let [sw, sh] = self.size;
-        let (dx, dy) = eval_mode_b_tables(&self.radix, x, y, sw, sh, guard, sx, sy);
+        let [dx, dy] = self.radix.displacement(dst, guard, self.scale);
         let mut src = [x + dx, y + dy];
         if let Some(q) = self
             .mesh
@@ -578,7 +577,7 @@ pub(super) fn collect_nose_size_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops:
     let lm = &m.face.landmarks;
     let frame = m.frame;
     let ex = frame.ex;
-    let protect = PROTECT_EYES | PROTECT_MOUTH | PROTECT_SEM_TEETH | PROTECT_SEM_GLASSES;
+    let protect = Protect::EYES | Protect::MOUTH | Protect::SEM_TEETH | Protect::SEM_GLASSES;
 
     // 1001 degrees multiply inward projection vectors; Mode B scale is outward.
     let z = -nose_t * 0.109999999;
@@ -594,7 +593,7 @@ pub(super) fn collect_nose_size_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops:
         0.65 * frame.nose_w,
         0.50 * frame.nose_h,
         -z * 0.800001025 * frame.yaw_mid,
-        PROTECT_EYES | PROTECT_MOUTH | PROTECT_SEM_EYES | PROTECT_SEM_GLASSES,
+        Protect::EYES | Protect::MOUTH | Protect::SEM_EYES | Protect::SEM_GLASSES,
     ));
 
     let alar_shift_l = z * 0.5 * frame.nose_w * frame.yaw_l;
@@ -625,7 +624,7 @@ pub(super) fn collect_nose_extended_ops(
     let frame = m.frame;
     let ex = frame.ex;
     let ey = frame.ey;
-    let protect = PROTECT_EYES | PROTECT_MOUTH | PROTECT_SEM_TEETH | PROTECT_SEM_GLASSES;
+    let protect = Protect::EYES | Protect::MOUTH | Protect::SEM_TEETH | Protect::SEM_GLASSES;
 
     let nl_t = (p.nose_len / 100.0).clamp(-1.0, 1.0);
     if nl_t.abs() > 1e-4 {
@@ -686,7 +685,7 @@ pub(super) fn collect_nose_extended_ops(
                 0.44 * frame.nose_w,
                 0.52 * frame.nose_h,
                 mul(ex, -sx * sh),
-                PROTECT_EYES | PROTECT_MOUTH | PROTECT_SEM_EYES | PROTECT_SEM_GLASSES,
+                Protect::EYES | Protect::MOUTH | Protect::SEM_EYES | Protect::SEM_GLASSES,
             ));
         }
     }
@@ -701,7 +700,7 @@ fn collect_radix_ops(m: &FaceMetrics<'_>, control: f32, ops: &mut Vec<WarpOp>) {
     let nr_t = (control / 100.0).clamp(-1.0, 1.0);
     if nr_t.abs() > 1e-4 {
         // Positive `nose_root` narrows the nasal radix strictly inside the clearance between
-        // `lm[72]` and inner eye corners `lm[39]`/`lm[89]`, reinforced by `PROTECT_SEM_EYES`.
+        // `lm[72]` and inner eye corners `lm[39]`/`lm[89]`, reinforced by `Protect::SEM_EYES`.
         for (sx, gap, yaw) in [
             (-1.0f32, m.gap_radix_l, frame.yaw_l),
             (1.0f32, m.gap_radix_r, frame.yaw_r),
@@ -714,7 +713,7 @@ fn collect_radix_ops(m: &FaceMetrics<'_>, control: f32, ops: &mut Vec<WarpOp>) {
                 rx,
                 0.30 * frame.nose_h,
                 mul(ex, sx * sh),
-                PROTECT_MOUTH | PROTECT_SEM_EYES | PROTECT_SEM_GLASSES,
+                Protect::MOUTH | Protect::SEM_EYES | Protect::SEM_GLASSES,
             ));
         }
     }
@@ -742,29 +741,29 @@ pub(super) fn collect_nose_shift_ops(
             0.65f32,
             bridge_rx,
             0.42 * frame.nose_h,
-            PROTECT_EYES
-                | PROTECT_MOUTH
-                | PROTECT_SEM_EYES
-                | PROTECT_SEM_TEETH
-                | PROTECT_SEM_GLASSES,
+            Protect::EYES
+                | Protect::MOUTH
+                | Protect::SEM_EYES
+                | Protect::SEM_TEETH
+                | Protect::SEM_GLASSES,
         ),
         (
             lm[LM_NOSE_BRIDGE_LOWER],
             0.90f32,
             0.64 * frame.nose_w,
             0.46 * frame.nose_h,
-            PROTECT_EYES
-                | PROTECT_MOUTH
-                | PROTECT_SEM_EYES
-                | PROTECT_SEM_TEETH
-                | PROTECT_SEM_GLASSES,
+            Protect::EYES
+                | Protect::MOUTH
+                | Protect::SEM_EYES
+                | Protect::SEM_TEETH
+                | Protect::SEM_GLASSES,
         ),
         (
             frame.nose_center,
             1.00f32,
             0.78 * frame.nose_w,
             (0.54 * frame.nose_h).min(0.80 * m.nose_lip_gap),
-            PROTECT_EYES | PROTECT_MOUTH | PROTECT_SEM_TEETH | PROTECT_SEM_GLASSES,
+            Protect::EYES | Protect::MOUTH | Protect::SEM_TEETH | Protect::SEM_GLASSES,
         ),
     ];
     for (pt, w, rx, ry, pmask) in stations {

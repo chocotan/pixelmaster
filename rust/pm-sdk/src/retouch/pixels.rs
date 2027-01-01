@@ -1,10 +1,14 @@
-//! Retouch pixel storage (`Pixels` memory/spilled-disk buffer), stage payload containers, and L2 CPU composition.
+//! Retouch stage payload containers and L2 CPU composition.
 
-use anyhow::{Context, Result};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::Result;
 use rayon::prelude::*;
+#[cfg(test)]
 use std::fs;
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 use std::io::Read;
+#[cfg(test)]
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 
@@ -37,6 +41,7 @@ pub(in crate::retouch) struct Gpu512Batch {
 }
 
 pub(super) enum StageData {
+    #[cfg(test)]
     Full(Pixels),
     Textured(features::Textured),
     Hyq(features::Hyq),
@@ -48,7 +53,7 @@ pub(super) enum StageData {
     SxbV2Fold(features::SxbV2),
     SxbV2Shadow(features::SxbV2),
     JwV6(features::JwV6),
-    Wrinkles323(features::Wrinkles323Stage),
+    Wrinkles323(features::WrinkleMaterial),
     CwV6(features::CwV6),
     ClothesWrinkle(features::ClothesWrinkleStage),
     HairSmooth(features::HairSmooth),
@@ -94,11 +99,13 @@ impl Stage {
     }
 }
 
+#[cfg(test)]
 pub(super) enum Pixels {
     Memory(Arc<Vec<f32>>),
     Disk { file: fs::File, len: usize },
 }
 
+#[cfg(test)]
 impl Pixels {
     pub(super) fn new(len: usize) -> Result<Self> {
         let bytes = len
@@ -172,6 +179,7 @@ impl Pixels {
     }
 }
 
+#[cfg(test)]
 pub(super) fn pixels_resident_bytes(px: &Pixels) -> u64 {
     match px {
         Pixels::Memory(v) => (v.len() * std::mem::size_of::<f32>()) as u64,
@@ -182,6 +190,7 @@ pub(super) fn pixels_resident_bytes(px: &Pixels) -> u64 {
 fn stage_resident_bytes(st: &Stage) -> u64 {
     let coverage = st.flyaway_coverage.as_ref().map_or(0, |v| v.len() as u64);
     coverage + match &st.data {
+        #[cfg(test)]
         StageData::Full(px) => pixels_resident_bytes(px),
         StageData::Textured(data) => data.bytes(),
         StageData::Hyq(data) => data.bytes(),
@@ -223,18 +232,35 @@ fn stage_resident_bytes(st: &Stage) -> u64 {
 }
 
 impl Cache {
+    /// Full-frame RGB staging, shared by ordered model inputs and GPU restores.
+    pub(in crate::retouch) fn base_rgb_f32_len(&self) -> Option<usize> {
+        let pixels = (self.base.width as usize).checked_mul(self.base.height as usize)?;
+        let len = pixels.checked_mul(3)?;
+        (len != 0 && len.checked_mul(std::mem::size_of::<f32>())? <= DELTA_MEMORY_BYTES).then_some(len)
+    }
+
     pub(super) fn estimated_bytes(&self) -> u64 {
         let mut sum = self.base.rgba.len() as u64
+            + self.features.as_ref().map_or(0, |ctx| ctx.protection_bytes())
             + self.composed_l2.as_deref().map_or(0, |(_, _, _, v)| v.len() as u64)
             + self
                 .composed_l2_prefix
                 .as_deref()
                 .map_or(0, |(_, _, _, v)| (v.len() * 4) as u64)
             + self.base_rgb_f32.as_ref().map_or(0, |v| (v.len() * 4) as u64);
+        #[cfg(test)]
         for p in self.skin_masks.iter().flatten() {
             sum = sum.saturating_add(pixels_resident_bytes(p));
         }
-        for s in self.stages.iter().flatten() {
+        for (i, slot) in self.stages.iter().enumerate() {
+            let Some(s) = slot else { continue };
+            if let StageData::Wrinkles323(group) = &s.data {
+                if self.stages[..i].iter().flatten().any(|other| {
+                    matches!(&other.data, StageData::Wrinkles323(previous) if group.same_allocation(previous))
+                }) {
+                    continue;
+                }
+            }
             sum = sum.saturating_add(stage_resident_bytes(s));
         }
         sum
@@ -242,13 +268,10 @@ impl Cache {
 }
 
 pub(super) fn ensure_base_rgb_f32(cache: &mut Cache) -> bool {
-    let w = cache.base.width as usize;
-    let h = cache.base.height as usize;
-    let len = w.saturating_mul(h).saturating_mul(3);
-    if len == 0 || len.saturating_mul(4) > DELTA_MEMORY_BYTES {
+    let Some(len) = cache.base_rgb_f32_len() else {
         cache.base_rgb_f32 = None;
         return false;
-    }
+    };
     if cache.base_rgb_f32.as_ref().is_some_and(|b| b.len() == len) {
         return true;
     }
@@ -303,11 +326,27 @@ pub(crate) fn ensure_composed_l2_arc(
     let has_mem_base = ensure_base_rgb_f32(cache);
     let composed = if has_mem_base {
         let expected_len = cache.base_rgb_f32.as_ref().unwrap().len();
+        // The first effective zone consumes all wrinkle gains. A prefix
+        // between zones would retain the previous value of a later slider.
+        let prefix_boundary = |pos: usize| {
+            use super::registry::{is_wrinkle_v2_stage, stage_exec_pos, StageId};
+            if pos < EXEC_ORDER.len()
+                && is_wrinkle_v2_stage(EXEC_ORDER[pos])
+                && cache.stages.iter().flatten().any(|stage| {
+                    matches!(&stage.data, StageData::Wrinkles323(_))
+                })
+            {
+                stage_exec_pos(StageId::CrowFeet.index())
+            } else {
+                pos
+            }
+        };
         let save_pos = cache.composed_l2.as_deref().and_then(|(prev_s, prev_sub, _, _)| {
             (*prev_sub == sub_key).then(|| {
                 EXEC_ORDER
                     .iter()
                     .position(|&idx| strengths[idx] != prev_s[idx])
+                    .map(prefix_boundary)
                     .filter(|&pos| pos > 0)
             })?
         });
@@ -315,6 +354,7 @@ pub(crate) fn ensure_composed_l2_arc(
             |(p_s, p_sub, p_pos, p_rgb)| {
                 (*p_sub == sub_key
                     && *p_pos <= EXEC_ORDER.len()
+                    && prefix_boundary(*p_pos) == *p_pos
                     && p_rgb.len() == expected_len
                     && EXEC_ORDER[..*p_pos]
                         .iter()
@@ -351,7 +391,6 @@ pub(crate) fn ensure_composed_l2_arc(
                     stage_idx,
                     &mut cache.stages[stage_idx],
                     cache.features.as_ref(),
-                    &mut cache.skin_masks,
                     &strengths,
                     sub,
                     view,
@@ -379,7 +418,6 @@ pub(crate) fn ensure_composed_l2_arc(
             cache.base.width as usize,
             cache.origin,
             &mut cache.stages,
-            &mut cache.skin_masks,
             cache.features.as_ref(),
             strengths,
             sub,

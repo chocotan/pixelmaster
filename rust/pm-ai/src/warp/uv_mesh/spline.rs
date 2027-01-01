@@ -1,5 +1,7 @@
 //! Chord-length natural cubic splines and 2D vector helpers for UV-mesh expansion.
 
+pub(super) use crate::warp::kernel::{add2, distance as dist2, mul as mul2, sub as sub2};
+
 /// 1D natural cubic spline (`f''(0) = f''(n-1) = 0`) parameterized by cumulative chord length.
 struct NaturalSpline2D {
     s: Vec<f64>,
@@ -149,26 +151,6 @@ pub(super) fn spline_piecewise_seg_t_interior(
     for &t in &seg1_t[..(seg1_t.len() - 1)] {
         out.push(sp.eval(sp.s[1] + t * (sp.s[2] - sp.s[1])));
     }
-}
-
-#[inline]
-pub(super) fn add2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [a[0] + b[0], a[1] + b[1]]
-}
-
-#[inline]
-pub(super) fn sub2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-#[inline]
-pub(super) fn mul2(a: [f32; 2], s: f32) -> [f32; 2] {
-    [a[0] * s, a[1] * s]
-}
-
-#[inline]
-pub(super) fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// Resample an open polyline to `count` chord-length uniform points including endpoints.

@@ -12,9 +12,9 @@ fn product(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
     return fma(a, b, vec3<f32>(0.0));
 }
 
-// Halide IROperator.cpp halide_log/halide_exp (positive f32 domain).
+// Positive-f32 power via range-reduced log and exp polynomials.
 // Match its split even/odd polynomial evaluation rather than device-specific pow.
-fn halide_pow(value: vec3<f32>, power: f32) -> vec3<f32> {
+fn positive_pow_approx(value: vec3<f32>, power: f32) -> vec3<f32> {
     let bits = bitcast<vec3<i32>>(select(value, vec3<f32>(1.0), value == vec3<f32>(0.0)));
     let mantissa = bits & vec3<i32>(0x007fffff);
     let bias = vec3<i32>(127) - (mantissa >> vec3<u32>(22u));
@@ -31,7 +31,7 @@ fn halide_pow(value: vec3<f32>, power: f32) -> vec3<f32> {
     odd = product(odd, r2) - 0.50000106292873236491;
     even = product(even, r2) + 1.0;
     odd = product(odd, r2);
-    // Halide's fast-math LLVM lowering adds the exponent to odd terms first.
+    // Add the exponent to the odd terms first to preserve f32 rounding.
     let logarithm = (odd + product(vec3<f32>(exponent), vec3<f32>(0.6931471805599453))) + product(even, reduced);
     let full = product(logarithm, vec3<f32>(power));
     let k = floor(product(logarithm, vec3<f32>(power * 1.4426950408889634)));
@@ -50,12 +50,12 @@ fn halide_pow(value: vec3<f32>, power: f32) -> vec3<f32> {
 }
 
 fn gamma_to_linear(value: vec3<f32>) -> vec3<f32> {
-    return select(halide_pow((value + 0.055) / 1.055, 2.4), value / 12.92,
+    return select(positive_pow_approx((value + 0.055) / 1.055, 2.4), value / 12.92,
         value <= vec3<f32>(0.04045));
 }
 
 fn linear_to_gamma(value: vec3<f32>) -> vec3<f32> {
-    return select(1.055 * halide_pow(value, 1.0 / 2.4) - 0.055, value * 12.92,
+    return select(1.055 * positive_pow_approx(value, 1.0 / 2.4) - 0.055, value * 12.92,
         value <= vec3<f32>(0.0031308));
 }
 
@@ -77,7 +77,7 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let top = mix(load_linear(origin), load_linear(origin + vec2<i32>(1, 0)), fraction.x);
     let bottom = mix(load_linear(origin + vec2<i32>(0, 1)), load_linear(origin + vec2<i32>(1, 1)), fraction.x);
     var linear = mix(top, bottom, fraction.y);
-    // Halide finite_or_zero also discards finite values outside the f16 domain.
+    // Discard nonfinite inputs and finite values outside the f16 range.
     linear = select(linear, vec3<f32>(0.0), abs(linear) > vec3<f32>(65504.0));
     let gamma = linear_to_gamma(max(linear, vec3<f32>(0.0)));
     let integer = floor(clamp(gamma, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.5);

@@ -3,7 +3,7 @@ use crate::qa;
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -139,16 +139,7 @@ fn delivery(
     let patch = s.render_region(&edit, x, y, w, h, false)?;
     let off = s.render_region(&recipe(0.), x, y, w, h, false)?;
     let path = out.join("native.png");
-    s.export(
-        &edit,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(&path)?.into_rgba8();
+    let exported = qa::export_png(s, &edit, &path)?;
     ensure!(exported.dimensions() == size, "祛唇纹原尺寸 PNG 画幅变化");
     let roi = imageops::crop_imm(&exported, x, y, w, h).to_image();
     let peak = patch

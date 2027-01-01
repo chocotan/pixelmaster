@@ -1,5 +1,6 @@
 //! 3D Portrait Relighting inspector section, interactive hemisphere light ball, and canvas 2.5D gizmo.
 use crate::{
+    shortcuts::CommandId as Cmd,
     adjust,
     i18n::{is_en, tr},
     library::widgets::Palette,
@@ -9,6 +10,7 @@ use egui::{
     pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Sense, Shape, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
+use pm_render_contract::color::linear_to_srgb_u8;
 use pm_engine::{
     apply_relight_preset,
     crop::{CropFrame, SourceSize},
@@ -204,7 +206,7 @@ pub(super) fn render_body(
     let palette = Palette::get(ui.ctx());
 
     ui.push_id("relight-3d-body", |ui| {
-        // 1. Top bar: Master enable switch + [画布控光 (H)] toggle pill
+        // 1. Top bar: Master enable switch + light guide toggle
         let top_rect = ui.allocate_space(vec2(ui.available_width(), 30.)).1;
         let pill_w = if is_en() { 112. } else { 96. };
         let switch_rect =
@@ -231,11 +233,11 @@ pub(super) fn render_body(
             .option_pill(
                 ui,
                 pill_rect,
-                "画布控光 (H)",
+                "控光手柄",
                 gizmo_on && p.is_relight_active(),
                 p.is_relight_active() && !comparing,
             )
-            .on_hover_text(tr("在画面上显示或隐藏 2.5D 灯光控制手柄 (快捷键 H)"));
+            .on_hover_text(Cmd::LightGuides.hint_if(tr("切换控光手柄"), p.is_relight_active() && !comparing));
         if gizmo_resp.clicked() && p.is_relight_active() && !comparing {
             toggle_gizmo(ui.ctx());
         }
@@ -1661,17 +1663,6 @@ fn angular_diff_deg(a: f32, b: f32) -> f32 {
 #[inline]
 fn hex_color(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
-}
-
-#[inline]
-fn linear_to_srgb_u8(v: f32) -> u8 {
-    let x = v.clamp(0.0, 1.0);
-    let s = if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 fn light_swatch_color32(slot: &RelightSlot) -> Color32 {

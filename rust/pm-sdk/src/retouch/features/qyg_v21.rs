@@ -1,20 +1,15 @@
 //! Native QYG V2.1 (`rgb_skin [1,4,640,512] -> signed_residual [1,3,640,512]`) 142-pt aligned de-oil.
 //! Requires the matching `face_deoil.onnx` and `face_deoil.template.bin` pair.
-use super::affine::Similarity;
+use super::affine::digest;
 use super::occlusion::{hand_guard, GLASSES_SUPPORT, HAND_CUTOFF};
 use super::*;
 use anyhow::ensure;
 use pm_ai::qyg_v21::{self, QYG_V21_HEIGHT, QYG_V21_PIXELS, QYG_V21_WIDTH};
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
-use sha2::{Digest, Sha256};
 
 const TEMPLATE_SHA: &str = "91425d08e72dcac1f6ca3e6f5436e88869583d920826358723ae9f98060dc5e9";
 const SKIN_FLOOR: u8 = 16;
 type Points142 = [[f32; 2]; 142];
-
-fn digest(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
-}
 
 fn load_template(dir: &Path) -> Result<Points142> {
     let path = qyg_v21::template_path(dir).context("missing QYG V2.1 template.bin")?;
@@ -33,135 +28,6 @@ fn load_template(dir: &Path) -> Result<Points142> {
         "QYG V2.1 non-finite template"
     );
     Ok(pts)
-}
-
-fn fit_landmarks(src: &Points142, dst: &Points142, y_sign: f64) -> Result<Similarity> {
-    let fit = Similarity::fit_non_collinear(src, dst, y_sign)
-        .context("QYG V2.1 degenerate 142 landmarks")?;
-    let det = fit.scale_squared();
-    ensure!(det.is_finite() && det > 1e-12, "QYG V2.1 singular similarity");
-    Ok(fit)
-}
-
-fn projected_roi(fit: Similarity, full: (u32, u32)) -> Result<[u32; 4]> {
-    let inv = fit.inverse();
-    let (mut x0, mut y0, mut x1, mut y1) = (full.0 as i64 - 1, full.1 as i64 - 1, 0_i64, 0_i64);
-    for (cx, cy) in [(0.0, 0.0), (0.0, 1280.0), (1024.0, 0.0), (1024.0, 1280.0)] {
-        let px = (inv.a * cx - inv.b * inv.y_sign * cy + inv.tx).floor() as i64;
-        let py = (inv.b * cx + inv.a * inv.y_sign * cy + inv.ty).floor() as i64;
-        x0 = x0.min(px);
-        y0 = y0.min(py);
-        x1 = x1.max(px + 1);
-        y1 = y1.max(py + 1);
-    }
-    let l = x0.clamp(0, full.0 as i64 - 1) as u32;
-    let t = y0.clamp(0, full.1 as i64 - 1) as u32;
-    let r = x1.clamp(0, full.0 as i64 - 1) as u32;
-    let b = y1.clamp(0, full.1 as i64 - 1) as u32;
-    ensure!(r > l && b > t, "QYG V2.1 empty projected ROI");
-    Ok([l, t, r, b])
-}
-
-/// Warp `src` (f32, 3 channels) with forward transform `fit` onto `(dw, dh)` (zero border).
-fn warp_f32_rgb(
-    fit: Similarity,
-    src: &[f32],
-    [sw, sh]: [usize; 2],
-    [dw, dh]: [usize; 2],
-) -> Vec<f32> {
-    let inv = fit.inverse();
-    let mut out = vec![0.0_f32; dw * dh * 3];
-    out.par_chunks_exact_mut(dw * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let yf = inv.y_sign * y as f64;
-            for x in 0..dw {
-                let xf = x as f64;
-                let sx = inv.a * xf - inv.b * yf + inv.tx;
-                let sy = inv.b * xf + inv.a * yf + inv.ty;
-                let i = sx.floor() as isize;
-                let j = sy.floor() as isize;
-                let u = (sx - i as f64) as f32;
-                let v = (sy - j as f64) as f32;
-                let mut acc = [0.0_f32; 3];
-                for (px, py, w) in [
-                    (i, j, (1.0 - u) * (1.0 - v)),
-                    (i + 1, j, u * (1.0 - v)),
-                    (i, j + 1, (1.0 - u) * v),
-                    (i + 1, j + 1, u * v),
-                ] {
-                    if px >= 0 && (px as usize) < sw && py >= 0 && (py as usize) < sh {
-                        let s = (py as usize * sw + px as usize) * 3;
-                        acc[0] += src[s] * w;
-                        acc[1] += src[s + 1] * w;
-                        acc[2] += src[s + 2] * w;
-                    }
-                }
-                let d = x * 3;
-                row[d] = acc[0];
-                row[d + 1] = acc[1];
-                row[d + 2] = acc[2];
-            }
-        });
-    out
-}
-
-fn downsample_2x_u8(src: &[u8], w: usize, h: usize, ch: usize) -> Vec<u8> {
-    let (dw, dh) = (w / 2, h / 2);
-    let mut out = vec![0u8; dw * dh * ch];
-    out.par_chunks_exact_mut(dw * ch)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let r0 = (2 * y) * w * ch;
-            let r1 = (2 * y + 1) * w * ch;
-            for x in 0..dw {
-                let x0 = (2 * x) * ch;
-                let x1 = (2 * x + 1) * ch;
-                let d = x * ch;
-                for c in 0..ch {
-                    let s00 = u32::from(src[r0 + x0 + c]);
-                    let s10 = u32::from(src[r0 + x1 + c]);
-                    let s01 = u32::from(src[r1 + x0 + c]);
-                    let s11 = u32::from(src[r1 + x1 + c]);
-                    row[d + c] = ((s00 + s10 + s01 + s11 + 2) >> 2) as u8;
-                }
-            }
-        });
-    out
-}
-
-fn upsample_2x_f32_rgb(src: &[f32], sw: usize, sh: usize) -> Vec<f32> {
-    let (dw, dh) = (sw * 2, sh * 2);
-    let mut out = vec![0.0_f32; dw * dh * 3];
-    out.par_chunks_exact_mut(dw * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let sy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (sh - 1) as f32);
-            let y0 = sy.floor() as usize;
-            let y1 = (y0 + 1).min(sh - 1);
-            let ty = sy - y0 as f32;
-            for x in 0..dw {
-                let sx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (sw - 1) as f32);
-                let x0 = sx.floor() as usize;
-                let x1 = (x0 + 1).min(sw - 1);
-                let tx = sx - x0 as f32;
-                let i00 = (y0 * sw + x0) * 3;
-                let i10 = (y0 * sw + x1) * 3;
-                let i01 = (y1 * sw + x0) * 3;
-                let i11 = (y1 * sw + x1) * 3;
-                let w00 = (1.0 - tx) * (1.0 - ty);
-                let w10 = tx * (1.0 - ty);
-                let w01 = (1.0 - tx) * ty;
-                let w11 = tx * ty;
-                for c in 0..3 {
-                    row[x * 3 + c] = src[i00 + c] * w00
-                        + src[i10 + c] * w10
-                        + src[i01 + c] * w01
-                        + src[i11 + c] * w11;
-                }
-            }
-        });
-    out
 }
 
 fn build_skin_support(
@@ -271,10 +137,6 @@ impl QygV21 {
             .sum()
     }
 
-    pub(in crate::retouch) fn full_extent(&self) -> [u32; 2] {
-        [self.full.0, self.full.1]
-    }
-
     pub(in crate::retouch) fn trace_stats(&self) -> (usize, usize, u8) {
         let mut active_px = 0usize;
         let mut max_u8 = 0u8;
@@ -349,12 +211,18 @@ impl QygV21 {
             if !pts.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
-            let Ok(fit_full) = fit_landmarks(&pts, &tpl, y_sign) else {
+            let Ok(fit_full) = affine::fit_template(&pts, &tpl, y_sign, "QYG V2.1") else {
                 continue;
             };
-            let Ok(rect) = projected_roi(fit_full, full) else {
+            let rect = affine::projected_roi(
+                fit_full,
+                [(QYG_V21_WIDTH * 2) as f64, (QYG_V21_HEIGHT * 2) as f64],
+                full,
+                [false; 2],
+            );
+            if rect[2] <= rect[0] || rect[3] <= rect[1] {
                 continue;
-            };
+            }
             let (rw, rh) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
             let src = fetch(rect)?;
             ensure!(src.len() == rw * rh * 3, "QYG V2.1 ROI RGB size mismatch");
@@ -375,25 +243,24 @@ impl QygV21 {
                 max_y = max_y.max(y);
             }
             let big = (max_x - min_x).max(max_y - min_y) > 512.0;
-            let local_pts: Points142 =
-                std::array::from_fn(|i| [pts[i][0] - rect[0] as f32, pts[i][1] - rect[1] as f32]);
+            let local_pts = pts.map(|[x, y]| [x - rect[0] as f32, y - rect[1] as f32]);
             let local_tpl: Points142 = if big {
                 tpl
             } else {
                 std::array::from_fn(|i| [tpl[i][0] * 0.5, tpl[i][1] * 0.5])
             };
-            let fit_local = fit_landmarks(&local_pts, &local_tpl, y_sign)?;
+            let fit_local = affine::fit_template(&local_pts, &local_tpl, y_sign, "QYG V2.1")?;
             let (gw, gh) = if big {
                 (QYG_V21_WIDTH * 2, QYG_V21_HEIGHT * 2)
             } else {
                 (QYG_V21_WIDTH, QYG_V21_HEIGHT)
             };
-            let warped_rgb = fit_local.warp_u8::<3>(&src, [rw, rh], [gw, gh], 0);
-            let warped_mask = fit_local.warp_u8::<1>(&mask, [rw, rh], [gw, gh], 0);
+            let warped_rgb = affine::warp_u8::<3>(fit_local, &src, [rw, rh], [gw, gh], 0);
+            let warped_mask = affine::warp_u8::<1>(fit_local, &mask, [rw, rh], [gw, gh], 0);
             let (rgb_640, mask_640) = if big {
                 (
-                    downsample_2x_u8(&warped_rgb, gw, gh, 3),
-                    downsample_2x_u8(&warped_mask, gw, gh, 1),
+                    resize::downsample_2x_u8::<3>(&warped_rgb, gw, gh),
+                    resize::downsample_2x_u8::<1>(&warped_mask, gw, gh),
                 )
             } else {
                 (warped_rgb, warped_mask)
@@ -410,11 +277,13 @@ impl QygV21 {
             }
             let res_640 = qyg_v21::infer_on(dir, &nchw, target)?;
             let res_grid = if big {
-                upsample_2x_f32_rgb(&res_640, QYG_V21_WIDTH, QYG_V21_HEIGHT)
+                resize::upsample_2x_f32::<3>(&res_640, QYG_V21_WIDTH, QYG_V21_HEIGHT)
             } else {
                 res_640
             };
-            let mut residual = warp_f32_rgb(fit_local.inverse(), &res_grid, [gw, gh], [rw, rh]);
+            // Keep the native round trip through the stored inverse fit.
+            let mut residual =
+                affine::warp_f32_rgb(fit_local.inverse(), &res_grid, [gw, gh], [rw, rh]);
             crate::retouch::refiners::face_skin_guard::attenuate_qyg_v21_paint_gap_residual(
                 &src,
                 &mask,
@@ -474,45 +343,15 @@ impl QygV21 {
         self.applied = Some(strength);
         Ok(())
     }
+}
 
-    pub(in crate::retouch) fn project(
-        &self,
-        frame: &mut Frame,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        ensure!(self.applied.is_some(), "missing native QYG V2.1 material");
-        super::project_native(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            frame,
-            canvas,
-            origin,
-            cancel,
-        )
+impl NativePatches for QygV21 {
+    fn full_extent(&self) -> [u32; 2] {
+        [self.full.0, self.full.1]
     }
 
-    pub(in crate::retouch) fn project_rgb_f32(
-        &self,
-        rgb: &mut [f32],
-        width: usize,
-        y_offset: usize,
-        height: usize,
-        canvas: [u32; 2],
-        origin: [u32; 2],
-    ) -> Result<()> {
+    fn patches(&self) -> Result<impl Iterator<Item = ([u32; 4], &[i16])>> {
         ensure!(self.applied.is_some(), "missing native QYG V2.1 material");
-        super::project_native_rgb_f32(
-            self.full,
-            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            rgb,
-            width,
-            y_offset,
-            height,
-            canvas,
-            origin,
-        );
-        Ok(())
+        Ok(self.faces.iter().map(|f| (f.rect, f.delta.as_slice())))
     }
 }

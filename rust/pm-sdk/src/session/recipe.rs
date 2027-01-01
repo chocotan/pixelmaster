@@ -1,6 +1,7 @@
 //! Recipe validation and synchronization of DCP, curves, geometry and denoise sidecars.
 
 use crate::*;
+use pm_engine::backend::WarpPublisher;
 
 impl Session {
     pub fn set_dcp_profile(&mut self, path: Option<&Path>, amount: f32) -> Result<bool> {
@@ -152,6 +153,7 @@ impl Session {
                 tint_ov,
             )
         })?;
+        pipeline::retry_analysis_rollback(self)?;
         let curves = if neutral {
             Recipe::default().curves
         } else {
@@ -238,6 +240,7 @@ impl Session {
                     decoded.map(|d| d.pixels_f16.as_slice()),
                     decoded.is_some_and(|d| d.is_linear()),
                 );
+                self.cancel.check()?;
                 if resolved.lut.is_identity() {
                     if self.sync.last_optical_lut_sig != Some(0) {
                         engine.set_optical_lut(None)?;
@@ -256,7 +259,7 @@ impl Session {
                 Ok(())
             },
         )?;
-        self.prepare_gingiva(&params)?;
+        self.prepare_gingiva(&mut params)?;
         if !neutral {
             if !recipe.makeup_face_overrides.is_empty() {
                 overlays::face_layers(self, recipe)?;
@@ -273,32 +276,16 @@ impl Session {
         let needs_geometry = !neutral && pipeline::geometry_sidecar_required(&params);
         self.cancel.check()?;
         if let Some(analysis) = self.doc.analysis.clone() {
-            let makeup_protect = params.makeup_protect > 0.5;
-            let face_changed = (params.active_face - self.sync.last_active_face).abs() > 0.1
-                || makeup_protect != self.sync.last_makeup_protect;
+            let active_face = params.face_selection()?;
+            let protection = crate::retouch::makeup_protect::PortraitProtection::for_s3(&analysis, &params, active_face);
+            if !protection.face_hlf.can_apply(&analysis, active_face) {
+                // This copy is for the current render only. Keep both modifiers
+                // (including an explicit neutral 50) and the user's recipe intact.
+                params.face_hl_smooth = 0.;
+            }
+            pipeline::sync_portrait(self, &analysis, active_face, protection)?;
             let sig = geometry_sig(&params);
             let engine = self.engine.as_deref().context("renderer unavailable")?;
-            if face_changed {
-                let decoded = self.doc.decoded.as_deref();
-                pm_render_contract::span_timing::measure("prepare.faceMask", "backend.prepare", || -> Result<()> {
-                    if pipeline::upload_selected_portrait(
-                        engine,
-                        &analysis,
-                        params.active_face,
-                        decoded,
-                        makeup_protect,
-                    )? {
-                        // Replacing the portrait resource also clears the GPU skin bank.
-                        self.sync.skin_texture = None;
-                    }
-                    if let Some(atlas) =
-                        masks::build_hlf_atlas(&analysis, params.active_face, decoded, makeup_protect)
-                    {
-                        engine.set_hlf_data(atlas.width, atlas.height, &atlas.rgba, &atlas.regions, true)?;
-                    }
-                    Ok(())
-                })?;
-            }
             let gpu_stale = sig != self.sync.last_geometry_sig;
             let support_stale = sig != self.sync.body_support_sig;
             if upload_warp_to_gpu && gpu_stale {
@@ -323,8 +310,6 @@ impl Session {
                     self.sync.body_support_sig = sig;
                 }
             }
-            self.sync.last_active_face = params.active_face;
-            self.sync.last_makeup_protect = makeup_protect;
         } else {
             self.sync.geometry_body_support = None;
             self.sync.body_support_sig.clear();
@@ -333,7 +318,7 @@ impl Session {
                 let sig = geometry_sig(&params);
                 let engine = self.engine.as_deref().context("renderer unavailable")?;
                 if sig != self.sync.last_geometry_sig {
-                    engine.set_warp_field(1, 1, &[0.0, 0.0])?;
+                    engine.clear_warp()?;
                     self.sync.last_geometry_sig = sig;
                 }
             }
@@ -342,77 +327,79 @@ impl Session {
             ensure_denoise_prepared(self, &params)
         })?;
         pm_render_contract::span_timing::measure("prepare.relight", "backend.prepare", || {
-            sync_relight_sidecar(self, &params, allow_async_depth)
+            self.sync_relight_sidecar(&params, allow_async_depth)
         })?;
         self.sync_skin_texture(&params)?;
         self.sync.last_params = Some(params);
         Ok(params)
     }
-}
 
-fn sync_relight_sidecar(
-    session: &mut Session,
-    params: &AdjustParams,
-    allow_async_depth: bool,
-) -> Result<()> {
-    if !params.is_relight_active() {
-        session.sync.active_relight_anchor = None;
-        if session.sync.last_relight_sig.is_some() {
-            #[cfg(feature = "wgpu-backend")]
-            if uses_wgpu_backend(session) {
-                if let Some(engine) = session.engine.as_deref() {
-                    engine.set_relight_sidecar(None)?;
+    pub(crate) fn sync_relight_sidecar(
+        &mut self,
+        params: &AdjustParams,
+        allow_async_depth: bool,
+    ) -> Result<()> {
+        if !params.is_relight_active() {
+            if self.sync.last_relight_sig.is_some() {
+                self.cancel.check()?;
+                #[cfg(feature = "wgpu-backend")]
+                if uses_wgpu_backend(self) {
+                    if let Some(engine) = self.engine.as_deref() {
+                        engine.set_relight_sidecar(None)?;
+                    }
                 }
+                self.sync.last_relight_sig = None;
+                self.sync.last_relight_hash = None;
+                self.sync.relight_revision = self.sync.relight_revision.wrapping_add(1);
+                self.sync.base_preview_cache = None;
+                self.sync.base_preview_artifact = None;
             }
-            session.sync.last_relight_sig = None;
-            session.sync.last_relight_hash = None;
-            session.sync.relight_revision = session.sync.relight_revision.wrapping_add(1);
-            session.sync.base_preview_cache = None;
-            session.sync.base_preview_artifact = None;
+            self.sync.active_relight_anchor = None;
+            return Ok(());
         }
-        return Ok(());
-    }
 
-    let has_real_depth = session.doc.source_sha256.is_some_and(|sha| {
-        crate::overlays::lens_blur::cached_depth_for_sha(&session.doc.depth_map, sha).is_some()
-    });
-    let sig = (
-        session.doc.source_sha256,
-        has_real_depth,
-        session.doc.analysis_install_id,
-        params.active_face.to_bits(),
-    );
-    if session.sync.last_relight_sig == Some(sig) && (has_real_depth || allow_async_depth) {
-        return Ok(());
-    }
+        let has_real_depth = self.doc.source_sha256.is_some_and(|sha| {
+            crate::overlays::lens_blur::cached_depth_for_sha(&self.doc.depth_map, sha).is_some()
+        });
+        let sig = (
+            self.doc.source_sha256,
+            has_real_depth,
+            self.doc.analysis_install_id,
+            params.active_face.to_bits(),
+        );
+        if self.sync.last_relight_sig == Some(sig) && (has_real_depth || allow_async_depth) {
+            return Ok(());
+        }
 
-    // Publish the anchor and signature only with a usable sidecar. If analysis
-    // is missing, a later installation can retry the same edit.
-    let analysis = session.doc.analysis.as_deref();
-    let anchor = RelightFaceAnchor::for_render(analysis, params.active_face)?;
-    let sidecar = crate::overlays::relight::build_relight_sidecar(
-        Some(session),
-        analysis,
-        params.active_face,
-        allow_async_depth,
-    );
-    sidecar.validate_target(params.active_face)?;
-    let sidecar_changed = session.sync.last_relight_hash != Some(sidecar.content_hash);
-    #[cfg(feature = "wgpu-backend")]
-    if uses_wgpu_backend(session) {
-        let engine = session.engine.as_deref().context("renderer unavailable")?;
-        engine.set_relight_sidecar(Some(&sidecar.as_input()))?;
+        // Publish the anchor and signature only with a usable sidecar. If analysis
+        // is missing, a later installation can retry the same edit.
+        let analysis = self.doc.analysis.as_deref();
+        let anchor = RelightFaceAnchor::for_render(analysis, params.active_face)?;
+        let sidecar = crate::overlays::relight::build_relight_sidecar(
+            Some(self),
+            analysis,
+            params.active_face,
+            allow_async_depth,
+        );
+        sidecar.validate_target(params.active_face)?;
+        self.cancel.check()?;
+        let sidecar_changed = self.sync.last_relight_hash != Some(sidecar.content_hash);
+        #[cfg(feature = "wgpu-backend")]
+        if uses_wgpu_backend(self) {
+            let engine = self.engine.as_deref().context("renderer unavailable")?;
+            engine.set_relight_sidecar(Some(&sidecar.as_input()))?;
+        }
+        if sidecar_changed {
+            self.sync.last_relight_hash = Some(sidecar.content_hash);
+            self.sync.relight_revision = self.sync.relight_revision.wrapping_add(1);
+            self.sync.base_preview_cache = None;
+            self.sync.base_preview_artifact = None;
+        }
+        // Async depth can finish while filtering/uploading the analytic fallback.
+        // Recording the cache state after upload would mark that fallback as real
+        // and skip the refresh on the next frame. Keep the input signature.
+        self.sync.active_relight_anchor = Some(anchor.anchor);
+        self.sync.last_relight_sig = Some(sig);
+        Ok(())
     }
-    if sidecar_changed {
-        session.sync.last_relight_hash = Some(sidecar.content_hash);
-        session.sync.relight_revision = session.sync.relight_revision.wrapping_add(1);
-        session.sync.base_preview_cache = None;
-        session.sync.base_preview_artifact = None;
-    }
-    // Async depth can finish while filtering/uploading the analytic fallback.
-    // Recording the cache state after upload would mark that fallback as real
-    // and skip the refresh on the next frame. Keep the input signature.
-    session.sync.active_relight_anchor = Some(anchor.anchor);
-    session.sync.last_relight_sig = Some(sig);
-    Ok(())
 }

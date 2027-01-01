@@ -68,7 +68,7 @@ impl PreparedRepair {
                     p.extent[1] = 1;
                     p.operation[3] = 1;
                 } else if op.mode >= 3 {
-                    super::red_eye::pack(op, &mut p);
+                    pack_red_eye(op, &mut p);
                     p.gather = [
                         op.rect[0] as i32,
                         op.rect[1] as i32,
@@ -112,7 +112,7 @@ impl PreparedRepair {
                 p.operation[3] = 3;
             }
             RepairTask::Dust(op) | RepairTask::Visualize(op) => {
-                super::diagnostics::pack(epoch, &task, op, &mut p)?;
+                pack_diagnostic(epoch, &task, op, &mut p)?;
             }
         }
         let n = p.gather[2] as u64 * p.gather[3] as u64;
@@ -171,4 +171,47 @@ impl PreparedRepair {
             _ => &[[0.0; 2]],
         }
     }
+}
+
+fn pack_red_eye(op: &RemoveOperation, p: &mut RepairParams) {
+    let eye = op
+        .eye
+        .as_ref()
+        .expect("RemoveOperation::validate_source checked eye fields");
+    p.offset_eye[2] = op.radius;
+    p.offset_eye[3] = eye.radius_y;
+    let light = eye.catchlight.unwrap_or([0.0; 2]);
+    p.eye = [eye.pupil_size, eye.darken, light[0], light[1]];
+    p.flags[0] = u32::from(op.mode == 4);
+    p.flags[1] = u32::from(eye.catchlight.is_some());
+}
+
+fn pack_diagnostic(
+    epoch: RepairEpoch,
+    task: &RepairTask,
+    op: &RemoveDiagnostic,
+    p: &mut RepairParams,
+) -> Result<()> {
+    op.validate()?;
+    let visualize = matches!(task, RepairTask::Visualize(_));
+    ensure!(
+        op.visualize == visualize
+            && epoch
+                == RepairEpoch {
+                    source_id: op.source_id,
+                    source_revision: op.source_revision,
+                    inpaint_revision: op.inpaint_revision
+                },
+        "stale or mismatched Remove diagnostic"
+    );
+    p.extent[0] = op.width;
+    p.extent[1] = op.height;
+    p.roi = [0, 0, op.width, op.height];
+    p.gather = [0, 0, op.width as i32, op.height as i32];
+    p.operation[3] = if visualize { 5 } else { 4 };
+    p.flags[2] = u32::from(op.sensitivity);
+    if !visualize {
+        p.operation[2] = (3.0 * (0.02 * op.width.max(op.height) as f32).max(3.0)).ceil() as u32;
+    }
+    Ok(())
 }

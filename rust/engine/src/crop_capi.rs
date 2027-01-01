@@ -1,4 +1,4 @@
-//! Stateless Qt geometry bridge; pixels continue through the existing Halide crop.
+//! Stateless Qt geometry bridge; pixels continue through the GPU crop pass.
 use crate::crop::{
     drag_crop, source_delta_to_crop, CropAspect, CropHandle, CropSettings, SourceSize,
 };

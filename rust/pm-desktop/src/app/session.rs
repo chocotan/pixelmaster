@@ -99,6 +99,7 @@ pub(super) struct PhotoSession {
     pub(super) beauty: Option<crate::beauty::Panel>,
     pub(super) beauty_edit: Option<&'static str>,
     pub(super) analysis_rev: u64,
+    pub(super) analysis_task: Option<super::activity::ActivityTaskGuard>,
     pub(super) pending_frame_analysis: Option<render::InstalledAnalysis>,
     pub(super) overlay_rev: u64,
     pub(super) overlay_edit: u64,
@@ -115,12 +116,7 @@ pub(super) struct PhotoSession {
     pub(super) liquify_base_requested: Option<crate::display::LiquifyBaseKey>,
     pub(super) liquify_commit_until_edit: Option<u64>,
     pub(super) liquify_fp_cache: Option<(u64, u64, u64)>,
-    pub(super) requested: Option<Target>,
-    pub(super) requested_seq: u64,
-    pub(super) requested_topology: u64,
-    pub(super) requested_at: Option<Instant>,
-    pub(super) requested_cancelled: bool,
-    pub(super) ai_preview_pending: bool,
+    pub(super) requested: Option<super::preview::PreviewTask>,
     pub(super) last_open_edge: Option<u32>,
     pub(super) last_switch_at: Option<Instant>,
     pub(super) rapid_switch: bool,
@@ -337,7 +333,7 @@ impl PhotoSession {
 
 impl Desktop {
     pub(super) fn select(&mut self, index: usize) {
-        if !self.finish_exclusive_activity(true) {
+        if !self.settle_activity() {
             return;
         }
         self.commit(None);
@@ -435,7 +431,7 @@ impl Desktop {
             return;
         }
         if matches!(action, HistoryAction::Jump(_) | HistoryAction::Clear)
-            && !self.finish_exclusive_activity(true)
+            && !self.settle_activity()
         {
             return;
         }
@@ -450,7 +446,7 @@ impl Desktop {
                         self.dismiss_tool_exit();
                         return;
                     }
-                    self.finish_exclusive_activity(true);
+                    self.settle_activity();
                     return;
                 }
                 HistoryAction::Redo => {
@@ -459,12 +455,12 @@ impl Desktop {
                         return;
                     }
                     if self.editor.ai_remove.has_selection() {
-                        self.finish_exclusive_activity(true);
+                        self.settle_activity();
                         return;
                     }
                 }
                 _ if self.editor.ai_remove.has_selection() => {
-                    self.finish_exclusive_activity(true);
+                    self.settle_activity();
                     return;
                 }
                 _ => (),

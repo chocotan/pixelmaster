@@ -1,4 +1,5 @@
 //! Strategy-based canvas pointer & keyboard interaction for AI Object & Passerby Removal.
+use crate::shortcuts::CommandId as Cmd;
 
 use super::{AiRemove, ObjectTool, PanelEvent, PasserbyTool, SubMode, SubmitSpec};
 use crate::{stroke_preview::LiveStroke, style::ACCENT};
@@ -89,7 +90,7 @@ impl AiRemove {
     pub fn shortcuts(&mut self, ui: &egui::Ui) -> Option<PanelEvent> {
         if self.gesture.active()
             && (!ui.is_enabled()
-                || ui.input(|i| !i.focused || i.key_down(Key::Space) || i.key_down(Key::Backslash)))
+                || ui.input(|i| !i.focused || i.key_down(Key::Space) || i.key_down(Cmd::CompareOriginal.key())))
         {
             self.gesture.cancel();
         }
@@ -109,7 +110,7 @@ impl AiRemove {
                 let pressed = |key| i.events.iter().any(|e| {
                     matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)
                 });
-                if pressed(Key::Escape) {
+                if pressed(Cmd::ToolCancel.key()) {
                     if self.is_heavy_busy() {
                         event = Some(PanelEvent::CancelTask);
                     } else if self.gesture.active() {
@@ -127,7 +128,7 @@ impl AiRemove {
                     }
                     return;
                 }
-                if pressed(Key::Enter)
+                if pressed(Cmd::ToolApply.key())
                     && !i.pointer.any_down()
                     && !self.gesture.active()
                     && !self.is_heavy_busy()
@@ -137,7 +138,7 @@ impl AiRemove {
                 }
             }
             let delta =
-                i.num_presses(Key::CloseBracket) as f32 - i.num_presses(Key::OpenBracket) as f32;
+                i.num_presses(Cmd::BrushLarger.key()) as f32 - i.num_presses(Cmd::BrushSmaller.key()) as f32;
             if delta != 0.0 && !i.modifiers.shift {
                 let target = if self.erase_back {
                     &mut self.erase_back_size

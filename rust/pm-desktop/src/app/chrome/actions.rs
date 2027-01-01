@@ -1,9 +1,10 @@
-use super::Desktop;
+use super::{Desktop, ExportEntry};
 use crate::{
     i18n::{is_en, tr, tr_str},
     library::widgets::Palette,
-    style::{self, COMMAND_KEY},
-    widgets::{button, button_with_id, line, Look},
+    shortcuts::CommandId as Cmd,
+    style,
+    widgets::{line, Btn, Look},
 };
 use egui::{vec2, Rect, StrokeKind, Ui};
 use pm_engine::project::history::HistoryAction;
@@ -22,50 +23,42 @@ impl Desktop {
             0
         };
         let selected = self.strip.selected.len();
-        let (hint, look) = if let Some((badge, frac)) = &progress {
+        let (hint, look): (String, Look) = if let Some((badge, frac)) = &progress {
             (
-                if is_en() {
-                    format!("Exporting {badge} ({:.0}%)  Ctrl + E", frac * 100.)
-                } else {
-                    format!("后台导出中 {badge} ({:.0}%)  Ctrl + E", frac * 100.)
-                },
+                format!("{} {badge} ({:.0}%)", tr("后台导出中"), frac * 100.),
                 Look::Primary,
             )
         } else if failed > 0 && has_photo {
             (
                 if is_en() {
-                    format!("{failed} failed in last export  Ctrl + E")
+                    format!("{failed} failed in last export")
                 } else {
-                    format!("上次导出有 {failed} 张失败  Ctrl + E")
+                    format!("上次导出有 {failed} 张失败")
                 },
                 Look::Primary,
             )
         } else if selected > 1 && has_photo {
             (
                 if is_en() {
-                    format!("Export {selected} selected photos  Ctrl + E")
+                    format!("Export {selected} selected photos")
                 } else {
-                    format!("导出已选 {selected} 张照片  Ctrl + E")
+                    format!("导出已选 {selected} 张照片")
                 },
                 Look::Primary,
             )
         } else {
             (
-                tr("导出照片  Ctrl + E").into(),
+                tr("导出照片").into(),
                 if has_photo { Look::Primary } else { Look::Off },
             )
         };
         let width = 78.;
         let rect = right(r, 12. + width, width);
-        let resp = button_with_id(
-            ui,
-            ui.id().with("top-export"),
-            rect,
-            "download",
-            "导出",
-            &hint,
-            look,
-        );
+        let resp = Btn::new("导出")
+            .leading("download")
+            .id(ui.id().with("top-export"))
+            .hint(&Cmd::Export.hint_if(&hint, has_photo))
+            .show(ui, rect, look);
         if let Some((_, frac)) = progress {
             let bar = Rect::from_min_max(
                 egui::pos2(rect.left() + 4., rect.bottom() - 3.),
@@ -81,13 +74,7 @@ impl Desktop {
                 .rect_stroke(rect, 6, (1., p.danger), StrokeKind::Inside);
         }
         if resp.clicked() {
-            if self.export.busy() || failed > 0 {
-                self.export.open = true;
-            } else if self.finish_exclusive_activity(true) {
-                self.export.open = true;
-            } else {
-                self.notify(tr("请先完成当前工具操作"));
-            }
+            self.request_export(ExportEntry::Toolbar { failed });
         }
     }
 
@@ -96,19 +83,16 @@ impl Desktop {
         line(ui, divider - vec2(0., 8.), divider + vec2(0., 8.));
 
         // Theme switcher (icon-only, crisp hover)
-        if button_with_id(
-            ui,
-            ui.id().with("top-theme"),
-            right(r, 130., 30.),
+        if Btn::icon(
             if p.light { "moon" } else { "sun" },
-            "",
             if p.light {
                 "切换到暗色主题"
             } else {
                 "切换到亮色主题"
             },
-            Look::Flat,
         )
+        .id(ui.id().with("top-theme"))
+        .show(ui, right(r, 130., 30.), Look::Flat)
         .clicked()
         {
             p.toggle(ui.ctx());
@@ -132,19 +116,18 @@ impl Desktop {
         } else {
             tr("任务中心").into()
         };
-        let progress = button_with_id(
-            ui,
-            ui.id().with("top-task-center"),
-            right(r, 164., 30.),
-            "list-checks",
-            "",
-            &task_hint,
-            if self.workspace.tasks.open {
-                Look::Active
-            } else {
-                Look::Flat
-            },
-        );
+        let progress = Btn::icon("list-checks", "任务中心")
+            .id(ui.id().with("top-task-center"))
+            .hint(&task_hint)
+            .show(
+                ui,
+                right(r, 164., 30.),
+                if self.workspace.tasks.open {
+                    Look::Active
+                } else {
+                    Look::Flat
+                },
+            );
         self.workspace.tasks.anchor = Some(progress.rect);
         if progress.clicked() {
             self.workspace.tasks.toggle();
@@ -181,60 +164,53 @@ impl Desktop {
         });
         let can_undo = ready && undo_step.is_some();
         let undo_hint = undo_step.as_deref().map_or_else(
-            || tr("撤销  Ctrl + Z").into(),
+            || tr("撤销").into(),
             |s| {
                 if is_en() {
-                    format!("Undo \"{}\"  Ctrl + Z", tr_str(s))
+                    format!("Undo \"{}\"", tr_str(s))
                 } else {
-                    format!("撤销「{s}」  Ctrl + Z")
+                    format!("撤销「{s}」")
                 }
             },
         );
-        if button_with_id(
-            ui,
-            ui.id().with("top-undo"),
-            right(r, 266., 30.),
-            "undo-2",
-            "",
-            &undo_hint,
-            if can_undo { Look::Flat } else { Look::FlatOff },
-        )
-        .clicked()
+        if Btn::icon("undo-2", "撤销")
+            .id(ui.id().with("top-undo"))
+            .hint(&Cmd::Undo.hint_if(&undo_hint, can_undo))
+            .show(
+                ui,
+                right(r, 266., 30.),
+                if can_undo { Look::Flat } else { Look::FlatOff },
+            )
+            .clicked()
         {
             self.history(HistoryAction::Undo);
         }
         let can_redo = ready && redo_step.is_some();
         let redo_hint = redo_step.as_deref().map_or_else(
-            || tr("重做  Ctrl + Shift + Z").into(),
+            || tr("重做").into(),
             |s| {
                 if is_en() {
-                    format!("Redo \"{}\"  Ctrl + Shift + Z", tr_str(s))
+                    format!("Redo \"{}\"", tr_str(s))
                 } else {
-                    format!("重做「{s}」  Ctrl + Shift + Z")
+                    format!("重做「{s}」")
                 }
             },
         );
-        if button_with_id(
-            ui,
-            ui.id().with("top-redo"),
-            right(r, 234., 30.),
-            "redo-2",
-            "",
-            &redo_hint,
-            if can_redo { Look::Flat } else { Look::FlatOff },
-        )
-        .clicked()
+        if Btn::icon("redo-2", "重做")
+            .id(ui.id().with("top-redo"))
+            .hint(&Cmd::Redo.hint_if(&redo_hint, can_redo))
+            .show(
+                ui,
+                right(r, 234., 30.),
+                if can_redo { Look::Flat } else { Look::FlatOff },
+            )
+            .clicked()
         {
             self.history(HistoryAction::Redo);
         }
-        let history = button(
-            ui,
-            right(r, 202., 22.),
-            "chevron-down",
-            "",
-            "撤销 / 重做 / 历史记录",
-            Look::Flat,
-        );
+        let history = Btn::icon("chevron-down", "历史记录")
+            .hint("撤销 / 重做 / 历史记录")
+            .show(ui, right(r, 202., 22.), Look::Flat);
         let id = history.id.with("history");
         if history.clicked() {
             ui.memory_mut(|m| m.toggle_popup(id));
@@ -255,11 +231,11 @@ impl Desktop {
     fn history_menu_items(&mut self, ui: &mut Ui, ready: bool, can_undo: bool) {
         ui.set_min_width(196.);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        if history_menu_row(ui, can_undo, "撤销", Some("Ctrl + Z")) {
+        if history_menu_row(ui, can_undo, "撤销", Some(Cmd::Undo)) {
             self.history(HistoryAction::Undo);
         }
         let can_redo = ready && self.photo().is_some_and(|p| p.history.can_redo());
-        if history_menu_row(ui, can_redo, "重做", Some("Ctrl + Shift + Z")) {
+        if history_menu_row(ui, can_redo, "重做", Some(Cmd::Redo)) {
             self.history(HistoryAction::Redo);
         }
         let p = Palette::get(ui.ctx());
@@ -272,20 +248,20 @@ impl Desktop {
             (1.0, p.line_subtle),
         );
         if history_menu_row(ui, self.photo().is_some(), "历史记录", None)
-            && self.finish_exclusive_activity(true)
+            && self.settle_activity()
         {
             self.workspace.inspector = crate::app::workspace::InspectorTab::History;
             self.workspace.folded = false;
             self.workspace.gallery = false;
         }
-        if history_menu_row(ui, ready, "重置全局调整", None) && self.finish_exclusive_activity(true)
+        if history_menu_row(ui, ready, "重置全局调整", None) && self.settle_activity()
         {
             self.reset_global();
         }
     }
 }
 
-fn history_menu_row(ui: &mut Ui, enabled: bool, label: &str, shortcut: Option<&str>) -> bool {
+fn history_menu_row(ui: &mut Ui, enabled: bool, label: &str, shortcut: Option<Cmd>) -> bool {
     let width = ui.available_width().max(196.);
     let (rect, response) = ui.allocate_exact_size(
         vec2(width, 28.),
@@ -310,8 +286,8 @@ fn history_menu_row(ui: &mut Ui, enabled: bool, label: &str, shortcut: Option<&s
         egui::FontId::proportional(12.5),
         text_color,
     );
-    if let Some(shortcut) = shortcut {
-        let sc = shortcut.replace("Ctrl", COMMAND_KEY);
+    if let Some(command) = shortcut.filter(|_| enabled) {
+        let sc = command.label();
         ui.painter().text(
             rect.right_center() - vec2(12., 0.),
             egui::Align2::RIGHT_CENTER,

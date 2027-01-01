@@ -97,6 +97,37 @@ pub fn tr(zh: &'static str) -> &'static str {
     en::lookup(zh).unwrap_or(zh)
 }
 
+/// Render named fields in translation order. Only scan the template, so paths
+/// and errors containing literal braces are copied without interpretation.
+pub(crate) fn tr_fmt(zh: &'static str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
+    use std::fmt::Write as _;
+
+    let mut template = tr(zh);
+    let mut out = String::with_capacity(template.len());
+    while let Some((prefix, tail)) = template.split_once('{') {
+        let Some((field, rest)) = tail.split_once('}') else {
+            break;
+        };
+        out.push_str(prefix);
+        if let Some((_, value)) = args.iter().find(|(name, _)| *name == field) {
+            write!(out, "{value}").expect("write to String");
+        } else {
+            write!(out, "{{{field}}}").expect("write to String");
+        }
+        template = rest;
+    }
+    out.push_str(template);
+    out
+}
+
+pub(crate) fn tr_photos(count: usize) -> String {
+    if count == 1 {
+        tr("1 张照片").to_owned()
+    } else {
+        tr_fmt("{count} 张照片", &[("count", &count)])
+    }
+}
+
 /// Translate a dynamic string slice when in English mode.
 ///
 /// Handles exact dictionary hits plus common structured runtime labels (such as

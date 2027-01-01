@@ -61,6 +61,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../pm-render-contract/src/semantics.rs");
     println!("cargo:rerun-if-changed=../pm-render-contract/src/gpu_abi.rs");
+    println!("cargo:rerun-if-changed=../pm-render-contract/src/eye_highlight.rs");
     println!("cargo:rerun-if-changed=../pm-render-contract/src/geometry.rs");
     println!("cargo:rerun-if-changed=src/shaders/retouch_composite.wgsl");
 

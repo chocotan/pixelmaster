@@ -55,8 +55,7 @@ fn initial(c: &Control, parent: Option<&Control>) -> AdjustParams {
             apply_hair_color_preset(&mut p, 7);
             p.hair_color_amount = 0.;
         }
-        "retouch_beard_protect" => p.retouch_beard = 100.,
-        "makeup_protect" => p.retouch_blemish = 100.,
+        "retouch_beard_protect" | "makeup_protect" => p.retouch_blemish = 100.,
         "body_slim_inc" => p.body_slim = 100.,
         "body_bg_protect" | "pregnant_protect" => p.body_slim = 90.,
         _ => {}
@@ -101,7 +100,7 @@ pub(super) fn scenarios(c: &Control, parent: Option<&Control>) -> (Option<String
     };
     match c.kind {
         Kind::Slider | Kind::Switch => {
-            for value in [c.min, c.max].into_iter().filter(|v| *v != c.default) {
+            for value in [c.min, c.max].into_iter().filter(|v| *v != c.default_value()) {
                 if let Some(pair) = c.absolute {
                     for (name, values) in [
                         ("both", [value, value]),
@@ -132,7 +131,7 @@ pub(super) fn scenarios(c: &Control, parent: Option<&Control>) -> (Option<String
         }
         Kind::Choice(values) => {
             for &(id, _) in values {
-                if f32::from(id) != c.default {
+                if f32::from(id) != c.default_value() {
                     let mut p = base;
                     *(c.field)(&mut p) = id as f32;
                     add(id.to_string(), p);

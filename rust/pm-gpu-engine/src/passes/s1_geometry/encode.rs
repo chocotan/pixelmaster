@@ -1,10 +1,11 @@
+use crate::passes::compute;
 use super::*;
 
 impl GeometryPass {
     /// Warp: RG32F full-source pixel displacements or normalized RGBA32F (222, RG only).
     /// Person mask: optional RGBA8Unorm packed R=union(persons), G=background hint.
     /// The adapter must union channels 0/17/34/51 and copy channel 11 from local_masks.
-    /// None selects Halide's radial background fallback; it never implies a full-person mask.
+    /// None selects the radial background fallback without assuming full-person coverage.
     pub fn encode(
         &self,
         device: &wgpu::Device,
@@ -331,13 +332,10 @@ impl GeometryPass {
             layout: &layout,
             entries: &entries,
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(label),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bindings, &[]);
-        pass.dispatch_workgroups(output.width().div_ceil(8), output.height().div_ceil(8), 1);
+        compute::dispatch(
+            encoder, pipeline, &bindings, Some(label),
+            compute::groups_8x8([output.width(), output.height()]),
+        );
         Ok(())
     }
 }

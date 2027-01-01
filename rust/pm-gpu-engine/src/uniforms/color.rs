@@ -1,4 +1,4 @@
-//! S7 parameters. Slider units match the Halide parameter block, except grading/point
+//! S7 parameters. Slider units match the editor, except grading/point
 //! colors, which are already converted to OKLab by the engine's existing packers.
 use anyhow::{ensure, Result};
 
@@ -404,20 +404,9 @@ mod tests {
     }
 }
 
-fn decode(x: f32) -> f32 {
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
-}
-fn encode(x: f32) -> f32 {
-    if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1. / 2.4) - 0.055
-    }
-}
+use pm_render_contract::color::{
+    linear_to_srgb_unbounded as encode, srgb_to_linear_unbounded as decode,
+};
 fn quad(t: f32) -> f32 {
     0.5 * t * t + 1.5 * t + 1.
 }

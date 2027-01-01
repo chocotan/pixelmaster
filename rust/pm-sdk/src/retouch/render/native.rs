@@ -1,6 +1,7 @@
 //! Projection of retained native materials onto a full frame or a source-aligned viewport.
 //! Detection follows EXEC_ORDER. Projection has its own established blend order.
 use super::*;
+use crate::retouch::features::NativePatches;
 use crate::CancellationToken;
 
 pub(super) enum Surface {
@@ -24,6 +25,14 @@ impl<'a> NativeProjection<'a> {
         routes: &StageRoutes,
         surface: Surface,
     ) -> Option<Self> {
+        // A native-only projection bypasses group restores. Keep its exact
+        // sampling path when no selected beard evidence or consumer exists.
+        let beard = makeup_protect::Layer::Beard;
+        if cache.and_then(|c| c.features.as_ref()).is_some_and(|ctx| beard.enabled(ctx))
+            && beard.has_consumer(strengths)
+        {
+            return None;
+        }
         let teeth = features::Teeth::active(cache, strengths);
         let glasses = features::Glasses::active(cache, strengths[StageId::GlassesGlare.index()]);
         let mut passes = Vec::new();
@@ -94,7 +103,7 @@ impl<'a> NativeProjection<'a> {
                 .as_mut()
                 .with_context(|| format!("missing native material for {}", id.component_id()))?
                 .data;
-            data.apply_native(cache.features.as_ref(), degree, sub, cancel)?;
+            data.apply_native(cache.features.as_ref(), degree, self.strengths, sub, cancel)?;
             match (route, &*data) {
                 (R::Clothes, StageData::ClothesWrinkle(d)) => d.project_frame(output, cancel)?,
                 (R::DarkCircles, StageData::Hyq(d)) => d.project(output, canvas, origin, cancel)?,
@@ -110,7 +119,7 @@ impl<'a> NativeProjection<'a> {
                 (R::Jawline, StageData::Jawline(d)) => d.project(output, canvas, origin, cancel)?,
                 (R::Neck, StageData::JwV6(d)) => d.project(output, canvas, origin, cancel)?,
                 (R::Wrinkles(_), StageData::Wrinkles323(d)) => {
-                    d.project(output, canvas, origin, cancel)?
+                    d.project_with(|projection| projection.project(output, canvas, origin, cancel))?
                 }
                 (R::Lip, StageData::CwV6(d)) => d.project(output, canvas, origin, cancel)?,
                 (R::SkinFlat, StageData::SkinDbFlat(d))

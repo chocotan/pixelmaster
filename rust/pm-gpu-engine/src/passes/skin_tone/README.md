@@ -4,13 +4,11 @@
 
 ## Layers and public API
 
-- `mod.rs`: facade, typed source-mask inputs and node contract.
-- `gpu.rs`: preparation transaction and dispatch through one shared binding path.
-- `pipeline.rs`: cached output-format variants, with validation/OOM error scopes.
-- `bindings.rs`: required LUT selection, upload of the complete set, then immutable borrowing.
-- `curve_asset.rs` / `curves.rs`: immutable sampling assets and generated numerical data.
-- `statistics.rs`: source-domain skin mean producer, separate from rendered pixels.
-- `uniforms/skin.rs`: typed controls and compact graph parameters.
+[SkinToneNode](mod.rs) holds typed masks and the prepared pass.
+[GPU preparation](gpu.rs) selects a [pipeline](pipeline.rs), uploads the
+required [LUT set](bindings.rs) and [curve data](curve_asset.rs), then
+borrows the complete set through submission. [Source statistics](statistics.rs)
+and [controls](../../uniforms/skin.rs) are independent of rendered pixels.
 
 ```rust,ignore
 let pass = SkinTonePass::new(&context)?;
@@ -26,9 +24,9 @@ let hdr = pass.prepare_for_format(
 )?;
 ```
 
-Inputs may independently be linear `Rgba16Float` or `Rgba32Float`. Outputs must match the selected format; other formats return an error. `RenderPassNode::output_format()` exposes it. The factory caches full-LUT and curves-only pipelines for both formats. F32 uses the original math with an F32 storage declaration and **no** fp16 rounding; F16 composes the shared `passes/precision.rs` nearest-even boundary. Coordinate images remain RGBA32Float throughout.
+Inputs may independently be linear `Rgba16Float` or `Rgba32Float`. Outputs must match the selected format. Other formats return an error. `RenderPassNode::output_format()` exposes it. The factory caches full-LUT and curves-only pipelines for both formats. F32 uses the original math with an F32 storage declaration and **no** fp16 rounding. F16 composes the shared `passes/precision.rs` nearest-even boundary. Coordinate images remain RGBA32Float throughout.
 
-`SkinToneUniform` retains the 224-byte graph parameters, including the eight signed sector controls. The cache key distinguishes warm/cold, magenta/green, monochrome, lightness direction, the presence of an active preset palette and F16/F32 output. On a cache miss, `gpu.rs` expands the controls to a 2,448-byte shader uniform. It contains five control vectors and two 74-entry HSL palettes. Each palette covers a full turn at 5° intervals plus two wrap samples. Identity nodes allocate and dispatch nothing.
+`SkinToneUniform` retains the 224-byte graph parameters, including the eight signed sector controls. The preview cache includes the global and per-owner means. On a cache miss, `gpu.rs` expands the controls to a 2,656-byte shader uniform. It contains five control vectors, two 74-entry HSL palettes and thirteen vectors of owner lightness values. Each palette covers a full turn at 5° intervals plus two wrap samples. The buffer budget uses `SkinTonePass::SHADER_UNIFORM_BYTES`. Identity nodes allocate and dispatch nothing.
 
 ## Supported operation order and domains
 
@@ -42,53 +40,60 @@ The GPU samples `Rgba8Unorm` trilinearly at `(rgb*63+.5)/64`. If the preset pale
 
 ## Inputs, geometry and statistics
 
-`SkinMasks.face` is the original-source interleaved U8 RGBA bank `[skin, feature protection, body, under-eye]`, already prepared for `activeFace`. The factory checks its selection identity against `SkinToneParams.active_face`. Optional `semantics` is the source-space 4-person ×17 U8 bank; explicit absence means the native zero semantic fallback.
+`SkinMasks.face` is the original-source interleaved U8 RGBA bank `[skin, feature protection, body, under-eye]`, already prepared for `activeFace`. The factory checks its selection identity against `SkinToneParams.active_face`. Optional `semantics` is the source-space dense 4 × 17 U8 bank or sparse ROI1 bank with up to 50 owners. Missing semantics use the prepared RGBA mask alone.
 
-`SkinToneInputs.geometry` is a core-sized RGBA32Float field produced by **S1**. RG equals `(frame_warp.full_xy+.5)/full_source_size` **after crop, lens, long-legs and flow geometry**. Native `sampled_warp` is an IR-split copy of the same warp. These values are not output UVs. S4 samples source masks bilinearly at `uv*mask_size-.5`, repeating edge texels. Tests include affine/shear/exterior coordinates, a nonlinear mirrored/displaced field, texel centers/boundaries and an explicit output-UV counterexample.
+`SkinToneInputs.geometry` is a core-sized RGBA32Float field produced by **S1**. RG equals `(frame_warp.full_xy+.5)/full_source_size` **after crop, lens, long-legs and flow geometry**. Use these source coordinates even when the display has been cropped or warped. S4 samples source masks bilinearly at `uv*mask_size-.5`, repeating edge texels. This projection keeps mask sampling aligned under affine and nonlinear displacements.
 
-Render coverage is `max(skin, body) * (1 - protection)`, symmetric with source statistics so `BodySkin` never penetrates `FACE_PROTECTION` (eyes/lips/brows/teeth). `has_skin=false` must come from a producer-verified empty bank; missing masks and verified empty coverage are identities. Source/mask/selection/geometry/statistics generations must all participate in `revision_hash`.
+Render coverage is `max(skin, body) * (1 - protection)`, symmetric with source statistics so `BodySkin` never penetrates `FACE_PROTECTION` (eyes/lips/brows/teeth). `has_skin=false` must come from a producer-verified empty bank. Missing masks and verified empty coverage are identities. Source/mask/selection/geometry/statistics generations must all participate in `revision_hash`.
 
-`SkinToneStats` is mandatory for active translucency and also provides monochrome `is_grey` detection for all S4 passes. Its mean is **gamma sRGB HSV Value `max(R, G, B)`** in byte units. `measure_skin_mean(SkinMeanSource, Option<SkinMeanMask>)` produces it independently:
+`SkinToneStats` is mandatory for active translucency and also provides monochrome `is_grey` detection for all S4 passes. Its mean is **gamma sRGB HSV Value `max(R, G, B)`** in byte units. `measure_skin_mean(SkinMeanSource, Option<SkinMeanMask>)` produces it independently.
 
-- Supply the original/denoise-blended **source-domain mip**, the first with both extents ≤512, before S1 or S3. The API accepts authoritative scene-linear F32 pixels or tagged little-endian RGBA f16. Gamma f16 is decoded before statistics; gamma-averaged substitute mips are invalid inputs to this contract.
+- Supply the original/denoise-blended **source-domain mip**, the first with both extents ≤512, before S1 or S3. The API accepts authoritative scene-linear F32 pixels or tagged little-endian RGBA f16. Gamma f16 is decoded before statistics. Gamma-averaged substitute mips are invalid inputs to this contract.
 - Supply the already active-face-selected portrait mask. Mask sampling is **nearest** at source-mip pixel centers, independent of S1 output geometry.
 - Select `max(skin*(1-protection), body*(1-protection)) > .5`.
-- Convert clipped linear RGB to gamma, compute F32 `max(R, G, B)` in byte units, accumulate in F64 and return an F32 mean; also box-average the source mip onto a `<=32x32` grid to set `is_grey` iff all cells have `max - min <= 10.0`.
-- Fewer than16 eligible pixels explicitly reports the native fallback160, with `used_legacy_fallback=true`. A singleton mask is not a native statistical mask. A missing mask returns `None`, leaving the caller's no-mask identity intact; it never invents a zero mean.
+- Convert clipped linear RGB to gamma, compute F32 `max(R, G, B)` in byte units, accumulate in F64 and return an F32 mean. Box-average the source mip onto a `<=32x32` grid to set `is_grey` iff all cells have `max - min <= 10.0`.
+- Fewer than 16 eligible pixels produce the fallback mean of 160 and set `used_legacy_fallback=true`. A singleton mask supplies no samples. A missing mask returns `None` so the caller can skip S4.
 
-The producer returns `SkinMeanMeasurement` with typed statistics, selected face, sample count and fallback status. No Core/SidecarStore plumbing is performed here.
+The standalone producer returns `SkinMeanMeasurement` with typed statistics, selected face, sample count and fallback status. Preview, HDR and tiled export share `measure_portrait_statistics` for the whole source. No tile computes its own means.
+
+With all people selected, the translucency palette's L value can vary by semantic owner. The semantic bank and protected RGBA mask must share a source grid. A sample belongs to an owner when exactly one slot has face, neck or body skin above half coverage. Each of at least two slots must have 16 eligible face samples. The slot mean includes its eligible neck and body samples. Other slots, overlapping claims and weak coverage fall back to the original global L. The shader fades the adjustment toward that fallback at soft boundaries. An individually selected face retains its selected-mask mean. The brightness and contrast curves, hue, saturation, preset palette and final skin coverage stay shared.
 
 ## Asset ownership and budgets
 
-The Registry owns both 3D LUTs and a **21,512B** immutable readonly curve storage buffer. Binding13 is `array<f32>` with layout `ei[257], ek[257], 19×256 original U8 samples represented exactly as F32`. Large samples are not embedded in parameter uniforms.
+The registry owns 3D LUTs and a 21,512-byte read-only curve storage buffer. Binding 13 is `array<f32>` with layout `ei[257], ek[257], 19×256 original U8 samples represented exactly as F32`. Large samples are not embedded in parameter uniforms.
 
-The registry uses a single external reservation and one 8 MiB LRU for both asset kinds. Masks keep their separate sidecar owner. `resident_bytes()` includes curves; `resident_count()` counts 3D LUTs only. `load_skin_curve_atlas` / `skin_curve_atlas` provide the owned readonly asset. `trim` / `clear` release both kinds. Every LUT upload is submitted inside its error scope before publication, preventing later eviction of deferred `write_texture` work.
+The registry shares one external reservation and an 8 MiB LRU cache across both S4 asset kinds and the S6 RGB bank. Masks keep their separate sidecar owner. `resident_bytes()` includes curves. `resident_count()` counts 3D LUTs only. `load_skin_curve_atlas` / `skin_curve_atlas` provide the owned readonly asset. `trim` / `clear` release both kinds. Every LUT upload is submitted inside its error scope before publication, preventing later eviction of deferred `write_texture` work.
 
 Five active 64³ RGBA8 cubes and the curve buffer require **5,264,392 bytes**. Curves-only translucency uploads no 3D texture. The complete active set is verified resident before any bindings are borrowed. Budget failures never construct a partially valid bind group. Retain the node through submission to prevent later registry mutation while an encoder still references its assets.
 
-## Historical Halide migration results
+## Adaptive lightness rounding
 
-The figures below apply to the original migration snapshot, before the 64³ preset and palette changes.
+The [translucency calculation](../../uniforms/skin.rs) computes the lightness
+base and scene-mean interpolation in F64. A zero or negative degree bypasses
+the adjustment. For positive degrees through 50 the base uses `degree * 0.5`.
+Above 50 through 90 it uses `degree * 0.6 - 5`. Above 90 it uses 55. The
+calculation rounds with `floor(value + 0.5)` before applying the interpolated
+mean multiplier, rounds again, then clamps to 0–100.
 
-### Native operation-order repair
+The [current control checks](../../../tests/skin_tone.rs) pin these examples.
 
-The enhanced test exposed35 adaptive-bin mismatches. Halide21 first folds ramp coordinates, then LLVM reassociates each weighted F32 lerp to an affine segment; rounding the original source expression in a different order moves the final floor by one.
+| Degree | Source mean | Effective lightness |
+|---:|---:|---:|
+| 75 | 140 | 42 |
+| 57.5 | 160 | 30 |
+| 19 | 180 | 9 |
+| 49 | 188 | 23 |
 
-For degree>50, native lowering computes `F32(F32(degree*0.6f)+F32(-5.000001907348633))` before adding.5 and flooring. Mean interpolation similarly evaluates `F32(intercept ± F32(mean*abs(slope)))`, then multiplies by integer lightness and floors. Exact IEEE coefficients and their LLVM SHA are extracted by `ml/tools/explain_skin_tone_lowering.py` into `ml/qa/wgpu-phase2/skin-tone/lowering-affine.json`. They are compiled affine coefficients, not fitted values, epsilon adjustments or a reference-result lookup table.
+## Checks
 
-Examples: degree75/mean140 yields41; degree57.5/mean160 yields29; degree19/mean180 yields8. All60,835 exhaustive/boundary/random native checks now agree.
-
-### Validation and artifacts
+Run the existing controls, statistics, shader and [LUT](../../../assets/luts/README.md)
+checks from the workspace root with
 
 ```sh
-cargo test --manifest-path rust/Cargo.toml -p pm-gpu-engine --test skin_tone --test luts
-PM_GPU_INDEX=0 cargo test --manifest-path rust/Cargo.toml -p pm-gpu-engine --test skin_tone --test luts -- --ignored --test-threads=1 --nocapture
+cargo test --locked -p pm-gpu-engine --test skin_tone --test luts --test shaders
 ```
 
-RTX5090/Vulkan results with shared F16-RNE: **52/52 native CPU Halide image cases pass**, maximum1 display LSB, minimum PSNR65.523dB. The original52dB gate remains unchanged; an additional **unclipped** scene-linear maximum bound2/1024 remains active. Maximum linear error is0.00050228834 and maximum HDR-pixel error0.0004979372. The original50 cases remain; two geometry stress cases were added.
-
-The public F32 factory measures the same all-active shader before half storage: math maximum0.00026369095, F16 storage contribution0.00048398972. The old0.00670 residual was caused by incorrect adaptive binning and is gone. All alpha tests, F32 input/output tests, format rejection, precision cache distinction and budget/LRU/failure tests pass. Source mean matches the actual complete `portrait_host_stats.h` producer **bit-for-bit in12 cases**, covering linearF32, tagged linear/gammaF16, face/body/protected masks and singleton fallback.
-
-Artifacts under `ml/qa/wgpu-phase2/skin-tone/`: `report.json`, `reference-build.json`, exact native LLVM/statement, native bin results, host-mean results, per-case float outputs/PPM strips, and `case-47.comparison.png` with an unclipped128× linear-error heatmap. Provenance records actual source/asset hashes, native reference and host-mean binary hashes, current GPU-test executable hash, and the distinct F16-RNE/F32 shader policies.
-
-Cross-platform/device parity, decoded full-source/mip producer equivalence, real-photo masks and complete S3→S4→S5→S6 product integration remain the parent migration's gates. This component does not switch production defaults or certify all of Phase2.
+The precision, residency and failure cases marked as ignored need a device.
+Historical CPU comparisons used a maximum display error of 1 LSB, minimum
+PSNR of 52 dB and an unclipped scene-linear bound of `2/1024`. Those
+measurements predate the current 64³ presets and owner-specific palettes.

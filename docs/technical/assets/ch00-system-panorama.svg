@@ -15,10 +15,10 @@
 
   <rect x="0" y="0" width="1020" height="470" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
   <rect x="20" y="16" width="980" height="56" rx="10" fill="url(#hdrGrad)" stroke="#30363d" stroke-width="1"/>
-  <text x="38" y="41" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700">PixelMaster Studio — 全本地场景线性 RAW 暗房与 60+ 模型 AI 精修技术全景</text>
-  <text x="38" y="61" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12">10-Crate Rust 单向架构 · 单源 WGSL ABI · L3 &lt; 5 ms 零回读视口 · 512px 测地多人切分 · 6 GB 显存亿像素导出</text>
+  <text x="38" y="41" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700">PixelMaster Studio   照片编辑与人像精修架构</text>
+  <text x="38" y="61" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12">Rust 工作区 · 共享着色器接口 · 人物与区域蒙版 · GPU 预览 · 分块导出</text>
   <rect x="868" y="29" width="114" height="28" rx="14" fill="#1f242d" stroke="#e83e6b" stroke-width="1.2"/>
-  <text x="925" y="47" text-anchor="middle" fill="#ff6b93" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11.5" font-weight="700">100% OFFLINE</text>
+  <text x="925" y="47" text-anchor="middle" fill="#ff6b93" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11.5" font-weight="700">LOCAL EDITING</text>
 
   <!-- Row 1: Ch2, Ch4, Ch5 (w=312, x=20, 354, 688) -->
   <rect x="20" y="90" width="312" height="102" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
@@ -27,67 +27,67 @@
 <text x="96" y="116" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">双引擎 RAW 与光学色彩</text>
 <text x="34" y="138" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• Rawler + LibRaw · ProRAW JXL / DNG Stage-2</text>
 <text x="34" y="157" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• Bayer RawNIND + 富士 X-Trans Anscombe 降噪</text>
-<text x="34" y="176" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• Ohno 黑体色温 · Auto CA · 0.0 漂移空间追色</text>
+<text x="34" y="176" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• Ohno 色温 · 色差校正 · 场景追色</text>
   <rect x="354" y="90" width="312" height="102" rx="10" fill="#161b22" stroke="#a371f7" stroke-width="1.5"/>
 <rect x="366" y="101" width="54" height="20" rx="5" fill="#a371f7" fill-opacity="0.18" stroke="#a371f7" stroke-width="1"/>
 <text x="393" y="115" text-anchor="middle" fill="#a371f7" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">CH.04</text>
 <text x="430" y="116" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">多人配准与 512px 测地蒙版</text>
 <text x="368" y="138" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• SCRFD + D-FINE-S + RTMPose-M 多模态配准</text>
-<text x="368" y="157" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 171ms 全身 29+4 · 22ms 面部 26ch · 发丝精抠</text>
-<text x="368" y="176" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• &lt;35% 小目标放大 · 512px 测地流形杜绝串色</text>
+<text x="368" y="157" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 身体与面部解析 · 头发边缘细化</text>
+<text x="368" y="176" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 小目标二次解析 · 测地距离与人物归属</text>
   <rect x="688" y="90" width="312" height="102" rx="10" fill="#161b22" stroke="#e83e6b" stroke-width="1.5"/>
 <rect x="700" y="101" width="54" height="20" rx="5" fill="#e83e6b" fill-opacity="0.18" stroke="#e83e6b" stroke-width="1"/>
 <text x="727" y="115" text-anchor="middle" fill="#e83e6b" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">CH.05</text>
 <text x="764" y="116" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">57 阶段 AI 精修与肤质引擎</text>
-<text x="702" y="138" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• DomainMask DAG · 缓存端点残差 0ms 滑杆混色</text>
-<text x="702" y="157" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 6ch 多头祛痘 · 768² 双中性灰 · 5层水润金字塔</text>
-<text x="702" y="176" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 5 组双网协同 · 单锚点妆容保护与 S6 程序化美妆</text>
+<text x="702" y="138" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 按需调度 · 区域依赖 · 预测结果复用</text>
+<text x="702" y="157" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 分区祛纹 · 平整与立体光影 · 水润与高低频</text>
+<text x="702" y="176" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 逐人强度 · 胡型和妆容保护 · 阶段合成</text>
 
   <!-- Row 2: Ch3, Ch6, Ch7 -->
   <rect x="20" y="214" width="312" height="102" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
 <rect x="32" y="225" width="54" height="20" rx="5" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
 <text x="59" y="239" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">CH.03</text>
-<text x="96" y="240" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">Direct-GPU 零回读与分块导出</text>
-<text x="34" y="262" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• S0–S7 wgpu 计算图 · L1/L2/L3 &lt;5 ms 直出视口</text>
-<text x="34" y="281" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 24点黄金角 2.5D 光学虚化 · S4.5 3D 法线重打光</text>
-<text x="34" y="300" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 2048px TilePlan + 192px Halo 亿像素有界显存导出</text>
+<text x="96" y="240" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">GPU 窗口直显与分块导出</text>
+<text x="34" y="262" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• wgpu 计算图 · 分层复用与窗口直显</text>
+<text x="34" y="281" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 景深虚化 · 人像重打光 · 输出色彩空间</text>
+<text x="34" y="300" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 按预算规划分块与采样边界</text>
   <rect x="354" y="214" width="312" height="102" rx="10" fill="#161b22" stroke="#d29922" stroke-width="1.5"/>
 <rect x="366" y="225" width="54" height="20" rx="5" fill="#d29922" fill-opacity="0.18" stroke="#d29922" stroke-width="1"/>
 <text x="393" y="239" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">CH.06</text>
-<text x="430" y="240" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">四层位移场与无折叠液化</text>
+<text x="430" y="240" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">复合位移场与液化</text>
 <text x="368" y="262" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 解析核 + MLS + UV 网格 + 神经流逆映射复合</text>
-<text x="368" y="281" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 30+ 五官微塑 · 分段积分增高长腿 · 托腮防拉扯</text>
-<text x="368" y="300" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• det J &gt; 0 三级调和松弛防折叠 · 0.3ms LiveLiquify</text>
+<text x="368" y="281" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 分侧五官调整 · 身体比例 · 邻人保护</text>
+<text x="368" y="300" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 局部折叠检查 · 手工液化 · 冻结蒙版</text>
   <rect x="688" y="214" width="312" height="102" rx="10" fill="#161b22" stroke="#39c5cf" stroke-width="1.5"/>
 <rect x="700" y="225" width="54" height="20" rx="5" fill="#39c5cf" fill-opacity="0.18" stroke="#39c5cf" stroke-width="1"/>
 <text x="727" y="239" text-anchor="middle" fill="#39c5cf" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">CH.07</text>
 <text x="764" y="240" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">SAM 2 + LaMa 消除与泊松修复</text>
-<text x="702" y="262" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 无锁三阶段线程 · SAM 2 特征驻留 ~25ms 点选吸附</text>
-<text x="702" y="281" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• Big-LaMa FFC / Fast 双模 · 三步接缝护盾 0.00u8</text>
-<text x="702" y="300" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 景深五维祛路人 · 48 候选块搜索 + 红黑 SOR 泊松</text>
+<text x="702" y="262" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 点选和框选 · 复用图像编码</text>
+<text x="702" y="281" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 内容重建 · 快速纹理修复</text>
+<text x="702" y="300" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 路人识别 · 掩码细化 · 泊松融合</text>
 
   <!-- Row 3: Foundation Pillars Ch1, Ch8, Ch9 -->
   <rect x="20" y="344" width="312" height="104" rx="10" fill="#161b22" stroke="#8b949e" stroke-width="1.5"/>
 <rect x="32" y="355" width="54" height="20" rx="5" fill="#58a6ff" fill-opacity="0.18" stroke="#58a6ff" stroke-width="1"/>
 <text x="59" y="369" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">CH.01</text>
-<text x="96" y="370" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">总架构、单源 ABI 与无头引擎</text>
-<text x="34" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 10-Crate 五层单向边界 · xtask 架构/缓存/i18n 门禁</text>
-<text x="34" y="411" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• build.rs 单源生成 shared_abi.wgsl 零内存错位</text>
-<text x="34" y="430" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• pm-sdk 一核双端驱动 pm-desktop 与无头 pm-cli</text>
+<text x="96" y="370" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">共享接口与无窗口会话</text>
+<text x="34" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 工作区依赖 · 管线缓存与翻译检查</text>
+<text x="34" y="411" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• build.rs 生成共享着色器声明</text>
+<text x="34" y="430" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 桌面和命令行共用 pm-sdk</text>
   <rect x="354" y="344" width="312" height="104" rx="10" fill="#161b22" stroke="#8b949e" stroke-width="1.5"/>
 <rect x="366" y="355" width="54" height="20" rx="5" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
 <text x="393" y="369" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">CH.08</text>
 <text x="430" y="370" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">显存治理、九分区缓存与 .pmn</text>
-<text x="368" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 6/12/24 GB 自适应显存准入 · 2 GiB .ort 图缓存</text>
-<text x="368" y="411" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 48 GiB 九分区非借用缓存 · 5,000+ LIFO 秒级选片</text>
-<text x="368" y="430" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 0 显存 AI 闭眼/锐度选片 · $pmBlob 去重 .pmn v2</text>
+<text x="368" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 设备预算 · 会话驻留与回收</text>
+<text x="368" y="411" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 分区缓存 · 缩略图与选片队列</text>
+<text x="368" y="430" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• .pmn 容器 4 · 自动备份与恢复保护</text>
   <rect x="688" y="344" width="312" height="104" rx="10" fill="#161b22" stroke="#8b949e" stroke-width="1.5"/>
 <rect x="700" y="355" width="54" height="20" rx="5" fill="#e83e6b" fill-opacity="0.18" stroke="#e83e6b" stroke-width="1"/>
 <text x="727" y="369" text-anchor="middle" fill="#e83e6b" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">CH.09</text>
-<text x="764" y="370" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">模型训练、防塌缩损失与门禁</text>
-<text x="702" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 五类物理分流网络 · 纯 FP32 Erf=0/BN=0/IN=0</text>
-<text x="702" y="411" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 0.5–3u8 弱信号连续监督 · 5肤色 DC &lt;= 0.10u8</text>
-<text x="702" y="430" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 四桶分层采样 + SHA-256 防火墙 + 双层实机验收</text>
+<text x="764" y="370" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">模型开发与验收</text>
+<text x="702" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 输入输出约束 · 推理速度与数值检查</text>
+<text x="702" y="411" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 弱信号响应 · 静默区和保护区检查</text>
+<text x="702" y="430" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">• 独立评估集 · SDK 实拍验收</text>
 
   <!-- Connecting arrows -->
   <line x1="332" y1="141" x2="351" y2="141" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arr)"/>
@@ -101,5 +101,5 @@
   <!-- Divider label between execution pipeline and foundation -->
   <line x1="24" y1="330" x2="996" y2="330" stroke="#30363d" stroke-width="1" stroke-dasharray="5,5"/>
   <rect x="400" y="320" width="220" height="19" rx="9" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
-  <text x="510" y="333" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">底层系统底座 · 资源治理 · 模型研发闭环</text>
+  <text x="510" y="333" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">工程基础 · 资源管理 · 模型验收</text>
 </svg>

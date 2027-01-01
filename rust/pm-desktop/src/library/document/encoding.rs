@@ -2,7 +2,7 @@
 use super::{
     expanded_size_error, named_snapshot_count, sha256_hex, validate_photo_without_history,
     Document, Header, BLOB_DEDUP_MIN_BYTES, BLOB_REF_KEY, MAGIC, MAX_BODY, MAX_COMPRESSED_BODY,
-    VERSION, VERSION_WITH_SNAPSHOTS,
+    CONTAINER_VERSION,
 };
 use crate::i18n::tr;
 use anyhow::{ensure, Result};
@@ -45,7 +45,6 @@ struct Body<'a> {
     current: i32,
     meta: &'a Map<String, Value>,
     photos: Vec<Entry<'a>>,
-    sxb_multiplicative: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     blobs: BTreeMap<String, &'a str>,
 }
@@ -190,13 +189,7 @@ impl Document {
             .zip(&current)
             .map(|(photo, state)| Entry::prepare(photo, state, &mut blobs))
             .collect::<Result<Vec<_>>>()?;
-        let version = if named_count > 0 {
-            VERSION_WITH_SNAPSHOTS
-        } else {
-            VERSION
-        };
         let body = Body {
-            sxb_multiplicative: true,
             current: project.current,
             meta: &project.meta,
             photos,
@@ -208,7 +201,7 @@ impl Document {
             error: tr("项目内容超出 1 GiB 限制，未替换磁盘文件"),
         });
         out.write_all(MAGIC)?;
-        out.write_all(&version.to_le_bytes())?;
+        out.write_all(&CONTAINER_VERSION.to_le_bytes())?;
         out.write_all(&(header.len() as u32).to_le_bytes())?;
         out.write_all(&header)?;
         let mut compressor = zstd::Encoder::new(out, 3)?;

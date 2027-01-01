@@ -2,6 +2,9 @@
 
 mod adjust;
 mod defaults;
+pub(crate) mod fields;
+mod linkage;
+pub use linkage::{screen_percent, STEREO_SOLO};
 mod relight;
 mod serde_banks;
 #[cfg(feature = "native-capi")]
@@ -9,7 +12,7 @@ pub(crate) use serde_banks::overlay_local_values;
 pub use adjust::AdjustParams;
 pub use relight::{apply_relight_preset, relight_light_linear_rgb, RelightSlot, DEFAULT_RELIGHT_ANCHOR};
 pub use pm_render_contract::{RendererState, SourceRgbStatistics, SourceRgbStatisticsRegion};
-use pm_render_contract::{AiTransaction, ReadOnlyTensorBundle, ReadOnlyMapping, AiArtifactDescriptor, ErrorCode};
+use pm_render_contract::{AiTransaction, ReadOnlyTensorBundle};
 
 pub const LOCAL_ADJUSTMENT_MASKS: usize = pm_render_contract::LOCAL_ADJUSTMENT_MASKS;
 pub const LOCAL_ADJUSTMENT_SEMANTICS: usize = pm_render_contract::LOCAL_ADJUSTMENT_SEMANTICS;
@@ -68,31 +71,3 @@ pub struct PreparedAiInput {
     pub transaction: AiTransaction,
     pub bundle: ReadOnlyTensorBundle,
 }
-
-pub enum HalideAiArtifactPayload {
-    Mapping(ReadOnlyMapping),
-    Tensor(ReadOnlyTensorBundle),
-}
-
-pub struct HalideAiArtifact {
-    pub descriptor: AiArtifactDescriptor,
-    pub payload: HalideAiArtifactPayload,
-}
-
-#[derive(Debug)]
-pub struct HalideAiRetryRequired {
-    pub code: ErrorCode,
-    pub detail: String,
-}
-
-impl std::fmt::Display for HalideAiRetryRequired {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "worker error {:?} requires retrying the entire AI transaction: {}",
-            self.code, self.detail
-        )
-    }
-}
-
-impl std::error::Error for HalideAiRetryRequired {}

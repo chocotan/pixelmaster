@@ -1,5 +1,8 @@
 //! Compiles against registered production library, never #[path] production copies.
 use pm_gpu_engine as engine;
+#[path = "oracle.rs"]
+mod oracle;
+use oracle::{read_tile, whole, write_spool_tile};
 #[path = "support.rs"]
 mod support;
 use pm_gpu_engine::{

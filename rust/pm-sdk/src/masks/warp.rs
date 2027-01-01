@@ -4,7 +4,7 @@ use pm_ai::warp::{BodySupportReport, DenseWarpBuild, DenseWarpField, LiquifyPara
 use pm_render_contract::{geometry::{FaceSurgeryPlan, SubjectRegions}, GpuIdentity};
 use std::sync::{Arc, Mutex, OnceLock};
 use pm_cache::SmallLru;
-use pm_engine::{AdjustParams, RenderBackend};
+use pm_engine::{backend::WarpPublisher, AdjustParams, RenderBackend};
 
 #[derive(Clone, PartialEq, Eq)]
 struct WarpFieldCacheKey {
@@ -26,34 +26,40 @@ pub(super) fn build_dense_warp_cached(
     params: &AdjustParams,
     max_edge: u32,
 ) -> Result<Arc<DenseWarpBuild>> {
-    cached_mapping(analysis, params, max_edge, None)
+    cached_mapping(analysis, params, max_edge, false)?.materialize(None::<&dyn WarpPublisher>)
 }
 
 fn cached_mapping(
     analysis: &PhotoAnalysis,
     params: &AdjustParams,
     max_edge: u32,
-    publish: Option<&dyn RenderBackend>,
-) -> Result<Arc<DenseWarpBuild>> {
+    published_gingiva: bool,
+) -> Result<WarpCacheEntry> {
     let mut resolved = *params;
     resolved.canonicalize_reshape_sides()?;
     let mut liquify = liquify_params_from_adjust(&resolved);
-    // Nonzero effective 240/241 always materializes 215 in G0, even if all
-    // G1 draws are gated. Cancelled trims leave standalone 215 in S1.
-    if liquify.upper_lip != 0.0 && pm_ai::warp::gingiva::degrees(
-        liquify.gum_reduce, liquify.gum_reduce_left, liquify.gum_reduce_right,
-    )? != [0.0; 2] {
+    // With a published gingiva plan, G0 already sampled smile and upper lip.
+    // S1 only needs their landmark map. CPU masks still read the original
+    // source and require the full mouth mapping.
+    let prefix = pm_ai::warp::GingivaPrefix::for_controls(&liquify);
+    if prefix.active()
+        && pm_ai::warp::gingiva::degrees(
+            liquify.gum_reduce,
+            liquify.gum_reduce_left,
+            liquify.gum_reduce_right,
+        )? != [0.0; 2]
+        && published_gingiva
+    {
+        liquify.smile = 0.0;
+        liquify.smile_3d = 0.0;
         liquify.upper_lip = 0.0;
+        liquify.gingiva_prefix = Some(prefix);
     }
     liquify.gum_reduce = 0.0;
     liquify.gum_reduce_left = 0.0;
     liquify.gum_reduce_right = 0.0;
     let surgery = params.face_small != 0.0;
-    use pm_render_contract::semantics::ActiveFace;
-    let active_face = match ActiveFace::try_from(params.active_face).map_err(anyhow::Error::msg)? {
-        ActiveFace::All => None,
-        ActiveFace::Index(id) => Some(id as usize),
-    };
+    let active_face = params.face_selection()?.index();
     if surgery {
         anyhow::ensure!(active_face.is_none_or(|i| i < analysis.context.faces.len()),
             "HeadNarrow: invalid selected face {}", params.active_face);
@@ -95,7 +101,7 @@ fn cached_mapping(
     let cache = CACHE.get_or_init(|| Mutex::new(SmallLru::new(WARP_CACHE_LIMIT)));
     // Cache the plan, including when the first consumer is a mask or a support
     // query. A replayed XY buffer alone would lose the native sampling mode.
-    let entry = SmallLru::try_get_or_insert_with(cache, key, || -> Result<WarpCacheEntry> {
+    SmallLru::try_get_or_insert_with(cache, key, || -> Result<WarpCacheEntry> {
         let subject_regions = || pm_ai::warp::dense::body_subject_regions(analysis, &liquify, active_face);
         if surgery {
             if let Some((plan, report)) = selection.prepare_face_surgery(&liquify)? {
@@ -111,22 +117,41 @@ fn cached_mapping(
         DENSE_WARP_BUILD_COUNT.with(|count| count.set(count.get() + 1));
         let built = selection.build(&liquify, max_edge)?;
         Ok(WarpCacheEntry::Dense { build: Arc::new(built), regions: subject_regions()? })
-    })?;
-    match entry {
-        WarpCacheEntry::Surgery(cached) => cached.materialize(publish),
-        WarpCacheEntry::Dense { build, regions } => {
-            if let Some(engine) = publish {
-                publish_dense(engine, &build, &regions)?;
-            }
-            Ok(build)
-        }
-    }
+    })
 }
 
 #[derive(Clone)]
 enum WarpCacheEntry {
     Dense { build: Arc<DenseWarpBuild>, regions: SubjectRegions },
     Surgery(Arc<CachedSurgery>),
+}
+
+impl WarpCacheEntry {
+    /// CPU mask queries reuse or replay the mapped field without publishing
+    /// GPU state. A render must rebind the field even on a host-cache hit.
+    fn materialize(
+        self,
+        publish: Option<&(impl WarpPublisher + ?Sized)>,
+    ) -> Result<Arc<DenseWarpBuild>> {
+        match self {
+            Self::Surgery(cached) => cached.materialize(publish),
+            Self::Dense { build, regions } => {
+                if let Some(engine) = publish {
+                    pm_render_contract::span_timing::measure(
+                        "prepare.warpUpload", "prepare.geometry", || {
+                            let field = &build.field;
+                            if field.is_identity() {
+                                engine.clear_warp()
+                            } else {
+                                engine.publish_dense_field([field.width, field.height], &field.xy, &regions)
+                            }
+                        },
+                    )?;
+                }
+                Ok(build)
+            }
+        }
+    }
 }
 
 struct CachedSurgery {
@@ -142,21 +167,13 @@ struct SurgeryField {
 }
 
 impl CachedSurgery {
-    fn materialize(&self, publish: Option<&dyn RenderBackend>) -> Result<Arc<DenseWarpBuild>> {
+    fn materialize(&self, publish: Option<&(impl WarpPublisher + ?Sized)>) -> Result<Arc<DenseWarpBuild>> {
         let snapshot = || self.field.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(engine) = publish {
             // This also rebinds a trimmed device slot. Publication is never
             // skipped on a host hit, and no renderer runs under our locks.
-            let xy = engine.set_face_surgery_plan_with_regions(
-                self.plan.clone(),
-                &self.regions,
-            )?;
+            let (xy, device) = engine.publish_surgery_field(self.plan.clone(), &self.regions)?;
             let [width, height] = self.plan.field_size();
-            anyhow::ensure!(
-                xy.len() == width as usize * height as usize * 2,
-                "HeadNarrow: invalid GPU readback size"
-            );
-            let device = engine.backend_identity();
             if let Some(cached) = snapshot().as_ref() {
                 if cached.device.as_ref() == Some(device) {
                     return Ok(cached.build.clone());
@@ -209,12 +226,7 @@ pub(crate) fn ensure_dense_warp_cached_report(
     analysis: &PhotoAnalysis,
     params: &AdjustParams,
 ) -> Result<pm_ai::warp::BodySupportReport> {
-    let built = pm_render_contract::span_timing::measure(
-        "prepare.denseWarpBuild",
-        "prepare.geometry",
-        || build_dense_warp_cached(analysis, params, 768),
-    )?;
-    Ok(built.body_support.clone())
+    geometry_report(analysis, params, None::<&dyn WarpPublisher>)
 }
 
 pub(crate) fn upload_geometry_anchors(
@@ -222,56 +234,34 @@ pub(crate) fn upload_geometry_anchors(
     analysis: &PhotoAnalysis,
     params: &AdjustParams,
 ) -> Result<pm_ai::warp::BodySupportReport> {
+    geometry_report(analysis, params, Some(engine))
+}
+
+fn geometry_report(
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+    publish: Option<&(impl WarpPublisher + ?Sized)>,
+) -> Result<BodySupportReport> {
     let built = pm_render_contract::span_timing::measure(
         "prepare.denseWarpBuild",
         "prepare.geometry",
-        || cached_mapping(analysis, params, 768, Some(engine)),
+        || cached_mapping(analysis, params, 768, publish.is_some())?.materialize(publish),
     )?;
     Ok(built.body_support.clone())
 }
 
-fn publish_dense(
-    engine: &dyn RenderBackend,
-    built: &pm_ai::warp::DenseWarpBuild,
-    regions: &SubjectRegions,
-) -> Result<()> {
-    use pm_render_contract::geometry::{WarpFieldView, WarpSampling};
-    let field = &built.field;
-    pm_render_contract::span_timing::measure("prepare.warpUpload", "prepare.geometry", || {
-        if field.is_identity() {
-            engine.set_warp_field(1, 1, &[0.0, 0.0])
-        } else {
-            engine.set_dense_warp_with_regions(WarpFieldView {
-                size: [field.width, field.height],
-                xy: &field.xy,
-                sampling: if regions.is_empty() { WarpSampling::WholeImage } else { WarpSampling::Subject },
-            }, regions)
-        }
-    })
-}
-
 /// Backend uniforms must never reapply a fixed-band body fallback, even without analysis.
 #[inline]
-pub(crate) fn strip_halide_vertical_stretch_if_pose(
-    _analysis: Option<&PhotoAnalysis>,
-    params: &AdjustParams,
-) -> AdjustParams {
+pub(crate) fn without_fixed_stretch(params: &AdjustParams) -> AdjustParams {
     let mut out = *params;
     out.long_legs = 0.0;
     out.body_height = 0.0;
     out
 }
 
-#[inline]
-pub(crate) fn effective_leg_k_for_analysis(
-    _analysis: &PhotoAnalysis,
-    _params: &AdjustParams,
-) -> f32 {
-    0.0
-}
-
 pub(crate) fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams {
     LiquifyParams {
+        gingiva_prefix: None,
         face_slim: params.face_slim,
         face_slim_left: params.face_slim_left,
         face_slim_right: params.face_slim_right,
@@ -329,6 +319,8 @@ pub(crate) fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams
         slim_neck: params.slim_neck,
         swan_neck: params.swan_neck,
         right_shoulder: params.right_shoulder,
+        right_shoulder_left: params.right_shoulder_left,
+        right_shoulder_right: params.right_shoulder_right,
         slim_arm: params.slim_arm,
         slim_waist: params.slim_waist,
         hips: params.hips,
@@ -376,6 +368,8 @@ pub(crate) fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams
         chest_enlarge: params.chest_enlarge,
         chest_lift: params.chest_lift,
         shoulder_width: params.shoulder_width,
+        shoulder_width_left: params.shoulder_width_left,
+        shoulder_width_right: params.shoulder_width_right,
         waist_len: params.waist_len,
         upper_body_len: params.upper_body_len,
         long_legs_thigh: params.long_legs_thigh,

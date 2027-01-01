@@ -718,7 +718,7 @@ mod tests {
         recipe.params.hair_color_amount = 38.;
         let params = sdk.prepare_recipe(&recipe, false)?;
         let mut reference = sdk.engine.as_ref().unwrap().export_rgba(&backend_params(&sdk, &params))?;
-        overlays::apply_frame_overlays(&mut reference.rgba, 601, 533, 0, 0, 601, 533, 601, 533, sdk.doc.analysis.as_deref(), &params);
+        overlays::apply_frame_overlays(&mut reference.rgba, 601, 533, 0, 0, 601, 533, 601, 533, sdk.doc.analysis.as_deref(), &params)?;
         sdk.tools.apply_full(&mut reference.rgba, 601, 533, true);
         image::RgbaImage::from_raw(601, 533, reference.rgba.clone()).unwrap().save(root.join("effects-whole-reference.png"))?;
         let path = root.join("effects-public-bounded.png");
@@ -743,7 +743,7 @@ mod tests {
         recipe.params.retouch_blemish = 23.;
         let params = sdk.prepare_recipe(&recipe, false)?;
         let mut reference = sdk.render_retouch_models(&recipe, &params, retouch::View::Full)?;
-        overlays::apply_frame_overlays(&mut reference.rgba, 601, 533, 0, 0, 601, 533, 601, 533, sdk.doc.analysis.as_deref(), &params);
+        overlays::apply_frame_overlays(&mut reference.rgba, 601, 533, 0, 0, 601, 533, 601, 533, sdk.doc.analysis.as_deref(), &params)?;
         sdk.tools.apply_full(&mut reference.rgba, 601, 533, true);
         image::RgbaImage::from_raw(601, 533, reference.rgba.clone()).unwrap().save(root.join("retouch-effects-whole-reference.png"))?;
         let path = root.join("retouch-effects-public-bounded.png");

@@ -1,4 +1,4 @@
-// portrait.h post_u8: skin_sharpness::simple_gauss + enhance, negative blur mix.
+// Skin clarity uses Gaussian detail enhancement or a negative-strength blur mix.
 struct Params {size:vec4u,controls:vec4f,reserved:array<vec4u,2>}
 @group(0) @binding(0) var original:texture_2d<f32>;
 @group(0) @binding(4) var source_byte:texture_2d<u32>;

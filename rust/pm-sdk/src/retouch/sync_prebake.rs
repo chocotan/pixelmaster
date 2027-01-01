@@ -179,11 +179,6 @@ impl SyncEpochGuard {
     }
 }
 
-#[allow(dead_code)]
-fn _stage_id_link_check() -> usize {
-    COUNT
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

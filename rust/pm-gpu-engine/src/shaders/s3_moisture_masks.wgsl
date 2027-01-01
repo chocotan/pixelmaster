@@ -1,20 +1,22 @@
-struct U {size:vec4u,ab:vec4u,cd:vec4u,canvas:vec4u,controls:vec4f}
+struct U {size:vec4u,ab:vec4u,cd:vec4u,canvas:vec4u,controls:vec4f/*@window-fields*//*@end*/}
 struct Tables {luma:array<vec4i,14>,chroma:array<vec4i,14>,levels:array<vec4i,5>}
 @group(0) @binding(12) var<storage,read> tables:Tables;
 @group(0) @binding(0) var<storage,read> a:array<u32>;
 @group(0) @binding(1) var<storage,read> b:array<u32>;
 @group(0) @binding(6) var<storage,read_write> output_data:array<u32>;
 @group(0) @binding(7) var<uniform> u:U;
+/*@window-io*/
+fn read_index(which:u32,q:vec2u,width:u32,words:u32)->u32 {return (q.y*width+q.x)*words;}
+fn out_index(q:vec2u)->u32 {return q.y*u.size.x+q.x;}
+/*@end*/
 fn unpack(v:vec2u)->vec3i {return vec3i(bitcast<i32>(v.x<<16u)>>16,bitcast<i32>(v.x)>>16,bitcast<i32>(v.y<<16u)>>16);}
 fn inside(q:vec2i)->bool {return all(q>=vec2i(0))&&all(q<vec2i(u.ab.xy));}
-fn ca(q0:vec2i)->vec3i {let q=clamp(q0,vec2i(0),vec2i(u.ab.xy)-1);let i=(u32(q.y)*u.ab.x+u32(q.x))*2u;return unpack(vec2u(a[i],a[i+1u]));}
-fn cb(q0:vec2i)->vec3i {let q=clamp(q0,vec2i(0),vec2i(u.ab.zw)-1);let i=(u32(q.y)*u.ab.z+u32(q.x))*2u;return unpack(vec2u(b[i],b[i+1u]));}
-fn mask(q:vec2i)->vec3i {if !inside(q) {return vec3i(0);}let v=a[u32(q.y)*u.ab.x+u32(q.x)];return vec3i(i32(v&255u),i32((v>>8u)&255u),i32((v>>16u)&255u));}
-fn store(q:vec2u,v:vec3i) {let b=bitcast<vec3u>(v)&vec3u(255u);output_data[q.y*u.size.x+q.x]=b.x|(b.y<<8u)|(b.z<<16u);}
-fn scale_step()->i32 {let s=i32(round(u.controls.w));if s>1 {return clamp(s,1,4);}let m=max(u.canvas.x,u.canvas.y);if m<=2560u {return 1;}return clamp(i32(round(f32(m)*(1./2048.))),2,4);}
-fn eff_level()->u32 {let oct=select(0u,1u,scale_step()>1);return u.size.z-min(u.size.z,oct);}
-fn y_lut(bin:i32)->i32 {let index=eff_level()*11u+u32(clamp(bin,0,10));return tables.luma[index/4u][index%4u];}
-fn c_lut(bin:i32)->i32 {let index=eff_level()*11u+u32(clamp(bin,0,10));return tables.chroma[index/4u][index%4u];}
+fn ca(q0:vec2i)->vec3i {let q=clamp(q0,vec2i(0),vec2i(u.ab.xy)-1);let i=read_index(0u,vec2u(q),u.ab.x,2u);return unpack(vec2u(a[i],a[i+1u]));}
+fn cb(q0:vec2i)->vec3i {let q=clamp(q0,vec2i(0),vec2i(u.ab.zw)-1);let i=read_index(1u,vec2u(q),u.ab.z,2u);return unpack(vec2u(b[i],b[i+1u]));}
+fn mask(q:vec2i)->vec3i {if !inside(q) {return vec3i(0);}let v=a[read_index(0u,vec2u(q),u.ab.x,1u)];return vec3i(i32(v&255u),i32((v>>8u)&255u),i32((v>>16u)&255u));}
+fn store(q:vec2u,v:vec3i) {let b=bitcast<vec3u>(v)&vec3u(255u);output_data[out_index(q)]=b.x|(b.y<<8u)|(b.z<<16u);}
+fn y_lut(bin:i32)->i32 {let index=u.size.z*11u+u32(clamp(bin,0,10));return tables.luma[index/4u][index%4u];}
+fn c_lut(bin:i32)->i32 {let index=u.size.z*11u+u32(clamp(bin,0,10));return tables.chroma[index/4u][index%4u];}
 @compute @workgroup_size(8,8)
 fn init(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=u.size.xy) {return;}let xy=vec2i(id.xy);let lv=i32(u.size.z);let deepest=lv==4;

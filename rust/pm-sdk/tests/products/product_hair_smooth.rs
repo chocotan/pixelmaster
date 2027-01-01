@@ -5,7 +5,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -291,16 +291,7 @@ fn scene(out: &Path, a: &Scene) -> Result<()> {
     if id == "20250614_0034" {
         orientation(out, &mut s, &base, &full)?;
         let path = out.join("full.png");
-        s.export(
-            &recipe(100.),
-            ExportOptions {
-                path: path.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let exported = image::open(path)?.to_rgba8();
+        let exported = qa::export_png(&mut s, &recipe(100.), &path)?;
         let reset = qa::preview(&mut s, &recipe(0.), EDGE)?;
         qa::record(
             out,
@@ -422,16 +413,7 @@ fn native(out: &Path) -> Result<()> {
         }
     }
     let dest = out.join("native.png");
-    s.export(
-        &recipe(100.),
-        ExportOptions {
-            path: dest.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let export = image::open(dest)?.into_rgba8();
+    let export = qa::export_png(&mut s, &recipe(100.), &dest)?;
     ensure!(export.dimensions() == (w, h), "原片导出尺寸变化");
     let same = imageops::crop_imm(&export, x, y, pw, ph).to_image() == edited;
     check_scale(out, &mut s, &base, &edited, [x, y, pw, ph], (w, h))?;

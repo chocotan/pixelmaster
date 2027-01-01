@@ -87,19 +87,9 @@ pub(super) fn pack(
     for (row, values) in p.hsl.into_iter().enumerate() {
         result.hsl[row][..3].copy_from_slice(&values);
     }
-    for (i, point) in p
-        .point_colors
-        .into_iter()
-        .take(p.point_count as usize)
-        .filter(|p| !p.is_neutral())
-        .enumerate()
-    {
-        let words = point.words();
-        result.points[i] = PointColor {
-            sample: [words[0], words[1], words[2], words[6]],
-            adjustment: [words[3], words[4], words[5], 0.0],
-            widths: [words[7], words[8], words[9], 0.0],
-        };
+    for (i, point) in p.active_points().enumerate() {
+        let [sample, adjustment, widths] = point.gpu_vectors(false);
+        result.points[i] = PointColor { sample, adjustment, widths };
         result.config[1] += 1;
     }
     result

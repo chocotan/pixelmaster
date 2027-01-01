@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::shader::actual_shader_source;
 use crate::{
     export::SourceWindow,
@@ -32,16 +33,8 @@ impl WindowGpu {
                 label: Some("S3 original checkpoint window consumer"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
-            let pipelines = ["triangular", "skin_reference", "skin_wide"].map(|entry| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache,
-                })
-            });
+            let pipelines = ["triangular", "skin_reference", "skin_wide"]
+                .map(|entry| compute::entry_pipeline(device, &module, entry, cache));
             Ok(Self { pipelines })
         })?;
         ctx.mark_pipeline_cache_dirty();
@@ -174,11 +167,7 @@ impl WindowGpu {
                 resource: uniform.as_entire_binding(),
             });
             let pipeline = &self.pipelines[index];
-            let bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(stage.entry),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &entries,
-            });
+            let bind = compute::bind_group(&ctx.device, pipeline, Some(stage.entry), &entries);
             let row = (core.extent.width * 4).div_ceil(256) * 256;
             let readback = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("bounded checkpoint tile readback"),
@@ -187,16 +176,10 @@ impl WindowGpu {
                 mapped_at_creation: false,
             });
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(
-                    core.extent.width.div_ceil(8),
-                    core.extent.height.div_ceil(8),
-                    1,
-                );
-            }
+            compute::dispatch(
+                &mut encoder, pipeline, &bind, None,
+                compute::groups_8x8([core.extent.width, core.extent.height]),
+            );
             encoder.copy_texture_to_buffer(
                 output.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {

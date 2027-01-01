@@ -2,7 +2,7 @@
 
 use crate::{
     i18n::{is_en, tr},
-    widgets::{button, button_with_id, Look},
+    widgets::{Btn, Look},
 };
 use egui::{vec2, Align2, FontId, Id, Rect, Ui};
 use pm_engine::{
@@ -164,16 +164,16 @@ pub(super) fn import_look_button(ui: &mut Ui, photo: &mut PhotoEntry) -> (bool, 
     );
     let clicked = ui
         .add_enabled_ui(!import_busy, |ui| {
-            button(
+            Btn::new(if import_busy {
+                "正在导入相机外观…"
+            } else {
+                "导入相机外观…"
+            })
+            .leading("folder")
+            .hint(import_tip)
+            .show(
                 ui,
                 import_row,
-                "folder",
-                if import_busy {
-                    "正在导入相机外观…"
-                } else {
-                    "导入相机外观 (.ARW)"
-                },
-                import_tip,
                 if import_busy { Look::Off } else { Look::Box },
             )
             .clicked()
@@ -198,11 +198,7 @@ pub(super) fn import_look_button(ui: &mut Ui, photo: &mut PhotoEntry) -> (bool, 
                 {
                     match import_donor_arw(&arw_path) {
                         Ok(summary) => Ok((summary.camera_model, summary.looks.len())),
-                        Err(err) => Err(if is_en() {
-                            format!("Import failed: {err}")
-                        } else {
-                            format!("导入失败：{err}")
-                        }),
+                        Err(err) => Err(format!("{}{err}", tr("导入失败："))),
                     }
                 } else {
                     Err(String::new())
@@ -307,11 +303,7 @@ pub(super) fn section(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInf
         .and_then(|s| s.shot_look.as_deref())
         .and_then(SonyLookCode::from_sr2_name)
     {
-        let note = if is_en() {
-            format!("In-camera shot look: {}", shot.code())
-        } else {
-            format!("机内拍摄外观：{}", shot.code())
-        };
+        let note = format!("{}{}", tr("机内拍摄外观："), shot.code());
         ui.label(
             egui::RichText::new(note)
                 .size(11.5)
@@ -340,13 +332,9 @@ pub(super) fn section(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInf
                 match item {
                     None => {
                         let selected = active_code.is_none();
-                        let resp = button_with_id(
+                        let resp = Btn::new("无").id(ui.id().with("cl-pill-none")).show(
                             ui,
-                            ui.id().with("cl-pill-none"),
                             rect,
-                            "",
-                            "无",
-                            "关闭创意外观，恢复默认色彩渲染",
                             if selected { Look::Active } else { Look::Box },
                         );
                         if resp.clicked() && !selected {
@@ -383,16 +371,10 @@ pub(super) fn section(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInf
                                 look_label(entry.code).to_owned()
                             }
                         };
-                        let resp = button_with_id(
-                            ui,
-                            ui.id().with(("cl-pill", entry.code.id())),
-                            rect,
-                            "",
-                            code_str,
-                            "",
-                            if selected { Look::Active } else { Look::Box },
-                        )
-                        .on_hover_text(tip);
+                        let resp = Btn::new(code_str)
+                            .id(ui.id().with(("cl-pill", entry.code.id())))
+                            .show(ui, rect, if selected { Look::Active } else { Look::Box })
+                            .on_hover_text(tip);
 
                         // Subtle corner dot marks either the in-camera shot look (accent) or bridged look (subtle).
                         if !selected && (entry.is_shot_look || entry.source == CreativeLookSource::Bridged) {
@@ -477,15 +459,9 @@ pub(super) fn section(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInf
                         vec2(iw, illum_row.height()),
                     );
                     let selected = current_illum == *mode;
-                    let resp = button_with_id(
-                        ui,
-                        ui.id().with(("cl-illum", mode.as_u8())),
-                        rect,
-                        "",
-                        illuminant_label(*mode),
-                        "",
-                        if selected { Look::Active } else { Look::Box },
-                    );
+                    let resp = Btn::new(illuminant_label(*mode))
+                        .id(ui.id().with(("cl-illum", mode.as_u8())))
+                        .show(ui, rect, if selected { Look::Active } else { Look::Box });
                     if resp.clicked() && !selected {
                         photo.params.creative_look_illuminant = mode.as_f32();
                         changed = true;
@@ -529,16 +505,10 @@ pub(super) fn section(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInf
                 egui::pos2(line.right() - rm_w, line.center().y - 10.0),
                 vec2(rm_w, 20.0),
             );
-            if button_with_id(
-                ui,
-                ui.id().with(("cl-rm-donor", &donor.id)),
-                rm_rect,
-                "",
-                "×",
-                "移除已导入的相机外观库",
-                Look::Box,
-            )
-            .clicked()
+            if Btn::icon("x", "移除已导入的相机外观库")
+                .id(ui.id().with(("cl-rm-donor", &donor.id)))
+                .show(ui, rm_rect, Look::Box)
+                .clicked()
             {
                 if remove_donor_camera(&donor.id).unwrap_or(false) {
                     if photo.params.creative_look_id > 0.5 {

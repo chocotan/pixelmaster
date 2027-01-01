@@ -29,10 +29,18 @@ pub struct ActiveExport {
     pub cancelling: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ExportEnd {
+    #[default]
+    Completed,
+    Cancelled,
+    Interrupted,
+}
+
 pub struct ExportFinished {
     pub succeeded: usize,
     pub failed: usize,
-    pub cancelled: bool,
+    pub end: ExportEnd,
     pub message: String,
     pub output_dirs: Vec<PathBuf>,
 }
@@ -53,8 +61,7 @@ pub struct Export {
     failed_items: Vec<FailedItem>,
     project_originals: ProjectOriginals,
     project_photo_count: usize,
-    last_succeeded: usize,
-    last_cancelled: bool,
+    last_end: ExportEnd,
     copied_errors_at: Option<Instant>,
     dir_exists_cache: Option<(String, Instant, bool)>,
     shared_cache: Option<BackgroundCacheHandle>,
@@ -101,36 +108,38 @@ impl Export {
         self.retry_failed(ctx)
     }
 
-    pub fn last_finished(&self) -> ExportFinished {
-        ExportFinished {
-            succeeded: self.last_succeeded,
+    pub fn poll(&mut self) -> Option<ExportFinished> {
+        let run = self.drain_events()?;
+        let succeeded = run.finished - run.failed;
+        Some(ExportFinished {
+            succeeded,
             failed: self.failed_items.len(),
-            cancelled: self.last_cancelled,
+            end: self.last_end,
             message: self.message.clone(),
-            output_dirs: self.output_dirs.iter().cloned().collect(),
-        }
-    }
-
-    pub fn poll(&mut self) {
-        self.drain_events();
+            // The dialog keeps the last successful directories. A new task
+            // that never published a file must not claim those directories.
+            output_dirs: if succeeded > 0 {
+                self.output_dirs.iter().cloned().collect()
+            } else {
+                Vec::new()
+            },
+        })
     }
 
     fn drain_events(&mut self) -> Option<Run> {
         let run = self.run.as_mut()?;
-        loop {
+        let end = loop {
             let event = match run.events.try_recv() {
                 Ok(event) => event,
                 Err(mpsc::TryRecvError::Empty) => return None,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.message = if is_en() {
-                        format!("Export worker stopped unexpectedly · {}", run.summary())
+                    // Cancelling between batches can stop the worker before
+                    // there is another photo to report in a Done message.
+                    break if run.cancel.is_cancelled() {
+                        ExportEnd::Cancelled
                     } else {
-                        format!("导出线程意外退出 · {}", run.summary())
+                        ExportEnd::Interrupted
                     };
-                    self.failed_items = std::mem::take(&mut run.failed_items);
-                    self.last_succeeded = run.finished - run.failed;
-                    self.last_cancelled = false;
-                    break;
                 }
             };
             match event {
@@ -138,40 +147,24 @@ impl Export {
                     run.name = name;
                     run.stage = "读取原图";
                     run.progress = 0.;
-                    self.message = if is_en() {
-                        format!("Exporting {}/{}   {}", run.finished + 1, run.total, run.name)
-                    } else {
-                        format!("正在导出 {}/{}   {}", run.finished + 1, run.total, run.name)
-                    };
+                    self.message = format!("{} {}/{}   {}", tr("正在导出"), run.finished + 1, run.total, run.name);
                 }
                 Event::Progress(stage, fraction) => {
                     run.stage = stage;
                     run.progress = fraction.clamp(0., 1.);
                 }
                 Event::Done {
-                    cancelled: true, ..
-                } => {
-                    self.message = if is_en() {
-                        format!(
-                            "Cancelled {} photo(s) · {}",
-                            run.total - run.finished,
-                            run.summary()
-                        )
-                    } else {
-                        format!("已取消 {} 张 · {}", run.total - run.finished, run.summary())
-                    };
-                    self.failed_items = std::mem::take(&mut run.failed_items);
-                    self.last_succeeded = run.finished - run.failed;
-                    self.last_cancelled = true;
-                    break;
-                }
-                Event::Done {
                     source,
                     name,
                     photo,
                     result,
-                    ..
+                    cancelled,
                 } => {
+                    // A cancellation can arrive after atomic publication.
+                    // Count that success before cancelling the remaining photos.
+                    if cancelled && result.is_err() {
+                        break ExportEnd::Cancelled;
+                    }
                     run.finished += 1;
                     run.progress = 0.;
                     match result {
@@ -184,21 +177,13 @@ impl Export {
                                 self.output_dirs.insert(directory.to_owned());
                             }
                             self.exported_sources.insert(source);
-                            self.message = if is_en() {
-                                format!(
-                                    "Exported {}/{}   {}",
-                                    run.finished - run.failed,
-                                    run.total,
-                                    path.display()
-                                )
-                            } else {
-                                format!(
-                                    "已导出 {}/{}   {}",
-                                    run.finished - run.failed,
-                                    run.total,
-                                    path.display()
-                                )
-                            }
+                            self.message = format!(
+                                "{} {}/{}   {}",
+                                tr("已导出"),
+                                run.finished - run.failed,
+                                run.total,
+                                path.display()
+                            );
                         }
                         Err(e) => {
                             let detail = format!("{e:#}");
@@ -215,31 +200,32 @@ impl Export {
                         }
                     }
                     if run.finished == run.total {
-                        self.failed_items = std::mem::take(&mut run.failed_items);
-                        self.last_succeeded = run.finished - run.failed;
-                        self.last_cancelled = false;
-                        if run.failed > 0 {
-                            self.message = run.summary();
-                        } else {
-                            self.message = if is_en() {
-                                format!(
-                                    "Export complete · {} photo(s) to {} folder(s)",
-                                    run.finished,
-                                    self.output_dirs.len()
-                                )
-                            } else {
-                                format!(
-                                    "导出完成 · {} 张，写入 {} 个目录",
-                                    run.finished,
-                                    self.output_dirs.len()
-                                )
-                            };
-                        }
-                        break;
+                        break ExportEnd::Completed;
+                    }
+                    if cancelled {
+                        break ExportEnd::Cancelled;
                     }
                 }
             }
-        }
+        };
+        self.last_end = end;
+        self.failed_items = std::mem::take(&mut run.failed_items);
+        self.message = match end {
+            ExportEnd::Interrupted => format!("{} · {}", tr("导出线程意外退出"), run.summary()),
+            ExportEnd::Cancelled if is_en() => {
+                format!("Cancelled {} photo(s) · {}", run.total - run.finished, run.summary())
+            }
+            ExportEnd::Cancelled => {
+                format!("已取消 {} 张 · {}", run.total - run.finished, run.summary())
+            }
+            ExportEnd::Completed if run.failed > 0 => run.summary(),
+            ExportEnd::Completed if is_en() => format!(
+                "Export complete · {} photo(s) to {} folder(s)", run.finished, self.output_dirs.len()
+            ),
+            ExportEnd::Completed => format!(
+                "导出完成 · {} 张，写入 {} 个目录", run.finished, self.output_dirs.len()
+            ),
+        };
         self.run.take()
     }
 
@@ -340,11 +326,7 @@ impl Export {
     fn save_preferences(&mut self) {
         if self.prefs.valid_directory() && self.prefs.valid_suffix() {
             self.prefs_error = self.prefs.save().err().map(|error| {
-                if is_en() {
-                    format!("Failed to save export settings · {error:#}")
-                } else {
-                    format!("未能记住导出设置 · {error:#}")
-                }
+                format!("{} · {error:#}", tr("未能记住导出设置"))
             });
         }
     }
@@ -389,11 +371,7 @@ impl Export {
         }
         if let Some(path) = chosen {
             if let Err(error) = dialog::open_folder(path) {
-                self.message = if is_en() {
-                    format!("Failed to open output folder · {error}")
-                } else {
-                    format!("无法打开输出目录 · {error}")
-                };
+                self.message = format!("{} · {error}", tr("无法打开输出目录"));
             }
         }
     }
@@ -438,15 +416,27 @@ impl Export {
     }
 
     pub(super) fn retry_failed(&mut self, ctx: &egui::Context) -> anyhow::Result<()> {
-        let items = std::mem::take(&mut self.failed_items);
-        let photos: Vec<PhotoEntry> = items.into_iter().map(|item| item.photo).collect();
+        // Keep the retry list until a new queue has accepted the snapshots.
+        let photos = self.failed_items.iter().map(|item| item.photo.clone()).collect();
         self.submit_photos(ctx, photos)
     }
 
     fn submit_photos(&mut self, ctx: &egui::Context, photos: Vec<PhotoEntry>) -> anyhow::Result<()> {
         let count = photos.len();
         anyhow::ensure!(count > 0, "{}", tr("未选择导出照片"));
-        if self.run.as_ref().is_none_or(|run| !run.reserve_batch()) {
+        anyhow::ensure!(
+            !self.run.as_ref().is_some_and(|run| run.cancel.is_cancelled()),
+            "{}", tr("正在取消…")
+        );
+        let batch = Batch {
+            photos,
+            project_originals: self.project_originals.clone(),
+            prefs: self.prefs.clone(),
+        };
+        if let Some(run) = self.run.as_mut().filter(|run| run.reserve_batch()) {
+            run.submit(batch)?;
+            run.total += count;
+        } else {
             let mut next = Run::new(ctx.clone(), self.shared_cache.clone())?;
             // An append can outlive the worker, but still belongs to the same queue.
             if let Some(mut previous) = self.drain_events() {
@@ -455,28 +445,22 @@ impl Export {
                 next.finished = previous.finished;
                 next.failed = previous.failed;
                 next.first_error = previous.first_error.take();
-                next.failed_items = std::mem::take(&mut previous.failed_items);
+                next.failed_items = std::mem::take(&mut self.failed_items);
             }
+            if let Err(error) = next.submit(batch) {
+                self.failed_items.append(&mut next.failed_items);
+                return Err(error);
+            }
+            next.total += count;
             self.run = Some(next);
             self.failed_items.clear();
-            self.last_cancelled = false;
+            self.last_end = ExportEnd::Completed;
         }
         let run = self.run.as_mut().unwrap();
-        let batch = Batch {
-            photos,
-            project_originals: self.project_originals.clone(),
-            prefs: self.prefs.clone(),
-        };
-        run.submit(batch)?;
-        run.total += count;
         if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
             eprintln!("[export] queued count={count} total={}", run.total);
         }
-        self.message = if is_en() {
-            format!("Exporting {}/{}", run.finished, run.total)
-        } else {
-            format!("正在导出 {}/{}", run.finished, run.total)
-        };
+        self.message = format!("{} {}/{}", tr("正在导出"), run.finished, run.total);
         self.submitted = Some(Instant::now());
         self.save_preferences();
         ctx.request_repaint();

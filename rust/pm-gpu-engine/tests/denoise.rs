@@ -8,11 +8,18 @@ use pm_gpu_engine::{
 #[test]
 fn uniform_layout_mapping_and_resource_domains() {
     assert_eq!(std::mem::size_of::<DenoiseParams>(), 48);
-    let mut values = [0.0; 1920];
-    for (i, index) in [147, 150, 1727, 1728, 1729, 1730, 145, 170].into_iter().enumerate() {
-        values[index] = (i + 1) as f32;
-    }
-    let p = DenoiseParams::from_halide(&values, [4, 4]);
+    let p = DenoiseParams {
+        luminance_amount: 1.,
+        chroma_amount: 2.,
+        luminance_detail: 3.,
+        luminance_contrast: 4.,
+        color_detail: 5.,
+        color_smoothness: 6.,
+        dehaze: 7.,
+        tone_high_ev: 8.,
+        input_origin: [4, 4],
+        ..Default::default()
+    };
     assert_eq!(
         &bytemuck::cast_slice::<_, f32>(std::slice::from_ref(&p))[..8],
         &[1., 2., 3., 4., 5., 6., 7., 8.]
@@ -23,10 +30,6 @@ fn uniform_layout_mapping_and_resource_domains() {
     );
     assert!(s2::guide_scratch_extents(513, 9).is_err());
     assert!(s2::guide_scratch_extents(0, 9).is_err());
-    values[147] = f32::NAN;
-    values[170] = 65505.0;
-    assert_eq!(DenoiseParams::from_halide(&values, [4, 4]).luminance_amount, 0.0);
-    assert_eq!(DenoiseParams::from_halide(&values, [4, 4]).tone_high_ev, 0.0);
     let mut invalid = p;
     invalid.dehaze = f32::INFINITY;
     assert!(invalid.validate().is_err());
@@ -159,7 +162,7 @@ fn get(pixels: &[[f32; 4]], w: u32, h: u32, x: i32, y: i32) -> [f32; 3] {
     [p[0], p[1], p[2]]
 }
 
-// Independent scalar evaluation of the Halide graph, including its unbounded
+// Independent scalar evaluation of the detail guide, including its unbounded
 // intermediate domains. In particular, no statistics are repeated at image edges.
 fn guide_reference(pixels: &[[f32; 4]], w: u32, h: u32) -> Vec<[f32; 4]> {
     let base = |x: i32, y: i32| {
@@ -308,7 +311,7 @@ fn denoise_reference(
 
 #[test]
 #[ignore = "requires selected GPU; PM_GPU_INDEX=N cargo test -p pm-gpu-engine --test denoise -- --ignored"]
-fn gpu_guide_matches_unbounded_reference_and_denoise_preserves_halide_behavior() {
+fn gpu_guide_and_denoise_match_unbounded_scalar_reference() {
     let ctx = GpuContext::new().unwrap();
     eprintln!("S2 adapter: {:?}", ctx.identity);
     let pass = DenoiseDehazePass::new(&ctx.device);
@@ -352,37 +355,6 @@ fn gpu_guide_matches_unbounded_reference_and_denoise_preserves_halide_behavior()
                 );
             }
         }
-        if let Ok(probe) = std::env::var("PM_S2_HALIDE_GUIDE_PROBE") {
-            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ml/qa/wgpu-phase1/denoise");
-            std::fs::create_dir_all(&dir).unwrap();
-            let input = dir.join(format!("guide-{w}x{h}-input.f32"));
-            let output = dir.join(format!("guide-{w}x{h}-halide.f32"));
-            std::fs::write(&input, bytemuck::cast_slice(&pixels)).unwrap();
-            assert!(std::process::Command::new(probe)
-                .args([
-                    w.to_string(),
-                    h.to_string(),
-                    input.display().to_string(),
-                    output.display().to_string()
-                ])
-                .status()
-                .unwrap()
-                .success());
-            let native = std::fs::read(output).unwrap();
-            let native: &[f32] = bytemuck::cast_slice(&native);
-            assert_eq!(native.len(), (w * h * 2) as usize);
-            let mut max = 0.0f32;
-            for (a, b) in actual_guide.iter().flat_map(|p| [p[0], p[1]]).zip(native) {
-                max = max.max((a - b).abs());
-            }
-            assert!(max < 3e-6, "native guide {w}x{h} max difference {max}");
-            std::fs::write(
-                dir.join(format!("guide-{w}x{h}-wgpu.f32")),
-                bytemuck::cast_slice(&actual_guide),
-            )
-            .unwrap();
-            eprintln!("Halide AOT guide parity {w}x{h}: max abs {max}");
-        }
         let input = texture(&ctx.device, w + 8, h + 8, wgpu::TextureFormat::Rgba16Float);
         let mut halo = Vec::new();
         for y in -4..h as i32 + 4 {
@@ -394,7 +366,7 @@ fn gpu_guide_matches_unbounded_reference_and_denoise_preserves_halide_behavior()
         upload(&ctx, &input, &halo, 8);
         let fields = texture(&ctx.device, w, h, wgpu::TextureFormat::Rgba32Float);
         let output = texture(&ctx.device, w, h, wgpu::TextureFormat::Rgba16Float);
-        let mut p = DenoiseParams::from_halide(&[0.0; 1920], [4, 4]);
+        let mut p = DenoiseParams { input_origin: [4, 4], ..Default::default() };
         p.luminance_detail = 50.0;
         p.color_detail = 50.0;
         p.color_smoothness = 50.0;

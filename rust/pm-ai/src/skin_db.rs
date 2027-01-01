@@ -1,19 +1,12 @@
 //! Native SkinDB V2 (`flat_768` & `stereo_768`, 1:1 teacher model ABI) ONNX inference.
 use crate::inference_cancellation::InferenceRun;
-use crate::session::{
-    accelerated_providers_for_device, active_cuda_device_id,
-    apply_shared_session_options_for_device, configured_conv_algo_search, ensure_ort_dylib,
-    record_session_cuda_shrink_device, standalone_cpu_forced, CudaExecutionPolicy,
-};
+use crate::session::{native::load_native, slots::ManagedOrtSession};
 use anyhow::{ensure, Context, Result};
 use ort::{
     session::Session,
     value::{TensorElementType, TensorRef, ValueType},
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
+use std::path::{Path, PathBuf};
 
 pub const SKIN_DB_SIDE: usize = 768;
 pub const SKIN_DB_PIXELS: usize = SKIN_DB_SIDE * SKIN_DB_SIDE;
@@ -58,16 +51,10 @@ pub struct SkinDbOutput {
     pub weight_b: Option<Vec<f32>>,
 }
 
-struct CachedSession {
-    stamp: [u8; 32],
-    provider: &'static str,
-    session: Session,
-}
-
-static SESSIONS: [Mutex<Option<CachedSession>>; 2] = [const { Mutex::new(None) }; 2];
+static SESSIONS: [ManagedOrtSession; 2] = [const { ManagedOrtSession::new() }; 2];
 
 pub fn provider_label(role: Role) -> &'static str {
-    crate::session::slots::provider_label(&SESSIONS[role as usize], |cached| cached.provider)
+    SESSIONS[role as usize].provider().unwrap_or("CPU")
 }
 
 pub fn model_path(models_dir: &Path, role: Role) -> Option<PathBuf> {
@@ -124,66 +111,6 @@ fn validate_io(session: &Session, spec: &RoleSpec) -> Result<()> {
     Ok(())
 }
 
-fn load_session(path: &Path, spec: &RoleSpec) -> Result<(Session, &'static str)> {
-    use ort::session::builder::GraphOptimizationLevel;
-    ensure_ort_dylib()?;
-    if !standalone_cpu_forced() {
-        let policy = CudaExecutionPolicy {
-            conv_algo_search: configured_conv_algo_search(),
-            conv_max_workspace: false,
-            strict_fp32: true,
-        };
-        for (kind, cuda_dev, ep) in
-            accelerated_providers_for_device(policy, active_cuda_device_id(), None)
-        {
-            let attempt = Session::builder()
-                .map_err(|e| anyhow::anyhow!("skin_db builder: {e:?}"))
-                .and_then(|b| apply_shared_session_options_for_device(b, cuda_dev))
-                .and_then(|b| {
-                    b.with_optimization_level(GraphOptimizationLevel::Level3)
-                        .map_err(|e| anyhow::anyhow!("skin_db opt: {e:?}"))
-                })
-                .and_then(|b| {
-                    b.with_intra_threads(1)
-                        .map_err(|e| anyhow::anyhow!("skin_db intra: {e:?}"))
-                })
-                .and_then(|b| {
-                    b.with_execution_providers([ep])
-                        .map_err(|e| anyhow::anyhow!("skin_db EP {}: {e:?}", kind.label()))
-                })
-                .and_then(|mut b| {
-                    b.commit_from_file(path)
-                        .map_err(|e| anyhow::anyhow!("skin_db load {}: {e:?}", path.display()))
-                });
-            if let Ok(session) = attempt {
-                if validate_io(&session, spec).is_ok() {
-                    record_session_cuda_shrink_device(&session, cuda_dev);
-                    return Ok((session, kind.label()));
-                }
-            }
-        }
-    }
-    let cpu_ep = ort::ep::CPU::default().build().error_on_failure();
-    let mut builder = apply_shared_session_options_for_device(
-        Session::builder().map_err(|e| anyhow::anyhow!("skin_db CPU builder: {e:?}"))?,
-        None,
-    )?
-    .with_optimization_level(GraphOptimizationLevel::Level3)
-    .map_err(|e| anyhow::anyhow!("skin_db CPU opt: {e:?}"))?
-    .with_intra_threads(6)
-    .map_err(|e| anyhow::anyhow!("skin_db intra threads: {e:?}"))?
-    .with_inter_threads(1)
-    .map_err(|e| anyhow::anyhow!("skin_db inter threads: {e:?}"))?
-    .with_execution_providers([cpu_ep])
-    .map_err(|e| anyhow::anyhow!("skin_db CPU EP: {e:?}"))?;
-    let session = builder
-        .commit_from_file(path)
-        .map_err(|e| anyhow::anyhow!("skin_db CPU load {}: {e:?}", path.display()))?;
-    validate_io(&session, spec)?;
-    record_session_cuda_shrink_device(&session, None);
-    Ok((session, "CPU"))
-}
-
 /// Run SkinDB V2 (`Flat768` or `Stereo768`) on a 768x768 interleaved RGB8 aligned face crop.
 pub fn infer_in(models_dir: &Path, role: Role, rgb_u8: &[u8]) -> Result<SkinDbOutput> {
     let spec = &SPECS[role as usize];
@@ -194,18 +121,9 @@ pub fn infer_in(models_dir: &Path, role: Role, rgb_u8: &[u8]) -> Result<SkinDbOu
     );
     let path = model_path(models_dir, role)
         .with_context(|| format!("missing SkinDB V2 model {}", spec.filename))?;
-    let stamp = pm_cache::FileStamp::from_path(&path)?.digest();
-    let mut slot = SESSIONS[role as usize]
-        .lock()
-        .map_err(|_| anyhow::anyhow!("skin_db session lock poisoned"))?;
-    if slot.as_ref().is_none_or(|c| c.stamp != stamp) {
-        let (session, provider) = load_session(&path, spec)?;
-        *slot = Some(CachedSession {
-            stamp,
-            provider,
-            session,
-        });
-    }
+    let mut slot = SESSIONS[role as usize].acquire(&path, "skin_db", || {
+        load_native(&path, "skin_db", |session| validate_io(session, spec))
+    })?;
     let cached = slot.as_mut().context("missing skin_db session")?;
     let mut normalized = vec![0.0_f32; SKIN_DB_PIXELS * 3];
     for (i, px) in rgb_u8.chunks_exact(3).enumerate() {

@@ -80,11 +80,7 @@ impl Desktop {
             DialogAction::Submit => {
                 let targets = batch.targets(selection.scope, selection.include_hidden);
                 if let Err(err) = self.sync_to(&targets, selection.groups) {
-                    self.error = Some(if is_en() {
-                        format!("Sync failed · {err:#}")
-                    } else {
-                        format!("同步失败 · {err:#}")
-                    });
+                    self.error = Some(format!("{} · {err:#}", tr("同步失败")));
                 }
             }
             DialogAction::Continue if !modal.should_close() => {
@@ -218,16 +214,21 @@ impl SyncDialog {
             egui::pos2(r_all.left() - bw_mod - 6., hdr_row.top()),
             egui::vec2(bw_mod, 24.),
         );
-        if crate::widgets::button(ui, r_mod, "", "仅选已改", "", crate::widgets::Look::Box)
+        if crate::widgets::Btn::new("仅选已改")
+            .show(ui, r_mod, crate::widgets::Look::Box)
             .clicked()
         {
             self.groups = self.counts.default_safe_selection();
         }
-        if crate::widgets::button(ui, r_all, "", "全选", "", crate::widgets::Look::Box).clicked()
+        if crate::widgets::Btn::new("全选")
+            .show(ui, r_all, crate::widgets::Look::Box)
+            .clicked()
         {
             self.groups = SyncGroups::all();
         }
-        if crate::widgets::button(ui, r_none, "", "全不选", "", crate::widgets::Look::Box).clicked()
+        if crate::widgets::Btn::new("全不选")
+            .show(ui, r_none, crate::widgets::Look::Box)
+            .clicked()
         {
             self.groups = SyncGroups::default();
         }
@@ -310,11 +311,7 @@ impl SyncDialog {
                 )
             } else {
                 (
-                    if is_en() {
-                        "(unchanged)".into()
-                    } else {
-                        "(未改)".into()
-                    },
+                    tr("(未改)").into(),
                     egui::FontId::proportional(11.),
                     p.muted,
                 )
@@ -431,7 +428,7 @@ fn header(
                 egui::vec2(26., 26.),
             ),
             "x",
-            "关闭  Esc",
+            "关闭",
         )
         .clicked();
     ui.horizontal(|ui| {
@@ -447,11 +444,7 @@ fn header(
         ui.vertical(|ui| {
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(if is_en() {
-                        format!("Source · {source_name}")
-                    } else {
-                        format!("源片 · {source_name}")
-                    })
+                    egui::RichText::new(format!("{} · {source_name}", tr("源片")))
                     .font(crate::style::medium_font(ui.ctx(), 13.))
                     .color(p.text),
                 )
@@ -515,11 +508,7 @@ fn mask_options(ui: &mut Ui, p: Palette, mode: &mut MaskSyncMode, report: &Local
         let resp = ui.colored_label(p.secondary, notice);
         if !report.skipped_names.is_empty() {
             let skipped_list = report.skipped_names.join("、");
-            resp.on_hover_text(if is_en() {
-                format!("Skipped: {skipped_list}")
-            } else {
-                format!("跳过列表：{skipped_list}")
-            });
+            resp.on_hover_text(format!("{}{skipped_list}", tr("跳过列表：")));
         }
     } else if syncable > 0 {
         ui.colored_label(
@@ -546,9 +535,9 @@ fn footer(ui: &mut Ui, p: Palette, count: usize, enabled: bool) -> DialogAction 
     if (p
         .button(ui, action, "开始同步", true, crate::style::R_SM, enabled)
         .on_hover_text(if is_en() {
-            format!("Sync to {count} photo(s)  Enter")
+            format!("Sync to {count} photo(s)")
         } else {
-            format!("同步到 {count} 张照片  Enter")
+            format!("同步到 {count} 张照片")
         })
         .clicked()
         || enter_submit)

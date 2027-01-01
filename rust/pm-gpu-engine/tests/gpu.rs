@@ -171,7 +171,7 @@ fn gpu_matches_cpu_for_gamma_linear_mips_odd_widths_and_edges() {
         .load_source(2, 1, &exceptional, SourceEncoding::GammaSrgb)
         .unwrap();
     let frame = engine.render_preview_rgba(2, 1).unwrap();
-    // Bare Halide SourcePreview rounds the gamma 0.5 round trip down to 127.
+    // The source preview rounds the gamma 0.5 round trip down to 127.
     assert_eq!(frame.rgba, vec![0, 0, 0, 255, 0, 127, 255, 255]);
 }
 

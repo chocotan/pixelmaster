@@ -1,3 +1,4 @@
+use crate::shortcuts::{CommandId as Cmd, ShortcutScope as Scope};
 use super::Guide;
 use crate::{icons, style::ACCENT, widgets::gesture_position};
 use egui::{
@@ -203,11 +204,14 @@ impl super::Composition {
             dir: display(x, y) * 2.0 - Vec2::splat(1.0),
         });
         let ctx = &response.ctx;
-        if !self.busy() && !self.panel.editing_ratio && self.overlay.drag.is_none() {
+        if !self.busy() && !self.panel.editing_ratio && self.overlay.drag.is_none()
+            && !crate::widgets::editing_text(ctx)
+            && !ctx.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
+        {
             let (swap_pressed, guide_pressed) = ctx.input_mut(|i| {
                 (
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::X),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::O),
+                    Scope::Crop.take(i, Cmd::SwapRatio),
+                    Scope::Crop.take(i, Cmd::CropGuide),
                 )
             });
             if swap_pressed {

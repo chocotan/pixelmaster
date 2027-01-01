@@ -70,22 +70,36 @@ pub(super) fn process_native(
         )
         .map(StageData::ClothesWrinkle);
     }
-    let hp = backend_params(
-        session,
-        &crate::masks::strip_halide_vertical_stretch_if_pose(
-            session.doc.analysis.as_deref(),
-            &l1_params(request.params),
-        ),
-    );
+    let hp = backend_params(session, &l1_params(request.params));
     let engine = session
         .engine
         .as_deref()
         .context("native source unavailable")?;
+    let replay = matches!(request.view, View::Full)
+        && running.is_none()
+        && registry::needs_ordered_input(stage.index(), request.strengths)
+        && cache.base_rgb_f32_len().is_none()
+        && !(stage_id == StageId::TeethEdge && features::Teeth::prior(cache, request.strengths).is_some());
     let fetch = |rect @ [x, y, r, b]: [u32; 4]| {
         use rayon::prelude::*;
         let (w, h) = (r - x, b - y);
         let (wu, hu) = (w as usize, h as usize);
         let mut rgb = vec![0u8; wu * hu * 3];
+        if replay {
+            // A Full ROI already uses source pixel centres. No HD interpolation
+            // or second full-frame RGB allocation is needed for this prefix.
+            let mut row = vec![0.; wu * 3];
+            for (dy, dst) in rgb.chunks_exact_mut(wu * 3).enumerate() {
+                stage_input_ordered(
+                    cache, request.strengths, frame.sub, stage.input_end(),
+                    [x, y + dy as u32], &mut row, cancel,
+                )?;
+                for (value, &v) in dst.iter_mut().zip(&row) {
+                    *value = (v * 255.).round_ties_even() as u8;
+                }
+            }
+            return Ok(rgb);
+        }
         let use_preview_base = matches!(request.view, View::Preview | View::Comparison)
             && (request.full == request.canvas || !route.needs_native_pixels())
             && cache.origin == [0, 0]
@@ -266,7 +280,8 @@ pub(super) fn process_native(
         .map(StageData::SxbV2Fold),
         (R::ChinShadow, M::Dedicated) => features::SxbV2::detect(
             pm_ai::sxb_v2::Role::Shadow,
-            request.strengths[StageId::JawlineEnhance.index()],
+            request.strengths[stage.spec.strength_input()
+                .context("missing jawline dependency for chin shadow")?.index()],
             dir()?,
             ctx,
             full,
@@ -289,11 +304,12 @@ pub(super) fn process_native(
             cache.geom_key.hash(&mut h);
             cache.mask_key.hash(&mut h);
             cache.non_face_l1_key.hash(&mut h);
-            running.is_some().hash(&mut h);
+            let ordered = running.is_some() || replay;
+            ordered.hash(&mut h);
             for v in &stage.upstream {
                 v.to_bits().hash(&mut h);
             }
-            if running.is_some() {
+            if ordered {
                 // Identical strengths can still refer to different material
                 // generations after settling, changing models or restoring a crop.
                 for &i in &EXEC_ORDER[..stage.input_end()] {
@@ -304,12 +320,12 @@ pub(super) fn process_native(
                     }
                 }
             }
-            features::Wrinkles323Stage::detect_with_sig(
+            features::WrinkleMaterial::detect(
                 zone,
                 dir()?,
-                ctx,
-                full,
-                Some(h.finish()),
+                cache,
+                request,
+                h.finish(),
                 fetch,
                 cancel,
             )

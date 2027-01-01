@@ -30,8 +30,8 @@ fn mode_a(face: u32, g: vec2<f32>) -> vec2<f32> {
     var src_sum = border_centroid;
     var dst_sum = border_centroid;
     var weight_sum = weights.x+weights.y+weights.z+weights.w;
-    for (var i = 0u; i < 64u; i++) {
-        let row = face*64u+i;
+    for (var i = 0u; i < ROWS_PER_FACE; i++) {
+        let row = face*ROWS_PER_FACE+i;
         if row >= p.count { break; }
         if all(anchors[row] == vec4<f32>(0.0)) { continue; }
         let ctrl = control(row,roi,scale,max_move);
@@ -51,8 +51,8 @@ fn mode_a(face: u32, g: vec2<f32>) -> vec2<f32> {
     let right = vec2<f32>(uv.x,c.y)-dst_star;
     let bottom = vec2<f32>(c.x,uv.y)-dst_star;
     var trans = weights.x*rigid(d,top,top)+weights.y*rigid(d,left,left)+weights.z*rigid(d,right,right)+weights.w*rigid(d,bottom,bottom);
-    for (var i = 0u; i < 64u; i++) {
-        let row = face*64u+i;
+    for (var i = 0u; i < ROWS_PER_FACE; i++) {
+        let row = face*ROWS_PER_FACE+i;
         if row >= p.count { break; }
         if all(anchors[row] == vec4<f32>(0.0)) { continue; }
         let ctrl = control(row,roi,scale,max_move);

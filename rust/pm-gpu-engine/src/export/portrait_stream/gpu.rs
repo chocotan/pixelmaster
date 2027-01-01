@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{shader, SourceWindow};
 use crate::{
     texture_pool::{PoolTexture, TextureKey, TexturePool},
@@ -6,11 +7,19 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
+
+pub(super) const WINDOW_COUNT: usize = 16;
+pub(super) const ADDRESS_BINDING: u32 = 16;
+pub(super) const REQUEST_BINDING: u32 = 17;
+/// Four bilinear coordinates followed by the optional occupancy coordinate.
+pub(super) const REQUEST_TAPS: usize = 5;
+pub(super) const REQUEST_BYTES: usize = std::mem::size_of::<[[u32; 2]; REQUEST_TAPS]>();
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub(super) struct Address {
     pub tile: [u32; 4],
-    pub windows: [[i32; 4]; 16],
+    pub windows: [[i32; 4]; WINDOW_COUNT],
 }
 unsafe impl bytemuck::Zeroable for Address {}
 unsafe impl bytemuck::Pod for Address {}
@@ -23,7 +32,7 @@ impl Address {
                 core.extent.width,
                 core.extent.height,
             ],
-            windows: [[0, 0, 1, 1]; 16],
+            windows: [[0, 0, 1, 1]; WINDOW_COUNT],
         }
     }
     pub fn input(&mut self, binding: u32, origin: [u32; 2], full: [u32; 2]) {
@@ -42,7 +51,8 @@ pub(super) struct Upload {
     pub bytes: Vec<u8>,
 }
 pub(crate) struct WindowGpu {
-    pipelines: HashMap<(String, String), wgpu::ComputePipeline>,
+    // Both names come from the production stage registry. Keep tile lookups allocation-free.
+    pipelines: HashMap<(&'static str, &'static str), wgpu::ComputePipeline>,
     hlf_lut: Option<wgpu::Buffer>,
 }
 impl WindowGpu {
@@ -61,17 +71,10 @@ impl WindowGpu {
                 } else {
                     shader::MODULES.iter().find(|(n, _)| *n == name).unwrap().1
                 };
-                for entry in names {
+                for &entry in names {
                     pipelines.insert(
-                        (name.into(), (*entry).into()),
-                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                            label: Some(entry),
-                            layout: None,
-                            module: &module,
-                            entry_point: Some(entry),
-                            compilation_options: Default::default(),
-                            cache,
-                        }),
+                        (name, entry),
+                        compute::entry_pipeline(device, &module, entry, cache),
                     );
                 }
             }
@@ -90,8 +93,8 @@ impl WindowGpu {
         &self,
         ctx: &GpuContext,
         pool: &mut TexturePool,
-        module: &str,
-        entry: &str,
+        module: &'static str,
+        entry: &'static str,
         uniform_binding: u32,
         uniform: &[u8],
         address: &Address,
@@ -136,8 +139,8 @@ impl WindowGpu {
         &self,
         ctx: &GpuContext,
         pool: &mut TexturePool,
-        module: &str,
-        entry: &str,
+        module: &'static str,
+        entry: &'static str,
         uniform_binding: u32,
         uniform: &[u8],
         address: &Address,
@@ -250,7 +253,7 @@ impl WindowGpu {
             });
         }
         entries.push(wgpu::BindGroupEntry {
-            binding: if skin { 12 } else { 16 },
+            binding: if skin { 12 } else { ADDRESS_BINDING },
             resource: address_buffer.as_entire_binding(),
         });
         let buffers: Vec<_> = aux
@@ -281,28 +284,24 @@ impl WindowGpu {
         let requests = gather.then(|| {
             ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("real source sampler integer requests"),
-                size: u64::from(address.tile[2]) * u64::from(address.tile[3]) * 40,
+                size: u64::from(address.tile[2]) * u64::from(address.tile[3]) * REQUEST_BYTES as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
         });
         if let Some(b) = &requests {
             entries.push(wgpu::BindGroupEntry {
-                binding: 17,
+                binding: REQUEST_BINDING,
                 resource: b.as_entire_binding(),
             });
         }
         let pipeline = self
             .pipelines
-            .get(&(module.into(), entry.into()))
+            .get(&(module, entry))
             .context("stream pipeline absent")?;
-        let bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(entry),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
+        let bind = compute::bind_group(&ctx.device, pipeline, Some(entry), &entries);
         let widths: Vec<u32> = if gather {
-            vec![address.tile[2] * 40]
+            vec![address.tile[2] * REQUEST_BYTES as u32]
         } else {
             outputs
                 .iter()
@@ -332,13 +331,8 @@ impl WindowGpu {
             })
             .collect();
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            let groups=dispatch_grid(module,entry,[address.tile[2],address.tile[3]]);
-            pass.dispatch_workgroups(groups[0],groups[1],1);
-        }
+        let [x, y] = dispatch_grid(module, entry, [address.tile[2], address.tile[3]]);
+        compute::dispatch(&mut encoder, pipeline, &bind, None, [x, y, 1]);
         if let Some(b) = &requests {
             encoder.copy_buffer_to_buffer(b, 0, &readbacks[0], 0, b.size());
         } else {

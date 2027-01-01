@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{GatheredPixel, PreparedRepair};
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
@@ -116,14 +117,7 @@ impl RepairPass {
             })
             .collect();
         let make = |module: usize, entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                module: &modules[module],
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            })
+            compute::pipeline(device, &modules[module], Some(&pipeline_layout), entry, entry, cache)
         };
         Self {
             patch: [
@@ -188,13 +182,10 @@ impl RepairPass {
         let w = p.extent[0];
         let h = p.extent[1];
         let mut dispatch = |pipeline: &wgpu::ComputePipeline, w: u32, h: u32| {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("repair algorithm stage"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            compute::dispatch(
+                encoder, pipeline, &group, Some("repair algorithm stage"),
+                compute::groups_8x8([w, h]),
+            );
         };
         match p.operation[3] {
             0 => {

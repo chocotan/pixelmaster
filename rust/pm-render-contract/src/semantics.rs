@@ -1,9 +1,9 @@
 //! Canonical semantic channel indices, mask target addressing, and wire op/mode codes.
 //!
-//! All numeric discriminants and channel groupings in this module are part of the persisted
-//! and cross-process ABI shared across `pm-ai`, `pm-gpu-engine`, `pm-sdk`, and WGSL shaders.
+//! Persisted edits and GPU buffers share these discriminants and channel
+//! groupings across `pm-ai`, `pm-gpu-engine`, `pm-sdk`, and WGSL shaders.
 
-use crate::protocol::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_SEMANTICS};
+use crate::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_SEMANTICS};
 
 mod bank;
 pub use bank::{Bank, BankWriter, SPARSE_CHANNELS};
@@ -32,6 +32,37 @@ impl TryFrom<f32> for ActiveFace {
             Ok(Self::Index(value as u32))
         } else {
             Err("activeFace must be -1 or an integer index 0..49")
+        }
+    }
+}
+
+impl ActiveFace {
+    /// Encode only at the existing recipe or renderer boundary.
+    #[inline]
+    pub const fn as_recipe_value(self) -> f32 {
+        match self {
+            Self::All => -1.0,
+            Self::Index(id) => id as f32,
+        }
+    }
+
+    /// Only All is unscoped. A missing detection stays selected until resolved
+    /// by the consumer, even if this photo has fewer faces.
+    #[inline]
+    pub const fn index(self) -> Option<usize> {
+        match self {
+            Self::All => None,
+            Self::Index(id) => Some(id as usize),
+        }
+    }
+
+    /// Unassociated body owners can participate only in the all-person scope.
+    /// Callers that require facial landmarks must also verify the detection.
+    #[inline]
+    pub fn includes_owner(self, face_id: i32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Index(id) => u32::try_from(face_id) == Ok(id),
         }
     }
 }
@@ -233,6 +264,15 @@ pub const HAIR_PERSON_HALO_FINE_EXCLUSION: [FineSemantic; 1] = [FineSemantic::Ey
 /// Channel count of the 4-channel RGBA8 portrait face mask sidecar.
 pub const FACE_MASK_CHANNELS: usize = 4;
 
+/// Apply a one-byte exclusion to the red skin coverage of a portrait or face HLF
+/// plane. Other channels (body, ownership, detail, under-eye) stay byte-exact.
+pub fn attenuate_face_skin(rgba: &mut [u8], exclusion: &[u8]) {
+    assert_eq!(rgba.len(), exclusion.len() * FACE_MASK_CHANNELS);
+    for (pixel, &m) in rgba.chunks_exact_mut(FACE_MASK_CHANNELS).zip(exclusion) {
+        pixel[0] = ((u16::from(pixel[0]) * u16::from(255 - m) + 127) / 255) as u8;
+    }
+}
+
 /// Channel layout of the RGBA8 portrait face mask sidecar (`[skin, protection, body, under_eye]`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -353,7 +393,7 @@ impl LocalMaskTarget {
     ///
     /// Wire records (`crate::local_adjustment_record`) allow any semantic (`0..17`) for
     /// `AllPeople` and `PersonSlot(0..=3)`, and strictly require `semantic_id == 0` for
-    /// `Background` and `Custom(0..=7)`. Distinct from [`Self::validate_overlay_semantic`].
+    /// `Background` and `Custom(0..=31)`. Distinct from [`Self::validate_overlay_semantic`].
     #[inline]
     pub const fn validate_wire_semantic(self, semantic_id: u8) -> Option<LocalToneSemantic> {
         match self {

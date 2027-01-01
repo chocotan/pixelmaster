@@ -88,6 +88,12 @@ pub(crate) fn fit_frame_to(frame: Frame, target_w: u32, target_h: u32) -> Frame 
     if (w, h) == (frame.width, frame.height) {
         return frame;
     }
+    fit_frame_ref(&frame, w, h)
+}
+
+/// Borrow the resident full-size pixels. Only the output buffer must be owned.
+pub(in crate::retouch) fn fit_frame_ref(frame: &Frame, w: u32, h: u32) -> Frame {
+    debug_assert!(w > 0 && h > 0);
     let sw = frame.width as usize;
     let sh = frame.height as usize;
     let dw = w as usize;

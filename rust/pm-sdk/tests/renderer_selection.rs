@@ -36,14 +36,12 @@ fn omitted_model_backend_is_cpu_and_explicit_auto_is_preserved() {
 }
 
 #[test]
-fn retired_halide_and_accelerator_configs_fail_without_starting_devices() {
+fn unsupported_accelerator_configs_fail_without_starting_devices() {
     for json in [
-        r#"{"renderBackend":"halide"}"#,
         r#"{"renderBackend":"wgpu","backend":"cuda"}"#,
         r#"{"renderBackend":"wgpu","backend":"metal"}"#,
         r#"{"renderBackend":"wgpu","backend":"opencl"}"#,
     ] {
-        let config = serde_json::from_str::<SdkConfig>(json).unwrap();
-        assert!(Session::new(config).err().unwrap().to_string().contains("retired"));
+        assert!(serde_json::from_str::<SdkConfig>(json).is_err());
     }
 }

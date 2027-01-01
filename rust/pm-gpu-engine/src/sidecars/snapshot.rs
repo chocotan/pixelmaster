@@ -15,7 +15,7 @@ impl SidecarStore {
             optical_lut: self.optical.revision(),
             relight: self.relight.revision(),
             local_curve: self.color.revision,
-            repair: self.repair.revision,
+            repair: self.repair.revision(),
             repair_strength_bits: self.repair.strength.to_bits(),
             analysis_key: self.portrait.analysis.as_ref().map(|a| a.key),
             statistics_key: self.portrait.analysis.as_ref().map(|a| a.statistics_key),
@@ -23,7 +23,7 @@ impl SidecarStore {
                 CustomProducer::Document(doc) => doc.resident.as_ref().map(|r| r.key),
                 CustomProducer::Bank(_) => None,
             }),
-            local_data_key: self.color.data_key,
+            local_data_key: self.color.data_key(),
         }
     }
 }

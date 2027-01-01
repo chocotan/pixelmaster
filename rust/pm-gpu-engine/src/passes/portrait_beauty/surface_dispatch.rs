@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{surface_plan::{SurfaceImage,SurfacePlan},BeautyInputs};
 use anyhow::Result;
 use wgpu::util::DeviceExt;
@@ -23,11 +24,15 @@ pub(super) fn encode(pipelines:&[wgpu::ComputePipeline;6],device:&wgpu::Device,e
             _=>vec![(0,input),(2,inputs.source_fields.unwrap()),(4,get(Source)),(5,get(Masks)),(6,get(Fine)),(7,get(Coarse)),(8,get(Regional)),(9,get(Wide)),(12,output.unwrap())],
         };
         if let Some(id)=stage.output {textures.push((10,get(id)));}
-        let views:Vec<_>=textures.iter().map(|(b,t)|(*b,t.create_view(&Default::default()))).collect();
-        let mut entries:Vec<_>=views.iter().map(|(b,v)|wgpu::BindGroupEntry {binding:*b,resource:wgpu::BindingResource::TextureView(v)}).collect();entries.push(wgpu::BindGroupEntry {binding:13,resource:uniform.as_entire_binding()});
+        let views = compute::texture_views(&textures);
+        let mut entries: Vec<_> = compute::texture_entries(&views).collect();
+        entries.push(wgpu::BindGroupEntry {binding:13,resource:uniform.as_entire_binding()});
         if matches!(stage.entry,"finish"|"finish_byte") {entries.push(wgpu::BindGroupEntry {binding:14,resource:table.unwrap().as_entire_binding()});}
-        let bind=device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some(stage.entry),layout:&pipelines[index].get_bind_group_layout(0),entries:&entries});
-        let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some(stage.entry),timestamp_writes:None});pass.set_pipeline(&pipelines[index]);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(plan.width.div_ceil(8),plan.height.div_ceil(8),1);
+        let bind = compute::bind_group(device, &pipelines[index], Some(stage.entry), &entries);
+        compute::dispatch(
+            encoder, &pipelines[index], &bind, Some(stage.entry),
+            compute::groups_8x8([plan.width, plan.height]),
+        );
     }
     Ok(())
 }

@@ -92,7 +92,10 @@ impl Session {
         params: &AdjustParams,
     ) -> Result<Frame> {
         let p = &recipe.params;
-        let mut isolated = Recipe::default();
+        let mut isolated = Recipe {
+            version: recipe.version,
+            ..Recipe::default()
+        };
         isolated.params.retouch_double_chin = p.retouch_double_chin;
         isolated.params.retouch_double_chin_fold = p.retouch_double_chin_fold;
         isolated.params.retouch_double_chin_shadow = p.retouch_double_chin_shadow;

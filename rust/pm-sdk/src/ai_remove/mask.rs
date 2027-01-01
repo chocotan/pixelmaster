@@ -484,18 +484,6 @@ impl AiRemoveRuntime {
 
 /// Derive a subject protection mask from cached body-parsing semantics in
 /// `PhotoAnalysis::local_tone_bank`, projected into the current cropped/transformed output space.
-#[allow(dead_code)]
-pub(crate) fn build_subject_protect_mask(
-    analysis: Option<&PhotoAnalysis>,
-    params: Option<&pm_engine::AdjustParams>,
-    w: u32,
-    h: u32,
-    mode: SubjectProtectMode,
-    outer_edge_optimize: bool,
-) -> Option<GrayImage> {
-    build_subject_protect_mask_with_optical(analysis, params, None, w, h, mode, outer_edge_optimize)
-}
-
 pub(crate) fn build_subject_protect_mask_with_optical(
     analysis: Option<&PhotoAnalysis>,
     params: Option<&pm_engine::AdjustParams>,

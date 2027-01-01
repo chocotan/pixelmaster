@@ -12,9 +12,9 @@ use pm_render_contract::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sampling {
-    /// Native ai_prepare_host: input is already rendered/cropped RGBA8; affine is NOT applied here.
+    /// The caller supplies a rendered RGBA8 crop. Do not apply the affine twice.
     Letterbox,
-    /// Native AiPrepareAffine: packed RGB bilinear, black border for Landmark; edge otherwise.
+    /// Bilinear RGB sampling with a black border for Landmark and Pose.
     Affine,
 }
 #[derive(Clone, Debug)]
@@ -24,31 +24,13 @@ pub struct PreparePlan {
     pub(super) uniform: Uniform,
     pub(super) descriptor: TensorBundleDescriptor,
     pub(super) plan: ResourcePlan,
-    pub(super) native_aot: bool,
+    intermediate_bytes: u64,
 }
 impl PreparePlan {
     pub fn new(
         transaction: AiTransaction,
         source: MappingDescriptor,
         sampling: Sampling,
-    ) -> Result<Self> {
-        Self::build(transaction, source, sampling, false)
-    }
-
-    /// Replay the development-only AOT math. Body512 remains ineligible for owned inference.
-    pub fn native_aot(
-        transaction: AiTransaction,
-        source: MappingDescriptor,
-        sampling: Sampling,
-    ) -> Result<Self> {
-        Self::build(transaction, source, sampling, true)
-    }
-
-    fn build(
-        transaction: AiTransaction,
-        source: MappingDescriptor,
-        sampling: Sampling,
-        native_aot: bool,
     ) -> Result<Self> {
         transaction.validate()?;
         source.validate()?;
@@ -73,12 +55,7 @@ impl PreparePlan {
                     && transaction.model != TensorModel::Lama),
             "native affine normalization is not defined for BodyParser or LaMa"
         );
-        let body_triangle = transaction.model == TensorModel::BodyParser && !native_aot;
-        let (w, h) = if native_aot {
-            transaction.model.aot_input_extent()
-        } else {
-            transaction.model.input_extent()
-        };
+        let (w, h) = transaction.model.input_extent();
         if sampling == Sampling::Affine {
             ensure!(
                 [
@@ -114,14 +91,14 @@ impl PreparePlan {
             params: [
                 model_index(transaction.model),
                 u32::from(sampling == Sampling::Affine),
-                u32::from(body_triangle),
+                0,
                 0,
             ],
             row0: [a[0], a[1], a[2], 0.0],
             row1: [a[3], a[4], a[5], 0.0],
             letterbox: [scale, ((w - sw) / 2) as f32, ((h - sh) / 2) as f32, 0.0],
         };
-        let intermediate = if body_triangle {
+        let intermediate = if transaction.model == TensorModel::BodyParser {
             u64::from(source.width) * u64::from(h) * 12
         } else {
             0
@@ -133,7 +110,7 @@ impl PreparePlan {
             uniform,
             descriptor,
             plan,
-            native_aot,
+            intermediate_bytes: intermediate,
         })
     }
     pub fn transaction(&self) -> &AiTransaction {
@@ -165,11 +142,7 @@ impl AiRegionPass {
             )?;
         }
         let size = plan.descriptor.byte_len;
-        let intermediate = if plan.uniform.params[2] == 1 {
-            u64::from(plan.source.width) * u64::from(plan.uniform.output[1]) * 12
-        } else {
-            0
-        };
+        let intermediate = plan.intermediate_bytes;
         let mut sizes = vec![plan.source.byte_len, size];
         if intermediate != 0 {
             sizes.push(intermediate);
@@ -204,7 +177,6 @@ impl AiRegionPass {
         }
         queue.submit([encoder.finish()]);
         Ok(GpuPreparedTensor {
-            native_aot: plan.native_aot,
             transaction: plan.transaction.clone(),
             descriptor: plan.descriptor.clone(),
             buffer: output,

@@ -72,33 +72,12 @@ impl Matting {
     }
 }
 
-/// Binary dilation (max filter) via two separable sliding-window passes.
+/// Grayscale square dilation with a pixel radius.
 pub fn dilate_max(plane: &[u8], width: usize, height: usize, radius: usize) -> Vec<u8> {
-    let mut temp = vec![0u8; plane.len()];
-    let mut out = vec![0u8; plane.len()];
-    for y in 0..height {
-        let row = y * width;
-        for x in 0..width {
-            let lo = x.saturating_sub(radius);
-            let hi = (x + radius).min(width - 1);
-            let mut best = 0u8;
-            for xx in lo..=hi {
-                best = best.max(plane[row + xx]);
-            }
-            temp[row + x] = best;
-        }
-    }
-    for y in 0..height {
-        let lo = y.saturating_sub(radius);
-        let hi = (y + radius).min(height - 1);
-        for x in 0..width {
-            let mut best = 0u8;
-            for yy in lo..=hi {
-                best = best.max(temp[yy * width + x]);
-            }
-            out[y * width + x] = best;
-        }
-    }
+    use pm_render_contract::raster::{BoxWindow, Morphology};
+    let pixels = &plane[..width * height];
+    let mut out = BoxWindow::centered(radius).extrema(Morphology::Dilate, pixels, [width, height]);
+    out.resize(plane.len(), 0);
     out
 }
 

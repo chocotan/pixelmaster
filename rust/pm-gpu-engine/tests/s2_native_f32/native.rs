@@ -15,10 +15,7 @@ pub fn run(ctx: &GpuContext) {
     let dir = std::env::var_os("PM_S2_NATIVE_QA").map(PathBuf::from).unwrap_or_else(||
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ml/qa/wgpu-phase3/s2-native-f32"));
     fs::write(dir.join("run-state.json"), "{\"completed\":false,\"passed\":false}\n").unwrap();
-    if let Some(helper) = std::env::var_os("PM_S2_NATIVE_HELPER") {
-        assert!(std::process::Command::new(helper).arg(dir.join("cases.txt")).status().unwrap().success());
-    }
-    let cases = fs::read_to_string(dir.join("cases.tsv")).expect("first run prepare_s2_native_f32.py and the exact native JIT helper");
+    let cases = fs::read_to_string(dir.join("cases.tsv")).expect("missing S2 reference fixtures");
     let count = cases.lines().skip(1).count(); assert!(count >= 24);
     let f32 = DenoiseDehazePass::new_f32(&ctx.device);
     let f16 = DenoiseDehazePass::new(&ctx.device);
@@ -43,8 +40,16 @@ pub fn run(ctx: &GpuContext) {
         let reference = load(&reference_fixture::name("reference")); let native_guide = load(&reference_fixture::name("reference-guide"));
         assert_eq!(reference.len(), (ow*oh*4) as usize);
         assert_eq!(native_guide.len(), (sw*sh*2) as usize);
-        let values: [f32;1920] = load("params").try_into().unwrap();
-        let params = DenoiseParams::from_halide(&values, [ox,oy]);
+        let [
+            luminance_amount, chroma_amount, luminance_detail, luminance_contrast,
+            color_detail, color_smoothness, dehaze, tone_high_ev,
+        ]: [f32; 8] = load("params").try_into().expect("expected eight S2 controls");
+        let params = DenoiseParams {
+            luminance_amount, chroma_amount, luminance_detail, luminance_contrast,
+            color_detail, color_smoothness, dehaze, tone_high_ev,
+            input_origin: [ox, oy],
+            ..Default::default()
+        };
         let source = io::texture(ctx,sw,sh,1,F32); let guide = io::texture(ctx,sw,sh,1,F32);
         let input = io::texture(ctx,iw,ih,1,if n(14)==1 { F16 } else { F32 });
         let fields = io::texture(ctx,ow,oh,1,F32); let local = io::texture(ctx,lw,lh,3,F32);

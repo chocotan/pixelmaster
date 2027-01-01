@@ -82,7 +82,10 @@ impl CompositionPlan {
         }
         let empty_hlf=is_hlf_only_params(&other) && !hlf_has_work(&other,&face_hlf);
         let active=!skin.is_empty() || (coverage!=super::super::resource_plan::MaskCoverage::Empty && native_enabled(&other) && !empty_hlf);
-        let moisture=super::super::moisture::MoisturePlan::for_canvas([width,height],[canvas_width,canvas_height],origin,crop_affine,&amount,if active && !empty_moisture {coverage} else {super::super::resource_plan::MaskCoverage::Empty})?;
+        let moisture=super::super::moisture::MoisturePlan::for_canvas(
+            [width,height], [canvas_width,canvas_height], origin, crop_affine, &amount,
+            if active && !empty_moisture {coverage} else {super::super::resource_plan::MaskCoverage::Empty},
+        )?;
         let mut out=Self {size:[width,height],canvas:[canvas_width,canvas_height],stages:vec![],images:vec![],allocation_keys:vec![],moisture,operations:vec![],params:*p,face_hlf,refs:[0;8],final_byte:0,uniform_bytes:0,high_lut:false,skin_planes:vec![],skin_revision:0};
         if !active {return Ok(out);}
         ensure!(width.max(height)<=16384 && u64::from(width)*u64::from(height)<=100_000_000,"S3 composition exceeds full-source envelope");

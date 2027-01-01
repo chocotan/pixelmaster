@@ -5,6 +5,8 @@ use crate::{graph::node::NodeId, uniforms::{color::ColorSidecars, local::LocalCo
 #[ignore = "real GPU; retained whole-frame texture owner must survive ROI and allocation failure"]
 fn accepted_texture_owner_survives_private_roi() -> Result<()> {
     let engine = WgpuRenderEngine::new()?;
+    // Interactive pools cap idle storage. This check needs a hard allocation limit.
+    engine.inner.lock().unwrap().pool = crate::texture_pool::TexturePool::new(crate::texture_pool::DEFAULT_TEXTURE_BUDGET);
     let (w, h) = (32, 24);
     let pixels = [half::f16::from_f32(0.18).to_le_bytes(), half::f16::from_f32(0.1).to_le_bytes(),
         half::f16::from_f32(0.08).to_le_bytes(), half::f16::ONE.to_le_bytes()].concat().repeat((w*h) as usize);

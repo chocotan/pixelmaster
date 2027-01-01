@@ -1,8 +1,83 @@
-use super::*;
+use super::{local::local_record_count, AdjustParams, LOCAL_ADJUSTMENT_RECORDS};
+use anyhow::{bail, ensure, Result};
 
-pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
+/// Recipe-level checks do not require a renderer, a sidecar list or a wire layout.
+pub(crate) struct RecipeValidator;
+
+impl RecipeValidator {
+    pub(crate) fn validate(revision: u64, params: &AdjustParams) -> Result<()> {
+        ensure!(revision != 0, "render parameter revision must be non-zero");
+        validate_finite_params(params)?;
+        Self::validate_curve_and_detail(params)?;
+        ensure!(
+            params.ai_denoise_amount.is_finite()
+                && (0.0..=100.0).contains(&params.ai_denoise_amount),
+            "AI denoise amount must be within 0..100"
+        );
+        ensure!(
+            local_record_count(params) <= LOCAL_ADJUSTMENT_RECORDS,
+            "at most {} non-zero local adjustment masks are supported",
+            LOCAL_ADJUSTMENT_RECORDS
+        );
+        Ok(())
+    }
+
+    pub(crate) fn validate_curve_and_detail(params: &AdjustParams) -> Result<()> {
+        ensure!(
+            params.parametric_regions.iter().all(|v| v.is_finite() && (-100.0..=100.0).contains(v)),
+            "parameter curve regions must be finite within -100..100"
+        );
+        let [a, b, c] = params.parametric_splits;
+        ensure!(
+            [a, b, c].iter().all(|v| v.is_finite()) && a >= 10.0 && c <= 90.0 && a < b && b < c,
+            "parameter curve split points must be ordered within 10..90"
+        );
+        ensure!(
+            [
+                params.noise_reduction_detail,
+                params.noise_reduction_contrast,
+                params.color_noise_detail,
+                params.color_noise_smoothness,
+                params.sharpen_masking,
+            ]
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=100.0).contains(v)),
+            "noise detail and sharpening masking must be finite within 0..100"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    pub(crate) fn output(
+        revision: u64,
+        params: &AdjustParams,
+        format: pm_gpu_engine::export::ExportFormat,
+    ) -> Result<pm_gpu_engine::export::OutputContract> {
+        Self::validate(revision, params)?;
+        pm_gpu_engine::export::OutputContract::from_controls(
+            format, params.hdr_enabled, params.hdr_max_ev, params.sdr_rendition(),
+        )
+    }
+}
+
+impl AdjustParams {
+    pub(crate) fn sdr_rendition(&self) -> [f32; 6] {
+        [
+            self.sdr_brightness,
+            self.sdr_contrast,
+            self.sdr_highlights,
+            self.sdr_shadows,
+            self.sdr_whites,
+            self.sdr_clarity,
+        ]
+    }
+}
+
+/// Checks numeric validity and control-specific bounds without requiring a render session.
+pub fn validate_finite_params(params: &AdjustParams) -> Result<()> {
     params.validate_skin_texture()?;
-    anyhow::ensure!([params.skin_temperature, params.skin_tint, params.body_slim, params.long_legs,
+    params.validate_body_controls()?;
+    anyhow::ensure!([params.skin_temperature, params.skin_tint, params.body_slim,
         params.distortion, params.chromatic_aberration, params.keystone_v, params.keystone_h]
         .iter().all(|value| value.is_finite() && (-100.0..=100.0).contains(value)),
         "signed skin, body reshape, and lens geometry controls must be finite within -100..100");
@@ -11,8 +86,8 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
         "silkworm and optical/film effect controls must be finite within 0..100");
     anyhow::ensure!([params.teeth_brightness, params.teeth_desaturation]
         .iter().all(|value| (0.0..=100.0).contains(value)), "invalid teeth color settings");
-    anyhow::ensure!((0.0..=5.0).contains(&params.hdr_max_ev) && [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,
-        params.sdr_shadows,params.sdr_whites,params.sdr_clarity].iter().all(|v|(-100.0..=100.0).contains(v)),"invalid HDR/SDR rendition settings");
+    anyhow::ensure!((0.0..=5.0).contains(&params.hdr_max_ev)
+        && params.sdr_rendition().iter().all(|v|(-100.0..=100.0).contains(v)),"invalid HDR/SDR rendition settings");
     if !(0.0..=2.0).contains(&params.vignette_style) || params.vignette_style.fract() != 0.0 {
         bail!("invalid vignette style");
     }
@@ -121,26 +196,6 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
         }
     }
     params.color_match_stats.validate()?;
-    let mut value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
-    if let Some(object)=value.as_object_mut() {
-        object.remove("hdrEnabled");
-    }
-    // Crop has a typed enum and booleans; its finite values and ranges are
-    // validated explicitly in new()/with_crop_source(), not as scalar controls.
-    if let Some(fields) = value.as_object_mut() {
-        fields.remove("crop");
-    }
-    fn finite(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Bool(_) => true,
-            serde_json::Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
-            serde_json::Value::Array(values) => values.iter().all(finite),
-            serde_json::Value::Object(values) => values.values().all(finite),
-            _ => false,
-        }
-    }
-    if !finite(&value) {
-        bail!("typed Halide parameters contain a non-finite or unexpected value");
-    }
+    super::finite::check(params)?;
     Ok(())
 }

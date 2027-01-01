@@ -255,29 +255,15 @@ impl VolumeSlotGuards {
         let px_scale = pw as f32 / sw;
         let py_scale = ph as f32 / sh;
         let max_p = pw.max(ph) as f32;
-        let pw_max = (pw - 1) as f32;
-        let ph_max = (ph - 1) as f32;
 
         let sem_hair = LocalToneSemantic::Hair as usize;
         let sem_face = LocalToneSemantic::FaceSkin as usize;
         let sem_all_face = LocalToneSemantic::AllFace as usize;
 
         let bilerp_u8 = |px: f32, py: f32, read: &dyn Fn(usize) -> u8| -> f32 {
-            let cx = px.clamp(0.0, pw_max);
-            let cy = py.clamp(0.0, ph_max);
-            let x0 = cx.floor() as usize;
-            let y0 = cy.floor() as usize;
-            let x1 = (x0 + 1).min(pw - 1);
-            let y1 = (y0 + 1).min(ph - 1);
-            let tx = cx - x0 as f32;
-            let ty = cy - y0 as f32;
-            let v00 = read(y0 * pw + x0) as f32;
-            let v10 = read(y0 * pw + x1) as f32;
-            let v01 = read(y1 * pw + x0) as f32;
-            let v11 = read(y1 * pw + x1) as f32;
-            let top = v00 + (v10 - v00) * tx;
-            let bot = v01 + (v11 - v01) * tx;
-            (top + (bot - top) * ty) * inv255
+            let [coverage] = crate::warp::kernel::Bilinear::clamped([pw, ph], [px, py])
+                .gather(|x, y| [read(y * pw + x) as f32]);
+            coverage * inv255
         };
 
         let read_hat = |idx: usize| -> u8 { hat_buf.map_or(0, |m| m[idx]) };

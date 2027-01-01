@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{gpu, ExportPoint, JobSnapshot, JobSnapshotCurrent, RasterReader, Reservation, TypedRaster};
 use crate::{export::{portrait_checkpoint::{CheckpointLedger, CheckpointMemory}, Halo,
     SourceDescriptor, SourceReader, SourceWindow, TilePlan}, passes::s0_source_pyramid::SourcePyramid,
@@ -98,14 +99,7 @@ impl SourceMipFactory {
                 label: Some("product original SourceMip bounded addressing"),
                 source: wgpu::ShaderSource::Wgsl(source_mip_shader_source().into()),
             });
-            Ok(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("product SourceMip"),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: ctx.pipeline_cache(),
-            }))
+            Ok(compute::pipeline(device, &module, None, "product SourceMip", "main", ctx.pipeline_cache()))
         })?;
         ctx.mark_pipeline_cache_dirty();
         Ok(Self { pipeline })
@@ -150,16 +144,18 @@ impl SourceMipFactory {
                     label: Some("SourceMip F/C/O/W"), contents: bytemuck::cast_slice(&words), usage: wgpu::BufferUsages::UNIFORM,
                 });
                 let views = textures.iter().map(|t| t.texture.create_view(&Default::default())).collect::<Vec<_>>();
-                let bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("SourceMip window"), layout: &self.pipeline.get_bind_group_layout(0), entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[0]) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
-                    wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
-                ]});
+                let bindings = compute::bind_group(
+                    &ctx.device, &self.pipeline, Some("SourceMip window"), &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                        wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                    ],
+                );
                 let mut encoder = ctx.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = encoder.begin_compute_pass(&Default::default()); pass.set_pipeline(&self.pipeline); pass.set_bind_group(0, &bindings, &[]);
-                    pass.dispatch_workgroups(tile.region.extent.width.div_ceil(8), tile.region.extent.height.div_ceil(8), 1);
-                }
+                compute::dispatch(
+                    &mut encoder, &self.pipeline, &bindings, None,
+                    compute::groups_8x8([tile.region.extent.width, tile.region.extent.height]),
+                );
                 current.check(snapshot, ExportPoint::BeforeSubmit)?; ctx.check()?;
                 ensure!(source.descriptor() == descriptor, "SourceMip source changed before submit");
                 ctx.queue.submit([encoder.finish()]); ctx.device.poll(wgpu::Maintain::Wait); ctx.check()?;

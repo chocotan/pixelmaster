@@ -19,6 +19,7 @@ use crate::geometry::lerp2 as mix;
 use pm_render_contract::semantics::Bank;
 use crate::pose::PoseInstance;
 use crate::warp::uv_mesh::resolve_194_points;
+use crate::warp::kernel::{add2 as add, distance as dist, dot, mul, normal, sub};
 use crate::warp::FaceFrame;
 use crate::Face;
 use anyhow::Result;
@@ -77,31 +78,6 @@ pub(crate) struct NeckAnchors {
     pub left_valid: bool,
     pub right_valid: bool,
     pub overlap_blocked: bool,
-}
-
-#[inline]
-fn add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [a[0] + b[0], a[1] + b[1]]
-}
-
-#[inline]
-fn sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-#[inline]
-fn mul(a: [f32; 2], s: f32) -> [f32; 2] {
-    [a[0] * s, a[1] * s]
-}
-
-#[inline]
-fn dot(a: [f32; 2], b: [f32; 2]) -> f32 {
-    a[0] * b[0] + a[1] * b[1]
-}
-
-#[inline]
-fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 #[inline]
@@ -399,7 +375,7 @@ pub(crate) fn estimate_neck_anchors_for_face(
     let mut u_right = unit(sub(jaw_r, jaw_l))
         .or_else(|| unit(sub(temple_r, temple_l)))
         .ok_or("degenerate face horizontal axis")?;
-    let mut u_face_down = [-u_right[1], u_right[0]];
+    let mut u_face_down = normal(u_right);
     if dot(sub(chin, skull_mid), u_face_down) < 0.0 {
         u_face_down = mul(u_face_down, -1.0);
     }

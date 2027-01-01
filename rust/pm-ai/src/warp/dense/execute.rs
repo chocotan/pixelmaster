@@ -14,7 +14,7 @@ use crate::warp::face::mouth::MouthField;
 use crate::warp::face::nose::NoseField;
 use crate::warp::face::smile::SmileField;
 use crate::warp::uv_mesh::{face_slim_strengths, UvMeshField};
-use crate::warp::{face, FaceFrame, LiquifyParams};
+use crate::warp::{face, AnalyticWarp, FaceFrame, LiquifyParams};
 use crate::Face;
 
 mod bounds;
@@ -24,11 +24,13 @@ mod constraints;
 mod fluency;
 mod lift_limits;
 mod lift_solver;
+mod ordered;
 mod prepare;
 use chin_width::ChinWidth;
 use constraints::FacePins;
 use fluency::Fluency;
 pub(in crate::warp) use lift_limits::LiftLimits;
+pub(super) use ordered::forward_for_surgery;
 
 const EMPTY_BOUNDS: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
 
@@ -95,20 +97,19 @@ struct PreparedFace {
     contour: Option<CanonicalContourField>,
     chin_width: Option<ChinWidth>,
     forehead: Option<ForeheadField>,
-    tps_sym: Option<TpsSymmetryField>,
+    prefix: ordered::FacePrefix,
     organs: OrganFields,
 }
 
-type OrganTable = [[f32; 4]; 64];
-
 struct OrganFields {
-    smile: Option<SmileField>,
+    negative_m: Option<ordered::LocalWarp>,
+    eye_refine: Option<face::EyeField>,
+    liquid_warp: AnalyticWarp,
     brow_mesh: Option<BrowField>,
     mouth_mesh: Option<MouthField>,
     nose_mesh: Option<NoseField>,
     eye_mesh: Option<face::EyeField>,
-    eye_sym_tables: Vec<OrganTable>,
-    organ_tables: Vec<OrganTable>,
+    organ_warp: AnalyticWarp,
     organ_bounds: [f32; 4],
 }
 
@@ -146,8 +147,13 @@ pub(super) fn build_face_only_dense_with_bounds(
     });
     trace_prepare(&mut trace, "face.semantic_guard");
 
-    let fluency_t = (liquify.face_fluency / 100.0).clamp(0.0, 1.0);
-    let fluency = Fluency::new(analysis, active_face, fluency_t, guard, grid.scale);
+    let fluency = Fluency::new(
+        analysis,
+        active_face,
+        liquify.face_fluency,
+        guard,
+        grid.scale,
+    );
     let faces = prepare::faces(analysis, active_face, liquify, grid, protection, &fluency);
     trace_prepare(&mut trace, "face.fields");
 
@@ -161,7 +167,7 @@ pub(super) fn build_face_only_dense_with_bounds(
         &faces,
         &pins,
         guard,
-        (fluency_t > 0.0).then_some(&fluency),
+        fluency.active().then_some(&fluency),
     );
     trace_prepare(&mut trace, "face.compose");
 

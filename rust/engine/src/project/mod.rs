@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, OnceLock},
+    sync::{mpsc, Arc},
     thread,
     time::{Duration, SystemTime},
 };
@@ -400,16 +400,10 @@ impl<'de> Deserialize<'de> for PhotoEntry {
             )
         });
         let mut extras = params;
-        for key in known_param_keys() {
-            extras.remove(key);
-        }
+        extras.retain(|key, _| !is_legacy_param_key(key));
         if let Some(crop) = crop_extras {
             extras.insert("crop".into(), crop);
         }
-        // These aliases are emitted from the typed fields, so they are not opaque metadata.
-        extras.remove("neutralGraySmooth");
-        extras.remove("waterySmooth");
-        extras.remove("relightAnchor");
         let local_pro_grading_cache = Arc::new(Self::parse_local_pro_grading(&extras));
         let mut entry = Self {
             path,
@@ -431,17 +425,36 @@ impl<'de> Deserialize<'de> for PhotoEntry {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Project {
     pub version: u32,
     #[serde(default = "default_current")]
     pub current: i32,
     #[serde(default)]
     pub photos: Vec<PhotoEntry>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    #[serde(default)]
     pub meta: Map<String, Value>,
     #[serde(skip)]
     pub path: Option<PathBuf>,
+}
+
+const PROJECT_WITH_PROCESS: u32 = 3;
+
+impl Serialize for Project {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        if !(1..=PROJECT_WITH_PROCESS).contains(&self.version) {
+            return Err(S::Error::custom(format!("unsupported .pmp version {}", self.version)));
+        }
+        let mut project = serializer.serialize_struct("Project", 3 + usize::from(!self.meta.is_empty()))?;
+        project.serialize_field("version", &PROJECT_WITH_PROCESS)?;
+        project.serialize_field("current", &self.current)?;
+        project.serialize_field("photos", &self.photos)?;
+        if !self.meta.is_empty() {
+            project.serialize_field("meta", &self.meta)?;
+        }
+        project.end()
+    }
 }
 
 fn default_current() -> i32 {
@@ -461,10 +474,10 @@ impl Project {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = fs::read(path).with_context(|| format!("read project {}", path.display()))?;
         let mut project: Self = serde_json::from_slice(&bytes).context("parse .pmp")?;
-        if project.version != 1 && project.version != 2 {
+        if !matches!(project.version, 1 | 2 | PROJECT_WITH_PROCESS) {
             bail!("unsupported .pmp version {}", project.version);
         }
-        project.version = 2;
+        project.version = PROJECT_WITH_PROCESS;
         project.path = Some(path.to_path_buf());
         Ok(project)
     }
@@ -507,7 +520,7 @@ impl Project {
             suffix += 1;
         }
         let project = Self {
-            version: 2,
+            version: PROJECT_WITH_PROCESS,
             current: -1,
             photos: Vec::new(),
             meta: Map::new(),
@@ -747,10 +760,8 @@ pub fn remove_project(path: &Path) -> Result<()> {
 }
 
 fn is_legacy_param_key(key: &str) -> bool {
-    key == "neutralGraySmooth"
-        || key == "waterySmooth"
-        || key == "relightAnchor"
-        || known_param_keys().contains(key)
+    matches!(key, "neutralGraySmooth" | "waterySmooth" | "processVersion")
+        || crate::render_types::fields::is_parameter(key)
 }
 
 fn normalize_legacy_params(params: &mut Map<String, Value>) {
@@ -764,16 +775,6 @@ fn normalize_legacy_params(params: &mut Map<String, Value>) {
             }
         }
     }
-}
-
-fn known_param_keys() -> &'static HashSet<String> {
-    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
-    KEYS.get_or_init(|| {
-        let Value::Object(map) = serde_json::to_value(AdjustParams::default()).unwrap() else {
-            return HashSet::new();
-        };
-        map.into_iter().map(|(k, _)| k).collect()
-    })
 }
 
 fn parse_curve_bank(value: Option<Value>) -> Option<CurveBank> {

@@ -238,21 +238,16 @@ impl RetouchPreprocessCache {
     }
 
     pub(super) fn reserve_context(&self, job: &PrepareJob) -> Option<ContextReservation<'_>> {
-        let (width, height) = job.access.scope.canvas;
-        let skin_bytes = u64::from(width) * u64::from(height) * FLOAT_BYTES * 2;
-        let makeup_bytes = if job.params.makeup_protect > 0.5 {
-            u64::from(job.analysis.proxy_width)
-                * u64::from(job.analysis.proxy_height)
-                * MAKEUP_PROXY_BYTES_PER_PIXEL
-        } else {
-            0
-        };
+        let proxy_pixels = u64::from(job.analysis.proxy_width) * u64::from(job.analysis.proxy_height);
+        let makeup_bytes = proxy_pixels * MAKEUP_PROXY_BYTES_PER_PIXEL
+            * u64::from(job.params.makeup_protect > 0.5);
+        let beard_bytes = proxy_pixels * u64::from(crate::retouch::makeup_protect::beard_enabled(&job.params));
         let warp_bytes = if shape_warp_active(&job.params) {
             WARP_CONTEXT_BYTES
         } else {
             0
         };
-        let bytes = CONTEXT_OVERHEAD_BYTES + makeup_bytes + warp_bytes + skin_bytes;
+        let bytes = CONTEXT_OVERHEAD_BYTES + makeup_bytes + beard_bytes + warp_bytes;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         // Leave room for the first mask scratch. Only the Context bytes remain
         // reserved here. Each ROI charges its own scratch until it is ready.

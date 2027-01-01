@@ -1,10 +1,10 @@
 //! Hairline height, measured at the visible fringe and the landmark apex.
-use crate::qa;
+use crate::qa::{self, changed_rgb_ge3 as changed};
 
 use anyhow::{ensure, Context, Result};
 use image::{imageops, Rgba, RgbaImage};
 use pm_ai::warp::{build_dense_warp_field, LiquifyParams};
-use pm_sdk::{ExportOptions, Recipe, Session};
+use pm_sdk::{Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
@@ -19,13 +19,6 @@ fn recipe(level: f32) -> Recipe {
 
 fn peak(a: &RgbaImage, b: &RgbaImage, xy: (u32, u32)) -> u8 {
     (0..3).map(|c| a[xy][c].abs_diff(b[xy][c])).max().unwrap()
-}
-
-fn changed(a: &RgbaImage, b: &RgbaImage, [l, t, r, bottom]: Rect) -> usize {
-    (t..bottom)
-        .flat_map(|y| (l..r).map(move |x| (x, y)))
-        .filter(|&xy| peak(a, b, xy) >= 3)
-        .count()
 }
 
 fn board(
@@ -214,16 +207,7 @@ fn delivery(out: &Path, s: &mut Session) -> Result<()> {
         )?;
     }
     let path = out.join("native.png");
-    s.export(
-        &r,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let exported = image::open(path)?.into_rgba8();
+    let exported = qa::export_png(s, &r, &path)?;
     qa::record(
         out,
         "hairline.export",

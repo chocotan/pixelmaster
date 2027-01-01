@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{format_shader, RetouchColorSpace};
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
@@ -35,22 +36,8 @@ impl RetouchRgba8Pass {
             label: Some("RetouchRgba8Pass"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
-        let u8_to_work = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("u8_to_work"),
-            layout: None,
-            module: &module,
-            entry_point: Some("u8_to_work"),
-            compilation_options: Default::default(),
-            cache,
-        });
-        let work_to_u8 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("work_to_u8"),
-            layout: None,
-            module: &module,
-            entry_point: Some("work_to_u8"),
-            compilation_options: Default::default(),
-            cache,
-        });
+        let u8_to_work = compute::entry_pipeline(device, &module, "u8_to_work", cache);
+        let work_to_u8 = compute::entry_pipeline(device, &module, "work_to_u8", cache);
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("RetouchRgba8Pass validation failed: {err}");
         }
@@ -100,10 +87,8 @@ impl RetouchRgba8Pass {
         });
         let src_view = src_u8.create_view(&Default::default());
         let dst_view = dst_work.create_view(&Default::default());
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RetouchRgba8Pass::u8_to_work::bind"),
-            layout: &self.u8_to_work.get_bind_group_layout(0),
-            entries: &[
+        let bind = compute::bind_group(
+            device, &self.u8_to_work, Some("RetouchRgba8Pass::u8_to_work::bind"), &[
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: wgpu::BindingResource::TextureView(&src_view),
@@ -117,14 +102,11 @@ impl RetouchRgba8Pass {
                     resource: uniform.as_entire_binding(),
                 },
             ],
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("RetouchRgba8Pass::u8_to_work"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.u8_to_work);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        );
+        compute::dispatch(
+            encoder, &self.u8_to_work, &bind, Some("RetouchRgba8Pass::u8_to_work"),
+            compute::groups_8x8([w, h]),
+        );
         Ok(())
     }
 
@@ -169,10 +151,8 @@ impl RetouchRgba8Pass {
         });
         let src_view = src_work.create_view(&Default::default());
         let dst_view = dst_u8.create_view(&Default::default());
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RetouchRgba8Pass::work_to_u8::bind"),
-            layout: &self.work_to_u8.get_bind_group_layout(0),
-            entries: &[
+        let bind = compute::bind_group(
+            device, &self.work_to_u8, Some("RetouchRgba8Pass::work_to_u8::bind"), &[
                 wgpu::BindGroupEntry {
                     binding: 17,
                     resource: wgpu::BindingResource::TextureView(&src_view),
@@ -186,14 +166,11 @@ impl RetouchRgba8Pass {
                     resource: uniform.as_entire_binding(),
                 },
             ],
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("RetouchRgba8Pass::work_to_u8"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.work_to_u8);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(out_w.div_ceil(8), out_h.div_ceil(8), 1);
+        );
+        compute::dispatch(
+            encoder, &self.work_to_u8, &bind, Some("RetouchRgba8Pass::work_to_u8"),
+            compute::groups_8x8([out_w, out_h]),
+        );
         Ok(())
     }
 }

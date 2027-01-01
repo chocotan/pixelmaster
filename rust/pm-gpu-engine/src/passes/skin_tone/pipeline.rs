@@ -1,4 +1,5 @@
 //! Format variants share one binding contract; only the storage boundary changes.
+use crate::passes::compute;
 use crate::GpuContext;
 use anyhow::{bail, Result};
 
@@ -31,7 +32,7 @@ fn family(context: &GpuContext, format: wgpu::TextureFormat) -> Result<[Variant;
     let source = if format == wgpu::TextureFormat::Rgba16Float {
         crate::passes::precision::nearest_even_fp16(raw, "output")
     } else {
-        raw.replace("rgba16float,write", "rgba32float,write")
+        crate::passes::precision::storage_format(raw, &["output"], format)
     };
     let variants = context.with_validation_and_oom_scope(&format!("S4 {format:?}"), |device, _| {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -50,14 +51,10 @@ fn family(context: &GpuContext, format: wgpu::TextureFormat) -> Result<[Variant;
                 bind_group_layouts: &[&layout],
                 push_constant_ranges: &[],
             });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("S4 skin color"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(if full { "main" } else { "curves_only" }),
-                compilation_options: Default::default(),
-                cache,
-            });
+            let pipeline = compute::pipeline(
+                device, &module, Some(&pipeline_layout),
+                "S4 skin color", if full { "main" } else { "curves_only" }, cache,
+            );
             Variant { pipeline, layout }
         };
         Ok([build(false), build(true)])

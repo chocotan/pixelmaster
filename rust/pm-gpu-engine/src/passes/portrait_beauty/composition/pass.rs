@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::{CompositionPlan,CompositionInputs,CompositionAllocation,stages::{Operation,TextureRef}};
 use super::super::{NativeArithmetic,BeautyDispatch,correction::{CorrectionPass,CorrectionResources,CorrectionByteState},unification::{UnificationPass,UnificationByteState},moisture::{MoisturePass,MoistureParams,MoistureInputs,MoistureResources}};
 use anyhow::{ensure,Result};
@@ -27,7 +28,10 @@ impl CompositionPass {
         for (name,source) in sources {
             let names:&[&str]=match name {"prepare"=>&["prepare"],"surface"=>&["triangular","skin_reference","skin_wide","finish_byte"],"glow"=>&["dominant_rows","dominant_finish"],"skin_texture"=>super::skin_texture::ENTRIES,"frequency"=>super::hlf::ENTRIES,_=>&["finish"]};
             let module=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some(name),source:wgpu::ShaderSource::Wgsl(source.into())});
-            for &entry in names {let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache});pipelines.insert((name,entry),pipeline);}
+            for &entry in names {
+                let pipeline = compute::entry_pipeline(device, &module, entry, cache);
+                pipelines.insert((name, entry), pipeline);
+            }
         }
         if let Some(error)=pollster::block_on(device.pop_error_scope()) {anyhow::bail!("S3 composition pipeline validation: {error}");}
         let empty_semantic_bank=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("S3 fallback empty semantic bank"),contents:&[0u8;4],usage:wgpu::BufferUsages::STORAGE});
@@ -100,8 +104,11 @@ impl CompositionPass {
                     } else if op.table {
                         entries.push(wgpu::BindGroupEntry {binding:14,resource:self.hlf_lut.as_entire_binding()});
                     }
-                    let bind=device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some(op.entry),layout:&pipeline.get_bind_group_layout(0),entries:&entries});
-                    let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some(op.entry),timestamp_writes:None});pass.set_pipeline(pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(op.workgroups[0],op.workgroups[1],1);
+                    let bind = compute::bind_group(device, pipeline, Some(op.entry), &entries);
+                    compute::dispatch(
+                        encoder, pipeline, &bind, Some(op.entry),
+                        [op.workgroups[0], op.workgroups[1], 1],
+                    );
                 }
                 Operation::Correction {output,scratch}=> {
                     let state=CorrectionByteState {source:get(src),masks:get(masks),fine:get(fine),coarse:get(coarse),key:inputs.key};
@@ -120,7 +127,7 @@ impl CompositionPass {
                 Operation::Moisture {current,output}=> {
                     let params=MoistureParams {face_amount:plan.params.moisturize[0].max(0.),body_amount:plan.params.moisturize[1].max(0.),reserved:[0.;2]};
                     let guard = inputs.hlf_mask.filter(|_| plan.uses_moisture_guard());
-                    self.moisture.encode_byte_with_guard(device,encoder,get(*current),get(*output),&params,&MoistureInputs {beauty:inputs.beauty,source_precision:inputs.source_precision},&MoistureResources {buffers:a.buffers.iter().collect(),tables:&self.moisture_table,table_revision:1},plan.canvas,guard,&plan.moisture)?;
+                    self.moisture.encode_byte_with_guard(device,encoder,get(*current),get(*output),&params,&MoistureInputs {beauty:inputs.beauty,source_precision:inputs.source_precision},&MoistureResources {buffers:a.buffers.iter().collect(),tables:&self.moisture_table,table_revision:1},guard,&plan.moisture)?;
                 }
             }
         }

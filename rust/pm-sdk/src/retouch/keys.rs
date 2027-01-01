@@ -2,10 +2,10 @@
 
 use super::params::SparseSubParams;
 use super::registry::{
-    self, is_tiled_stage, uses_blemish_input, uses_body_unify_input, StageId, COUNT, EXEC_ORDER,
+    uses_blemish_input, uses_body_unify_input, StageId, COUNT,
     EXEC_ORDER_IDS,
 };
-use super::{View, HALO};
+use super::View;
 
 fn coarse_upstream_bucket(v: f32) -> f32 {
     if v <= 0.0 {
@@ -21,15 +21,7 @@ fn coarse_upstream_bucket(v: f32) -> f32 {
     }
 }
 
-pub(in crate::retouch) fn future_tiled_halo(exec_pos: usize, strengths: &[f32]) -> u32 {
-    HALO * EXEC_ORDER[exec_pos + 1..]
-        .iter()
-        .filter(|&&i| is_tiled_stage(i) && strengths.get(i).is_some_and(|&s| s != 0.0))
-        .count() as u32
-}
-
-/// Unified upstream dependency signature for ANY stage (Tiled or ROI) derived purely from
-/// `EXEC_ORDER` and `DomainMask` intersection.
+/// Upstream signature for stages sharing an input domain in execution order.
 #[cfg(test)]
 pub(super) fn feature_upstream_for_view(
     strengths: &[f32],
@@ -94,13 +86,16 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
         }
         // Include stage-specific `SparseSubParams` that modify the upstream running pixels
         // consumed by downstream stages (blemish sub-heads/texture, double-chin sub-controls,
-        // left/right wrinkle splits, beard protection, top/bottom clothes splits).
+        // left/right wrinkle splits, top/bottom clothes splits).
         if s > 0.0 {
             match StageId::from_index(earlier) {
                 Some(StageId::FaceBlemish) => {
                     up.push(quant(sub.blemish_acne));
                     up.push(quant(sub.blemish_spot));
                 }
+                // This changes pixels consumed by later hair stages, not
+                // the cached inputs or outputs of the two Smooth networks.
+                Some(StageId::HairSmooth) => up.push(sub.hair_replacement),
                 Some(StageId::DoubleChin) => {
                     up.push(quant(sub.sxb_master));
                     up.push(quant(sub.sxb_cd));
@@ -121,9 +116,6 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
                     up.push(quant(sub.sypt_left));
                     up.push(quant(sub.sypt_right));
                 }
-                Some(StageId::BeardShadow | StageId::BeardStubble) => {
-                    up.push(quant(sub.huxu_protect));
-                }
                 Some(StageId::ClothesWrinkle) => {
                     up.push(quant(sub.clothes_coarse_top));
                     up.push(quant(sub.clothes_coarse_bottom));
@@ -135,7 +127,7 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
                     up.push(quant(sub.stereo_lk));
                 }
                 Some(StageId::EyelidEnhance) => {
-                    up.push(sub.eyelid_style.round().clamp(0.0, 100.0));
+                    up.push(sub.eyelid_style_key() as f32);
                     up.push(quant(sub.eyelid_width / 100.0));
                     up.push(quant(sub.eyelid_length / 100.0));
                     up.push(quant(sub.eyelid_medial_height / 100.0));
@@ -146,11 +138,6 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
                 _ => {}
             }
         }
-    }
-    // A later tiled pass expands this endpoint's computed support. A cache hit
-    // from a single-pass edit may otherwise supply a narrower input to the cascade.
-    if is_tiled_stage(stage) {
-        up.push(future_tiled_halo(registry::stage_exec_pos(stage), strengths) as f32);
     }
     up
 }
@@ -164,6 +151,7 @@ pub(super) fn stage_upstream(strengths: &[f32], stage: usize) -> &[f32] {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct TiledBlockKey {
     pub(crate) geom_key: String,
@@ -171,18 +159,6 @@ pub(crate) struct TiledBlockKey {
     pub(crate) upstream: Vec<u32>,
     pub(crate) gx: u32,
     pub(crate) gy: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RamTiledStageKey {
-    pub(crate) geom_key: String,
-    pub(crate) slot: usize,
-    pub(crate) stage: usize,
-    pub(crate) upstream: Vec<u32>,
-    pub(crate) x: u32,
-    pub(crate) y: u32,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
 }
 
 /// Approximate endpoints must never be promoted to settled/exact materials.
@@ -246,7 +222,7 @@ pub(super) fn keep_texture_key(unit_strength: f32) -> u32 {
     (unit_strength.clamp(0.0, 1.0) * 1000.0).round() as u32
 }
 
-pub(super) fn compose_sub_key(sub: SparseSubParams) -> [u32; 24] {
+pub(super) fn compose_sub_key(sub: SparseSubParams) -> super::CompositionKey {
     let mut key = sub.cache_key();
     key[0] = sub.wocan_keep.clamp(0.0, 1.0).to_bits();
     key

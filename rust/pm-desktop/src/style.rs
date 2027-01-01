@@ -24,10 +24,6 @@ pub const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 
-pub fn shortcut_label(label: &'static str) -> String {
-    crate::i18n::tr(label).replace("Ctrl", COMMAND_KEY)
-}
-
 pub fn medium_font(ctx: &egui::Context, size: f32) -> FontId {
     let installed = ctx.data(|d| {
         d.get_temp::<bool>(egui::Id::new("pm-medium-font"))

@@ -3,41 +3,33 @@
 //! porting Native's `EyeRefine_Liquid`, `Local_Warp` (Scale & Translate),
 //! and `USE_MASK_SRC_PROTECT` anatomical feature protection.
 
+use self::kernel::{add2, dot, len, mul, sub, LocalFrame};
 use crate::Face;
 use anyhow::{bail, Result};
 use pm_render_contract::MAX_WARP_ANCHORS;
 
-/// Sentinel stored in `row[0]` of a 64-row face slot to select Native
-/// analytic multi-stage deformation in `pm_u4_warp_build`. Any test passing
-/// raw `[dst_u, dst_v, src_u, src_v]` UV pairs (`>= 0.0`) keeps MLS mode.
-pub const NATIVE_MODE_SENTINEL: f32 = -10.0;
-pub const NATIVE_HEADER_ROWS: usize = 4;
-pub const NATIVE_MAX_OPS: usize = 28;
-pub const NATIVE_OP_SCALE: f32 = 1.0;
-pub const NATIVE_OP_PUSH: f32 = 2.0;
-pub const NATIVE_OP_ROTATE: f32 = 3.0;
-pub const NATIVE_OP_ANISO_SCALE: f32 = 4.0;
-/// CPU eye falloff: radius encodes |degree|, each axis carries its signed factor.
-const NATIVE_OP_EYE: f32 = 5.0;
+mod analytic;
+use analytic::{AnalyticWarp, EyeAxis, EyeMotion, Motion, WarpOp};
+use pm_render_contract::gpu_abi::{warp_mode_b as wire, WarpProtectMask as Protect};
 
-#[inline]
-fn eye_scale_delta(r: f32, factor: f32) -> f32 {
-    let k = 1.0 - (1.0 - r) * factor.signum() * (0.5 * factor).powi(2);
-    k * k - 1.0
-}
-
-
-pub const PROTECT_NONE: u32 = 0;
-pub const PROTECT_EYES: u32 = 1 << 0;
-pub const PROTECT_NOSE: u32 = 1 << 1;
-pub const PROTECT_MOUTH: u32 = 1 << 2;
-pub const PROTECT_SOFT_65: u32 = 1 << 3;
-pub const PROTECT_SEM_TEETH: u32 = 1 << 4;
-pub const PROTECT_SEM_EYES: u32 = 1 << 5;
-pub const PROTECT_SEM_HEAD: u32 = 1 << 6;
-pub const PROTECT_SEM_GLASSES: u32 = 1 << 7;
-pub const PROTECT_SEM_BROWS: u32 = 1 << 8;
-pub const PROTECT_SEM_BG: u32 = 1 << 9;
+// Public names retained for callers that still exchange raw 64-row anchor blocks.
+pub use pm_render_contract::gpu_abi::warp_mode_b::{
+    HEADER_ROWS as NATIVE_HEADER_ROWS, MAX_OPS as NATIVE_MAX_OPS,
+    OP_ANISO_SCALE as NATIVE_OP_ANISO_SCALE, OP_PUSH as NATIVE_OP_PUSH,
+    OP_ROTATE as NATIVE_OP_ROTATE, OP_SCALE as NATIVE_OP_SCALE,
+    SENTINEL as NATIVE_MODE_SENTINEL,
+};
+pub const PROTECT_NONE: u32 = Protect::NONE.bits();
+pub const PROTECT_EYES: u32 = Protect::EYES.bits();
+pub const PROTECT_NOSE: u32 = Protect::NOSE.bits();
+pub const PROTECT_MOUTH: u32 = Protect::MOUTH.bits();
+pub const PROTECT_SOFT_65: u32 = Protect::SOFT_65.bits();
+pub const PROTECT_SEM_TEETH: u32 = Protect::SEM_TEETH.bits();
+pub const PROTECT_SEM_EYES: u32 = Protect::SEM_EYES.bits();
+pub const PROTECT_SEM_HEAD: u32 = Protect::SEM_HEAD.bits();
+pub const PROTECT_SEM_GLASSES: u32 = Protect::SEM_GLASSES.bits();
+pub const PROTECT_SEM_BROWS: u32 = Protect::SEM_BROWS.bits();
+pub const PROTECT_SEM_BG: u32 = Protect::SEM_BG.bits();
 
 pub(crate) mod body_local_kernels;
 pub mod body_shaping_controls;
@@ -51,6 +43,7 @@ pub mod dense;
 mod face;
 pub mod gingiva;
 mod head_narrow;
+mod kernel;
 mod subdiv2d;
 pub(crate) mod neck_anchors;
 pub(crate) mod neck_local_warp;
@@ -99,6 +92,15 @@ impl WarpAnchorTable {
             rgba_f32,
         })
     }
+}
+
+/// Face controls already sampled by the SDK's image-space gingiva pass.
+/// The following geometry stage still needs their forward landmark map.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GingivaPrefix {
+    pub smile: f32,
+    pub smile_3d: f32,
+    pub upper_lip: f32,
 }
 
 /// Facial & body reshape params (all -100..100 or 0..100; `body_bg_protect` defaults to `1.0`).
@@ -168,6 +170,8 @@ pub struct LiquifyParams {
     pub slim_neck: f32,
     pub swan_neck: f32,
     pub right_shoulder: f32,
+    pub right_shoulder_left: f32,
+    pub right_shoulder_right: f32,
     pub slim_arm: f32,
     pub slim_waist: f32,
     pub hips: f32,
@@ -217,6 +221,8 @@ pub struct LiquifyParams {
     pub chest_enlarge: f32,
     pub chest_lift: f32,
     pub shoulder_width: f32,
+    pub shoulder_width_left: f32,
+    pub shoulder_width_right: f32,
     pub waist_len: f32,
     pub upper_body_len: f32,
     pub long_legs_thigh: f32,
@@ -256,6 +262,7 @@ pub struct LiquifyParams {
     pub gum_reduce: f32,
     pub gum_reduce_left: f32,
     pub gum_reduce_right: f32,
+    pub gingiva_prefix: Option<GingivaPrefix>,
     pub eye_sym: f32,
     pub eye_sym_hori: f32,
     pub eye_sym_size: f32,
@@ -327,6 +334,8 @@ impl Default for LiquifyParams {
             slim_neck: 0.0,
             swan_neck: 0.0,
             right_shoulder: 0.0,
+            right_shoulder_left: 0.0,
+            right_shoulder_right: 0.0,
             slim_arm: 0.0,
             slim_waist: 0.0,
             hips: 0.0,
@@ -372,6 +381,8 @@ impl Default for LiquifyParams {
             chest_enlarge: 0.0,
             chest_lift: 0.0,
             shoulder_width: 0.0,
+            shoulder_width_left: 0.0,
+            shoulder_width_right: 0.0,
             waist_len: 0.0,
             upper_body_len: 0.0,
             long_legs_thigh: 0.0,
@@ -409,6 +420,7 @@ impl Default for LiquifyParams {
             gum_reduce: 0.0,
             gum_reduce_left: 0.0,
             gum_reduce_right: 0.0,
+            gingiva_prefix: None,
             eye_sym: 0.0,
             eye_sym_hori: 0.0,
             eye_sym_size: 0.0,
@@ -564,6 +576,11 @@ impl LiquifyParams {
         sm(&mut out.face3d_yaw);
         sm(&mut out.face3d_roll);
         sm(&mut out.smile_3d);
+        if let Some(prefix) = &mut out.gingiva_prefix {
+            sm(&mut prefix.smile);
+            sm(&mut prefix.smile_3d);
+            sm(&mut prefix.upper_lip);
+        }
         out
     }
 
@@ -723,6 +740,9 @@ impl LiquifyParams {
 
     /// True when any pose-driven body geometry reshaping control is active.
     pub fn body_active(&self) -> bool {
+        if self.slim_waist_requested() || self.shoulder_sides().iter().any(|v| v.abs() > 0.01) {
+            return true;
+        }
         [
             self.body_slim,
             self.body_slim_inc,
@@ -734,7 +754,6 @@ impl LiquifyParams {
             self.swan_neck,
             self.right_shoulder,
             self.slim_arm,
-            self.slim_waist,
             self.hips,
             self.thigh,
             self.calf,
@@ -751,7 +770,27 @@ impl LiquifyParams {
         .any(|v| v.abs() > 0.01)
     }
 
-    /// Deterministic signature of body-only reshape controls (24 fields).
+    fn shoulder_angles(&self) -> [f32; 2] {
+        [self.right_shoulder_left, self.right_shoulder_right]
+            .map(|side| self.right_shoulder + side)
+    }
+
+    fn shoulder_widths(&self) -> [f32; 2] {
+        [self.shoulder_width_left, self.shoulder_width_right]
+            .map(|side| self.shoulder_width + side)
+    }
+
+    /// Additional source-image sides, in the same order for both geometry caches.
+    fn shoulder_sides(&self) -> [f32; 4] {
+        [
+            self.right_shoulder_left,
+            self.right_shoulder_right,
+            self.shoulder_width_left,
+            self.shoulder_width_right,
+        ]
+    }
+
+    /// Original public 24-field signature. The grid also keys the process and shoulder sides.
     pub fn body_sig_bits(&self) -> [u32; 24] {
         [
             self.body_slim,
@@ -794,6 +833,8 @@ impl LiquifyParams {
         p.slim_neck = 0.0;
         p.swan_neck = 0.0;
         p.right_shoulder = 0.0;
+        p.right_shoulder_left = 0.0;
+        p.right_shoulder_right = 0.0;
         p.slim_arm = 0.0;
         p.slim_waist = 0.0;
         p.hips = 0.0;
@@ -805,6 +846,8 @@ impl LiquifyParams {
         p.chest_enlarge = 0.0;
         p.chest_lift = 0.0;
         p.shoulder_width = 0.0;
+        p.shoulder_width_left = 0.0;
+        p.shoulder_width_right = 0.0;
         p.waist_len = 0.0;
         p.upper_body_len = 0.0;
         p.long_legs_thigh = 0.0;
@@ -814,7 +857,7 @@ impl LiquifyParams {
 
     /// Deterministic signature slice for geometry cache invalidation.
     pub fn as_sig_vec(&self) -> Vec<f32> {
-        vec![
+        let mut signature = vec![
             self.face_slim,
             self.face_slim_left,
             self.face_slim_right,
@@ -958,28 +1001,13 @@ impl LiquifyParams {
             self.face3d_yaw,
             self.face3d_roll,
             self.smile_3d,
-        ]
+        ];
+        signature.extend(self.shoulder_sides());
+        if let Some(prefix) = self.gingiva_prefix {
+            signature.extend([prefix.smile, prefix.smile_3d, prefix.upper_lip]);
+        }
+        signature
     }
-}
-
-fn dot(a: [f32; 2], b: [f32; 2]) -> f32 {
-    a[0] * b[0] + a[1] * b[1]
-}
-
-fn sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-fn add2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [a[0] + b[0], a[1] + b[1]]
-}
-
-fn mul(a: [f32; 2], s: f32) -> [f32; 2] {
-    [a[0] * s, a[1] * s]
-}
-
-fn len(v: [f32; 2]) -> f32 {
-    v[0].hypot(v[1])
 }
 
 struct ChinPush {
@@ -1090,16 +1118,11 @@ impl FaceFrame {
             return None;
         }
         let ex = [eye_vec[0] / iod, eye_vec[1] / iod];
-        let ey = [-ex[1], ex[0]];
-
+        let ey = kernel::normal(ex);
         let eye_mid = mul(add2(le, re), 0.5);
-        let to_local = |p: [f32; 2]| -> [f32; 2] {
-            let d = sub(p, eye_mid);
-            [dot(d, ex), dot(d, ey)]
-        };
-        let to_world = |lx: f32, ly: f32| -> [f32; 2] {
-            add2(eye_mid, add2(mul(ex, lx), mul(ey, ly)))
-        };
+        let local = LocalFrame { origin: eye_mid, ex, ey };
+        let to_local = |p| local.local(p);
+        let to_world = |x, y| add2(eye_mid, local.vector([x, y]));
 
         let inner_mid = mul(add2(lm[39], lm[89]), 0.5);
         let midline = add2(mul(inner_mid, 0.6), mul(lm[73], 0.4));
@@ -1233,15 +1256,3 @@ impl FaceFrame {
         })
     }
 }
-
-#[derive(Clone, Copy)]
-struct WarpOp {
-    kind: f32,
-    center: [f32; 2],
-    rx: f32,
-    ry: f32,
-    dx_or_strength: f32,
-    dy: f32,
-    protect_mask: u32,
-}
-

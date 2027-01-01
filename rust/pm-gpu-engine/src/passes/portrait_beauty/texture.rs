@@ -1,4 +1,5 @@
 //! Signed post-deoil skin texture. Caller owns three byte images; no full-frame allocation.
+use crate::passes::compute;
 use super::{resource_plan::MaskCoverage, BeautyInputs};
 use crate::{
     graph::node::{fingerprint, NodeId, RenderPassNode},
@@ -109,14 +110,7 @@ impl TexturePass {
         });
         let entries = ["prepare", "horizontal", "finish"];
         let pipelines = std::array::from_fn(|i| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entries[i]),
-                layout: None,
-                module: if i == 0 { &prepare } else { &module },
-                entry_point: Some(entries[i]),
-                compilation_options: Default::default(),
-                cache,
-            })
+            compute::entry_pipeline(device, if i == 0 { &prepare } else { &module }, entries[i], cache)
         });
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("S3 texture pipeline validation failed: {error}");
@@ -204,33 +198,19 @@ impl TexturePass {
                     (12, output),
                 ],
             };
-            let views: Vec<_> = textures
-                .iter()
-                .map(|(i, t)| (*i, t.create_view(&Default::default())))
-                .collect();
-            let mut bindings: Vec<_> = views
-                .iter()
-                .map(|(i, v)| wgpu::BindGroupEntry {
-                    binding: *i,
-                    resource: wgpu::BindingResource::TextureView(v),
-                })
-                .collect();
+            let views = compute::texture_views(&textures);
+            let mut bindings: Vec<_> = compute::texture_entries(&views).collect();
             bindings.push(wgpu::BindGroupEntry {
                 binding: 13,
                 resource: buffer.as_entire_binding(),
             });
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("S3 texture"),
-                layout: &self.pipelines[stage].get_bind_group_layout(0),
-                entries: &bindings,
-            });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("S3 texture"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines[stage]);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(input.width().div_ceil(8), input.height().div_ceil(8), 1);
+            let bind = compute::bind_group(
+                device, &self.pipelines[stage], Some("S3 texture"), &bindings,
+            );
+            compute::dispatch(
+                encoder, &self.pipelines[stage], &bind, Some("S3 texture"),
+                compute::groups_8x8([input.width(), input.height()]),
+            );
         }
         Ok(())
     }

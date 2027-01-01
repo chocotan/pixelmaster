@@ -6,7 +6,7 @@ mod flow;
 
 use super::{AnalysisCacheKey, CACHE_MAGIC, MAX_BLOB_BYTES};
 use crate::analyzer::{PhotoAnalysis, MODEL_REVISION};
-use crate::body_parser::{FineMaskSlots, FineMasks, FineSemantic};
+use crate::body_parser::{BeardMask, FineMaskSlots, FineMasks, FineSemantic};
 use crate::body_shaping_materials::validate_materials;
 use crate::retouch::RetouchPatch;
 use crate::AIContext;
@@ -279,42 +279,56 @@ pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, ou
     out.flush()
 }
 
-// Pipeline v59: one checked ROI per bank slot, independent of face association.
-fn fine_len([x0, y0, x1, y1]: [u32; 4], (w, h): (u32, u32)) -> Option<usize> {
+// Fine planes and independent beard overlays share one decoded ROI budget.
+fn fine_len([x0, y0, x1, y1]: [u32; 4], (w, h): (u32, u32), channels: usize) -> Option<usize> {
     if x0 >= x1 || y0 >= y1 || x1 > w || y1 > h || w > ANALYSIS_MAX_EDGE || h > ANALYSIS_MAX_EDGE {
         return None;
     }
-    Some((x1 - x0) as usize * (y1 - y0) as usize * FineSemantic::COUNT)
+    ((x1 - x0) as usize * (y1 - y0) as usize).checked_mul(channels)
 }
 
 pub(crate) fn read_fine_masks(reader: &mut impl Read, dims: (u32, u32)) -> Option<FineMaskSlots> {
     let mut slots = FineMaskSlots::default();
     let mut remaining = MAX_BLOB_BYTES;
-    for slot in &mut slots.masks {
+    let mut read_plane = |channels| {
         let rect = [read_u32(reader)?, read_u32(reader)?, read_u32(reader)?, read_u32(reader)?];
-        if rect != [0; 4] {
-            let len = fine_len(rect, dims)?;
-            remaining = remaining.checked_sub(len)?;
-            let data = read_typed_chunk(reader, Some(len))??;
-            *slot = Some(FineMasks { rect, data }.into());
+        if rect == [0; 4] {
+            return Some(None);
+        }
+        let len = fine_len(rect, dims, channels)?;
+        remaining = remaining.checked_sub(len)?;
+        Some(Some((rect, read_typed_chunk(reader, Some(len))??)))
+    };
+    for slot in &mut slots.masks {
+        *slot = read_plane(FineSemantic::COUNT)?.map(|(rect, data)| FineMasks { rect, data }.into());
+    }
+    for (slot, fine) in slots.beards.iter_mut().zip(&slots.masks) {
+        if let Some((rect, data)) = read_plane(1)? {
+            let [l, t, r, b] = fine.as_ref()?.rect;
+            if rect[0] < l || rect[1] < t || rect[2] > r || rect[3] > b {
+                return None;
+            }
+            *slot = Some(BeardMask { rect, data }.into());
         }
     }
     Some(slots)
 }
 
 pub(crate) fn write_fine_masks(out: &mut impl Write, slots: &FineMaskSlots, dims: (u32, u32)) -> std::io::Result<()> {
-    for slot in &slots.masks {
-        let Some(mask) = slot else {
+    let mut remaining = MAX_BLOB_BYTES;
+    for (channels, slot) in slots.planes() {
+        let Some((rect, data)) = slot else {
             out.write_all(&[0; 16])?;
             continue;
         };
-        if fine_len(mask.rect, dims) != Some(mask.data.len()) {
+        if fine_len(rect, dims, channels) != Some(data.len()) || data.len() > remaining {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid fine mask ROI"));
         }
-        for coord in mask.rect {
+        remaining -= data.len();
+        for coord in rect {
             out.write_all(&coord.to_le_bytes())?;
         }
-        write_typed_chunk(out, Some(&mask.data))?;
+        write_typed_chunk(out, Some(data))?;
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 //! Region is a display of canonical model material over source pixels, never a new NN canvas.
 use super::*;
+use pm_engine::backend::RegionReader;
 #[cfg(feature = "wgpu-backend")]
 use crate::runtime::display::{Attempt, Attempt::Declined, Reason, Route};
 
@@ -134,9 +135,7 @@ impl Session {
         };
         apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
         let source_params = display_source_params(native_params).unwrap_or(native_params);
-        let hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
-            self.doc.analysis.as_deref(), &source_params,
-        ));
+        let hp = backend_params(self, &source_params);
         let material = if let Some(m) = cached { m } else {
             let canonical = canonical.context("missing canonical retouch output")?;
             let reference_params = without_skin_texture(hp);
@@ -158,19 +157,17 @@ impl Session {
             material
         };
         let prepared = Instant::now();
+        let requested = pm_render_contract::ViewportRect::new(x, y, width, height);
+        let canvas = (display_canvas != full_extent).then_some(display_canvas);
         let source = run_with_renderer_retry(self, &hp, |engine| {
             // A single viewport submission avoids serializing several small GPU readbacks.
             // Keep the existing tiled fallback for large or budget-constrained rasters.
-            if (width > 2560 || height > 2560) && width as u64 * height as u64 <= 12 * 1024 * 1024
+            if (width > base::DIRECT_REGION_EDGE || height > base::DIRECT_REGION_EDGE)
+                && requested.pixels() <= 12 * 1024 * 1024
                 && pm_render_contract::RenderExtent::preview(width, height).is_ok()
                 && engine.supports_scaled_region()
             {
-                let single = if display_canvas == full_extent {
-                    engine.render_region_rgba(x, y, width, height, &hp)
-                } else {
-                    engine.render_scaled_region_rgba(display_canvas[0], display_canvas[1], x, y, width, height, &hp)
-                };
-                match single {
+                match engine.read_region(requested, canvas, &hp) {
                     Ok(frame) => return Ok(frame),
                     Err(err) if err.chain().any(|cause| {
                         let text = cause.to_string();
@@ -179,20 +176,7 @@ impl Session {
                     Err(err) => return Err(err),
                 }
             }
-            if display_canvas == full_extent {
-                render_base_region(engine, x, y, width, height, &hp)
-            } else {
-                base::render_base_scaled_region(
-                    engine,
-                    display_canvas[0],
-                    display_canvas[1],
-                    x,
-                    y,
-                    width,
-                    height,
-                    &hp,
-                )
-            }
+            base::read_base_region(engine, requested, canvas, &hp)
         })?;
         self.cancel.check()?;
         anyhow::ensure!(
@@ -210,14 +194,7 @@ impl Session {
             Surface::Viewport,
         );
         let has_l3 = if projection.is_some() && params.makeup_protect <= 0.5 {
-            recipe_has_l3_grading(
-                recipe,
-                &native_params,
-                routes.get(StageId::EyeDarkCircles) == StageRoute::DarkCircles,
-                strengths[StageId::FaceDeoil.index()] > 0.0,
-                strengths[StageId::EyeWhiten.index()] > 0.0,
-                strengths[StageId::BodySkinUnify.index()] > 0.0,
-            )?
+            recipe_has_l3_grading(recipe, &native_params)?
         } else {
             true
         };
@@ -282,7 +259,7 @@ impl Session {
         let dir = self.config.retouch_models_dir.as_deref();
         let cache = self.retouch.caches[View::Preview.slot()].as_ref();
         params.retouch_textured_smooth > TEXTURED_SMOOTH_LIMIT
-            || params.retouch_hair_smooth > 0.0
+            || params.hair_smooth_degree() > 0.0
             || params.clothes_bands() != [[0.0; 2]; 2]
             || params.retouch_eye_bag > EYE_BAG_LIMIT
             || params.retouch_jawline > 0.0
@@ -295,11 +272,9 @@ impl Session {
             || params.retouch_neutral_gray > 0.0
             || (params.skin_smooth > 0.0
                 && features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Flat768))
-            || ((params.neutral_gray_stereoscopic > 0.0
-                || params.retouch_feature_lighting > 0.0
-                || params.retouch_contour_lighting > 0.0)
+            || (params.stereo_channels() != [0.; 2]
                 && features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Stereo768))
-            || (params.retouch_double_chin > 0.0 && features::SxbV2::enabled(dir))
+            || (params.chin_degrees() != [0.; 2] && features::SxbV2::enabled(dir))
             || (params.retouch_neck_wrinkles > 0.0 && features::JwV6::enabled(dir))
             || ((params.retouch_nasolabial_folds > 0.0
                 || params.retouch_nasolabial_folds_left > 0.0
@@ -346,9 +321,7 @@ impl Session {
         }
         let native = self.retouch_native_params(params);
         let source_params = display_source_params(native).unwrap_or(native);
-        let hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
-            self.doc.analysis.as_deref(), &source_params,
-        ));
+        let hp = backend_params(self, &source_params);
         let engine = self.engine.as_deref().context("display renderer unavailable")?;
         if !self.retouch_enabled(params) {
             // Native beauty still needs its full-canvas statistics.

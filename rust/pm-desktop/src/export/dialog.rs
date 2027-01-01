@@ -3,10 +3,10 @@ use super::{
     BatchView, Export,
 };
 use crate::{
-    i18n::{is_en, tr},
+    i18n::{is_en, tr, tr_fmt, tr_photos},
     library::widgets::*,
     style,
-    widgets::{button, Look},
+    widgets::{Btn, Look},
 };
 use egui::{self, vec2, Align2, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use pm_engine::project::Project;
@@ -84,23 +84,22 @@ impl Export {
                 pos.y += self.metadata_and_watermark(ui, p, pos);
 
                 if self.prefs.format == "exr" {
-                    let blocker = batch
+                    if let Some(blocker) = batch
                         .indices(self.scope, self.include_hidden)
-                        .find_map(|i| super::hdr_export_blocker(&project.photos[i]));
-                    hdr_ok = blocker.is_none();
-                    let hint = blocker
-                        .unwrap_or_else(|| tr("按所选照片当前的 HDR 设置导出；不会修改调色参数。"));
-                    let color = if hdr_ok { p.text } else { p.warning };
-                    pos.y += 10.;
-                    let galley = ui.painter().layout(
-                        hint.into(),
-                        FontId::proportional(12.),
-                        color,
-                        CONTENT_W,
-                    );
-                    let height = galley.size().y;
-                    ui.painter().galley(pos, galley, color);
-                    pos.y += height;
+                        .find_map(|i| super::hdr_export_blocker(&project.photos[i]))
+                    {
+                        hdr_ok = false;
+                        pos.y += 10.;
+                        let galley = ui.painter().layout(
+                            blocker.into(),
+                            FontId::proportional(12.),
+                            p.warning,
+                            CONTENT_W,
+                        );
+                        let height = galley.size().y;
+                        ui.painter().galley(pos, galley, p.warning);
+                        pos.y += height;
+                    }
                 }
                 if self.busy() || !self.message.is_empty() || !self.failed_items.is_empty() {
                     pos.y += 12.;
@@ -122,9 +121,7 @@ impl Export {
                 };
                 if let Some((msg, color)) = warning {
                     let line = rect(pos, 0., 8., CONTENT_W, 18.);
-                    truncate(ui, line, msg, FontId::proportional(11.5), color);
-                    ui.interact(line, ui.id().with("导出提示"), Sense::hover())
-                        .on_hover_text(msg);
+                    truncated_label(ui, ui.id().with("导出提示"), line, msg, FontId::proportional(11.5), color);
                     pos.y += 26.;
                 }
                 let body_h = (pos.y - start.y + 14.).max(120.);
@@ -157,11 +154,7 @@ impl Export {
             match self.start(ui.ctx(), project, batch) {
                 Ok(()) => close = true,
                 Err(e) => {
-                    self.message = if is_en() {
-                        format!("Failed to start export · {e:#}")
-                    } else {
-                        format!("无法开始导出 · {e:#}")
-                    };
+                    self.message = format!("{} · {e:#}", tr("无法开始导出"));
                 }
             }
         }
@@ -179,11 +172,7 @@ impl Export {
         if let Some(run) = &self.run {
             let remaining = run.total.saturating_sub(run.finished);
             let badge = ui.painter().layout_no_wrap(
-                if is_en() {
-                    format!("Exporting · {remaining} left")
-                } else {
-                    format!("导出中 · 剩余 {remaining} 张")
-                },
+                tr_fmt("导出中 · 剩余 {remaining} 张", &[("remaining", &remaining)]),
                 FontId::proportional(11.),
                 p.accent,
             );
@@ -198,7 +187,7 @@ impl Export {
             ui,
             rect(o, DIALOG_W - 38., 10., 26., 26.),
             "x",
-            "关闭  Esc",
+            "关闭",
         )
         .clicked()
     }
@@ -260,7 +249,11 @@ impl Export {
                 dir_resp.request_focus();
             }
             let browse_r = rect(o, LABEL_W + input_w + 6., 38., browse_w, 30.);
-            if button(ui, browse_r, "folder", "浏览", "", Look::Box).clicked() {
+            if Btn::new("浏览")
+                .leading("folder")
+                .show(ui, browse_r, Look::Box)
+                .clicked()
+            {
                 let start = if custom_exists {
                     Path::new(self.prefs.dir.trim())
                 } else {
@@ -281,36 +274,15 @@ impl Export {
                     .clicked()
                 {
                     if let Err(e) = open_folder(Path::new(self.prefs.dir.trim())) {
-                        self.message = if is_en() {
-                            format!("Failed to open folder · {e}")
-                        } else {
-                            format!("无法打开目录 · {e}")
-                        };
+                        self.message = format!("{} · {e}", tr("无法打开目录"));
                     }
                 }
             }
             68.
         } else {
-            text(ui, o + vec2(0., 47.), "默认路径", 12., p.muted);
-            let path_rect = rect(o, LABEL_W, 38., CTRL_W - 34., 18.);
-            truncate(ui, path_rect, &default, FontId::monospace(11.5), p.text);
-            ui.interact(path_rect, ui.id().with("默认目录"), Sense::hover())
-                .on_hover_text(&default);
-            let before = text(
-                ui,
-                o + vec2(LABEL_W, 64.),
-                "自动保存在每张照片所在文件夹的 ",
-                11.,
-                p.subtle,
-            );
-            let sub = ui.painter().text(
-                before.right_center(),
-                Align2::LEFT_CENTER,
-                "pixelmaster_export",
-                FontId::monospace(11.),
-                p.secondary,
-            );
-            text(ui, sub.right_center(), " 子目录中", 11., p.subtle);
+            text(ui, o + vec2(0., 53.), "默认路径", 12., p.muted);
+            let path_rect = rect(o, LABEL_W, 44., CTRL_W - 34., 18.);
+            truncated_label(ui, ui.id().with("默认目录"), path_rect, &default, FontId::monospace(11.5), p.text);
             let export_exists = default_dir.is_dir();
             let (target_dir, tip) = if export_exists {
                 (default_dir.as_path(), "打开导出子目录 pixelmaster_export")
@@ -326,14 +298,10 @@ impl Export {
             .clicked()
             {
                 if let Err(e) = open_folder(target_dir) {
-                    self.message = if is_en() {
-                        format!("Failed to open folder · {e}")
-                    } else {
-                        format!("无法打开目录 · {e}")
-                    };
+                    self.message = format!("{} · {e}", tr("无法打开目录"));
                 }
             }
-            74.
+            66.
         }
     }
 
@@ -341,9 +309,7 @@ impl Export {
         text(ui, o + vec2(0., 9.), "导出范围", 12.5, p.secondary);
         let summary = batch.selection_label();
         let stats = rect(o, LABEL_W, 0., CTRL_W - 124., 18.);
-        truncate(ui, stats, &summary, FontId::proportional(12.), p.secondary);
-        ui.interact(stats, ui.id().with("已选统计"), Sense::hover())
-            .on_hover_text(&summary);
+        truncated_label(ui, ui.id().with("已选统计"), stats, &summary, FontId::proportional(12.), p.secondary);
 
         let gap = 6.;
         let cell_w = (CTRL_W - gap * 3.) / 4.;
@@ -359,24 +325,20 @@ impl Export {
                 30.,
             );
             let label = format!("{title} ({count})");
-            let response = p
-                .option_pill(ui, r, &label, self.scope == scope, enabled)
-                .on_hover_text(if enabled {
-                    if hidden > 0 {
-                        if is_en() {
-                            format!("{} visible · {hidden} hidden", count - hidden)
-                        } else {
-                            format!("可见 {} 张 · 隐藏 {hidden} 张", count - hidden)
-                        }
-                    } else if is_en() {
-                        format!("{count} photo(s)")
-                    } else {
-                        format!("共 {count} 张照片")
-                    }
-                } else {
-                    batch.empty_reason(scope).to_owned()
-                });
-            if enabled && response.clicked() && self.scope != scope {
+            let response = p.option_pill(ui, r, &label, self.scope == scope, enabled);
+            if !enabled {
+                response.on_hover_text(batch.empty_reason(scope));
+                continue;
+            }
+            let response = if hidden > 0 {
+                response.on_hover_text(tr_fmt(
+                    "可见 {visible} 张 · 隐藏 {hidden} 张",
+                    &[("visible", &(count - hidden)), ("hidden", &hidden)],
+                ))
+            } else {
+                response
+            };
+            if response.clicked() && self.scope != scope {
                 self.scope = scope;
                 self.include_hidden = false;
             }
@@ -384,11 +346,7 @@ impl Export {
         let (total, hidden) = batch.counts(self.scope);
         let mut h = 92.;
         if hidden > 0 {
-            let chk_label = if is_en() {
-                format!("Include {hidden} hidden")
-            } else {
-                format!("包含 {hidden} 张隐藏照片")
-            };
+            let chk_label = tr_fmt("包含 {hidden} 张隐藏照片", &[("hidden", &hidden)]);
             p.checkbox(
                 ui,
                 rect(o, LABEL_W, 98., CTRL_W, 24.),
@@ -404,15 +362,12 @@ impl Export {
         let visible = total - hidden;
         let count = if self.include_hidden { total } else { visible };
         let summary_text = if hidden > 0 {
-            if is_en() {
-                format!("{visible} visible · Exporting {count}")
-            } else {
-                format!("可见 {visible} 张 · 最终导出 {count} 张")
-            }
-        } else if is_en() {
-            format!("Exporting {count}")
+            tr_fmt(
+                "可见 {visible} 张 · 最终导出 {count} 张",
+                &[("visible", &visible), ("count", &count)],
+            )
         } else {
-            format!("最终导出 {count} 张")
+            tr_fmt("最终导出 {count} 张", &[("count", &count)])
         };
         ui.painter().text(
             o + vec2(CONTENT_W, 9.),
@@ -493,22 +448,7 @@ impl Export {
         );
 
         let next_y = if self.prefs.format == "exr" {
-            text(ui, o + vec2(0., 52.), "HDR 要求", 12.5, p.secondary);
-            let hint_rect = rect(o, LABEL_W, 38., CTRL_W, 28.);
-            ui.painter()
-                .rect_filled(hint_rect, style::R_SM, p.chip_bg);
-            truncate(
-                ui,
-                rect(hint_rect.min, 10., 6., CTRL_W - 20., 16.),
-                tr("需开启「影调 → HDR 高动态范围」"),
-                FontId::proportional(11.5),
-                p.gold,
-            );
-            ui.interact(hint_rect, ui.id().with("exr-hdr-hint"), Sense::hover())
-                .on_hover_text(tr(
-                    "OpenEXR 32-bit 浮点导出需要目标照片在「调整 → 影调 → HDR 高动态范围」中启用 HDR；未启用的照片导出时会报错。",
-                ));
-            74.
+            38.
         } else {
             let is_jpg = self.prefs.format == "jpg";
             text(
@@ -547,19 +487,16 @@ impl Export {
             self.prefs.suffix.retain(|c| c != '/' && c != '\\');
         }
         let preview = self.prefs.filename_preview(photo);
-        let readout = if is_en() {
-            format!("Output: {preview}")
-        } else {
-            format!("输出示例：{preview}")
-        };
+        let readout = format!("{}{preview}", tr("输出示例："));
         let preview_rect = rect(o, LABEL_W, next_y + 32., CTRL_W, 16.);
-        truncate(ui, preview_rect, &readout, FontId::monospace(11.), p.subtle);
-        let preview_resp = ui
-            .interact(preview_rect, ui.id().with("命名预览"), Sense::hover())
-            .on_hover_text(readout.clone());
-        preview_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, readout.clone())
-        });
+        truncated_label(
+            ui,
+            ui.id().with("命名预览"),
+            preview_rect,
+            &readout,
+            FontId::monospace(11.),
+            p.subtle,
+        );
 
         let ow_y = next_y + 56.;
         text(ui, o + vec2(0., ow_y + 15.), "重名处理", 12.5, p.secondary);
@@ -681,10 +618,11 @@ impl Export {
     fn metadata_and_watermark(&mut self, ui: &mut Ui, p: Palette, o: Pos2) -> f32 {
         if self.prefs.format == "exr" {
             text(ui, o + vec2(0., 10.), "元数据", 12.5, p.secondary);
-            truncate(
+            truncated_label(
                 ui,
+                ui.id().with("导出色彩信息"),
                 rect(o, LABEL_W, 2., CTRL_W, 18.),
-                tr("OpenEXR 仅写入线性 HDR 色彩元数据，不含相机 EXIF 或 GPS 位置。"),
+                tr("仅保留 HDR 色彩信息，不含 EXIF 或 GPS。"),
                 FontId::proportional(11.5),
                 p.subtle,
             );
@@ -712,10 +650,7 @@ impl Export {
             &mut self.prefs.strip_gps,
             "移除 GPS 位置信息",
             self.prefs.include_metadata,
-        )
-        .on_hover_text(tr(
-            "移除 EXIF 中的 GPS 经纬度与海拔标签，同时完整保留相机、镜头与曝光参数。",
-        ));
+        );
         if self.prefs.include_metadata != prev_meta || self.prefs.strip_gps != prev_gps {
             if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
                 eprintln!(
@@ -733,27 +668,19 @@ impl Export {
             );
         }
 
-        let hint = if !self.prefs.include_metadata {
-            tr("已剥离全部 EXIF、GPS 与嵌入缩略图（仅保留色彩配置文件）。")
-        } else if self.prefs.strip_gps {
-            tr("隐私保护已开启：保留拍摄参数，彻底移除 GPS 与精修前旧缩略图。")
+        let border_y = if self.prefs.include_metadata && !self.prefs.strip_gps {
+            truncated_label(
+                ui,
+                ui.id().with("导出位置风险"),
+                rect(o, LABEL_W, 28., CTRL_W, 16.),
+                tr("原图中的 GPS 位置可能随照片导出。"),
+                FontId::proportional(11.),
+                p.warning,
+            );
+            54.
         } else {
-            tr("保留相机 EXIF 并自动清除旧缩略图；公开发布建议勾选移除 GPS。")
+            36.
         };
-        let hint_color = if !self.prefs.include_metadata || self.prefs.strip_gps {
-            p.success
-        } else {
-            p.subtle
-        };
-        truncate(
-            ui,
-            rect(o, LABEL_W, 28., CTRL_W, 16.),
-            hint,
-            FontId::proportional(11.),
-            hint_color,
-        );
-
-        let border_y = 54.;
         text(ui, o + vec2(0., border_y + 15.), "画框边距", 12.5, p.secondary);
         let mut bx = LABEL_W;
         for (label, pct, pw) in [
@@ -864,15 +791,10 @@ impl Export {
             }
             let logo_x = LABEL_W + input_w + 6. + op_w + 6.;
             let logo_lbl = if has_logo { "更换Logo" } else { "图片水印" };
-            if button(
-                ui,
-                rect(o, logo_x, detail_y, logo_w, 28.),
-                "image",
-                logo_lbl,
-                "",
-                Look::Box,
-            )
-            .clicked()
+            if Btn::new(logo_lbl)
+                .leading("image")
+                .show(ui, rect(o, logo_x, detail_y, logo_w, 28.), Look::Box)
+                .clicked()
             {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Image", &["png", "webp", "PNG", "WEBP"])
@@ -883,15 +805,9 @@ impl Export {
             }
             if has_logo {
                 let clear_x = logo_x + logo_w + 6.;
-                if button(
-                    ui,
-                    rect(o, clear_x, detail_y, clear_w, 28.),
-                    "",
-                    "清除",
-                    "清除图片水印",
-                    Look::Box,
-                )
-                .clicked()
+                if Btn::new("清除")
+                    .show(ui, rect(o, clear_x, detail_y, clear_w, 28.), Look::Box)
+                    .clicked()
                 {
                     self.prefs.watermark_image_path = None;
                 }
@@ -924,25 +840,16 @@ impl Export {
         if let Some(run) = &self.run {
             let overall = run.overall_progress();
             let headline = if run.cancel.is_cancelled() {
-                if is_en() {
-                    format!("Cancelling · {}", run.summary())
-                } else {
-                    format!("正在取消 · {}", run.summary())
-                }
-            } else if is_en() {
-                format!(
-                    "Progress {}/{} ({} failed)",
-                    run.finished, run.total, run.failed
-                )
+                format!("{} · {}", tr("正在取消"), run.summary())
             } else {
-                format!(
-                    "总进度 {}/{} 张（失败 {}）",
-                    run.finished, run.total, run.failed
+                tr_fmt(
+                    "总进度 {finished}/{total} 张（失败 {failed}）",
+                    &[("finished", &run.finished), ("total", &run.total), ("failed", &run.failed)],
                 )
             };
             let cancel_w = if is_en() { 76. } else { 63. };
             let label = rect(pos, 11., 9., CONTENT_W - cancel_w - 78., 18.);
-            truncate(ui, label, &headline, FontId::proportional(12.), p.text);
+            truncated_label(ui, ui.id().with("总进度"), label, &headline, FontId::proportional(12.), p.text);
             let percent = format!("{:.0}%", overall * 100.);
             ui.painter().text(
                 pos + vec2(CONTENT_W - cancel_w - 19., 18.),
@@ -980,45 +887,32 @@ impl Export {
                 p.accent,
             );
             let current = if !run.name.is_empty() {
-                if is_en() {
-                    format!(
-                        "Current ({}/{}): {} · {} {:.0}%",
-                        (run.finished + 1).min(run.total),
-                        run.total,
-                        run.name,
-                        tr(run.stage),
-                        run.progress * 100.
-                    )
-                } else {
-                    format!(
-                        "当前 ({}/{}): {} · {} {:.0}%",
-                        (run.finished + 1).min(run.total),
-                        run.total,
-                        run.name,
-                        run.stage,
-                        run.progress * 100.
-                    )
-                }
+                tr_fmt(
+                    "当前 ({index}/{total}): {name} · {stage} {progress}%",
+                    &[
+                        ("index", &(run.finished + 1).min(run.total)),
+                        ("total", &run.total),
+                        ("name", &run.name),
+                        ("stage", &tr(run.stage)),
+                        ("progress", &format_args!("{:.0}", run.progress * 100.)),
+                    ],
+                )
             } else {
                 tr("准备队列中…").into()
             };
             let cur_rect = rect(pos, 11., 45., CONTENT_W - 22., 16.);
-            truncate(ui, cur_rect, &current, FontId::proportional(11.), p.secondary);
-            ui.interact(cur_rect, ui.id().with("当前导出"), Sense::hover())
-                .on_hover_text(current);
+            truncated_label(ui, ui.id().with("当前导出"), cur_rect, &current, FontId::proportional(11.), p.secondary);
         } else {
-            let (glyph, tint) = if has_failures {
+            let (glyph, tint) = if has_failures || self.last_end == super::ExportEnd::Interrupted {
                 ("circle-alert", p.danger)
-            } else if self.last_cancelled {
+            } else if self.last_end == super::ExportEnd::Cancelled {
                 ("circle-x", p.warning)
             } else {
                 ("circle-check", p.success)
             };
             icon(ui, pos + vec2(20., 18.), glyph, 14., tint);
             let label = rect(pos, 32., 9., CONTENT_W - 44., 18.);
-            truncate(ui, label, &self.message, FontId::proportional(12.), p.text);
-            ui.interact(label, ui.id().with("导出结果"), Sense::hover())
-                .on_hover_text(&self.message);
+            truncated_label(ui, ui.id().with("导出结果"), label, &self.message, FontId::proportional(12.), p.text);
         }
 
         if has_failures {
@@ -1037,11 +931,10 @@ impl Export {
                         let line = format!("{} — {}", item.name, item.error);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&line).size(11.).color(p.danger),
+                                egui::RichText::new(line).size(11.).color(p.danger),
                             )
                             .truncate(),
-                        )
-                        .on_hover_text(line);
+                        );
                     }
                 });
         }
@@ -1067,11 +960,7 @@ impl Export {
                 .clicked()
             {
                 if let Err(e) = self.retry_failed(ui.ctx()) {
-                    self.message = if is_en() {
-                        format!("Retry failed · {e:#}")
-                    } else {
-                        format!("重试失败 · {e:#}")
-                    };
+                    self.message = format!("{} · {e:#}", tr("重试失败"));
                 }
             }
             right_edge -= retry_w + 6.;
@@ -1119,11 +1008,7 @@ impl Export {
         ui.painter().rect_filled(r, corners, p.inset);
         ui.painter()
             .hline(r.x_range(), r.top() + 0.5, (1., p.line_subtle));
-        let summary = if is_en() {
-            format!("{count} photo(s)")
-        } else {
-            format!("共 {count} 张")
-        };
+        let summary = tr_photos(count);
         let summary_rect = text(
             ui,
             r.left_center() + vec2(16., 0.),
@@ -1132,11 +1017,7 @@ impl Export {
             p.secondary,
         );
         ui.interact(summary_rect, ui.id().with("位置提示"), Sense::hover())
-            .on_hover_text(if is_en() {
-                format!("Output folder: {}", self.prefs.directory(photo).display())
-            } else {
-                format!("输出路径：{}", self.prefs.directory(photo).display())
-            });
+            .on_hover_text(format!("{}{}", tr("输出路径："), self.prefs.directory(photo).display()));
         let (back, submit) = if self.busy() {
             ("关闭", "加入队列")
         } else {
@@ -1147,13 +1028,7 @@ impl Export {
         let w = if is_en() { 70. } else { 64. };
         let cancel = rect(action.min, -8. - w, 0., w, 30.);
         let close = p.button(ui, cancel, back, false, style::R_SM, true).clicked();
-        let submit_resp = p
-            .button(ui, action, submit, true, style::R_SM, ready)
-            .on_hover_text(if is_en() {
-                format!("Export {count} photo(s)  Enter")
-            } else {
-                format!("导出 {count} 张照片  Enter")
-            });
+        let submit_resp = p.button(ui, action, submit, true, style::R_SM, ready);
         (close, submit_resp.clicked())
     }
 }

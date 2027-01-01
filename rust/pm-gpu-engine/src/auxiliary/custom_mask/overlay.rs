@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::uniforms::OverlayParams;
 use super::{
     pipeline::{buffer, entry, pipeline},
@@ -135,12 +136,9 @@ impl OverlayPass {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("custom overlay"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(output.width().div_ceil(8), output.height().div_ceil(8), 1);
+        compute::dispatch(
+            encoder, &self.pipeline, &group, Some("custom overlay"),
+            compute::groups_8x8([output.width(), output.height()]),
+        );
     }
 }

@@ -114,6 +114,8 @@ pub struct MakeupTilePlan {
     pub output_window: MakeupTileWindow,
     pub detect_radius: u32,
     pub feather_radius: u32,
+    /// Nominal main-pass footprint. Use source_window for physical reads,
+    /// including the upper bound on local UV-dependent iris sampling.
     pub main_negative: u32,
     pub main_positive: u32,
     pub dispatches: u32,
@@ -142,22 +144,17 @@ impl MakeupTilePlan {
         };
         let light = params.eyelight.active();
         let active = !params.is_identity() && (has_coverage || light);
-        let bright = active && params.eye_bright > 0.;
-        let size = domain.full_canvas[0].min(domain.full_canvas[1]) as f32;
-        // WGSL round is ties-to-even, including the 240 scale transitions.
         // Catchlights are sampled from the per-eye sidecar bank: no detection/feather halo.
         let (feather_radius, detect_radius) = (0, 0);
-        let red = if active { params.eye_red_radius(domain.full_canvas) } else { 0 };
-        let radius = (size / 360.).clamp(1.5, 8.);
-        let main_negative = red.max(if bright { radius.ceil() as u32 } else { 0 });
-        // pixel_bilinear unconditionally fetches b+1 even at integral centers.
-        let main_positive = red.max(if bright { radius.floor() as u32 + 1 } else { u32::from(light) });
+        let sampling = if active { params.eye_sampling(domain.full_canvas) } else { Default::default() };
+        let [main_negative, main_positive] = sampling.nominal;
+        let [read_negative, read_positive] = sampling.required;
         let horizontal_window =
             output_window.expand([0, feather_radius], [0, feather_radius], domain.full_canvas);
         let detect_window =
             horizontal_window.expand([feather_radius, 0], [feather_radius, 0], domain.full_canvas);
         let source_window = output_window
-            .expand([main_negative; 2], [main_positive; 2], domain.full_canvas)
+            .expand([read_negative; 2], [read_positive; 2], domain.full_canvas)
             .union(detect_window.expand(
                 [detect_radius; 2],
                 [detect_radius; 2],

@@ -3,6 +3,7 @@ use super::{
     uniform::Uniform,
     CropPlan, GpuImage,
 };
+use crate::passes::compute;
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
 
@@ -10,18 +11,16 @@ pub const SHADER_COMPONENTS: &[&str] = &[
     "aux_ai_region_crop.wgsl",
     "aux_ai_region_prepare.wgsl",
     "aux_ai_region_scores.wgsl",
-    "aux_ai_region_body.wgsl",
     "aux_ai_region_lama.wgsl",
     "aux_ai_region_body_prepare.wgsl",
     "aux_ai_region_body_native.wgsl",
 ];
 /// Complete standalone production bundles, never fragments or test substitutions.
-pub fn shader_sources() -> [&'static str; 7] {
+pub fn shader_sources() -> [&'static str; SHADER_COMPONENTS.len()] {
     [
         include_str!("../../shaders/aux_ai_region_crop.wgsl"),
         include_str!("../../shaders/aux_ai_region_prepare.wgsl"),
         include_str!("../../shaders/aux_ai_region_scores.wgsl"),
-        include_str!("../../shaders/aux_ai_region_body.wgsl"),
         include_str!("../../shaders/aux_ai_region_lama.wgsl"),
         include_str!("../../shaders/aux_ai_region_body_prepare.wgsl"),
         include_str!("../../shaders/aux_ai_region_body_native.wgsl"),
@@ -29,22 +28,6 @@ pub fn shader_sources() -> [&'static str; 7] {
 }
 pub(super) struct Kernel(wgpu::ComputePipeline);
 impl Kernel {
-    fn new(device: &wgpu::Device, source: &'static str, entry: &str, cache: Option<&wgpu::PipelineCache>) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("independent AI region"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        Self(
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            }),
-        )
-    }
     pub fn encode(
         &self,
         device: &wgpu::Device,
@@ -59,18 +42,13 @@ impl Kernel {
                 resource: b.as_entire_binding(),
             })
             .collect();
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("AI caller-budgeted bindings"),
-            layout: &self.0.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("AI region"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.0);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+        let group = compute::bind_group(
+            device,
+            &self.0,
+            Some("AI caller-budgeted bindings"),
+            &entries,
+        );
+        compute::dispatch(encoder, &self.0, &group, Some("AI region"), groups);
     }
 }
 /// Pipeline-only state: no source cache, sessions, or hidden image allocations.
@@ -82,9 +60,6 @@ pub struct AiRegionPass {
     pub(super) finite: Kernel,
     pub(super) argmax: Kernel,
     pub(super) semantic: Kernel,
-    pub(super) chroma: Kernel,
-    pub(super) morphology: Kernel,
-    pub(super) resample: Kernel,
     pub(super) lama: Kernel,
     pub(super) body_chroma: Kernel,
     pub(super) body_semantic: Kernel,
@@ -96,22 +71,29 @@ impl AiRegionPass {
     }
 
     pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
-        let s = shader_sources();
+        let [crop, prepare, scores, lama, body_prepare, body_native] =
+            shader_sources().map(|source| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("independent AI region"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+            });
+        let kernel = |module: &wgpu::ShaderModule, entry: &str| {
+            let pipeline = compute::entry_pipeline(device, module, entry, cache);
+            Kernel(pipeline)
+        };
         Self {
-            crop: Kernel::new(device, s[0], "main", cache),
-            prepare: Kernel::new(device, s[1], "main", cache),
-            body_vertical: Kernel::new(device, s[5], "vertical_sample", cache),
-            body_horizontal: Kernel::new(device, s[5], "horizontal_sample", cache),
-            finite: Kernel::new(device, s[2], "finite_copy", cache),
-            argmax: Kernel::new(device, s[2], "argmax", cache),
-            semantic: Kernel::new(device, s[2], "semantic", cache),
-            chroma: Kernel::new(device, s[3], "chroma_reference", cache),
-            morphology: Kernel::new(device, s[3], "morphology", cache),
-            resample: Kernel::new(device, s[3], "resample", cache),
-            lama: Kernel::new(device, s[4], "main", cache),
-            body_chroma: Kernel::new(device, s[6], "body_chroma", cache),
-            body_semantic: Kernel::new(device, s[6], "body_semantic", cache),
-            body_finish: Kernel::new(device, s[6], "body_finish", cache),
+            crop: kernel(&crop, "main"),
+            prepare: kernel(&prepare, "main"),
+            body_vertical: kernel(&body_prepare, "vertical_sample"),
+            body_horizontal: kernel(&body_prepare, "horizontal_sample"),
+            finite: kernel(&scores, "finite_copy"),
+            argmax: kernel(&scores, "argmax"),
+            semantic: kernel(&scores, "semantic"),
+            lama: kernel(&lama, "main"),
+            body_chroma: kernel(&body_native, "body_chroma"),
+            body_semantic: kernel(&body_native, "body_semantic"),
+            body_finish: kernel(&body_native, "body_finish"),
         }
     }
     pub fn crop(
@@ -166,7 +148,7 @@ pub(super) fn check_buffer(buffer: &wgpu::Buffer, bytes: u64) -> Result<()> {
     Ok(())
 }
 pub(super) fn groups(w: u32, h: u32) -> [u32; 3] {
-    [w.div_ceil(8), h.div_ceil(8), 1]
+    compute::groups_8x8([w, h])
 }
 pub(super) fn upload_uniform(device: &wgpu::Device, u: &Uniform) -> wgpu::Buffer {
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

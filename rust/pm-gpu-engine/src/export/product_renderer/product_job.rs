@@ -177,7 +177,9 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let prepared=S1S2Factory::for_precision(ctx,pool,ledger.clone(),s1_format,s2_format)?.prepare_with_optical(pool,original.as_mut(),params.geometry,mip,job.plan(),prepared_revision,
             &guide,&tone_statistics,params.denoise,warp_window,person_window,optical_window,local.as_ref().filter(|_|local_dehaze),repair_canvas(),directory,ledger.clone(),snapshot,current)?;
         let requires_moisture=composition.operations().iter().any(|o|matches!(o,Operation::Moisture {..}));
-        let mut face_reader=face.reader(source_id);
+        // Only S3 consumes this window reader. Leave S4/S6 and their original
+        // skin statistics/owner selection on the untouched face bank.
+        let mut face_reader=face.reader(source_id).with_face_exclusion(sidecars.face_skin_exclusion())?;
         let mut hlf_reader=if composition.uses_hlf_mask() {hlf_bank.as_ref().map(|b|b.reader(source_id))} else {None};
         let mut semantic_reader=semantics.as_ref().map(|s|s.reader(source_id));
         let rectangles=repair.as_ref().map(|r|r.bundle.header.patches.iter().map(|p|p.source_rect).collect::<Vec<_>>()).unwrap_or_default();
@@ -197,7 +199,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
             provider_hash:pins.provider,model_hash:pins.model,shader_hash:pins.shader});
         let epoch=StreamEpoch {prepared:prepared_epoch,source:prepared.scene.descriptor(),face_body:SourceReader::descriptor(&face_reader),hlf_mask:hlf_reader.as_ref().map(SourceReader::descriptor),fields:prepared.source_fields.descriptor(),
             occupancy:occupancy.descriptor,semantics:semantic_reader.as_ref().map(SemanticReader::descriptor),statistics:statistics_key,pins,params_bits:StreamEpoch::parameter_bits(&portrait.beauty),
-            output_revision:fingerprint(&(prepared_revision,composition.skin_revision,"S3-complete-output-f32")).max(1),moisture};
+            output_revision:StreamEpoch::composition_revision(prepared_revision, composition.skin_revision),moisture};
         let edge=job.plan().tiles().next().unwrap().region.extent.width.min(512);
         let plan=PortraitStreamPlan::new(composition,epoch,edge)?;
         let mut candidate=prepared.run_portrait(ctx,pool,&plan,&mut face_reader,hlf_reader.as_mut().map(|r|r as &mut dyn crate::export::moisture_consumer::VerifiedReader),&mut occupancy,

@@ -14,7 +14,7 @@
 //!   until the next call on the same handle.
 
 use std::ffi::{c_char, CStr, CString};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::{
@@ -35,25 +35,49 @@ struct SourceBox {
     decoded: Arc<DecodedImage>,
 }
 
-unsafe impl Send for EngineBox {}
-unsafe impl Send for SourceBox {}
-
-fn store_error(boxed: &mut EngineBox, error: anyhow::Error) -> *const c_char {
-    let message =
-        CString::new(format!("{error:#}")).unwrap_or_else(|_| CString::new("error").unwrap());
-    let ptr = message.as_ptr();
-    boxed.last_error = Some(message);
-    ptr
-}
-
 use crate::parameter_document::{merge_json, normalized_params_json, typed_params};
 
-macro_rules! engine_mut {
-    ($handle:expr) => {
-        &mut *(($handle as *mut EngineBox)
-            .as_mut()
-            .expect("null engine handle"))
-    };
+/// A non-null handle must come from pm_engine_create and be exclusively
+/// borrowed for the duration of this call. It must never escape the entry point.
+unsafe fn engine_mut<'a>(handle: *mut PmEngine) -> Option<&'a mut EngineBox> {
+    unsafe { handle.cast::<EngineBox>().as_mut() }
+}
+
+impl EngineBox {
+    fn store_error(&mut self, error: anyhow::Error) {
+        let message = CString::new(format!("{error:#}"))
+            .unwrap_or_else(|_| c"error".to_owned());
+        self.last_error = Some(message);
+    }
+
+    /// Legacy sidecar and source operations retain the previous error on success.
+    fn backend_status(&mut self, result: anyhow::Result<()>) -> i32 {
+        match result {
+            Ok(()) => 0,
+            Err(error) => {
+                self.store_error(error);
+                -1
+            }
+        }
+    }
+
+    /// Parameter setters and successful render transactions clear stale errors.
+    fn document_result<T>(&mut self, result: anyhow::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.last_error = None;
+                Some(value)
+            }
+            Err(error) => {
+                self.store_error(error);
+                None
+            }
+        }
+    }
+
+    fn document_status<T>(&mut self, result: anyhow::Result<T>) -> i32 {
+        if self.document_result(result).is_some() { 0 } else { -1 }
+    }
 }
 
 mod params;

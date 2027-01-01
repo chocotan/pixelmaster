@@ -1,3 +1,4 @@
+use crate::shortcuts::CommandId as Cmd;
 mod histogram;
 pub(crate) use histogram::HistogramBins;
 
@@ -660,35 +661,27 @@ impl Canvas {
     }
 
     pub fn compare_controls(&mut self, ui: &mut egui::Ui, r: Rect) {
-        use crate::widgets::{button, button_with_id, Look};
+        use crate::widgets::{Btn, Look};
         let split = r.with_max_x(r.center().x - 2.);
         let original = r.with_min_x(r.center().x + 2.);
-        if button(
-            ui,
-            split,
-            "columns-2",
-            "分屏",
-            "分屏对比 (Y) · 拖动分隔线，双击居中",
-            if self.split {
-                Look::Active
-            } else {
-                Look::Flat
-            },
-        )
-        .clicked()
+        if Btn::new("分屏")
+            .leading("columns-2")
+            .hint(&Cmd::Split.hint(crate::i18n::tr("拖动分隔线，双击居中")))
+            .show(
+                ui,
+                split,
+                if self.split { Look::Active } else { Look::Flat },
+            )
+            .clicked()
         {
             self.split = !self.split;
         }
         let held = self.original && ui.input(|i| i.pointer.primary_down());
-        let response = button_with_id(
-            ui,
-            ui.id().with("hold-original"),
-            original,
-            "eye",
-            "原图",
-            "按住鼠标或反斜杠 (\\) 对比原图",
-            if held { Look::Active } else { Look::Flat },
-        );
+        let response = Btn::new("原图")
+            .leading("eye")
+            .id(ui.id().with("hold-original"))
+            .hint(&Cmd::CompareOriginal.hint(crate::i18n::tr("按住对比原图")))
+            .show(ui, original, if held { Look::Active } else { Look::Flat });
         let down = (self.original || response.is_pointer_button_down_on())
             && ui.is_enabled()
             && ui.input(|i| i.focused && i.pointer.primary_down());
@@ -699,21 +692,20 @@ impl Canvas {
     }
 
     pub fn zoom_controls(&mut self, ui: &mut egui::Ui, r: Rect) {
-        use crate::widgets::{button, button_with_id, Look};
+        use crate::widgets::{Btn, Look};
         let fit = r.with_max_x(r.left() + 26.);
-        if button(
-            ui,
-            fit,
-            "scan",
-            "",
-            "适应窗口 · Ctrl + 0",
-            if self.zoom.is_none() {
-                Look::Active
-            } else {
-                Look::Flat
-            },
-        )
-        .clicked()
+        if Btn::icon("scan", "适应窗口")
+            .hint(&Cmd::Fit.hint(crate::i18n::tr("适应窗口")))
+            .show(
+                ui,
+                fit,
+                if self.zoom.is_none() {
+                    Look::Active
+                } else {
+                    Look::Flat
+                },
+            )
+            .clicked()
         {
             self.fit();
         }
@@ -722,15 +714,18 @@ impl Canvas {
             egui::pos2(fit.right() + 42., r.bottom()),
         );
         let at_100 = self.zoom.is_some() && (self.scale - 1.0).abs() < 0.01;
-        if button(
-            ui,
-            one_to_one,
-            "",
-            "1:1",
-            "实际像素 100% / 切换适应窗口 · Ctrl + 1",
-            if at_100 { Look::Active } else { Look::Flat },
-        )
-        .clicked()
+        if Btn::new("1:1")
+            .hint(&if at_100 {
+                Cmd::Fit.hint(crate::i18n::tr("适应窗口"))
+            } else {
+                Cmd::ActualSize.hint("100%")
+            })
+            .show(
+                ui,
+                one_to_one,
+                if at_100 { Look::Active } else { Look::Flat },
+            )
+            .clicked()
         {
             if at_100 {
                 self.fit();
@@ -740,16 +735,21 @@ impl Canvas {
         }
         let scale = r.with_min_x(one_to_one.right() + 2.).with_max_x(r.right() - 28.);
         let keep_btn = Rect::from_min_max(egui::pos2(r.right() - 26., r.top()), r.right_bottom());
-        if button(
-            ui,
-            keep_btn,
-            if self.keep_view_on_switch { "lock" } else { "lock-open" },
-            "",
+        if Btn::icon(
+            if self.keep_view_on_switch {
+                "lock"
+            } else {
+                "lock-open"
+            },
             if self.keep_view_on_switch {
                 "切图保持缩放位置：已开启（点击关闭）"
             } else {
                 "切图保持缩放位置：已关闭（点击开启，便于连拍对比对焦）"
             },
+        )
+        .show(
+            ui,
+            keep_btn,
             if self.keep_view_on_switch {
                 Look::Active
             } else {
@@ -761,15 +761,10 @@ impl Canvas {
             self.keep_view_on_switch = !self.keep_view_on_switch;
         }
         let label = format!("{:.0}%   ", self.scale * 100.);
-        let zoom = button_with_id(
-            ui,
-            ui.id().with("zoom-button"),
-            scale,
-            "",
-            &label,
-            "选择缩放比例 · Ctrl + 0/1/2",
-            Look::Flat,
-        );
+        let zoom = Btn::new(&label)
+            .id(ui.id().with("zoom-button"))
+            .hint("选择缩放比例")
+            .show(ui, scale, Look::Flat);
         let p = Palette::get(ui.ctx());
         let chevron_color = if ui.is_enabled() {
             p.secondary
@@ -796,14 +791,14 @@ impl Canvas {
                 p.popup(ui);
                 ui.set_min_width(146.);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                if zoom_menu_row(ui, p, "适应窗口", Some("Ctrl+0"), self.zoom.is_none()) {
+                if zoom_menu_row(ui, p, "适应窗口", Some(Cmd::Fit), self.zoom.is_none()) {
                     self.fit();
                 }
                 for pct in [25, 50, 75, 100, 150, 200, 400] {
                     let s = pct as f32 / 100.;
                     let shortcut = match pct {
-                        100 => Some("Ctrl+1"),
-                        200 => Some("Ctrl+2"),
+                        100 => Some(Cmd::ActualSize),
+                        200 => Some(Cmd::DoubleSize),
                         _ => None,
                     };
                     let lbl = format!("{pct}%");
@@ -1308,7 +1303,7 @@ fn zoom_menu_row(
     ui: &mut egui::Ui,
     p: Palette,
     label: &str,
-    shortcut: Option<&str>,
+    shortcut: Option<Cmd>,
     selected: bool,
 ) -> bool {
     let width = ui.available_width().max(146.);
@@ -1340,7 +1335,7 @@ fn zoom_menu_row(
         ui.painter().text(
             rect.right_center() - egui::vec2(10., 0.),
             egui::Align2::RIGHT_CENTER,
-            sc.replace("Ctrl", crate::style::COMMAND_KEY),
+            sc.label(),
             egui::FontId::proportional(11.),
             p.subtle,
         );

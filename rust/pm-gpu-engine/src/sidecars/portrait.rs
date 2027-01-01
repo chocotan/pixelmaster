@@ -8,7 +8,7 @@ use crate::{
     graph::node::fingerprint,
     passes::{beauty_makeup::FacePose, s0_source_pyramid::SourcePyramid},
     texture_pool::TexturePool,
-    uniforms::skin::{ActiveFace, SkinToneStats},
+    uniforms::skin::ActiveFace,
     GpuContext, Inner, WgpuRenderEngine,
 };
 use anyhow::{anyhow, ensure, Result};
@@ -34,6 +34,8 @@ pub(super) struct HlfSidecar {
 #[derive(Default)]
 pub(super) struct PortraitStore {
     face: Option<MaskSlot>,
+    /// Additional one-channel coverage consumed only by the S3 face mask.
+    face_skin_exclusion: Option<std::sync::Arc<[u8]>>,
     skin_texture: Option<std::sync::Arc<SkinTextureBank>>,
     has_skin: bool,
     has_coverage: bool,
@@ -51,7 +53,6 @@ pub(crate) struct PortraitFrame {
     face_metadata: MaskMetadata,
     semantics: Option<(wgpu::Buffer, MaskMetadata, u64)>,
     pub active_face: ActiveFace,
-    pub statistics: Option<SkinToneStats>,
     pub statistics_key: crate::passes::portrait_beauty::statistics::StatisticsKey,
     pub beauty_statistics: Option<std::sync::Arc<crate::passes::portrait_beauty::statistics::PortraitStatistics>>,
     pub mask_revision: u64,
@@ -117,11 +118,12 @@ impl PortraitStore {
         }
     }
 }
-pub(crate) struct PreparedRawAnalysis {
-    analysis: Option<Analysis>,
-    source_mip: Option<SourceMip>,
-}
+/// RAW analysis is lazy. Only an accepted source invalidates the previous cache.
+pub(crate) struct PreparedRawAnalysis;
 impl SidecarStore {
+    pub(crate) fn face_skin_exclusion(&self) -> Option<std::sync::Arc<[u8]>> {
+        self.portrait.face_skin_exclusion.clone()
+    }
     pub(crate) fn export_mask_banks(&self) -> (Option<(MaskMetadata, std::sync::Arc<[u8]>)>, (MaskMetadata, std::sync::Arc<[u8]>)) {
         (self.portrait.face.as_ref().map(|m| (m.metadata, m.host.clone())),
             (self.ai.metadata, self.ai.host.clone()))
@@ -168,8 +170,10 @@ impl SidecarStore {
             crate::passes::warp_build::WarpContent::Anchors(a)=>a.rows().len()as u64*16});
         let regions = std::mem::size_of_val(self.warp.slot.subject_regions().cells()) as u64;
         analysis+warp+regions+self.person.retained_host_bytes()+self.color.retained_host_bytes()
-            +self.optical.retained_host_bytes()
+            +self.optical.retained_host_bytes()+self.relight.retained_host_bytes()
+            +self.custom_rasters.retained_host_bytes()
             +self.portrait.skin_texture.as_ref().map_or(0, |bank| bank.bytes())
+            +self.portrait.face_skin_exclusion.as_ref().map_or(0, |m| m.len() as u64)
             +self.portrait.hlf.as_ref().map_or(0,|h|h.host.len() as u64)
             +self.custom.as_ref().map_or(0,|c|c.retained_host_bytes(&source.host))
             +self.repair.automatic.iter().map(|(_,p,_)|p.len()as u64).sum::<u64>()
@@ -177,17 +181,18 @@ impl SidecarStore {
     pub(crate) fn export_person_host_bytes(&self)->u64 {self.person.current_host_bytes(&self.warp.slot)}
     pub(crate) fn raw_publication_revision(&self)->u64 {
         fingerprint(&(self.revision(),self.portrait.revision,self.portrait.skin_texture.as_ref().map(|b| b.revision),self.warp.slot.revision(),
-            self.optical.revision(),self.repair.revision,self.repair.strength.to_bits()))
+            self.optical.revision(),self.repair.revision(),self.repair.strength.to_bits()))
     }
     pub(crate) fn prepare_raw_analysis(&mut self, _source:&SourcePyramid)->Result<PreparedRawAnalysis> {
         // Defer portrait statistics/pose recomputation until a frame actually activates S3/S4/S6
         // (`SidecarStore::portrait`), avoiding 13-29ms CPU stalls on pure RAW denoise/reset replays.
-        Ok(PreparedRawAnalysis { analysis: None, source_mip: None })
+        Ok(PreparedRawAnalysis)
     }
-    pub(crate) fn accept_raw_analysis(&mut self, candidate:PreparedRawAnalysis) {
-        self.portrait.analysis=candidate.analysis;
-        self.portrait.source_mip=candidate.source_mip;
+    pub(crate) fn accept_raw_analysis(&mut self, _: PreparedRawAnalysis) {
+        self.portrait.analysis = None;
+        self.portrait.source_mip = None;
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_face(
         &mut self,
         ctx: &GpuContext,
@@ -196,6 +201,7 @@ impl SidecarStore {
         metadata: MaskMetadata,
         rgba: &[u8],
         active_face: ActiveFace,
+        exclusion: Option<&[u8]>,
     ) -> Result<()> {
         ensure!(
             self.source.is_some(),
@@ -209,26 +215,27 @@ impl SidecarStore {
             !matches!(active_face, ActiveFace::Index(i) if i >= PERSON_SLOTS as u32),
             "activeFace index outside person slot range"
         );
-        let revision = self
-            .portrait
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("portrait revision exhausted"))?;
+        let revision = super::publisher::next_revision(self.portrait.revision, "portrait")?;
         let mut face = MaskSlot::candidate(metadata, rgba, false)?;
+        ensure!(exclusion.is_none_or(|m| m.len() == face.host.len() / 4),
+            "S3 face skin exclusion must match the selected face mask extent");
         let old = self.gpu_bytes();
         let required = face.upload_bytes(ctx)?;
         let reclaim = reclaim_plan(pool, Some(cache), old,
             required + self.pending_mask_bytes() - self.portrait.pending_mask_bytes())?;
+        let has_skin = face.host.chunks_exact(4).any(|p| p[0].max(p[2]) > 0 && p[1] < 255);
+        let has_coverage = face.host.iter().any(|v| *v > 0);
         if reclaim == 0 {
             face.gpu = Some(upload_candidates(ctx, pool, old, &[&face])?.remove(0));
         } else {
             ctx.check()?;
+            ctx.check_cancellation()?;
         }
-        let has_skin = face.host.chunks_exact(4).any(|p| p[0].max(p[2]) > 0 && p[1] < 255);
-        let has_coverage = face.host.iter().any(|v| *v > 0);
+        super::publisher::settle(pool, old, self.portrait.bytes(), face.bytes())?;
         let hlf_revision = self.portrait.hlf_revision;
         self.portrait = PortraitStore {
             face: Some(face),
+            face_skin_exclusion: exclusion.map(std::sync::Arc::from),
             skin_texture: None,
             has_skin,
             has_coverage,
@@ -240,7 +247,6 @@ impl SidecarStore {
             source_mip: self.portrait.source_mip.take(),
             beauty: Default::default(),
         };
-        pool.reserve_sidecars(self.gpu_bytes())?;
         reclaim_committed(Some(cache), pool, reclaim);
         Ok(())
     }
@@ -272,21 +278,36 @@ impl SidecarStore {
                 && (body_planned || per_kind(HlfRegionKind::Body) == 0),
             "HLF regions exceed slot limit, contain invalid coordinates, or Body regions lack a body plane"
         );
-        let revision = self
-            .portrait
-            .hlf_revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("face HLF revision exhausted"))?;
+        let revision = super::publisher::next_revision(self.portrait.hlf_revision, "face HLF")?;
+        // The public atlas reserves A. Only the internal face plane stores the
+        // removed coverage there, so HLF can measure the original skin mean.
+        let mut host = std::sync::Arc::<[u8]>::from(rgba);
+        if body_planned {
+            let face_bytes = rgba.len() / 2;
+            let face = &mut std::sync::Arc::get_mut(&mut host).unwrap()[..face_bytes];
+            if let Some(exclusion) = self.portrait.face_skin_exclusion.as_deref() {
+                ensure!(exclusion.len() == face_bytes / 4
+                    && self.portrait.face.as_ref().is_some_and(|f| f.metadata.width == metadata.width),
+                    "HLF face exclusion extent mismatch");
+                pm_render_contract::semantics::attenuate_face_skin(face, exclusion);
+            }
+            for (dst, src) in face.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+                dst[3] = src[0] - dst[0];
+            }
+        }
+        let replaced = self.portrait.beauty.hlf_mask.as_ref().map_or(0, |(_, t)| {
+            u64::from(t.width()) * u64::from(t.height()) * 4
+        });
+        super::publisher::settle(pool, self.gpu_bytes(), replaced, 0)?;
         self.portrait.hlf_revision = revision;
         self.portrait.beauty.hlf_mask = None;
         self.portrait.hlf = Some(HlfSidecar {
             metadata,
-            host: std::sync::Arc::from(rgba),
+            host,
             regions: std::sync::Arc::from(regions),
             revision,
             body_planned,
         });
-        pool.reserve_sidecars(self.gpu_bytes())?;
         Ok(())
     }
     pub fn portrait(
@@ -322,7 +343,6 @@ impl SidecarStore {
             if need_ai {
                 self.ai.gpu = uploaded.next();
             }
-            pool.reserve_sidecars(self.gpu_bytes())?;
         }
         let face = self.portrait.face.as_ref().unwrap();
         let has_skin = self.portrait.has_skin;
@@ -334,7 +354,6 @@ impl SidecarStore {
                 (self.ai.packed().buffer.clone(), self.ai.metadata, self.ai.host.len() as u64)
             }),
             active_face,
-            statistics: analysis.statistics,
             statistics_key: analysis.statistics_key,
             beauty_statistics: analysis.beauty_statistics,
             mask_revision: self.portrait.revision,
@@ -361,6 +380,16 @@ impl WgpuRenderEngine {
         rgba: &[u8],
         active_face: ActiveFace,
     ) -> Result<()> {
+        self.set_selected_face_mask_with_exclusion(width, height, rgba, active_face, None)
+    }
+    pub fn set_selected_face_mask_with_exclusion(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        active_face: ActiveFace,
+        exclusion: Option<&[u8]>,
+    ) -> Result<()> {
         self.context.check()?;
         let mut inner = self
             .inner
@@ -378,6 +407,7 @@ impl WgpuRenderEngine {
             },
             rgba,
             active_face,
+            exclusion,
         )?;
         Ok(())
     }

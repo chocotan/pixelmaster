@@ -1,3 +1,4 @@
+use crate::passes::compute;
 use super::actual_shader_sources_with_arithmetic;
 use crate::passes::portrait_beauty::NativeArithmetic;
 use crate::{
@@ -66,16 +67,7 @@ impl DominantGpu {
                     source: wgpu::ShaderSource::Wgsl(source.into()),
                 })
             });
-            let pipeline = |module: &wgpu::ShaderModule, entry| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: None,
-                    module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache,
-                })
-            };
+            let pipeline = |module: &wgpu::ShaderModule, entry| compute::entry_pipeline(device, module, entry, cache);
             Ok(Self {
                 coordinates: pipeline(&modules[0], "coordinate_points"),
                 rows: pipeline(&modules[1], "dominant_rows"),
@@ -107,10 +99,8 @@ impl DominantGpu {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.coordinates.get_bind_group_layout(0),
-                entries: &[
+            let bind = compute::bind_group(
+                &ctx.device, &self.coordinates, None, &[
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: points.as_entire_binding(),
@@ -120,14 +110,9 @@ impl DominantGpu {
                         resource: u.as_entire_binding(),
                     },
                 ],
-            });
+            );
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.coordinates);
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(12, 12, 1);
-            }
+            compute::dispatch(&mut encoder, &self.coordinates, &bind, None, [12, 12, 1]);
             encoder.copy_buffer_to_buffer(&points, 0, &mapped, 0, 1152);
             check()?;
             ctx.queue.submit(Some(encoder.finish()));
@@ -207,20 +192,12 @@ impl DominantGpu {
                 binding,
                 resource: wgpu::BindingResource::TextureView(&views[i]),
             });
-            let entries = entries.to_vec();
-            let row_bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.rows.get_bind_group_layout(0),
-                entries: &entries,
+            let row_bind = compute::bind_group(&ctx.device, &self.rows, None, &entries);
+            let finish_entries = [(5, 2), (10, 3)].map(|(binding, i)| wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::TextureView(&views[i]),
             });
-            let finish_bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.finish.get_bind_group_layout(0),
-                entries: &[(5, 2), (10, 3)].map(|(binding, i)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: wgpu::BindingResource::TextureView(&views[i]),
-                }),
-            });
+            let finish_bind = compute::bind_group(&ctx.device, &self.finish, None, &finish_entries);
             let mapped = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("32B dominant padded readback"),
                 size: 256,
@@ -232,12 +209,7 @@ impl DominantGpu {
             {
                 check()?;
                 let mut encoder = ctx.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = encoder.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, bind, &[]);
-                    pass.dispatch_workgroups(2, height, 1);
-                }
+                compute::dispatch(&mut encoder, pipeline, bind, None, [2, height, 1]);
                 if height == 1 {
                     encoder.copy_texture_to_buffer(
                         images[3].texture.as_image_copy(),

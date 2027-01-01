@@ -19,38 +19,6 @@ fn masks() -> (Vec<u8>, Vec<u8>) {
     }}
     (face, bank)
 }
-pub fn source(root: &Path, kind: &str, out: &Path) -> Result<DecodedImage> {
-    let asset = if kind == "raw-derived" {
-        root.join("ml/qa/wgpu-phase3/raw-publication/alpha-fix/attempt9/camera/camera-amount-0-neutral.source.f16")
-    } else { root.join("website/assets/demo-before.jpg") };
-    let mut decoded = if kind == "raw-derived" {
-        DecodedImage { width: 257, height: 127, pixels_f16: fs::read(&asset)?,
-            encoding: crate::SourceEncoding::LinearSrgb, as_shot_wb: None,
-            format: "existing real-camera RAW-derived F16".into(), exif: Default::default(), optical: None }
-    } else {
-        crate::decode_file(&asset)?
-    };
-    fs::write(out.join(format!("{kind}.decoded-source.f16")), &decoded.pixels_f16)?;
-    let origin = if kind == "raw-derived" { [31, 17] } else { [260, 270] };
-    let mut crop = Vec::new();
-    for y in origin[1]..origin[1] + H {
-        let offset = (y * decoded.width + origin[0]) as usize * 8;
-        crop.extend_from_slice(&decoded.pixels_f16[offset..offset + W as usize * 8]);
-    }
-    if kind == "transparency" {
-        for (i, p) in crop.chunks_exact_mut(8).enumerate() {
-            p[6..8].copy_from_slice(&half::f16::from_f32([0., 0.2, 0.5, 1.][i % 4]).to_le_bytes());
-        }
-    }
-    fs::write(out.join(format!("{kind}.source-crop.json")), serde_json::to_vec_pretty(&json!({
-        "asset":asset,"assetSha256":hash(&fs::read(&asset)?),
-        "origin": origin, "extent": [W,H], "operation": "byte crop only; no CPU filter/resample/render",
-        "fullExtent": [decoded.width, decoded.height], "fullF16Sha256": hash(&decoded.pixels_f16),
-        "cropSha256": hash(&crop), "encoding": decoded.encoding,
-    }))?)?;
-    decoded.width = W; decoded.height = H; decoded.pixels_f16 = crop;
-    Ok(decoded)
-}
 fn warp(mode: usize) -> Vec<f32> {
     (0..13).flat_map(|y| (0..17).flat_map(move |x|
         if mode == 11 { [(x as f32 - 8.) * 0.05, (y as f32 - 6.) * -0.04] } else { [0.; 2] })).collect()

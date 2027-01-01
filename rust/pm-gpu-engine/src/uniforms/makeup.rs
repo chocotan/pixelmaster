@@ -2,8 +2,24 @@
 pub use super::skin::ActiveFace;
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
-use pm_render_contract::eye_highlight::EYE_HIGHLIGHT_MAX_EYES;
+use pm_render_contract::eye_highlight::{
+    iris_sharpen_radius, EYE_HIGHLIGHT_MAX_EYES, IRIS_SHARPEN_MAX_PX,
+};
 use pm_render_contract::semantics::LocalToneSemantic;
+
+/// Negative and positive offsets from an output pixel, before canvas clipping.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EyeSampling {
+    /// Nominal S6 footprint at the full-canvas fallback scale.
+    pub nominal: [u32; 2],
+    /// Source texels required before S1 has produced the local UV differences.
+    pub required: [u32; 2],
+}
+
+fn iris_taps(radius: f32) -> [u32; 2] {
+    // pixel_bilinear reads floor(x) and floor(x)+1 even at integral taps.
+    [radius.ceil() as u32, radius.floor() as u32 + 1]
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MakeupParams {
@@ -89,6 +105,23 @@ impl MakeupParams {
         }
         (canvas[0].min(canvas[1]) as f32 / 240.).round_ties_even().clamp(2., 12.) as u32
     }
+    pub(crate) fn eye_sampling(&self, canvas: [u32; 2]) -> EyeSampling {
+        let red = self.eye_red_radius(canvas);
+        let base = [red, red.max(u32::from(self.eyelight.active()))];
+        if self.eye_bright <= 0.0 {
+            return EyeSampling { nominal: base, required: base };
+        }
+        let fallback = iris_sharpen_radius(canvas[0].min(canvas[1]) as f32);
+        let nominal = iris_taps(fallback).map(|r| r.max(red));
+        // A crop or warp can raise min(1/du, 1/dv) above the canvas minimum.
+        // The iris loop alone reads these neighbours; catchlights use the bank.
+        let required = if self.eye_pupil > 0.0 {
+            iris_taps(IRIS_SHARPEN_MAX_PX).map(|r| r.max(red))
+        } else {
+            base
+        };
+        EyeSampling { nominal, required }
+    }
     pub fn needs_semantics(&self) -> bool {
         // A landmark-only iris mesh can render without parsing. Passive eye-bright
         // and tooth-whitening defaults inherit their parent's activation.
@@ -117,7 +150,13 @@ impl MakeupParams {
         let mut bytes = bytemuck::bytes_of(&self.pack()).to_vec();
         let e = self.eyelight;
         if e.active() {
-            bytes.extend_from_slice(bytemuck::cast_slice(&[e.amount, e.gains[0], e.gains[1], e.rotation, e.offset[0], e.offset[1]]));
+            bytes.extend_from_slice(bytemuck::cast_slice(&[e.amount, e.gains[0], e.gains[1]]));
+            for pose in e.transforms() {
+                bytes.extend_from_slice(bytemuck::cast_slice(&[
+                    pose.rotation, pose.offset[0], pose.offset[1],
+                ]));
+                bytes.push(u8::from(pose.mirror));
+            }
         }
         bytes
     }
@@ -183,7 +222,8 @@ pub struct MakeupUniform {
     pub flags: [u32; 4],
     pub pose: [[f32; 4]; LocalToneSemantic::PERSON_SLOTS * 2],
     pub lut_offsets: [[u32; 4]; 3],
-    /// Highlight ROI count, active iris count, preset, mirror.
+    /// Highlight ROI count, active iris count, preset, shared mirror default.
+    /// Each iris carries its resolved mirror in the storage buffer.
     pub eye_hl: [u32; 4],
     pub eye_rects: [[f32; 4]; EYE_HIGHLIGHT_MAX_EYES],
     pub eye_owners: [[u32; 4]; EYE_HIGHLIGHT_MAX_EYES.div_ceil(4)],

@@ -260,11 +260,11 @@ fn payload_key(analysis: &PhotoAnalysis, bank_fold: Option<u64>) -> String {
         hash_opt_bytes(&mut hasher, analysis.local_tone_bank.as_deref());
     }
     hash_opt_bytes(&mut hasher, analysis.hat_mask.as_deref());
-    for slot in analysis.fine_masks.iter() {
-        for coord in slot.as_ref().map_or([0; 4], |m| m.rect) {
+    for (_, slot) in analysis.fine_masks.planes() {
+        for coord in slot.map_or([0; 4], |(rect, _)| rect) {
             hasher.write_u32(coord);
         }
-        hash_opt_bytes(&mut hasher, slot.as_ref().map(|m| m.data.as_slice()));
+        hash_opt_bytes(&mut hasher, slot.map(|(_, data)| data));
     }
     hasher.write_usize(analysis.retouch_patches.len());
     for patch in &analysis.retouch_patches {
@@ -318,6 +318,7 @@ fn payload_key(analysis: &PhotoAnalysis, bank_fold: Option<u64>) -> String {
 pub struct RevisionWitness {
     pub snapshot: SessionRevisionSnapshot,
     analysis: Option<PhotoAnalysisHandle>,
+    #[cfg(feature = "wgpu-backend")]
     pub(crate) export_uses_analysis: bool,
 }
 impl Session {
@@ -358,6 +359,7 @@ impl Session {
         Ok(self.revision_snapshot()?.map(|snapshot| RevisionWitness {
             snapshot,
             analysis: self.doc.analysis.clone(),
+            #[cfg(feature = "wgpu-backend")]
             export_uses_analysis: false,
         }))
     }

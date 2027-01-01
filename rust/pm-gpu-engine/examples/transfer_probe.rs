@@ -15,7 +15,7 @@ fn probe() {
     let value = trace[0];
     let linear = gamma_to_linear(vec3<f32>(value));
     let input_linear = vec3<f32>(trace[1]);
-    let back = halide_pow(input_linear, 1.0 / 2.4);
+    let back = positive_pow_approx(input_linear, 1.0 / 2.4);
     let gamma = linear_to_gamma(input_linear);
     trace[2] = ((value + 0.055) / 1.055);
     trace[3] = linear.x;

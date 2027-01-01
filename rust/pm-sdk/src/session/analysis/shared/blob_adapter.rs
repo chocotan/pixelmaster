@@ -241,17 +241,11 @@ impl PreparedAnalysisJob {
             ],
         )
         .0;
-        let cpu = publication.version.device == "cpu";
-        let mut cpu_only = cpu;
+        let cpu_only = publication.version.device == "cpu";
         #[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
-        if !cpu {
-            if let Some(renderer) = self.cache_hub.renderer_identity() {
-                cpu_only = pm_ai::session::probe_render_device(&renderer)
-                    .ok()
-                    .flatten()
-                    .is_none();
-            }
-        }
+        let cpu_only = cpu_only || self.cache_hub.renderer_identity().is_some_and(|renderer| {
+            pm_ai::session::probe_render_device(&renderer).ok().flatten().is_none()
+        });
         let blob_store = self.cache_store.as_ref().map(|store| {
             Arc::new(StoreNodeBlobAdapter(Arc::clone(store)))
                 as Arc<dyn pm_ai::analyzer::AnalysisNodeBlobStore>

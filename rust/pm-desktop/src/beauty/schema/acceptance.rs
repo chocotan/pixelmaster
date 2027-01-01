@@ -6,7 +6,8 @@ use serde_json::json;
 fn exercise_slider(c: &Control) {
     let ctx = egui::Context::default();
     crate::icons::install(&ctx);
-    let mut amount = c.default;
+    let default = c.default_value();
+    let mut amount = default;
     let mut bar = Rect::NOTHING;
     let _ = ctx.run(
         RawInput {
@@ -22,7 +23,7 @@ fn exercise_slider(c: &Control) {
                     c.label,
                     &mut amount,
                     c.min..=c.max,
-                    c.default,
+                    default,
                     false,
                     None,
                 );
@@ -30,7 +31,7 @@ fn exercise_slider(c: &Control) {
             });
         },
     );
-    let start = bar.left() + bar.width() * (c.default - c.min) / (c.max - c.min);
+    let start = bar.left() + bar.width() * (default - c.min) / (c.max - c.min);
     let end = if start > bar.center().x {
         bar.left() + 16.
     } else {
@@ -62,7 +63,7 @@ fn exercise_slider(c: &Control) {
                     c.label,
                     &mut amount,
                     c.min..=c.max,
-                    c.default,
+                    default,
                     false,
                     None,
                 );
@@ -76,7 +77,7 @@ fn exercise_slider(c: &Control) {
     let moved = frame(end, None, 0.08);
     frame(end, Some(false), 0.08);
     assert!(
-        (mid - c.default) * (moved - mid) > 0.,
+        (mid - default) * (moved - mid) > 0.,
         "{} drag: {mid} -> {moved}",
         c.key
     );
@@ -90,7 +91,7 @@ fn exercise_slider(c: &Control) {
         c.key
     );
     frame(rail, Some(true), 0.06);
-    assert_eq!(frame(rail, Some(false), 0.02), c.default, "{} reset", c.key);
+    assert_eq!(frame(rail, Some(false), 0.02), default, "{} reset", c.key);
 }
 
 #[test]
@@ -99,6 +100,7 @@ fn portrait_controls_drag_reset_and_recipe_round_trip() {
     let mut problems = Vec::new();
     let mut sliders = 0;
     let mut visit = |section: &str, parent: Option<&Control>, c: &Control| {
+        let default = c.default_value();
         let kind = match c.kind {
             Kind::Slider => "slider",
             Kind::Switch => "switch",
@@ -112,7 +114,7 @@ fn portrait_controls_drag_reset_and_recipe_round_trip() {
         if matches!(c.kind, Kind::Slider) {
             sliders += 1;
             assert!(
-                c.min < c.max && (c.min..=c.max).contains(&c.default),
+                c.min < c.max && (c.min..=c.max).contains(&default),
                 "{}",
                 c.key
             );
@@ -135,7 +137,7 @@ fn portrait_controls_drag_reset_and_recipe_round_trip() {
                     problems.push(format!("{} serialization", c.key));
                 }
                 c.reset(&mut decoded);
-                if *(c.field)(&mut decoded) != c.default {
+                if *(c.field)(&mut decoded) != default {
                     problems.push(format!("{} reset", c.key));
                 }
             }
@@ -145,7 +147,7 @@ fn portrait_controls_drag_reset_and_recipe_round_trip() {
             "disabled":disabled, "cases":cases,
             "section":section, "label":c.label, "field":c.key, "recipe":key, "kind":kind,
             "parent":parent.map(|p| p.key), "modifier":c.modifier_only,
-            "min":c.min,"max":c.max,"default":c.default,"models":c.models,
+            "min":c.min,"max":c.max,"default":default,"models":c.models,
             "negative_models":c.neg_models, "paired":c.absolute.is_some(),
         }));
     };

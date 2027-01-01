@@ -1,4 +1,4 @@
-// Native portrait.h references, robust-median transfer, and shared deoil/unify store.
+// Skin references, robust-median transfer and a combined highlight and tone correction.
 struct U {size:vec4u, controls:vec4f, deltas:array<vec4f,51>, bank:vec4u}
 @group(0) @binding(0) var current_rgb:texture_2d<u32>;
 @group(0) @binding(1) var masks:texture_2d<u32>;
@@ -24,8 +24,8 @@ fn divide3(n:vec3f,d:f32)->vec3f {let q=n/d;return q+fma(-q,vec3f(d),n)/d;}
 fn luma(v:vec3f)->f32 {return 0.299*v.r+0.587*v.g+0.114*v.b;}
 fn weighted(a:vec3f,b:vec3f,t:f32)->vec3f {return fma(b,vec3f(t),a*(1.-t));}
 fn scalar_mix(a:f32,b:f32,t:f32)->f32 {return fma(b,t,a*(1.-t));}
-// Halide 21 positive-F32 log/exp lowering; coefficients and FMA order are pinned by native SSA.
-fn native_pow(v:f32,power:f32)->f32 {
+// Keep the positive-f32 log and exp coefficients and the exact FMA evaluation order.
+fn positive_pow_approx(v:f32,power:f32)->f32 {
     let bits=bitcast<i32>(select(v,1.,v==0.));let mantissa=bits&0x007fffff;let bias=127-(mantissa>>22u);
     let exponent=(bits>>23u)-bias;let r=bitcast<f32>(mantissa|(bias<<23u))-1.;let r2=r*r;
     var even=fma(0.05111976432738144643,r2,0.14971993724699017569);
@@ -42,11 +42,11 @@ fn native_pow(v:f32,power:f32)->f32 {
     even=fma(even,x2,1.);odd=fma(odd,x2,1.);
     let scale=bitcast<f32>((i32(k)+127)<<23u);return select(fma(even,x,odd)*scale,0.,v==0.);
 }
-fn decode_channel(v:f32)->f32 {return select(native_pow(fma(v,1.f/1.055f,0.055f/1.055f),2.4),v*(1.f/12.92f),v<=0.04045);}
+fn decode_channel(v:f32)->f32 {return select(positive_pow_approx(fma(v,1.f/1.055f,0.055f/1.055f),2.4),v*(1.f/12.92f),v<=0.04045);}
 fn decode(v0:vec3f)->vec3f {let v=clamp(v0,vec3f(0.),vec3f(1.));return vec3f(decode_channel(v.r),decode_channel(v.g),decode_channel(v.b));}
-fn encode_channel(v:f32)->f32 {return select(fma(1.055,native_pow(v,1.f/2.4f),-0.055),v*12.92,v<=0.0031308);}
+fn encode_channel(v:f32)->f32 {return select(fma(1.055,positive_pow_approx(v,1.f/2.4f),-0.055),v*12.92,v<=0.0031308);}
 fn encode(v0:vec3f)->vec3f {let v=max(v0,vec3f(0.));return vec3f(encode_channel(v.r),encode_channel(v.g),encode_channel(v.b));}
-fn f_lab(t:f32)->f32 {let tp=max(t,0.);return select(fma(7.787,tp,16.f/116.f),native_pow(max(tp,1e-6),1.f/3.f),tp>0.008856);}
+fn f_lab(t:f32)->f32 {let tp=max(t,0.);return select(fma(7.787,tp,16.f/116.f),positive_pow_approx(max(tp,1e-6),1.f/3.f),tp>0.008856);}
 fn lab(srgb:vec3f)->vec3f {
     let v=decode(srgb);
     let fx=f_lab((0.412453*v.r+0.357580*v.g+0.180423*v.b)*(1./0.950456));

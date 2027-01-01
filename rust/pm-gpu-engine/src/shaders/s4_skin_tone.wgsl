@@ -1,6 +1,16 @@
+// Standalone S4 module. These lanes follow pm_render_contract::semantics.
+const SEMANTICS_PER_SLOT = 17u;
+const SPARSE_CHANNELS = 69u;
+const FACE_SKIN = 3u;
+const BODY_SKIN = 4u;
+const NECK_SKIN = 13u;
+const TEETH = 9u;
+const USE_OWNER_LIGHTNESS = 32u;
+
 struct Params {
     amounts: vec4f, finishing: vec4f, face_mask: vec4u, local_mask: vec4u,
     curve_rows: vec4u, light_palette: array<vec4f,74>, skin_palette: array<vec4f,74>,
+    owner_lightness: array<vec4f,13>, // 50 semantic owners padded to vec4 alignment.
 }
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var output: texture_storage_2d<rgba16float,write>;
@@ -28,7 +38,7 @@ fn decode(v0: vec3f) -> vec3f {
 fn byte_at(xy: vec2i, channel: u32, local: bool) -> f32 {
     let info=select(p.face_mask,p.local_mask,local);
     let at=vec2u(clamp(xy,vec2i(0),vec2i(info.xy)-1));
-    if local && info.z==69u {return sparse_byte(at,channel);}
+    if local && info.z==SPARSE_CHANNELS {return sparse_byte(at,channel);}
     if channel>=info.z {return 0.;}
     let index=(at.y*info.x+at.x)*info.z+channel;
     var word=0u;
@@ -43,6 +53,46 @@ fn mask(uv: vec2f, channel: u32, local: bool) -> f32 {
     let bottom=mix(byte_at(base+vec2i(0,1),channel,local),byte_at(base+vec2i(1,1),channel,local),f.x);
     return clamp(mix(top,bottom,f.y)/255.,0.,1.);
 }
+fn semantic_slot_count() -> u32 {
+    if p.local_mask.w==0u {return 0u;}
+    if p.local_mask.z==SPARSE_CHANNELS {return local_bytes[1u];}
+    return p.local_mask.z/SEMANTICS_PER_SLOT;
+}
+
+// Keep the protected global skin coverage independent of ownership. Only
+// the adaptive palette lightness changes, at the same S1 source position.
+fn owner_lightness(uv: vec2f, fallback: f32) -> f32 {
+    let count=semantic_slot_count();
+    let extent=vec2f(p.local_mask.xy);
+    let corner=vec2u(clamp(uv*extent-0.5,vec2f(0.),extent-1.));
+    var best=0.;
+    var runner_up=0.;
+    var lightness=fallback;
+    for (var i=0u; i<count; i++) {
+        if p.local_mask.z==SPARSE_CHANNELS {
+            // Skip an ROI only if all four bilinear taps lie outside.
+            let d=4u+i*5u;
+            let lo=vec2u(local_bytes[d],local_bytes[d+1u]);
+            let hi=vec2u(local_bytes[d+2u],local_bytes[d+3u]);
+            if any(corner+1u<lo) || any(corner>=hi) {continue;}
+        }
+        let base=i*SEMANTICS_PER_SLOT;
+        let skin=max(mask(uv,base+FACE_SKIN,true),mask(uv,base+NECK_SKIN,true));
+        let weight=max(skin,mask(uv,base+BODY_SKIN,true));
+        if weight>best {
+            runner_up=best;
+            best=weight;
+            lightness=p.owner_lightness[i/4u][i%4u];
+        } else {
+            runner_up=max(runner_up,weight);
+        }
+    }
+    // Both sides of an ambiguous edge fade back to the original global L.
+    // Under-sampled people participate in attribution with their fallback L.
+    if best<=0.5 || runner_up>=0.5 || lightness==fallback {return fallback;}
+    return mix(fallback,lightness,2.*min(best,1.-runner_up)-1.);
+}
+
 // Sub-texel rounding on a filtered UNORM cube can move the following
 // nearest-sampled palette several bins. Keep both bilinear planes in f32.
 fn lut_plane(table: texture_3d<f32>, lo: vec2i, hi: vec2i, z: i32, f: vec2f) -> vec3f {
@@ -98,7 +148,7 @@ fn palette_sample(index: u32, is_preset: bool) -> vec3f {
     if is_preset {return p.skin_palette[index].xyz;}
     return p.light_palette[index].xyz;
 }
-fn hsl(v: vec3f, is_preset: bool) -> vec3f {
+fn hsl(v: vec3f, is_preset: bool, uv: vec2f) -> vec3f {
     let hi=max(v.r,max(v.g,v.b)); let lo=min(v.r,min(v.g,v.b)); let chroma=hi-lo;
     if chroma==0. {return v;}
     var hue=0.;
@@ -108,7 +158,10 @@ fn hsl(v: vec3f, is_preset: bool) -> vec3f {
     if hue<0. {hue+=6.;}
     let f=hue*12.; let j=u32(f);
     let a=palette_sample(j,is_preset);
-    let shift=a+fract(f)*(palette_sample(j+1u,is_preset)-a);
+    var shift=a+fract(f)*(palette_sample(j+1u,is_preset)-a);
+    if !is_preset && (p.curve_rows.w & USE_OWNER_LIGHTNESS)!=0u {
+        shift.z=owner_lightness(uv,shift.z);
+    }
     let c2=chroma*(2.-chroma); let c4=c2*(2.-c2); let le=shift.z*c4*(2.-c4);
     let lo1=lo*(1.+le*(1.-lo)); let hi1=hi*(1.+le*(1.-hi));
     let lol=lo1*(1.+le*(1.-lo1)); let hil=hi1*(1.+le*(1.-hi1));
@@ -126,7 +179,7 @@ fn hsl(v: vec3f, is_preset: bool) -> vec3f {
     let ramp=clamp(vec3f(abs(h6-3.)-1.,2.-abs(h6-2.),2.-abs(h6-4.)),vec3f(0.),vec3f(1.));
     return clamp(vec3f(outlo)+(outhi-outlo)*ramp,vec3f(0.),vec3f(1.));
 }
-fn prophoto(rgb: vec3f, coverage: f32, is_preset: bool) -> vec3f {
+fn prophoto(rgb: vec3f, coverage: f32, is_preset: bool, uv: vec2f) -> vec3f {
     let sr=clamp(rgb,vec3f(0.),vec3f(1.));
     let lin=decode(palette_index(sr)/4096.);
     // D50-adapted sRGB/ProPhoto transforms generated in double precision.
@@ -134,7 +187,7 @@ fn prophoto(rgb: vec3f, coverage: f32, is_preset: bool) -> vec3f {
         dot(lin,vec3f(0.5293599963,0.3301033080,0.1406610608)),
         dot(lin,vec3f(0.0983882993,0.8734632134,0.0280981120)),
         dot(lin,vec3f(0.0168505274,0.1177112386,0.8656806946))),vec3f(0.),vec3f(1.));
-    let tuned=hsl(preserve(pp,0u),is_preset);
+    let tuned=hsl(preserve(pp,0u),is_preset,uv);
     let ek=preserve(tuned,1u);
     let outlin=vec3f(
         dot(ek,vec3f(2.0340301991,-0.7273520827,-0.3068933189)),
@@ -143,7 +196,7 @@ fn prophoto(rgb: vec3f, coverage: f32, is_preset: bool) -> vec3f {
     let mapped=clamp(encode(palette_index(outlin)/4095.),vec3f(0.),vec3f(1.));
     return mix(sr,mapped,coverage);
 }
-fn translucency(rgb: vec3f, coverage: f32) -> vec3f {
+fn translucency(rgb: vec3f, coverage: f32, uv: vec2f) -> vec3f {
     if p.finishing.y<=0.05 || coverage<=0.001 { return rgb; }
     let w=clamp(1.-(max(rgb.r,max(rgb.g,rgb.b))+min(rgb.r,min(rgb.g,rgb.b)))*0.5,0.,1.);
     let bright=vec3f(scalar_curve(rgb.r,2u),scalar_curve(rgb.g,2u),scalar_curve(rgb.b,2u));
@@ -151,7 +204,7 @@ fn translucency(rgb: vec3f, coverage: f32) -> vec3f {
     // Preserve SkinRetuneBrightness's two separate source-based mixes.
     let inner=rgb*(1.-w)+contrast*w;
     let outer=rgb*(1.-coverage)+inner*coverage;
-    return prophoto(outer,coverage,false);
+    return prophoto(outer,coverage,false,uv);
 }
 fn cbrt_pos(x: f32) -> f32 {
     return select(0., pow(max(x, 1e-12), 1. / 3.), x > 1e-12);
@@ -277,7 +330,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         (p.finishing.y>0.05 && coverage>0.001) || coverage*p.finishing.z>0.001;
     if !enabled {textureStore(output,xy,vec4f(max(clean(original.rgb),vec3f(0.)),original.a));return;}
     var rgb=clamp(encode(original.rgb),vec3f(0.),vec3f(1.));
-    rgb=translucency(rgb,coverage);
+    rgb=translucency(rgb,coverage,uv);
     let src_srgb=rgb;
     rgb=apply_lut(rgb,whiten,coverage,p.amounts.x);
     rgb=apply_lut(rgb,ruddy,coverage,p.amounts.y);
@@ -285,9 +338,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     rgb=apply_lut(rgb,tint,coverage,p.amounts.w);
     let pid=u32(p.finishing.w); var preset_mask=coverage;
     if p.finishing.z>0.001 && pid>=1u && pid<=4u {
-        var teeth=0.;var count=4u;
-        if p.local_mask.z==69u {count=local_bytes[1u];}
-        for(var i=0u;i<count;i++) {teeth=max(teeth,mask(uv,i*17u+9u,true));}
+        var teeth=0.;let count=semantic_slot_count();
+        for(var i=0u;i<count;i++) {teeth=max(teeth,mask(uv,i*SEMANTICS_PER_SLOT+TEETH,true));}
         preset_mask=clamp(coverage*(1.-clamp(teeth*protection,0.,1.)),0.,1.);
     }
     rgb=apply_lut(rgb,preset,preset_mask,p.finishing.z);
@@ -295,7 +347,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if grey {rgb=skin_grey_l(src_srgb,rgb);}
     // The second pass uses the original skin mask. Strength is already in
     // the palette, independent of the preceding LUT's alpha threshold.
-    if has_palette {rgb=prophoto(rgb,coverage,true);}
+    if has_palette {rgb=prophoto(rgb,coverage,true,uv);}
     rgb=apply_skin_lightness(rgb,coverage,p.finishing.x);
     if grey && (has_palette || abs(p.finishing.x)>0.001) {rgb=skin_grey_l(src_srgb,rgb);}
     let linear=decode(rgb)+max(original.rgb-1.,vec3f(0.));
@@ -317,7 +369,7 @@ fn curves_only(@builtin(global_invocation_id) id: vec3u) {
     }
     var rgb=clamp(encode(original.rgb),vec3f(0.),vec3f(1.));
     let src_srgb=rgb;
-    rgb=translucency(rgb,coverage);
+    rgb=translucency(rgb,coverage,uv);
     rgb=apply_skin_lightness(rgb,coverage,p.finishing.x);
     if (p.curve_rows.w & 4u)!=0u { rgb=skin_grey_l(src_srgb,rgb); }
     let linear=decode(rgb)+max(original.rgb-1.,vec3f(0.));
@@ -326,7 +378,7 @@ fn curves_only(@builtin(global_invocation_id) id: vec3u) {
 
 // ROI1: header (magic, owner count, extent), five words per owner, background, ROI bytes.
 fn sparse_byte(at:vec2u,ch:u32)->f32 {
-    let owner=ch/17u;
+    let owner=ch/SEMANTICS_PER_SLOT;
     let count=local_bytes[1u];
     if owner>=count {return 0.;}
     var index=16u+count*20u+at.y*local_bytes[2u]+at.x;
@@ -335,7 +387,7 @@ fn sparse_byte(at:vec2u,ch:u32)->f32 {
         let lo=vec2u(local_bytes[d],local_bytes[d+1u]);
         let hi=vec2u(local_bytes[d+2u],local_bytes[d+3u]);
         if any(at<lo) || any(at>=hi) {return 0.;}
-        index=local_bytes[d+4u]+((at.y-lo.y)*(hi.x-lo.x)+at.x-lo.x)*17u+ch%17u;
+        index=local_bytes[d+4u]+((at.y-lo.y)*(hi.x-lo.x)+at.x-lo.x)*SEMANTICS_PER_SLOT+ch%SEMANTICS_PER_SLOT;
     }
     return f32((local_bytes[index/4u]>>((index%4u)*8u))&255u);
 }

@@ -1,11 +1,14 @@
-//! Detect once per selected face and materialize only the requested slider's mask.
+//! Bind a selected face to one shared prediction and its native protection.
 use super::{
     alignment::Alignment,
     cache::{load_template, FaceKey, FaceRun, Prediction},
-    partition::build_pou_zone_masks_q16,
-    FaceWrinkle323, Points194, Wrinkle323Zone, Wrinkles323Stage,
+    material::{InputFace, InputKey, WrinkleMaterial},
+    overlap::SoftMasks,
+    selectors::Selectors,
+    Points194, Wrinkle323Zone,
 };
 use crate::retouch::features::Context;
+use crate::retouch::{request::StageRequest, Cache, StageData};
 use crate::CancellationToken;
 use anyhow::{ensure, Context as _, Result};
 use pm_ai::body_parser::FineSemantic;
@@ -102,35 +105,18 @@ fn infer(
             out.color[2 * WRINKLES_323_PIXELS + i] - f32::from(small_1024[i * 3 + 2]);
     }
 
-    let zone_masks_q16 = build_pou_zone_masks_q16(points, &out.gate, &out.planes, scale);
-    Ok(Prediction {
-        zone_masks_q16,
-        residual,
-    })
+    let selectors = Selectors::new(points, &out.gate, &out.planes, scale);
+    let masks = SoftMasks::build(&selectors)?;
+    Ok(Prediction { masks, residual })
 }
 
-impl Wrinkles323Stage {
-    #[allow(dead_code)]
+impl WrinkleMaterial {
     pub(in crate::retouch) fn detect<F>(
         zone: Wrinkle323Zone,
         dir: &Path,
-        ctx: &Context,
-        full: (u32, u32),
-        fetch: F,
-        cancel: &CancellationToken,
-    ) -> Result<Self>
-    where
-        F: FnMut([u32; 4]) -> Result<Vec<u8>>,
-    {
-        Self::detect_with_sig(zone, dir, ctx, full, None, fetch, cancel)
-    }
-
-    pub(in crate::retouch) fn detect_with_sig<F>(
-        zone: Wrinkle323Zone,
-        dir: &Path,
-        ctx: &Context,
-        full: (u32, u32),
-        input_sig: Option<u64>,
+        cache: &Cache,
+        request: &StageRequest<'_>,
+        input_sig: u64,
         mut fetch: F,
         cancel: &CancellationToken,
     ) -> Result<Self>
@@ -138,6 +124,11 @@ impl Wrinkles323Stage {
         F: FnMut([u32; 4]) -> Result<Vec<u8>>,
     {
         cancel.check()?;
+        let ctx = cache
+            .features
+            .as_ref()
+            .context("missing wrinkle geometry")?;
+        let full = request.full;
         ensure!(
             full.0 > 0 && full.1 > 0 && ctx.canvas.0 > 0 && ctx.canvas.1 > 0,
             "WrinklesMain323 requires nonempty native and semantic canvases"
@@ -145,6 +136,20 @@ impl Wrinkles323Stage {
         let tpl = load_template(dir)?;
         let model_path = wrinkles_323::model_path(dir).context("wrinkles_main_323.onnx missing")?;
         let model_stamp = pm_cache::FileStamp::from_path(&model_path)?.digest();
+        let group_key = InputKey {
+            signature: input_sig,
+            model: model_stamp,
+            full: [full.0, full.1],
+        };
+        // A group can outlive the four-entry global face LRU, especially on
+        // multi-person edits. Every zone reads the identical ordered prefix.
+        for stage in cache.stages.iter().flatten() {
+            if let StageData::Wrinkles323(previous) = &stage.data {
+                if let Some(material) = previous.rebind(zone, group_key) {
+                    return Ok(material);
+                }
+            }
+        }
 
         let img_long = full.0.max(full.1) as f32;
         // Quarter turns preserve winding. One reflected axis reverses it,
@@ -153,7 +158,7 @@ impl Wrinkles323Stage {
             [[0., 0.], [1., 0.], [0., 1.]].map(|uv| ctx.geometry.output_to_source_boundary(uv));
         let mirrored = (u - x) * (q - y) < (p - x) * (v - y);
 
-        let mut faces = Vec::new();
+        let mut inputs = Vec::new();
         for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
             cancel.check()?;
             if !ctx.face_selected(fi as i32) {
@@ -201,30 +206,13 @@ impl Wrinkles323Stage {
                 })
             })?;
 
-            let project = |index: usize| {
-                face.project_delta(
-                    &run.prediction.residual,
-                    &run.prediction.zone_masks_q16[index],
-                    &run.eye_512,
-                    &run.skin_gate,
-                )
-            };
-            let (primary, right) = zone.mask_indices();
-            faces.push(FaceWrinkle323 {
-                rect: face.rect,
+            inputs.push(InputFace {
+                alignment: face,
+                run,
                 role_scale,
-                roi_src: Arc::clone(&run.roi_src),
-                delta_q16: project(primary),
-                delta_right_q16: right.map(project),
-                out_roi: run.roi_src.as_ref().clone(),
             });
         }
 
-        Ok(Self {
-            zone,
-            faces,
-            full: [full.0, full.1],
-            applied_key: None,
-        })
+        Ok(Self::new(zone, group_key, inputs))
     }
 }

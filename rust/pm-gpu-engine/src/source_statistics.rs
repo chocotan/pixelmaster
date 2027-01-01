@@ -3,7 +3,7 @@ use anyhow::{ensure, Result};
 use half::f16;
 use pm_render_contract::{RenderExtent, SourceEncoding};
 
-/// Computes Halide's {low, median, high} scene EVs from packed LE RGBA f16.
+/// Computes the scene's {low, median, high} scene EVs from packed LE RGBA f16.
 /// At most min(W,64)*min(H,64) source pixels are decoded. RAW is already linear;
 /// gamma rasters are linearized after SourceBuild's finite/negative cleanup.
 /// Alpha does not contribute. Values outside the f16 domain are zeroed again at
@@ -31,11 +31,7 @@ pub fn source_tone_statistics(
                 let value = finite(f16::from_le_bytes([pixels_f16[i], pixels_f16[i + 1]]).to_f32())
                     .max(0.0);
                 let linear = if encoding == SourceEncoding::GammaSrgb {
-                    if value <= 0.04045 {
-                        value / 12.92
-                    } else {
-                        ((value + 0.055) / 1.055).powf(2.4)
-                    }
+                    pm_render_contract::color::srgb_to_linear_unbounded(value)
                 } else {
                     value
                 };
@@ -100,7 +96,7 @@ fn histogram_statistics(histogram: &[u32; 256], total: u32) -> [f32; 3] {
                 selected = bin;
             }
         }
-        // Halide folds /255 then *24 into this f32 reciprocal product.
+        // The GPU folds /255 then *24 into this f32 reciprocal product.
         // Keep its rounding: the top bin reconstructs to 8.000002, not 8.0.
         -16.0 + selected as f32 * ((1.0f32 / 255.0) * 24.0)
     })
@@ -147,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn nearest_proxy_samples_only_the_halide_selected_centers() {
+    fn nearest_proxy_samples_only_the_selected_centers() {
         // W=128 -> proxy W=64 samples x=1,3,...127. Unsampled pixels must not
         // influence statistics; a full-image histogram would give a different median.
         let pixels: Vec<_> = (0..128)
@@ -171,7 +167,7 @@ mod tests {
         histogram[10] = 96;
         // target=2. First crossing's penalty=2; after the jump penalty=98.
         assert_eq!(histogram_statistics(&histogram, 100)[0], -16.0);
-        // Halide argmin picks FIRST equal minimum, not the end of an empty run.
+        // The minimum search picks FIRST equal minimum, not the end of an empty run.
         let mut constant = [0; 256];
         constant[170] = 17;
         assert_eq!(histogram_statistics(&constant, 17), [1.9073486e-6; 3]);

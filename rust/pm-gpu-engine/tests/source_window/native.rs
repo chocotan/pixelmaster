@@ -5,29 +5,12 @@ use pm_gpu_engine::{export::{SourceDescriptor, SourceWindow}, passes::s1_geometr
 use pm_render_contract::{ElementType,RenderExtent,SourceEncoding};
 use std::{io::Write,path::PathBuf,sync::atomic::AtomicBool};
 #[test]
-#[ignore="explicit native JIT and GPU; ml/tools/verify_source_window.sh"]
+#[ignore="selected GPU and saved window reference fixtures in PM_SOURCE_WINDOW_QA"]
 fn native_s1_all_taps_window_and_whole_mip() {
     let qa=PathBuf::from(std::env::var("PM_SOURCE_WINDOW_QA").expect("scoped QA directory required"));
     std::fs::create_dir_all(&qa).unwrap();
     std::fs::write(qa.join("gpu-executable.txt"),format!("{}\n",std::env::current_exe().unwrap().display())).unwrap();
-    let cases=cases();let mut paths=String::new();
-    for case in &cases {
-        let prefix=qa.join(&case.name);paths.push_str(&format!("{}\n",prefix.display()));
-        let src=source(case);let(ws,flow)=flow(case);let(ms,mask)=mask(case);let d=case.domain;
-        let header=[d.mip.extent[0] as i32,d.mip.extent[1] as i32,ws[0] as i32,ws[1] as i32,ms[0] as i32,ms[1] as i32,
-            d.geometry.full_size[0] as i32,d.geometry.full_size[1] as i32,d.geometry.canvas_size[0] as i32,d.geometry.canvas_size[1] as i32,
-            d.render_origin[0],d.render_origin[1],d.render_extent[0] as i32,d.render_extent[1] as i32];
-        std::fs::write(prefix.with_extension("header.i32"),bytemuck::cast_slice(&header)).unwrap();
-        write_f32(prefix.with_extension("source-native.f32"),&src);write_f32(prefix.with_extension("warp.f32"),&flow);
-        std::fs::write(prefix.with_extension("mask.rgba8"),&mask).unwrap();
-        let mut p=vec![0f32;1920];let g=d.geometry;
-        for(i,v)in [(1749,g.long_legs),(1752,g.portrait_blur),(1753,g.color_dispersion),(1754,g.radial_blur),
-            (1755,g.distortion),(1756,g.chromatic_aberration),(1757,g.keystone_vertical),(1758,g.keystone_horizontal)]{p[i]=v;}
-        if let Some(a)=g.crop_affine{p[1770]=1.;p[1771..1777].copy_from_slice(&a);}write_f32(prefix.with_extension("params.f32"),&p);
-    }
-    std::fs::write(qa.join("cases.txt"),paths).unwrap();
-    let native=std::process::Command::new(std::env::var("PM_SOURCE_WINDOW_NATIVE").expect("native S1 JIT required")).arg(qa.join("cases.txt")).output().unwrap();
-    std::fs::write(qa.join("native-jit.log"),&native.stdout).unwrap();assert!(native.status.success(),"{}",String::from_utf8_lossy(&native.stderr));
+    let cases=cases();
     let ctx=GpuContext::new().unwrap();std::fs::write(qa.join("adapter.txt"),format!("{:?}\n",ctx.identity)).unwrap();
     let mut csv=std::fs::File::create(qa.join("metrics.csv")).unwrap();
     writeln!(csv,"case,output,mip,window_x,window_y,window_w,window_h,taps,escapes,max_abs,max_ulp,field_abs,alpha_abs,byte_max,psnr,peak_pool_bytes").unwrap();

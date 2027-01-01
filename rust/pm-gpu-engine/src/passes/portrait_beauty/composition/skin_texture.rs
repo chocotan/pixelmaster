@@ -8,6 +8,7 @@ use crate::graph::node::fingerprint;
 use anyhow::{ensure, Result};
 use pm_render_contract::{
     SkinPlane, SkinTextureBank, SkinTextureFace, SkinTextureOverrides, SkinTextureValues,
+    SKIN_HIGHLIGHT_EDGE,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -197,15 +198,10 @@ pub(super) fn resolve<'a>(
     let mut cells = Vec::new();
     for index in 0..6 {
         for face in &bank.faces {
-            let values = overrides
-                .iter()
-                .flatten()
-                .find(|e| e.face_id == face.face_id)
-                .map_or(global, |e| e.resolve(global));
-            let degree = values.degrees().0[index];
-            if degree <= 0. || (index >= 4 && degree <= 0.01) {
+            let degrees = global.degrees_for_face(face.face_id, overrides);
+            let Some(degree) = degrees.active_degree(index) else {
                 continue;
-            }
+            };
             let Some(primary) = (match index {
                 0 if fallback && global.clarity > 0. => bank.global_grid.as_ref(),
                 0 => face.grid.as_ref(),
@@ -222,7 +218,7 @@ pub(super) fn resolve<'a>(
             let work = match index {
                 0 => domain.area(2000.),
                 4 => domain.area(2048.),
-                5 => [1000; 2],
+                5 => [SKIN_HIGHLIGHT_EDGE; 2],
                 _ => domain.extent,
             };
             if matches!(index, 0 | 4) && work.iter().any(|&v| v <= 10) {

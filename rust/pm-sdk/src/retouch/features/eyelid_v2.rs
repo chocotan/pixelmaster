@@ -25,21 +25,21 @@ use sampling::{sample_bicubic_border, sat8_round_even, Affine2x3};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::retouch) enum EyelidStyle {
     Flat = 0,
-    Open = 1,
+    Open = AdjustParams::OPEN_FAN_STYLE as isize,
     Parallel = 2,
     Eu = 3,
     Moon = 4,
-    Single = 5,
+    Single = AdjustParams::MONOLID_STYLE as isize,
 }
 
 impl EyelidStyle {
     pub(in crate::retouch) fn from_param(v: f32) -> Self {
         match v.round() as i32 {
-            1 => Self::Open,
+            style if style == Self::Open as i32 => Self::Open,
             2 => Self::Parallel,
             3 => Self::Eu,
             4 => Self::Moon,
-            5 => Self::Single,
+            style if style == Self::Single as i32 => Self::Single,
             _ => Self::Flat,
         }
     }
@@ -49,6 +49,7 @@ impl EyelidStyle {
 struct AppliedKey {
     degree: f32,
     style: EyelidStyle,
+    full_removal: bool,
     width: f32,
     length: f32,
     medial_height: f32,
@@ -62,6 +63,7 @@ impl AppliedKey {
         Self {
             degree: degree.clamp(0.0, 100.0),
             style: EyelidStyle::from_param(sub.eyelid_style),
+            full_removal: sub.eyelid_full_removal,
             width: sub.eyelid_width.clamp(0.0, 100.0),
             length: sub.eyelid_length.clamp(0.0, 100.0),
             medial_height: sub.eyelid_medial_height.clamp(0.0, 100.0),
@@ -194,17 +196,19 @@ impl EyelidV2 {
                 continue;
             }
             let d_face = piecewise_slider(f64::from(effective_degree), 0.0, 0.4, 1.0);
+            // After the face/eye eligibility checks, Current monolid mode uses
+            // the full masked remover delta. Legacy keeps its graded removal.
+            let rem_scale = if cfg.style == EyelidStyle::Single && !key.full_removal {
+                d_face as f32
+            } else {
+                1.0_f32
+            };
             let mut work = f.src.clone();
 
             for eye in &f.eyes {
                 cancel.check()?;
                 // 1. Apply Stage 1 Remover delta under `Mcommon`.
                 let [rx, ry, rw, rh] = eye.rem_local;
-                let rem_scale = if cfg.style == EyelidStyle::Single {
-                    d_face as f32
-                } else {
-                    1.0_f32
-                };
                 for y in 0..rh {
                     for x in 0..rw {
                         let p = (ry + y) * fw + (rx + x);

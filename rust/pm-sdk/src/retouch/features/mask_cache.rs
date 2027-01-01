@@ -20,9 +20,8 @@ use pm_ai::retouch_endpoint::SourceMask;
 use crate::retouch::features::{CachedRoiMask, Context, MaskMode, Roi, RoiMaskKey};
 use crate::retouch::Cache;
 
-#[allow(unused_imports)]
-pub(super) use super::source_crop::*;
-
+#[cfg(test)]
+use super::source_crop::{resize_base_roi, resized_source_for_stage};
 #[cfg(test)]
 use crate::retouch::dsp::{bilinear, resize_roi_from_rgb};
 #[cfg(test)]

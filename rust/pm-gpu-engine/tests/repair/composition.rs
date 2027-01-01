@@ -7,7 +7,6 @@ use pm_render_contract::{build_inpaint_bundle_with_flags, InpaintBundlePatch};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 fn texture(ctx: &GpuContext, w: u32, h: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
     ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -91,10 +90,8 @@ fn encoded(v: f32) -> u8 {
         .round() as u8
 }
 #[test]
-#[ignore = "real GPU and small production-graph JIT; run ml/tools/verify_wgpu_repair.sh single-thread"]
-fn source_geometry_composition_matches_native_jit() {
-    let reference =
-        std::env::var_os("PM_REPAIR_COMPOSITION_REFERENCE").expect("run repair verification script");
+#[ignore = "selected GPU and saved composition references in PM_REPAIR_QA"]
+fn source_geometry_composition_matches_saved_references() {
     let qa = std::env::var_os("PM_REPAIR_QA")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -203,11 +200,6 @@ fn source_geometry_composition_matches_native_jit() {
         )
         .unwrap();
         fs::write(prefix.with_extension("atlas"), &bundle.bytes).unwrap();
-        assert!(Command::new(&reference)
-            .arg(&prefix)
-            .status()
-            .unwrap()
-            .success());
         let mut pool = TexturePool::new(DEFAULT_TEXTURE_BUDGET);
         pool.reserve_sidecars(plan.total_bytes).unwrap();
         pool.reserve_staging(u64::from((w * 16).div_ceil(256) * 256) * u64::from(h))
@@ -338,5 +330,5 @@ fn source_geometry_composition_matches_native_jit() {
         eprintln!("composition-{index}: linear={max_linear:.9} coverage={max_coverage:.9} maxLSB={max_byte} psnr={psnr}");
         reports.push(format!("{{\"name\":\"composition-{index}\",\"max_linear\":{max_linear},\"max_coverage\":{max_coverage},\"max_lsb\":{max_byte},\"psnr_db\":{psnr},\"width\":{w},\"height\":{h},\"tracked_bytes\":{}}}",pool.allocated_bytes()));
     }
-    fs::write(qa.join("composition-report.json"),format!("{{\"component_only\":true,\"reference\":\"CPU JIT production composition.h\",\"cases\":[{}]}}\n",reports.join(","))).unwrap();
+    fs::write(qa.join("composition-report.json"),format!("{{\"component_only\":true,\"reference\":\"saved composition and coverage reference fixtures\",\"cases\":[{}]}}\n",reports.join(","))).unwrap();
 }

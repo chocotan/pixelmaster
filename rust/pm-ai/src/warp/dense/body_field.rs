@@ -12,6 +12,7 @@
 use super::body_protect::{build_protection, BodyProtection, SILHOUETTE_RADIUS};
 use super::jacobian::{enforce_corner_fold_and_convergence_guard, enforce_jacobian_safety_in_bbox};
 use crate::analyzer::PhotoAnalysis;
+use crate::warp::kernel::sample_lattice;
 use crate::body_shaping_scene::SceneDisplacementLattice;
 use crate::body_shaping_v1::BodyShapingFlowField;
 use anyhow::Result;
@@ -170,7 +171,7 @@ fn compose_over_stage1(stage1: &[f32], stage2: &[f32], ctx: &BodyFieldContext) -
         for (i, cell) in row.chunks_exact_mut(2).enumerate() {
             let at = (j * lw + i) * 2;
             let (d2x, d2y) = (stage2[at], stage2[at + 1]);
-            let (d1x, d1y) = bilinear(stage1, lw, lh, i as f32 + d2x * to_lx, j as f32 + d2y * to_ly);
+            let [d1x, d1y] = sample_lattice(stage1, lw, lh, i as f32 + d2x * to_lx, j as f32 + d2y * to_ly);
             cell[0] = d2x + d1x;
             cell[1] = d2y + d1y;
         }
@@ -456,33 +457,13 @@ fn merge_people(people: Vec<Vec<f32>>, ctx: &BodyFieldContext) -> Vec<f32> {
             for (i, cell) in row.chunks_exact_mut(2).enumerate() {
                 let at = (j * lw + i) * 2;
                 let (fx, fy) = (next[at], next[at + 1]);
-                let (ax, ay) = bilinear(&previous, lw, lh, i as f32 + fx * to_lx, j as f32 + fy * to_ly);
+                let [ax, ay] = sample_lattice(&previous, lw, lh, i as f32 + fx * to_lx, j as f32 + fy * to_ly);
                 cell[0] = fx + ax;
                 cell[1] = fy + ay;
             }
         });
     }
     acc
-}
-
-fn bilinear(buf: &[f32], w: usize, h: usize, x: f32, y: f32) -> (f32, f32) {
-    let [dx, dy] = sample_lattice(buf, w, h, x, y);
-    (dx, dy)
-}
-
-/// Sample either an interleaved displacement or a scalar mask at clamped cell coordinates.
-fn sample_lattice<const N: usize>(buf: &[f32], w: usize, h: usize, x: f32, y: f32) -> [f32; N] {
-    let x = x.clamp(0.0, (w - 1) as f32);
-    let y = y.clamp(0.0, (h - 1) as f32);
-    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
-    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-    let (tx, ty) = (x - x0 as f32, y - y0 as f32);
-    let at = |xx: usize, yy: usize, c: usize| buf[(yy * w + xx) * N + c];
-    std::array::from_fn(|c| {
-        let top = at(x0, y0, c) + (at(x1, y0, c) - at(x0, y0, c)) * tx;
-        let bottom = at(x0, y1, c) + (at(x1, y1, c) - at(x0, y1, c)) * tx;
-        top + (bottom - top) * ty
-    })
 }
 
 /// Smooth saturation: identity up to `0.8 * cap`, then a tanh knee that never exceeds `cap`.
@@ -538,42 +519,19 @@ fn feather_frame(xy: &mut [f32], ctx: &BodyFieldContext, stage: BodyStage<'_>, s
 
 /// Separable Gaussian blur with clamped borders over `channels` interleaved planes.
 pub(super) fn gaussian_blur(buf: &mut [f32], w: usize, h: usize, channels: usize, sigma: f32) {
+    use pm_render_contract::raster::{gaussian_weights, Border, SeparableKernel};
+
     if sigma < 0.35 || w == 0 || h == 0 {
         return;
     }
-    let radius = (3.0 * sigma).ceil() as usize;
-    let mut kernel: Vec<f32> = (0..=2 * radius)
-        .map(|k| {
-            let d = k as f32 - radius as f32;
-            (-0.5 * d * d / (sigma * sigma)).exp()
-        })
-        .collect();
-    let total: f32 = kernel.iter().sum();
-    kernel.iter_mut().for_each(|k| *k /= total);
-    let row_len = w * channels;
-    let mut tmp = vec![0.0f32; buf.len()];
-    tmp.par_chunks_mut(row_len).zip(buf.par_chunks(row_len)).for_each(|(out, src)| {
-        for x in 0..w {
-            for c in 0..channels {
-                let mut sum = 0.0;
-                for (k, weight) in kernel.iter().enumerate() {
-                    let xx = (x + k).saturating_sub(radius).min(w - 1);
-                    sum += weight * src[xx * channels + c];
-                }
-                out[x * channels + c] = sum;
-            }
-        }
-    });
-    let source = tmp;
-    buf.par_chunks_mut(row_len).enumerate().for_each(|(y, out)| {
-        for (k, weight) in kernel.iter().enumerate() {
-            let yy = (y + k).saturating_sub(radius).min(h - 1);
-            let row = &source[yy * row_len..(yy + 1) * row_len];
-            if k == 0 {
-                out.iter_mut().zip(row).for_each(|(o, v)| *o = weight * v);
-            } else {
-                out.iter_mut().zip(row).for_each(|(o, v)| *o += weight * v);
-            }
-        }
-    });
+    let weights = gaussian_weights(sigma, (3.0 * sigma).ceil() as usize);
+    let kernel = SeparableKernel::new(&weights, Border::Clamp);
+    let stride = w * channels;
+    let mut tmp = vec![0.0; buf.len()];
+    tmp.par_chunks_exact_mut(stride)
+        .zip(buf.par_chunks_exact(stride))
+        .for_each(|(out, row)| kernel.horizontal(row, out, channels));
+    buf.par_chunks_exact_mut(stride)
+        .enumerate()
+        .for_each(|(y, out)| kernel.vertical(&tmp, y, out));
 }

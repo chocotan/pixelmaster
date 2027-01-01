@@ -3,7 +3,7 @@ use super::{
     adjustment_members, beauty_group_for_key, clothes, edit_key, groups::AI_DENOISE, portrait,
     AdjustParams, EditPreset,
 };
-use crate::HalideParameterSnapshot;
+use crate::render_params::RecipeValidator;
 use anyhow::Result;
 use serde_json::{Map, Value};
 
@@ -124,8 +124,7 @@ impl EditPreset {
             }),
             "预设分级色轮超出范围"
         );
-        HalideParameterSnapshot::new(1, params, std::iter::empty())?;
-        Ok(())
+        RecipeValidator::validate(1, &params)
     }
 
     fn validate_curves(&self) -> Result<()> {
@@ -153,7 +152,7 @@ fn validate_portrait(beauty: &Map<String, Value>) -> Result<()> {
     for (key, value) in beauty {
         anyhow::ensure!(
             beauty_group_for_key(key).is_some()
-                && (defaults.contains_key(key) || portrait::is_optional_beauty_key(key)),
+                && crate::render_types::fields::is_parameter(key),
             "预设包含不支持的人像美颜项：{key}"
         );
         if key == "makeupPresets" {
@@ -173,11 +172,10 @@ fn validate_portrait(beauty: &Map<String, Value>) -> Result<()> {
     params.canonicalize_reshape_sides()?;
     params.validate_skin_texture()?;
     params.eyelight_params()?;
-    // Validate Halide contract (clearing Option<MakeupPresetsV2> whose OverrideState::None
-    // serializes as null, which HalideParameterSnapshot's scalar finite walker doesn't handle).
+    // Explicit makeup removal is represented as null. Its typed preset was
+    // validated above, independently of the numeric adjustment fields.
     params.makeup_presets = None;
-    HalideParameterSnapshot::new(1, params, std::iter::empty())?;
-    Ok(())
+    RecipeValidator::validate(1, &params)
 }
 
 fn validate_values(value: &Value) -> Result<()> {

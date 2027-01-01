@@ -74,13 +74,14 @@ impl<'a> MaskPublisher<'a> {
             document,
             crop,
             packed.as_deref(),
-            &mut || {
-                self.session.cancel.check_stamp(&stamp)?;
+            // The backend already holds its source lock. The short commit
+            // check may only inspect the raster state and edit generation.
+            &mut || self.session.cancel.with_current_operation_commit(&stamp, || {
                 let state = self.session.mask_state()?;
                 self.current(&state)?;
                 verified = true;
                 Ok(())
-            },
+            }),
         );
         // Never take the plane lock while querying the backend. Its verify hook acquires
         // these locks in the opposite direction.

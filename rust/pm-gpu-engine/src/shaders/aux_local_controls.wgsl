@@ -1,4 +1,4 @@
-// Exact coverage/normalization graph from runtime/local_controls.h.
+// Normalize local adjustment coverage and accumulate control weights.
 struct Params { ai: vec4<u32>, custom: vec4<u32>, output: vec4<u32> }
 struct Record { mask: u32, semantic: u32, values: array<f32, 14> }
 @group(0) @binding(0) var<storage, read> ai_bytes: array<u32>;

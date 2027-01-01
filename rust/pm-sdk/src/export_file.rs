@@ -370,6 +370,7 @@ fn publish_noclobber(path: &Path, mut temporary: tempfile::TempPath) -> Result<P
 }
 
 /// Atomically publish a finalized same-directory staging file into a unique non-clobbering path.
+#[cfg(feature = "wgpu-backend")]
 pub(super) fn publish_staged_file_noclobber(
     staged: &Path,
     target: &Path,

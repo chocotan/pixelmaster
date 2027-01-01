@@ -1,9 +1,12 @@
 //! Typed Phase-1 adapter. Source statistics and persistent sidecars are attached by RenderGraph.
 use crate::{AdjustParams, AsShotWb, DecodedImage, SourceEncoding};
 use anyhow::{ensure, Result};
+use pm_gpu_engine::export::{ExportFormat, OutputContract};
 use pm_gpu_engine::uniforms::{
     denoise::DenoiseParams,
     geometry::GeometryParams,
+    local::LocalControlRecord,
+    portrait::PortraitParams,
     relight::{RelightLightGpu, RelightParams},
     tone::ToneParams,
     RenderParams,
@@ -69,27 +72,41 @@ pub(crate) struct LocalToneRecord {
     pub values: [f32; crate::LOCAL_ADJUSTMENT_VALUES],
 }
 
-/// Equivalent to Halide's dense records followed by a non-overriding legacy record.
+/// Dense records take priority over a single mask adjustment.
 /// Mask uploads and field generation are owned by the renderer; hash these records
 /// with the mask revisions, not only the four pointwise uniforms.
 pub(crate) fn local_records(params: &AdjustParams) -> Result<Vec<LocalToneRecord>> {
+    let records: Vec<_> = active_local_records(params)?.collect();
+    check_local_capacity(records.len())?;
+    Ok(records)
+}
+
+pub(super) fn gpu_local_records(params: &AdjustParams) -> Result<Vec<LocalControlRecord>> {
+    Ok(local_records(params)?
+        .into_iter()
+        .map(|r| LocalControlRecord {
+            mask: u32::from(r.mask),
+            semantic: u32::from(r.semantic),
+            values: r.values,
+        })
+        .collect())
+}
+
+fn check_local_capacity(count: usize) -> Result<()> {
+    ensure!(
+        count <= crate::LOCAL_ADJUSTMENT_RECORDS,
+        "wgpu supports at most {} local adjustment records",
+        crate::LOCAL_ADJUSTMENT_RECORDS
+    );
+    Ok(())
+}
+
+fn active_local_records(params: &AdjustParams) -> Result<impl Iterator<Item = LocalToneRecord> + '_> {
+    use crate::render_params::local::{active_scalar_address, local_scalar_values, record_active};
     const N: usize = crate::LOCAL_ADJUSTMENT_VALUES;
-    let values = [
-        params.lt_exposure,
-        params.lt_contrast,
-        params.lt_brightness,
-        params.lt_highlights,
-        params.lt_shadows,
-        params.lt_whites,
-        params.lt_blacks,
-        params.lt_texture,
-        params.lt_clarity,
-        params.lt_dehaze,
-        params.lt_vibrance,
-        params.lt_saturation,
-        0.0,
-        0.0,
-    ];
+    let legacy = local_scalar_values(params);
+    let mut values = [0.0; N];
+    values[..legacy.len()].copy_from_slice(&legacy);
     ensure!(
         params
             .lt_adjustment_bank
@@ -100,47 +117,21 @@ pub(crate) fn local_records(params: &AdjustParams) -> Result<Vec<LocalToneRecord
             .all(|v| v.is_finite()),
         "wgpu local controls must be finite"
     );
-    let mut records = Vec::new();
-    for (slot, values) in params.lt_adjustment_bank.chunks_exact(N).enumerate() {
-        if values.iter().any(|v| v.abs() > f32::EPSILON)
-            || params.lt_hsl_bank[slot * 24..(slot + 1) * 24]
-                .iter()
-                .any(|v| v.abs() > f32::EPSILON)
-            || params.lt_curve_active[slot] != 0
-        {
+    let dense = params.lt_adjustment_bank.chunks_exact(N).enumerate()
+        .filter(move |&(slot, _)| record_active(params, slot))
+        .map(|(slot, row)| {
             let (mask, semantic) = pm_render_contract::local_adjustment_address(slot)
                 .expect("canonical local bank extent");
-            records.push(LocalToneRecord {
+            LocalToneRecord {
                 mask,
                 semantic,
-                values: values.try_into().unwrap(),
-            });
-        }
-    }
-    let mask = params.lt_mask.round() as i32;
-    let semantic = params.lt_semantic.round() as i32;
-    if (1..=6).contains(&mask) && (0..17).contains(&semantic) {
-        if let Some(slot) = pm_render_contract::local_adjustment_record(mask as u8, semantic as u8)
-        {
-            if params.lt_adjustment_bank[slot * N..slot * N + N]
-                .iter()
-                .all(|v| v.abs() <= f32::EPSILON)
-                && values.iter().any(|v| v.abs() > f32::EPSILON)
-            {
-                records.push(LocalToneRecord {
-                    mask: mask as u8,
-                    semantic: semantic as u8,
-                    values,
-                });
+                values: row.try_into().expect("complete local control row"),
             }
-        }
-    }
-    ensure!(
-        records.len() <= pm_render_contract::LOCAL_ADJUSTMENT_RECORDS,
-        "wgpu supports at most {} local adjustment records",
-        pm_render_contract::LOCAL_ADJUSTMENT_RECORDS
-    );
-    Ok(records)
+        });
+
+    let scalar = active_scalar_address(params, &legacy)
+        .map(|(mask, semantic)| LocalToneRecord { mask, semantic, values });
+    Ok(dense.chain(scalar))
 }
 
 pub(crate) fn repair_strength(params: &AdjustParams) -> Result<f32> {
@@ -220,43 +211,58 @@ pub(crate) fn optical_controls(params: &AdjustParams) -> Result<OpticalControls>
 
 pub(crate) fn pack_with_geometry_for_output(
     params: &AdjustParams, source: GpuSourceInfo, out_width: u32, out_height: u32,
-    has_geometry: bool, output: pm_gpu_engine::export::ExportFormat,
+    has_geometry: bool, output: ExportFormat,
 ) -> Result<RenderParams> {
-    crate::render_params::validate_finite_params(params)?;
+    // Size queries do not create an output contract or collect local records.
+    portrait::pack(params)?;
+    validate_source_and_geometry(params, source, out_width, out_height, has_geometry)?;
+    crate::render_params::RecipeValidator::validate_curve_and_detail(params)?;
+    check_local_capacity(active_local_records(params)?.count())?;
+    let rendition = if params.hdr_enabled && output == ExportFormat::SdrRgba8 {
+        params.sdr_rendition()
+    } else {
+        [0.; 6]
+    };
+    pack_uniforms(params, source, out_width, out_height, rendition)
+}
+
+/// All draw paths use the same validated output, tone controls and portrait.
+/// The caller collects local records once for the draw, including capacity checks.
+pub(super) fn pack_frame(
+    params: &AdjustParams,
+    source: GpuSourceInfo,
+    canvas: [u32; 2],
+    has_geometry: bool,
+    revision: u64,
+    format: ExportFormat,
+) -> Result<(OutputContract, RenderParams, PortraitParams)> {
+    let output = crate::render_params::RecipeValidator::output(revision, params, format)?;
+    let portrait = portrait::pack_validated(params)?;
+    let [width, height] = canvas;
+    validate_source_and_geometry(params, source, width, height, has_geometry)?;
+    let packed = pack_uniforms(params, source, width, height, output.sdr_rendition())?;
+    Ok((output, packed, portrait))
+}
+
+fn validate_source_and_geometry(
+    params: &AdjustParams, source: GpuSourceInfo, out_width: u32, out_height: u32,
+    has_geometry: bool,
+) -> Result<()> {
     fields::validate_supported(params, has_geometry)?;
     ensure!(
         source.width > 0 && source.height > 0 && out_width > 0 && out_height > 0,
         "wgpu image dimensions must be nonzero"
     );
-    source.validate()?;
-    ensure!(
-        params
-            .parametric_regions
-            .iter()
-            .all(|v| (-100.0..=100.0).contains(v)),
-        "invalid parametric curve regions"
-    );
-    let [a, b, c] = params.parametric_splits;
-    ensure!(
-        a >= 10.0 && c <= 90.0 && a < b && b < c,
-        "invalid ordered parametric split points"
-    );
-    ensure!(
-        [
-            params.noise_reduction_detail,
-            params.noise_reduction_contrast,
-            params.color_noise_detail,
-            params.color_noise_smoothness,
-            params.sharpen_masking
-        ]
-        .iter()
-        .all(|v| (0.0..=100.0).contains(v)),
-        "invalid noise/sharpen detail controls"
-    );
-    let _ = local_records(params)?;
+    source.validate()
+}
+
+fn pack_uniforms(
+    params: &AdjustParams, source: GpuSourceInfo, out_width: u32, out_height: u32,
+    rendition: [f32; 6],
+) -> Result<RenderParams> {
     let _ = optical_controls(params)?;
     let mut effective = crate::profiles::effective(params);
-    // Halide resolves the source default before temperature/tint matrix packing.
+    // Resolve the source default before temperature/tint matrix packing.
     let shot = source.as_shot_wb.or_else(|| {
         (source.encoding == SourceEncoding::LinearSrgb).then_some(AsShotWb {
             kelvin: 6500.0,
@@ -270,7 +276,6 @@ pub(crate) fn pack_with_geometry_for_output(
         }
     }
     let p = &effective;
-    portrait::pack(p)?;
     let frame = p
         .crop
         .frame(crate::crop::SourceSize {
@@ -283,7 +288,7 @@ pub(crate) fn pack_with_geometry_for_output(
         full_size: [source.width, source.height],
         canvas_size: [out_width, out_height],
         crop_affine: (p.crop != crate::crop::CropSettings::default())
-            .then(|| frame.halide_affine()),
+            .then(|| frame.sampling_affine()),
         distortion: p.distortion,
         keystone_vertical,
         keystone_horizontal,
@@ -307,7 +312,7 @@ pub(crate) fn pack_with_geometry_for_output(
         // padding[1] carries defringe_amount * 100 (0..=10000) for S2 axial defringe pre-filter.
         padding: [0, (p.defringe_amount.clamp(0.0, 100.0) * 100.0).round() as u32],
     };
-    let tone = pack_tone(p, source, output == pm_gpu_engine::export::ExportFormat::SdrRgba8);
+    let tone = pack_tone(p, source, rendition);
     let color = color::pack(p, source, out_width, out_height);
     let relight = pack_relight(p, source.width, source.height);
     geometry.validate([out_width, out_height])?;
@@ -467,8 +472,8 @@ pub(crate) fn pack_relight(p: &AdjustParams, source_width: u32, source_height: u
     }
 }
 
-fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, sdr: bool) -> ToneParams {
-    let rendition = |v: f32| if p.hdr_enabled && sdr { v } else { 0.0 };
+fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, rendition: [f32; 6]) -> ToneParams {
+    let [brightness, contrast, highlights, shadows, whites, clarity] = rendition;
     let temp = if p.kelvin > 0.0 { 0.0 } else { p.temperature };
     let override_wb = temp.abs() > 1e-5 || p.tint.abs() > 1e-5;
     let wb = crate::native_wb_tables::native_wb_matrix(temp, p.tint);
@@ -493,13 +498,13 @@ fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, sdr: bool) -> ToneParams {
     };
     let mut tone = ToneParams {
         basic: [
-            (p.exposure + rendition(p.sdr_brightness) / 100.0).clamp(-5.0, 5.0),
-            (p.contrast + rendition(p.sdr_contrast)).clamp(-100.0, 100.0),
-            (p.highlights + rendition(p.sdr_highlights)).clamp(-100.0, 100.0),
-            (p.shadows + rendition(p.sdr_shadows)).clamp(-100.0, 100.0),
+            (p.exposure + brightness / 100.0).clamp(-5.0, 5.0),
+            (p.contrast + contrast).clamp(-100.0, 100.0),
+            (p.highlights + highlights).clamp(-100.0, 100.0),
+            (p.shadows + shadows).clamp(-100.0, 100.0),
         ],
         endpoints: [
-            (p.whites + rendition(p.sdr_whites)).clamp(-100.0, 100.0),
+            (p.whites + whites).clamp(-100.0, 100.0),
             p.blacks,
             p.brightness,
             p.tone_mapping_mode as f32,
@@ -517,7 +522,7 @@ fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, sdr: bool) -> ToneParams {
         detail: [
             p.texture,
             // Clamp only after adding the local field; preclamping changes opposing controls.
-            p.clarity + rendition(p.sdr_clarity),
+            p.clarity + clarity,
             p.sharpen,
             p.noise_reduction,
         ],

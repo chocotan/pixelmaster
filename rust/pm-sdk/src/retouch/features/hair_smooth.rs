@@ -52,7 +52,7 @@ pub(in crate::retouch) struct HairSmooth {
     patches: Vec<Patch>,
     full: (u32, u32),
     orientation: Orientation,
-    applied: Option<f32>,
+    applied: Option<(f32, f32)>,
 }
 
 fn rgbg(rgb: &[u8], guide: &[u8]) -> Vec<f32> {
@@ -339,10 +339,13 @@ impl HairSmooth {
     pub(in crate::retouch) fn apply(
         &mut self,
         degree: f32,
+        replacement: f32,
         cancel: &CancellationToken,
     ) -> Result<()> {
         ensure!((0.0..=100.).contains(&degree), "invalid Hair Smooth degree");
-        if self.applied == Some(degree) {
+        ensure!((0.0..=1.).contains(&replacement), "invalid Hair Smooth replacement");
+        let key = (degree, replacement);
+        if self.applied == Some(key) {
             return Ok(());
         }
         self.applied = None;
@@ -373,8 +376,9 @@ impl HairSmooth {
                             continue;
                         }
                         let m = g[i] as f32 * INV;
-                        // The single Smooth slider controls S. RemoveFrizzy defaults to F=1.
-                        let alpha = rgba[4 * i + 3] as f32 * INV * m;
+                        // Only the final M0 blend uses F. M1 always reads the
+                        // full replacement image, independent of both sliders.
+                        let alpha = rgba[4 * i + 3] as f32 * INV * replacement * m;
                         let detail = (d[i] as f32 - p.detail_zero) * 4. * (m * strength * 0.8);
                         for c in 0..3 {
                             let before = p.src[3 * i + c];
@@ -385,7 +389,7 @@ impl HairSmooth {
                     }
                 });
         }
-        self.applied = Some(degree);
+        self.applied = Some(key);
         Ok(())
     }
 

@@ -205,7 +205,7 @@ fn tooth_cool_limit(src:vec3f,adjusted:vec3f,y0:f32)->vec3f {
 
 @group(0) @binding(21) var checkpoint:texture_storage_2d<rgba32float,write>;
 fn before_eye_red(xy:vec2i,uv:vec2f)->vec3f {
-    var rgb=input_display(textureLoad(source,xy,0).rgb);
+    var rgb=pixel(xy);
     if p.teeth.x>0.001 && (p.teeth.y>0.001 || p.teeth.z>0.001) {
         let tooth = tooth_coverage(uv);
         if tooth>0. {
@@ -220,13 +220,15 @@ fn before_eye_red(xy:vec2i,uv:vec2f)->vec3f {
 }
 @compute @workgroup_size(8,8)
 fn probe_before_red(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=textureDimensions(checkpoint)) {return;}let xy=vec2i(id.xy);let uv=textureLoad(geometry,xy,0).xy;
-    textureStore(checkpoint,xy,vec4f(before_eye_red(xy,uv),1.));
+    if any(id.xy>=textureDimensions(checkpoint)) {return;}
+    let xy=canvas_xy(id.xy);let uv=geometry_uv(xy);
+    textureStore(checkpoint,vec2i(id.xy),vec4f(before_eye_red(xy,uv),1.));
 }
 @compute @workgroup_size(8,8)
 fn probe_after_red(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=textureDimensions(checkpoint)) {return;}let xy=vec2i(id.xy);let uv=textureLoad(geometry,xy,0).xy;
-    textureStore(checkpoint,xy,vec4f(clamp(clean(remove_red(before_eye_red(xy,uv),xy,uv)),vec3f(0.),vec3f(1.)),1.));
+    if any(id.xy>=textureDimensions(checkpoint)) {return;}
+    let xy=canvas_xy(id.xy);let uv=geometry_uv(xy);
+    textureStore(checkpoint,vec2i(id.xy),vec4f(clamp(clean(remove_red(before_eye_red(xy,uv),xy,uv)),vec3f(0.),vec3f(1.)),1.));
 }
 // A curve belongs to one semantic owner. Never borrow another face's skin
 // or the neck portion of the aggregate portrait mask under an occluded eye.
@@ -249,9 +251,9 @@ fn silkworm_bands(uv:vec2f,skin:f32)->vec2f {
     let sw_count=min(bitcast<u32>(p.teeth.w),PM_PERSON_SLOTS*2u);
     var hl=0.;var sd=0.;
     if sw_count>0u {
-        let base=p.eye_hl.x*40000u;
+        let base=p.eye_hl.x*PM_EYE_HIGHLIGHT_ROI*PM_EYE_HIGHLIGHT_ROI;
         for(var i=0u;i<sw_count;i++) {
-            let o=base+i*12u;
+            let o=base+i*PM_SILKWORM_CURVE_WORDS;
             let owner=eye_hl_bytes[o+10u];
             if !slot_enabled(owner) {continue;}
             let c_uv=vec2f(bitcast<f32>(eye_hl_bytes[o]),bitcast<f32>(eye_hl_bytes[o+1u]));
@@ -319,8 +321,8 @@ fn apply_silkworm(rgb:vec3f,uv:vec2f)->vec3f {
 }
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=textureDimensions(output)) {return;}let xy=vec2i(id.xy);
-    let original=textureLoad(source,xy,0);let uv=textureLoad(geometry,xy,0).xy;
+    if any(id.xy>=textureDimensions(output)) {return;}let xy=canvas_xy(id.xy);
+    let original=textureLoad(source,source_xy(xy),0);let uv=geometry_uv(xy);
     var lit = before_eye_red(xy,uv);
     if p.eye_hl.z>0u && p.eye_hl.y>0u { lit = eyelight(vec4f(lit,original.a),xy,uv).rgb; }
     var rgb=clamp(clean(remove_red(lit,xy,uv)),vec3f(0.),vec3f(1.));
@@ -328,6 +330,6 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
     rgb=apply_silkworm(rgb,uv);
     rgb=face_contour(rgb,uv);
     // Preserve the original pixel exactly when no cell contributed.
-    if all(rgb==input_display(original.rgb)) {textureStore(output,xy,original);return;}
-    textureStore(output,xy,vec4f(output_rgb(rgb,original.rgb),original.a));
+    if all(rgb==input_display(original.rgb)) {textureStore(output,vec2i(id.xy),original);return;}
+    textureStore(output,vec2i(id.xy),vec4f(output_rgb(rgb,original.rgb),original.a));
 }

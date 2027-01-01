@@ -4,7 +4,7 @@ use crate::qa;
 use anyhow::{ensure, Context, Result};
 use image::{Rgb, RgbImage, RgbaImage};
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
-use pm_sdk::{ExportOptions, Recipe};
+use pm_sdk::Recipe;
 use serde_json::json;
 use std::path::Path;
 
@@ -99,16 +99,7 @@ fn native(out: &Path, session: &mut pm_sdk::Session, scene: &Scene) -> Result<()
     recipe.params.silkworm = 100.;
     let preview = qa::preview(session, &recipe, h)?;
     let path = out.join(format!("{}.native.png", scene.name));
-    session.export(
-        &recipe,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let file = image::open(path)?.into_rgba8();
+    let file = qa::export_png(session, &recipe, &path)?;
     ensure!(file.dimensions() == (w, h), "原尺寸 PNG 尺寸不符");
     let m = measure(&base, &file, &targets)?;
     let mismatch = preview

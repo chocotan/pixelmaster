@@ -20,6 +20,7 @@ impl Session {
     }
 
     /// Preflight the identity and local prerequisites without loading or running a model.
+    #[cfg(feature = "wgpu-backend")]
     pub(crate) fn raw_denoise_readiness(&self) -> Result<()> {
         let engine = self.engine.as_deref().context("RAW renderer unavailable")?;
         Self::check_raw_source_for(
@@ -71,7 +72,6 @@ impl Session {
             sdk_abi_version: SDK_ABI_VERSION,
             recipe_version: RECIPE_VERSION,
             render_schema_revision: pm_render_contract::RENDER_SCHEMA_REVISION,
-            aot_pipeline_revision: pm_render_contract::AOT_PIPELINE_REVISION,
             analysis_revision: pm_ai::analyzer::MODEL_REVISION.into(),
             pixel_format: "rgba8".into(),
             color_space: "srgb".into(),
@@ -91,22 +91,19 @@ impl Session {
                 ].map(String::from).into(),
             },
             renderer_identity: self.engine.as_ref().map(|engine| engine.backend_identity().clone()),
-            render_backends: [
-                ("halide", false, vec!["Retired; renderBackend=halide returns an error".into()]),
-                ("wgpu", cfg!(feature = "wgpu-backend"), vec![
+            render_backends: vec![RenderBackendCapability {
+                backend: "wgpu".into(),
+                compiled: cfg!(feature = "wgpu-backend"),
+                supported_scopes: if cfg!(feature = "wgpu-backend") {
+                    ["sdr-preview", "sdr-region", "sdr-export", "hdr-exr-export"].map(String::from).into()
+                } else { Vec::new() },
+                limitations: vec![
                     "Requires a compatible GPU at first use".into(),
                     format!("Full-frame pixel-buffer APIs are limited to {}x{} and {} pixels; bounded 100MP file export requires verified private spools and sufficient resource budgets",
                         pm_render_contract::MAX_PREVIEW_WIDTH, pm_render_contract::MAX_PREVIEW_HEIGHT,
                         pm_render_contract::MAX_PREVIEW_PIXELS),
-                ]),
-            ].into_iter().map(|(backend, compiled, limitations)| RenderBackendCapability {
-                backend: backend.into(),
-                compiled,
-                supported_scopes: if compiled {
-                    ["sdr-preview", "sdr-region", "sdr-export", "hdr-exr-export"].map(String::from).into()
-                } else { Vec::new() },
-                limitations,
-            }).collect(),
+                ],
+            }],
             models_configured: self.config.models_dir.is_some(),
             cache_enabled: self.config.cache_dir.is_some(),
             missing_models,

@@ -1,12 +1,51 @@
 {
   "schemaVersion": 1,
-  "reviewedAt": "2026-12-31",
+  "reviewedAt": "2027-01-01",
   "policy": {
     "productionApproval": "基础模型使用 models 中的 artifact 和 compliance，精修按预设在 retouchReleases 登记 model、reportFilename 和 report。发布前核对分发许可、文件大小和 SHA-256。仅供开发的模型不随安装包分发。",
     "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
-    "integrity": "运行时在创建 ONNX Session 前校验文件大小和 SHA-256；下载使用临时文件，校验通过后原子替换。"
+    "integrity": "运行时检查模型及配套资源的文件状态，用文件标识、长度和时间戳识别变化。指定版本的分析模型在加载前按清单核验内容。下载与发布时按清单核对文件大小和 SHA-256，下载文件校验通过后再替换。"
   },
-  "analysisVersions": {},
+  "analysisVersions": {
+    "face_fluency_flow": [
+      {
+        "id": "face-fluency-flow",
+        "filename": "face_fluency_flow_20270102.onnx",
+        "task": "AI 面部轮廓流畅，512×512 对齐人脸 RGB 和轮廓前景掩码，独立训练版本",
+        "required": false,
+        "source": {
+          "project": "PixelMaster / PM-Retouch FaceFluency-Independent (V5 Route-A ContourFlowUNet + LiteSASA)",
+          "revision": "ff_indep_v5_r1_ep12",
+          "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/face_fluency_flow_20270102.onnx",
+          "upstream": "https://github.com/chocotan/pm-retouch"
+        },
+        "artifact": {
+          "bytes": 10275247,
+          "sha256": "215bd354eab754eb90d348f44c5ed576d41abcb0ee5849c0653536d961e9c409"
+        },
+        "companions": {
+          "face_fluency_flow.template.bin": {
+            "bytes": 1552,
+            "sha256": "b35c16b1bc6a6555553f6c59e24796d38700f81054f235de8970c299bd4a7d49"
+          }
+        },
+        "compliance": {
+          "codeLicense": "GPL-3.0-only",
+          "modelLicense": "GPL-3.0-only (non-commercial open-source datasets)",
+          "trainingData": "FFHQ / PPR10K / CelebAMask-HQ / EasyPortrait 公开人像（100% 无商业教师，零非商 3DMM 资产）",
+          "trainingDataLicense": "遵循公开数据集各自协议",
+          "commercialUse": "non_commercial",
+          "redistribution": "allowed_non_commercial",
+          "approval": "approved",
+          "evidenceUrls": [
+            "https://github.com/chocotan/pm-retouch",
+            "https://huggingface.co/chocotan2026/pixelmaster/commit/a413060c92660ff38a254f4f9d9f34d380a04ea6"
+          ],
+          "notes": "FP32 512×512, 4 input channels and 2 backward flow components. Shares face_fluency_flow.template.bin. Independent model variant with separate usage terms."
+        }
+      }
+    ]
+  },
   "retouchReleases": {
     "eye_redness": {
       "model": {
@@ -649,17 +688,23 @@
     {
       "id": "face-fluency-flow",
       "filename": "face_fluency_flow.onnx",
-      "task": "AI 面部轮廓流畅稠密光流（256x256 对齐人脸 RGB+面部皮肤掩码 -> 2 通道逐像素反向位移场）",
+      "task": "AI 面部轮廓流畅，512×512 对齐人脸 RGB 和轮廓前景掩码，输出两通道反向位移场",
       "required": false,
       "source": {
-        "project": "PixelMaster face-smooth-flow (自研 CoordConv-UNet 稠密位移场网络)",
+        "project": "PixelMaster Face Fluency",
         "revision": "v3_512_1to1_w1_r1_ep04",
-        "url": "https://github.com/pixelmaster-studio/face_fluency_flow.onnx",
-        "upstream": "https://github.com/pixelmaster-studio/models"
+        "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/face_fluency_flow.onnx",
+        "upstream": "https://huggingface.co/chocotan2026/pixelmaster"
       },
       "artifact": {
         "bytes": 10484099,
         "sha256": "1de12190e2d8cb762acbae31bb7ba1316a603bb96b2b946d14544624bce932e5"
+      },
+      "companions": {
+        "face_fluency_flow.template.bin": {
+          "bytes": 1552,
+          "sha256": "b35c16b1bc6a6555553f6c59e24796d38700f81054f235de8970c299bd4a7d49"
+        }
       },
       "compliance": {
         "codeLicense": "MIT",
@@ -670,9 +715,9 @@
         "redistribution": "allowed",
         "approval": "approved",
         "evidenceUrls": [
-          "https://github.com/pixelmaster-studio/models"
+          "https://huggingface.co/chocotan2026/pixelmaster/commit/a413060c92660ff38a254f4f9d9f34d380a04ea6"
         ],
-        "notes": "FP32 512x512 1:1 face contour smoothing flow (Erf=0, BN=0), input [1,4,512,512] (RGB [-1,1] + 45-pt contour ring x fg), output [1,2,512,512] (0.5*W backward displacement), paired with face_fluency_flow.template.bin (194x2 Umeyama template)."
+        "notes": "FP32 [1,4,512,512] RGB in [-1,1] and foreground contour band to [1,2,512,512] backward flow. Multiply by 256 for aligned pixel displacement. Uses face_fluency_flow.template.bin."
       }
     },
     {

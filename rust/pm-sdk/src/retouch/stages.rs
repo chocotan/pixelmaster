@@ -1,14 +1,22 @@
 use super::*;
 
 mod projection;
+mod rows;
 mod sparse;
-mod tiled;
 
 use projection::RgbStrip;
 pub(super) use sparse::{apply_sparse_patches, apply_sparse_patches_row, blemish_coverage};
-pub(super) use tiled::{stage_input_ordered, tiled_endpoint, TiledBlockCtx};
+pub(super) use rows::{prepare_row_stages, stage_input_ordered};
+
 #[cfg(test)]
-pub(super) use tiled::tile_bounds;
+pub(super) fn tile_bounds(w: u32, h: u32, x: u32, y: u32) -> [u32; 4] {
+    [
+        x.saturating_sub(HALO),
+        y.saturating_sub(HALO),
+        (x + CORE + HALO).min(w),
+        (y + CORE + HALO).min(h),
+    ]
+}
 
 pub(super) fn stage_matches(stage: &Option<Stage>, upstream: &[f32]) -> bool {
     stage.as_ref().is_some_and(|s| s.quality == StageQuality::Exact && s.upstream == upstream)
@@ -27,13 +35,11 @@ pub(super) fn can_reuse_interactive(
     })
 }
 
-/// Apply a single full-frame tiled stage onto `source` at pixel-channel `offset`,
-/// reading its skin mask slot declaratively from [`StageSpec`].
+/// Apply an unmasked full-frame endpoint used by the composition fixtures.
+#[cfg(test)]
 pub(super) fn apply_single_full_stage_slice(
     source: &mut [f32],
-    stage_idx: usize,
     stage: &Option<Stage>,
-    skin_masks: &[Option<Pixels>; 2],
     degree: f32,
     offset: usize,
 ) -> Result<()> {
@@ -64,48 +70,7 @@ pub(super) fn apply_single_full_stage_slice(
         }
     };
     let deg = degree / 100.0;
-    let mask_slot = StageId::from_index(stage_idx).and_then(|id| match id.spec().exec {
-        ExecKind::TiledFullFrame { mask_slot } => Some(mask_slot.index()),
-        ExecKind::RoiPatch { .. } => None,
-    });
-    let mut disk_mask = Vec::new();
-    if let Some(mask) = mask_slot.and_then(|slot| skin_masks[slot].as_ref()) {
-        let mask_off = offset / 3;
-        let mask_len = source.len() / 3;
-        let m_slice: &[f32] = match mask {
-            Pixels::Memory(v) => {
-                anyhow::ensure!(
-                    mask_off <= v.len() && mask_len <= v.len() - mask_off,
-                    "retouch mask read outside extent"
-                );
-                &v[mask_off..mask_off + mask_len]
-            }
-            Pixels::Disk { .. } => {
-                disk_mask.resize(mask_len, 0.0);
-                mask.read(mask_off, &mut disk_mask)?;
-                &disk_mask
-            }
-        };
-        const CHUNK_PX: usize = 8192;
-        source
-            .par_chunks_mut(CHUNK_PX * 3)
-            .zip(ep_slice.par_chunks(CHUNK_PX * 3))
-            .zip(m_slice.par_chunks(CHUNK_PX))
-            .for_each(|((s_chunk, e_chunk), m_chunk)| {
-                for ((s, e), &m) in s_chunk
-                    .chunks_exact_mut(3)
-                    .zip(e_chunk.chunks_exact(3))
-                    .zip(m_chunk)
-                {
-                    if m > 0.0 {
-                        let ratio = (deg * m).clamp(0.0, 1.0);
-                        s[0] = (s[0] + (e[0] - s[0]) * ratio).clamp(0.0, 1.0);
-                        s[1] = (s[1] + (e[1] - s[1]) * ratio).clamp(0.0, 1.0);
-                        s[2] = (s[2] + (e[2] - s[2]) * ratio).clamp(0.0, 1.0);
-                    }
-                }
-            });
-    } else if degree == 100.0 {
+    if degree == 100.0 {
         source.copy_from_slice(ep_slice);
     } else {
         const CHUNK_F: usize = 16384;
@@ -121,15 +86,12 @@ pub(super) fn apply_single_full_stage_slice(
     Ok(())
 }
 
-/// Apply ANY single stage (Full Tiled, Native Byte-Domain, OR Sparse ROI) in-place onto a
-/// full-frame `rgb` buffer at `[0, 0]`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn apply_single_stage_mem(
     rgb: &mut [f32],
     width: usize,
     stage_idx: usize,
     stage: &mut Option<Stage>,
-    skin_masks: &mut [Option<Pixels>; 2],
     strengths: &[f32; COUNT],
     sub: SparseSubParams,
     view: View,
@@ -142,7 +104,6 @@ pub(super) fn apply_single_stage_mem(
         stage_idx,
         stage,
         None,
-        skin_masks,
         strengths,
         sub,
         view,
@@ -151,7 +112,7 @@ pub(super) fn apply_single_stage_mem(
     )
 }
 
-/// Apply ANY single stage (Full Tiled, Native Byte-Domain, OR Sparse ROI) in-place onto `rgb`.
+/// Apply a native or sparse ROI stage in-place at the cache origin.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_single_stage_mem_at(
     rgb: &mut [f32],
@@ -160,7 +121,6 @@ pub(super) fn apply_single_stage_mem_at(
     stage_idx: usize,
     stage: &mut Option<Stage>,
     context: Option<&features::Context>,
-    skin_masks: &mut [Option<Pixels>; 2],
     strengths: &[f32; COUNT],
     sub: SparseSubParams,
     view: View,
@@ -186,8 +146,9 @@ pub(super) fn apply_single_stage_mem_at(
     }
     let data = &mut stage.as_mut().context("missing retouch stage endpoint")?.data;
     match data {
+        #[cfg(test)]
         StageData::Full(_) =>
-            apply_single_full_stage_slice(rgb, stage_idx, stage, skin_masks, degree, 0),
+            apply_single_full_stage_slice(rgb, stage, degree, 0),
         StageData::Teeth(data) => data.project_rgb(context, degree, rgb, width, origin),
         StageData::Glasses(data) => data.project_rgb(context, degree, rgb, width, origin, cancel),
         StageData::Sparse(patches) => {
@@ -196,7 +157,7 @@ pub(super) fn apply_single_stage_mem_at(
         }
         StageData::Gpu512(_) => bail!("unmaterialized Gpu512 retouch stage"),
         native => {
-            native.apply_native(context, degree, sub, cancel)?;
+            native.apply_native(context, degree, strengths, sub, cancel)?;
             let height = (rgb.len() / 3) / width.max(1);
             let strip = RgbStrip::new(view, origin, width, height, 0, height);
             native.project_native_rgb(rgb, strip, degree)
@@ -208,21 +169,8 @@ pub(super) fn apply_single_stage_mem_at(
 pub(super) fn apply_full_stages(
     source: &mut [f32],
     stages: &mut [Option<Stage>],
-    skin_masks: &mut [Option<Pixels>; 2],
     strengths: &[f32],
     offset: usize,
-) -> Result<()> {
-    apply_full_stages_inner(source, stages, skin_masks, strengths, offset, true)
-}
-
-#[cfg(test)]
-pub(super) fn apply_full_stages_inner(
-    source: &mut [f32],
-    stages: &mut [Option<Stage>],
-    skin_masks: &mut [Option<Pixels>; 2],
-    strengths: &[f32],
-    offset: usize,
-    strict_upstream: bool,
 ) -> Result<()> {
     for (i, degree) in strengths.iter().copied().enumerate() {
         anyhow::ensure!(
@@ -232,15 +180,13 @@ pub(super) fn apply_full_stages_inner(
         if degree == 0.0 {
             continue;
         }
-        if strict_upstream {
-            let st = stages[i].as_ref().context("missing retouch stage endpoint")?;
-            let expected = stage_upstream(strengths, i);
-            anyhow::ensure!(
-                st.quality == StageQuality::Exact && st.upstream.as_slice() == expected,
-                "stale downstream retouch endpoint"
-            );
-        }
-        apply_single_full_stage_slice(source, i, &mut stages[i], skin_masks, degree, offset)?;
+        let st = stages[i].as_ref().context("missing retouch stage endpoint")?;
+        let expected = stage_upstream(strengths, i);
+        anyhow::ensure!(
+            st.quality == StageQuality::Exact && st.upstream.as_slice() == expected,
+            "stale downstream retouch endpoint"
+        );
+        apply_single_full_stage_slice(source, &stages[i], degree, offset)?;
     }
     Ok(())
 }
@@ -283,21 +229,9 @@ pub(super) fn apply_sparse_stages(
     Ok(())
 }
 #[cfg(test)]
-pub(super) fn apply_stages(
-    source: &mut [f32],
-    stages: &mut [Option<Stage>],
-    skin_masks: &mut [Option<Pixels>; 2],
-    strengths: &[f32],
-    offset: usize,
-) -> Result<()> {
-    apply_full_stages(source, stages, skin_masks, strengths, offset)
-}
-
-#[cfg(test)]
 pub(super) fn stage_input(
     base: &Frame,
     stages: &mut [Option<Stage>],
-    skin_masks: &mut [Option<Pixels>; 2],
     strengths: &[f32],
     rect: [u32; 4],
 ) -> Result<SourceRgb> {
@@ -310,10 +244,9 @@ pub(super) fn stage_input(
             .chunks_exact(4)
             .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
             .collect();
-        apply_stages(
+        apply_full_stages(
             &mut row,
             stages,
-            skin_masks,
             strengths,
             (y as usize * base.width as usize + left as usize) * 3,
         )?;
@@ -328,7 +261,6 @@ pub(super) fn compose_sized_with_view(
     width: usize,
     origin: [u32; 2],
     stages: &mut [Option<Stage>; COUNT],
-    skin_masks: &mut [Option<Pixels>; 2],
     context: Option<&features::Context>,
     strengths: [f32; COUNT],
     sub: SparseSubParams,
@@ -342,73 +274,26 @@ pub(super) fn compose_sized_with_view(
     }
     let height = (base.len() / 4) / width.max(1);
     let cancel = CancellationToken::default();
-    for &stage_idx in &EXEC_ORDER {
-        let degree = strengths[stage_idx];
-        anyhow::ensure!(
-            degree.is_finite() && (0.0..=100.0).contains(&degree),
-            "invalid retouch degree"
-        );
-        if degree == 0.0 {
-            continue;
-        }
-        let stage = stages[stage_idx]
-            .as_mut()
-            .context("missing retouch stage endpoint")?;
-        if strict_upstream {
-            let expected =
-                feature_upstream_for_view_mode_sub(&strengths, sub, stage_idx, view, true);
-            anyhow::ensure!(
-                stage.quality == StageQuality::Exact && stage.upstream == expected,
-                "stale downstream retouch endpoint"
-            );
-        }
-        stage.data.apply_native(context, degree, sub, &cancel)?;
-    }
+    prepare_row_stages(stages, &EXEC_ORDER, &strengths, sub, context, view, strict_upstream, &cancel)?;
     const STRIP_ROWS: usize = 64;
-    let stages_ref: &[Option<Stage>; COUNT] = &*stages;
-    let skin_masks_ref: &[Option<Pixels>; 2] = &*skin_masks;
+    let layers = rows::OrderedRows {
+        stages,
+        context,
+        strengths: &strengths,
+        sub,
+        cancel: &cancel,
+    };
     out.par_chunks_mut(STRIP_ROWS * width * 4)
         .enumerate()
         .try_for_each(|(strip_idx, strip_rgba)| -> Result<()> {
             let y0 = strip_idx * STRIP_ROWS;
             let strip_h = (strip_rgba.len() / 4) / width.max(1);
-            let row_start = y0 * width;
             let strip = RgbStrip::new(view, origin, width, height, y0, strip_h);
             let mut rgb: Vec<f32> = strip_rgba
                 .chunks_exact(4)
                 .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
                 .collect();
-            let mut restore = makeup_protect::GroupRestore::default();
-            for &stage_idx in &EXEC_ORDER {
-                let degree = strengths[stage_idx];
-                if degree != 0.0 {
-                    restore.begin(stage_idx, &strengths, context, &rgb);
-                    let stage = &stages_ref[stage_idx];
-                    let data = &stage.as_ref().context("missing retouch stage endpoint")?.data;
-                    match data {
-                        StageData::Full(_) => apply_single_full_stage_slice(
-                            &mut rgb, stage_idx, stage, skin_masks_ref, degree, row_start * 3,
-                        )?,
-                        StageData::Teeth(_) | StageData::Glasses(_) | StageData::Sparse(_) => {
-                            for (dy, row) in rgb.chunks_exact_mut(width * 3).enumerate() {
-                                let y = (y0 + dy) as u32;
-                                let start = [origin[0], origin[1] + y];
-                                match data {
-                                    StageData::Teeth(teeth) => teeth.project_rgb(context, degree, row, width, start)?,
-                                    StageData::Glasses(glasses) => glasses.project_rgb(context, degree, row, width, start, &cancel)?,
-                                    StageData::Sparse(patches) => apply_sparse_patches_row(
-                                        row, y, 0, width, stage_idx, patches, degree, sub,
-                                    ),
-                                    _ => unreachable!(),
-                                }
-                            }
-                        }
-                        StageData::Gpu512(_) => bail!("unmaterialized Gpu512 retouch stage"),
-                        native => native.project_native_rgb(&mut rgb, strip, degree)?,
-                    }
-                }
-                restore.finish(stage_idx, context, &mut rgb, strip_rgba, width, [0, y0]);
-            }
+            layers.replay(strip, 0, &EXEC_ORDER, strip_rgba, &mut rgb)?;
             for (i, pixel) in strip_rgba.chunks_exact_mut(4).enumerate() {
                 for c in 0..3 {
                     pixel[c] = (rgb[i * 3 + c].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -422,7 +307,6 @@ pub(super) fn compose_sized_with_view(
 pub(super) fn compose<const N: usize>(
     base: &[u8],
     stages: &mut [Option<Stage>; N],
-    skin_masks: &mut [Option<Pixels>; 2],
     strengths: [f32; N],
 ) -> Result<Vec<u8>> {
     anyhow::ensure!(base.len() % 4 == 0, "invalid retouch RGBA frame");
@@ -430,18 +314,16 @@ pub(super) fn compose<const N: usize>(
     if strengths.iter().all(|&d| d == 0.0) {
         return Ok(out);
     }
-    let width = (base.len() / 4).max(1);
     let base_n = N.min(3);
     let mut rgb: Vec<f32> = out
         .chunks_exact(4)
         .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
         .collect();
-    apply_full_stages(&mut rgb, &mut stages[..base_n], skin_masks, &strengths[..base_n], 0)?;
+    apply_full_stages(&mut rgb, &mut stages[..base_n], &strengths[..base_n], 0)?;
     for (i, pixel) in out.chunks_exact_mut(4).enumerate() {
         for c in 0..3 {
             pixel[c] = (rgb[i * 3 + c].clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
-    let _ = width;
     Ok(out)
 }

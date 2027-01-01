@@ -1,5 +1,6 @@
 //! Curated color palettes, makeup theme presets, Rec.601 luma and smoothstep.
 
+pub(super) use pm_render_contract::math::smoothstep;
 use pm_render_contract::gpu_abi::color_constants::REC601_LUMA;
 
 pub(super) const HAIR_PRESET_MAX: usize = 13;
@@ -94,12 +95,6 @@ pub(super) const MAKEUP_THEMES: [MakeupThemePreset; MAKEUP_THEME_MAX] = [
 #[inline]
 pub(super) fn rgb_to_luma_rec601(r: f32, g: f32, b: f32) -> f32 {
     REC601_LUMA[0] * r + REC601_LUMA[1] * g + REC601_LUMA[2] * b
-}
-
-#[inline]
-pub(super) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 #[cfg(test)]

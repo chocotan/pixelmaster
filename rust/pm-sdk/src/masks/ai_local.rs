@@ -13,6 +13,7 @@ mod sky;
 mod smart_object;
 mod subject;
 pub(crate) use planes::{LocalAiMaskState, RasterSelection};
+use pm_render_contract::math::smoothstep;
 use planes::RasterPlane;
 
 use std::path::Path;
@@ -149,12 +150,6 @@ impl LocalAiModels {
     }
 }
 
-#[inline]
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// Fast proxy sRGB `RgbImage` (`<= CUSTOM_MASK_PROXY_EDGE`) sampled directly from `DecodedImage::pixels_f16`.
 fn build_proxy_guide_rgb(decoded: &pm_engine::DecodedImage) -> Result<RgbImage> {
     let (sw, sh) = (decoded.width, decoded.height);
@@ -183,7 +178,7 @@ fn build_proxy_guide_rgb(decoded: &pm_engine::DecodedImage) -> Result<RgbImage> 
                 let v = crate::decoded_pixels::read_f16_le([px[i], px[i + 1]]);
                 let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
                 let s = if linear {
-                    v.clamp(0.0, 1.0).powf(1.0 / 2.2)
+                    pm_render_contract::color::linear_to_gamma22_clamped(v)
                 } else {
                     v.clamp(0.0, 1.0)
                 };

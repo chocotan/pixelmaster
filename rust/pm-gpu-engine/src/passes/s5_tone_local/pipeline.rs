@@ -100,14 +100,15 @@ impl TonePass {
             label: Some("S5 tone bindings"), entries: &entries,
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("S5 Halide tone math"),
+            label: Some("S5 tone mapping"),
             source: wgpu::ShaderSource::Wgsl(
                 if native_hdr {
                     hdr::native_hdr_shader_source()
                 } else if output_format == wgpu::TextureFormat::Rgba32Float {
-                    include_str!("../../shaders/s5_tone_local.wgsl").replace(
-                        "texture_storage_2d<rgba16float, write>",
-                        "texture_storage_2d<rgba32float, write>",
+                    crate::passes::precision::storage_format(
+                        include_str!("../../shaders/s5_tone_local.wgsl"),
+                        &["output_image"],
+                        output_format,
                     )
                 } else {
                     crate::passes::precision::nearest_even_fp16(

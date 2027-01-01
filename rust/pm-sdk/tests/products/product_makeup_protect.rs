@@ -4,7 +4,7 @@ use crate::qa;
 
 use anyhow::{ensure, Result};
 use image::{imageops, RgbaImage};
-use pm_sdk::{ExportOptions, Recipe};
+use pm_sdk::Recipe;
 use serde_json::json;
 use std::path::Path;
 
@@ -162,16 +162,7 @@ fn scene(out: &Path, name: &str, region: Rect, band: Rect) -> Result<()> {
             "alone":base==modifier,"reset":base==reset}),
         )?;
         let file = out.join("paint_export.png");
-        s.export(
-            &edit,
-            ExportOptions {
-                path: file.clone(),
-                format: "png".into(),
-                include_metadata: false,
-                ..Default::default()
-            },
-        )?;
-        let png = image::open(file)?.to_rgba8();
+        let png = qa::export_png(&mut s, &edit, &file)?;
         ensure!(size == png.dimensions(), "妆容保护导出改变尺寸");
         let parity = measure(&protected, &png, whole);
         let [x, y, x1, y1] = band;
@@ -232,16 +223,7 @@ fn native_paint(out: &Path) -> Result<()> {
     let mut s = qa::session(&input)?;
     let edit = recipe(100., 0., 0., 100.);
     let path = out.join("native.png");
-    s.export(
-        &edit,
-        ExportOptions {
-            path: path.clone(),
-            format: "png".into(),
-            include_metadata: false,
-            ..Default::default()
-        },
-    )?;
-    let native = image::open(path)?.to_rgba8();
+    let native = qa::export_png(&mut s, &edit, &path)?;
     ensure!(native.dimensions() == (w, h), "原图导出改变画幅");
     let [l, t, r, b] = [283u32, 373, 403, 409].map(|v| v * h / 1200);
     let window = imageops::crop_imm(&native, l, t, r - l, b - t).to_image();

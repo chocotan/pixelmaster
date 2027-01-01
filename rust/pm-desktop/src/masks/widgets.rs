@@ -292,6 +292,11 @@ fn button_galley_with_id(
     if response.clicked() {
         crate::trace::ui_trigger("mask_button", galley.text().to_owned(), glyph);
     }
+    let response = if x + offset + galley.size().x > r.right() {
+        response.on_hover_text(galley.text())
+    } else {
+        response
+    };
     p.galley(
         egui::pos2(x + offset, r.center().y - galley.size().y * 0.5),
         galley,

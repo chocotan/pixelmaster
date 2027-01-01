@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Project-original PMUV v1 candidate. No input assets; Pillow is only for QA rendering."""
+"""Generate the project-original PMUV v1 base atlas.
+
+No asset inputs are needed. Pillow only renders the inspection sheet.
+The loader derives the oriented atlas once in rust/pm-ai/src/warp/uv_mesh/
+atlas/oriented.rs. The canonical positions, reference measurements and all
+16 displacement grids share one transform. PMUV v1 identifies the file format.
+"""
 
 import argparse
 import hashlib
@@ -14,10 +20,10 @@ QA = Path(__file__).resolve().parents[2] / 'qa/face_uv_atlas_clean'
 HEADER = struct.Struct('<4s4I')
 GRID = struct.Struct('<5H3f')
 N = 280
-SIZE = np.array([1000., 1500.])  # field.rs converts offsets to this reference pixel frame
-RADII = np.array([310., 440.])
-# Unit horizontal temple axis, then twice the sine/cosine coefficients of an
-# isotropic dilation. topology_526's rotated matrix reduces to I at any roll.
+SIZE = np.array([1000., 1500.])  # atlas.rs REFERENCE_SIZE, in pixels, independent of N
+RADII = np.array([310., 440.])  # Original half-width and half-height before the five rings
+# This isotropic basis belongs to the serialized v1 template. Changing it
+# alone would desynchronize the ring extent, normalized UVs and grid units.
 RINGS = np.array([0, 1, 1, 0, 2, 2, -2, 2], dtype='<f4')
 NAMES = ('VFaceLeftPos', 'VFaceLeftNeg', 'VFaceRightPos', 'VFaceRightNeg',
          'ShortFacePos', 'ShortFaceNeg', 'ChinTuckPos', 'ChinTuckNeg',
@@ -129,7 +135,7 @@ def references(uv, tris):
     a, b, c = xy[tris].transpose(1, 0, 2)
     area = cross(b-a, c-a)/2
     dist = np.linalg.norm(xy-xy[55], axis=1)
-    dist[55] = 1.  # positive placeholder; Rust replaces the zero product with a neighbor mean
+    dist[55] = 1.  # Positive file placeholder. The live mesh inherits both scales from 54.
     require(np.all(area > 0) and np.all(dist > 0), 'degenerate scale reference')
     return 1/np.sqrt(area), 1/dist
 
