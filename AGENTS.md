@@ -2,7 +2,7 @@
 
 ## OpenSpec 变更管理
 
-- 在仓库根目录运行 `openspec list`，优先续接同一范围的已有变更。项目使用 OpenSpec 2.4.1 和项目级 Codex 技能，见 [OpenSpec 指南](openspec/README.md)。
+- OpenSpec 仅作本地变更管理。`openspec/` 和对应的本地技能不提交。在仓库根目录运行 `openspec list`，优先续接同一范围的已有变更。
 - 对跨模块、数据流程或模型合同的变更，在 `openspec/changes/<变更名>/` 记录提案、规格差异、设计和任务。明确范围、排除项及验收条件。用户只要求方案或暂停执行时，仅更新文档与任务状态。
 - 实施时逐项更新 `tasks.md`，将任务台账、暂停原因、运行编号及证据链接同步写入 `docs/internal/`。完成后用 `openspec validate --all --strict` 校验文档，实际验收通过后再归档。
 

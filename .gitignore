@@ -131,6 +131,8 @@ MODEL_PROGRESS.md
 MODEL_QUALITY_STATUS.md
 
 # Publish only user guides and stable technical documentation.
+/openspec/
+/.agents/skills/openspec*/
 /docs/*
 !/docs/README.md
 !/docs/user/
