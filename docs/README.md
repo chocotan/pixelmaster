@@ -48,6 +48,14 @@ flowchart TD
 
 ---
 
+## 附录
+
+| 章节 | 专题文档 | 内容 |
+|---|---|---|
+| **A** | **[Windows 构建与 GPU 后端](technical/windows-build-and-gpu-backend.md)** | MSVC 和 GNU 工具链、链接检查与副本修复、DX12 着色器诊断和 Vulkan 设备选择 |
+
+---
+
 ## 开源协议与第三方许可声明
 
 - [项目主协议 GNU GPL-3.0](../LICENSE)
