@@ -4,7 +4,7 @@
 //! Each guard samples a flat proxy index. The cutoff activates the guard for
 //! a face, but leaves its coverage continuous so each consumer can apply its
 //! own interpolation, fringe treatment and final threshold.
-use super::Context;
+use super::{bounds::BoundsClass, Context};
 use anyhow::Result;
 use pm_render_contract::semantics::FineSemantic;
 
@@ -30,7 +30,7 @@ fn face_part_guard(
     cutoff: u8,
     margin: usize,
 ) -> Result<Option<impl Fn(usize) -> f32 + Sync>> {
-    let [l, t, r, b] = ctx.raw_bounds[slot][1];
+    let [l, t, r, b] = ctx.owner_bounds[slot].rect(BoundsClass::FaceSkin).edges();
     let pw = ctx.analysis.proxy_width as usize;
     let ph = ctx.analysis.proxy_height as usize;
     if l >= r || t >= b {

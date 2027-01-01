@@ -2,6 +2,7 @@
 use super::{grid::RoiGrid, Checkpoint, MaskRequest};
 use crate::retouch::dsp::{dilate_blur_2d, smoothstep};
 use crate::retouch::features::{
+    bounds::BoundsClass,
     occlusion::{hand_guard_with_margin, proxy_margin, HAND_CUTOFF},
     Context, Roi,
 };
@@ -195,16 +196,15 @@ impl Context {
         let grid = RoiGrid::new(rect, self.origin, edge);
         // Another subject's garment can cover the target arm or leg. The
         // two owners have independent confidence planes at overlap pixels.
-        let [l, t, r, b] = self.raw_bounds[slot][2];
+        let [l, t, r, b] = self.owner_bounds[slot].rect(BoundsClass::BodySkin).edges();
         let others: Vec<_> = self
-            .raw_bounds
+            .owner_bounds
             .iter()
-            .take(self.slot_count())
-            .enumerate()
-            .filter_map(|(s, bounds)| {
+            .filter_map(|bounds| {
+                let s = bounds.slot();
                 let overlaps = bounds
                     .iter()
-                    .any(|&[x0, y0, x1, y1]| x0 < r && y0 < b && x1 > l && y1 > t);
+                    .any(|[x0, y0, x1, y1]| x0 < r && y0 < b && x1 > l && y1 > t);
                 (s != slot && overlaps).then_some(s)
             })
             .collect();

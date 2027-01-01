@@ -14,9 +14,7 @@ use pm_sdk::{AiRemoveEngine, AiRemoveRequest, MaskTarget, SubjectProtectMode};
 
 impl AiRemove {
     pub fn panel(&mut self, ui: &mut Ui, footer_height: f32) -> Option<PanelEvent> {
-        self.editing_text = ui
-            .memory(|m| m.focused())
-            .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+        self.editing_text = crate::widgets::editing_text(ui.ctx());
 
         let p = Palette::get(ui.ctx());
         let r = ui.max_rect();

@@ -34,7 +34,10 @@ impl Session {
                     .map(|p| p.display().to_string())
                     .unwrap_or_default()
             });
-        let recipe_digest = format!("{:016x}", structured_hash::recipe_hash(recipe)?);
+        // Histogram lookup also runs before prepare_recipe(), so resolve the
+        // requested inputs rather than borrowing the last displayed frame.
+        let luts = crate::lut_inputs::LutInputs::capture(recipe)?;
+        let recipe_digest = format!("{:016x}", luts.recipe_hash(recipe)?);
         let geom_digest = format!(
             "{:016x}",
             structured_hash::structured_hash(&(

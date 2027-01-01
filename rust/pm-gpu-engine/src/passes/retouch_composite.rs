@@ -39,7 +39,7 @@ pub struct RetouchPipelineStage<'a> {
     pub revision_fingerprint: u64,
 }
 
-const SHADER_SOURCE: &str = include_str!("../shaders/retouch_composite.wgsl");
+const SHADER_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/retouch_composite.wgsl"));
 
 fn format_shader(output_format: wgpu::TextureFormat) -> Result<String> {
     match output_format {

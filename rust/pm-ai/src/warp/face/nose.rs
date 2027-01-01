@@ -1,6 +1,7 @@
 //! Nasal geometry. The dense path projects six controls onto one local mesh.
 //! The additional radix control and the 106-point sidecar use Mode B.
 
+use crate::geometry::lerp2 as mix;
 use crate::warp::{
     add2,
     dense::{
@@ -94,10 +95,6 @@ const FRONTAL: [[u16; 3]; 90] = {
     triangles[89] = [5, 25, 46];
     triangles
 };
-
-fn mix(a: Point, b: Point, t: f32) -> Point {
-    add2(a, mul(sub(b, a), t))
-}
 
 fn mid(a: Point, b: Point) -> Point {
     mul(add2(a, b), 0.5)

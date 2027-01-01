@@ -275,13 +275,7 @@ impl RenderPassNode for TextureNode<'_> {
         bytemuck::bytes_of(&self.params)
     }
     fn sidecar_hash(&self) -> u64 {
-        fingerprint(&(
-            self.inputs.mask_revision,
-            self.inputs.geometry_revision,
-            self.inputs.canvas,
-            self.inputs.tile_origin,
-            self.inputs.coverage as u8,
-        ))
+        fingerprint(&self.inputs.mask_geometry_key())
     }
     fn is_identity(&self) -> bool {
         self.identity

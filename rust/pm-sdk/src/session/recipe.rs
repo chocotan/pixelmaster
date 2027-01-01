@@ -170,7 +170,12 @@ impl Session {
         };
         let self_reference = pm_render_contract::span_timing::measure("prepare.curves", "backend.prepare", || {
             apply_curves_if_changed(self, &curves, &local)?;
-            apply_local_pro_grading_if_changed(self, pro_grading)?;
+            let luts = if neutral {
+                crate::lut_inputs::LutInputs::default()
+            } else {
+                crate::lut_inputs::LutInputs::capture(recipe)?
+            };
+            sync_grading_inputs(self, pro_grading, luts)?;
             apply_global_lut_path_if_changed(
                 self,
                 if neutral { None } else { recipe.global_lut_path.as_deref() },
@@ -368,12 +373,6 @@ fn sync_relight_sidecar(
         return Ok(());
     }
 
-    let anchor = crate::overlays::relight::relight_anchor_for_analysis(
-        session.doc.analysis.as_deref(),
-        params.active_face,
-    );
-    session.sync.active_relight_anchor = Some(anchor);
-
     let has_real_depth = session.doc.source_sha256.is_some_and(|sha| {
         crate::overlays::lens_blur::cached_depth_for_sha(&session.doc.depth_map, sha).is_some()
     });
@@ -387,12 +386,17 @@ fn sync_relight_sidecar(
         return Ok(());
     }
 
+    // Publish the anchor and signature only with a usable sidecar. If analysis
+    // is missing, a later installation can retry the same edit.
+    let analysis = session.doc.analysis.as_deref();
+    let anchor = RelightFaceAnchor::for_render(analysis, params.active_face)?;
     let sidecar = crate::overlays::relight::build_relight_sidecar(
         Some(session),
-        session.doc.analysis.as_deref(),
+        analysis,
         params.active_face,
         allow_async_depth,
     );
+    sidecar.validate_target(params.active_face)?;
     let sidecar_changed = session.sync.last_relight_hash != Some(sidecar.content_hash);
     #[cfg(feature = "wgpu-backend")]
     if uses_wgpu_backend(session) {
@@ -408,6 +412,7 @@ fn sync_relight_sidecar(
     // Async depth can finish while filtering/uploading the analytic fallback.
     // Recording the cache state after upload would mark that fallback as real
     // and skip the refresh on the next frame. Keep the input signature.
+    session.sync.active_relight_anchor = Some(anchor.anchor);
     session.sync.last_relight_sig = Some(sig);
     Ok(())
 }

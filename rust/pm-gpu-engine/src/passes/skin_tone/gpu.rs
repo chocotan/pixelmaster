@@ -209,11 +209,11 @@ impl SkinTonePass {
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: binding(masks.face),
+                resource: masks.face.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 5,
-                resource: binding(masks.semantics.unwrap_or(masks.face)),
+                resource: masks.semantics.unwrap_or(masks.face).binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 13,
@@ -252,11 +252,4 @@ impl SkinTonePass {
         pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
         Ok(())
     }
-}
-fn binding(value: crate::aux::local_controls::PackedMask<'_>) -> wgpu::BindingResource<'_> {
-    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-        buffer: value.buffer,
-        offset: 0,
-        size: wgpu::BufferSize::new(value.byte_len.div_ceil(4)*4),
-    })
 }

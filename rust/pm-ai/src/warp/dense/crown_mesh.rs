@@ -364,9 +364,9 @@ impl CrownClearance {
                 }
             }
         }
-        let mut travel = crate::inpaint::edt_sq_2d(&rigid);
+        let mut travel = crate::geometry::edt_sq_2d(&rigid);
         if let Some(hand) = hand {
-            for (d, d_hand) in travel.iter_mut().zip(crate::inpaint::edt_sq_2d(&hand)) {
+            for (d, d_hand) in travel.iter_mut().zip(crate::geometry::edt_sq_2d(&hand)) {
                 *d = d.min((d_hand.sqrt() - hand_margin).max(0.).powi(2));
             }
         }
@@ -422,7 +422,7 @@ impl CrownClearance {
             let halo = radius * (edge * (drive.max(0.) + drive.abs() / slope).max(0.2)).max(0.12);
             let full = smoothstep(0.25, 1., edge);
             let axis = [(x - cx) / radius.max(1.), (y - cy) / radius.max(1.)];
-            let distance = crate::inpaint::edt_sq_2d(&hair);
+            let distance = crate::geometry::edt_sq_2d(&hair);
             for (i, (d, bg)) in travel.iter_mut().zip(distance).enumerate() {
                 // The temple endpoints of both profiles are stationary. Limit
                 // the background transition in that direction as well.

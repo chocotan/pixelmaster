@@ -83,24 +83,18 @@ impl<'a> RenderPlan<'a> {
             }
         }
 
-        let provenance = session.render_l1_material_identity(true)?;
-        let material_scope: String = provenance.0.iter().map(|v| format!("{v:02x}")).collect();
-        let revision = u64::from_le_bytes(provenance.0[..8].try_into().unwrap());
+        let scope = MaterialScope::capture(session, params)?;
         let l1_p = l1_params(params);
-        let mp_flag = u8::from(params.makeup_protect > 0.5);
         let l1_key_str = l1_cache_key(
             &l1_p,
             recipe.dcp_profile_path.as_deref(),
             recipe.lens_profile_override.as_deref(),
         )?;
-        let non_face_l1_key = format!(
-            "{material_scope}:{mp_flag}:{}",
-            l1_cache_key(
-                &non_face_l1_params(params),
-                recipe.dcp_profile_path.as_deref(),
-                recipe.lens_profile_override.as_deref(),
-            )?
-        );
+        let non_face_l1_key = scope.non_face(&l1_cache_key(
+            &non_face_l1_params(params),
+            recipe.dcp_profile_path.as_deref(),
+            recipe.lens_profile_override.as_deref(),
+        )?);
         let halo_pad = HALO
             * (0..COUNT)
                 .filter(|&i| is_tiled_stage(i) && strengths[i] != 0.0)
@@ -131,31 +125,15 @@ impl<'a> RenderPlan<'a> {
                 )
             }
         };
-        let role_key = crate::retouch::role_routing::role_policy_key(params);
         let req_rect = pm_render_contract::ViewportRect::new(x, y, width, height);
-        let key = format!("{material_scope}:{mp_flag}:{role_key:x}:{x}:{y}:{width}:{height}:{l1_key_str}");
-        let geom_key = format!(
-            "{material_scope}:{mp_flag}:{role_key:x}:{}:{}x{}",
-            geometry_cache_key(
-                &l1_p,
-                revision,
-                recipe.dcp_profile_path.as_deref(),
-                recipe.lens_profile_override.as_deref(),
-            )?,
-            canvas.0,
-            canvas.1,
-        );
-        // Decouple spatial crop/origin/face-selection match key from localized sculpting warps so
-        // eye/mouth/jaw slider changes keep all disjoint AI stages cached cleanly!
-        let mask_key = format!(
-            "{material_scope}:{mp_flag}:{role_key:x}:{}:{}:{}:{}:{}:{:?}",
-            params.active_face.to_bits(),
-            x,
-            y,
-            width,
-            height,
-            params.crop
-        );
+        let key = scope.frame(req_rect, &l1_key_str);
+        let geom_key = scope.geometry(&geometry_cache_key(
+            &l1_p,
+            scope.revision,
+            recipe.dcp_profile_path.as_deref(),
+            recipe.lens_profile_override.as_deref(),
+        )?, canvas);
+        let mask_key = scope.mask(req_rect, params);
         let hyq_active = strengths[StageId::EyeDarkCircles.index()] > 0.0;
         let qyg_active = strengths[StageId::FaceDeoil.index()] > 0.0;
         let eye_whiten_active = strengths[StageId::EyeWhiten.index()] > 0.0;

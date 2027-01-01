@@ -1,10 +1,12 @@
 language = "C"
 include_guard = "PM_ENGINE_H"
-autogen_warning = "/* This file is generated from rust/engine/src/capi.rs by cbindgen. Do not edit. */"
+autogen_warning = "/* Generated from rust/engine/src/capi/ by cbindgen. Do not edit. */"
 header = """/* PixelMaster engine C ABI.
  *
- * Thread contract: calls using the same PmEngine must be serialized by the
- * caller. The Qt client enforces this in CanvasPanel's per-engine queue.
+ * Serialize all calls on the same PmEngine. Unversioned functions expect
+ * the original PmAdjustments layout. For 134-record banks, initialize a
+ * PmAdjustmentsV2 with pm_adjustments_init_v2, call pm_engine_set_adjustments_v2,
+ * then pass NULL adjustment pointers to the unversioned rendering functions.
  */"""
 cpp_compat = true
 style = "both"
@@ -13,11 +15,29 @@ documentation_style = "c"
 line_length = 100
 usize_is_size_t = false
 sys_includes = ["stddef.h"]
+includes = ["pm_skin_texture.h"]
+after_includes = """
+#define LOCAL_ADJUSTMENT_MASKS 6
+#define LOCAL_ADJUSTMENT_SEMANTICS 17
+#define LOCAL_ADJUSTMENT_RECORDS 110
+#define LOCAL_ADJUSTMENT_VALUES 12
+#define LOCAL_ADJUSTMENT_BANK_LEN (LOCAL_ADJUSTMENT_RECORDS * LOCAL_ADJUSTMENT_VALUES)
+#define LOCAL_HSL_BANK_LEN (LOCAL_ADJUSTMENT_RECORDS * 24)
+#define LOCAL_CURVE_ACTIVE_LEN LOCAL_ADJUSTMENT_RECORDS
+#define PM_LOCAL_ADJUSTMENT_SEMANTICS LOCAL_ADJUSTMENT_SEMANTICS
+#define PM_LOCAL_ADJUSTMENT_RECORDS LOCAL_ADJUSTMENT_RECORDS
+#define PM_LOCAL_ADJUSTMENT_VALUES LOCAL_ADJUSTMENT_VALUES
+#define PM_V2_LOCAL_ADJUSTMENT_RECORDS 134
+#define PM_V2_LOCAL_ADJUSTMENT_VALUES 14
+"""
 trailer = """
 #ifdef __cplusplus
 static_assert(sizeof(PmFrame) == PM_FRAME_SIZE);
 static_assert(sizeof(PmBytes) == PM_BYTES_SIZE);
 static_assert(sizeof(PmAdjustments) == PM_ADJUSTMENTS_SIZE);
+static_assert(sizeof(PmAdjustments::lt_adjustment_bank) == LOCAL_ADJUSTMENT_BANK_LEN * sizeof(float));
+static_assert(sizeof(PmAdjustments::lt_hsl_bank) == LOCAL_HSL_BANK_LEN * sizeof(float));
+static_assert(sizeof(PmAdjustments::lt_curve_active) == LOCAL_CURVE_ACTIVE_LEN);
 static_assert(offsetof(PmAdjustments, lt_adjustment_bank) ==
               PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET);
 static_assert(offsetof(PmAdjustments, lt_hsl_bank) == PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET);
@@ -27,11 +47,35 @@ static_assert(offsetof(PmAdjustments, teeth_brightness) == 16280);
 static_assert(offsetof(PmAdjustments, teeth_desaturation) == 16284);
 static_assert(offsetof(PmAdjustments, skin_temperature) == 16288);
 static_assert(offsetof(PmAdjustments, skin_tint) == 16292);
+static_assert(sizeof(PmAdjustmentsV2) == PM_ADJUSTMENTS_V2_SIZE);
+static_assert(sizeof(PmAdjustmentsV2::lt_adjustment_bank) == PM_V2_LOCAL_ADJUSTMENT_RECORDS * PM_V2_LOCAL_ADJUSTMENT_VALUES * sizeof(float));
+static_assert(sizeof(PmAdjustmentsV2::lt_hsl_bank) == PM_V2_LOCAL_ADJUSTMENT_RECORDS * PM_LOCAL_ADJUSTMENT_HSL_VALUES * sizeof(float));
+static_assert(sizeof(PmAdjustmentsV2::lt_curve_active) == PM_V2_LOCAL_ADJUSTMENT_RECORDS);
+static_assert(offsetof(PmAdjustmentsV2, lt_adjustment_bank) == PM_ADJUSTMENTS_V2_LT_ADJUSTMENT_BANK_OFFSET);
+static_assert(offsetof(PmAdjustmentsV2, lt_hsl_bank) == PM_ADJUSTMENTS_V2_LT_HSL_BANK_OFFSET);
+static_assert(offsetof(PmAdjustmentsV2, lt_curve_active) == PM_ADJUSTMENTS_V2_LT_CURVE_ACTIVE_OFFSET);
+static_assert(offsetof(PmAdjustmentsV2, neutral_gray_stereoscopic) == PM_ADJUSTMENTS_V2_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET);
+static_assert(offsetof(PmAdjustmentsV2, teeth_brightness) == 20832);
+static_assert(offsetof(PmAdjustmentsV2, teeth_desaturation) == 20836);
+static_assert(offsetof(PmAdjustmentsV2, skin_temperature) == 20840);
+static_assert(offsetof(PmAdjustmentsV2, skin_tint) == 20844);
 #endif
 """
 
 [export]
 exclude = [
+    "PmSkinTextureV1",
+    "DEFAULT_RELIGHT_ANCHOR",
+    "LOCAL_ADJUSTMENT_MASKS",
+    "LOCAL_ADJUSTMENT_SEMANTICS",
+    "LOCAL_ADJUSTMENT_RECORDS",
+    "LOCAL_ADJUSTMENT_VALUES",
+    "LOCAL_ADJUSTMENT_BANK_LEN",
+    "LOCAL_HSL_BANK_LEN",
+    "LOCAL_CURVE_ACTIVE_LEN",
+    "PM_LOCAL_ADJUSTMENT_SEMANTICS",
+    "PM_LOCAL_ADJUSTMENT_RECORDS",
+    "PM_LOCAL_ADJUSTMENT_VALUES",
     "HALIDE_PARAMETER_SCHEMA_REVISION",
     "PRODUCT_EXPORT_TILE_EDGE",
     "VISUAL_SUITE_SCHEMA_VERSION",
@@ -45,6 +89,7 @@ include = [
     "PmFrame",
     "PmBytes",
     "PmAdjustments",
+    "PmAdjustmentsV1",
     "PM_FRAME_SIZE",
     "PM_BYTES_SIZE",
     "PM_ADJUSTMENTS_SIZE",
@@ -52,14 +97,27 @@ include = [
     "PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET",
     "PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET",
     "PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET",
-    "PM_LOCAL_ADJUSTMENT_SEMANTICS",
     "PM_LOCAL_ADJUSTMENT_PERSON_SLOTS",
-    "PM_LOCAL_ADJUSTMENT_RECORDS",
-    "PM_LOCAL_ADJUSTMENT_VALUES",
     "PM_LOCAL_ADJUSTMENT_HSL_VALUES",
 ]
-item_types = ["constants", "structs", "opaque", "functions"]
+item_types = ["constants", "structs", "opaque", "functions", "typedefs"]
 
+[export.rename]
+# Preserve the C struct tags as well as the typedef names for existing hosts.
+"AdjustmentLayout_1320__2640__110" = "PmAdjustments"
+"AdjustmentLayout_1876__3216__134" = "PmAdjustmentsV2"
+"PmAdjustments" = "PmAdjustmentsV2"
+"PmAdjustmentsV1" = "PmAdjustments"
+"PM_ADJUSTMENTS_SIZE" = "PM_ADJUSTMENTS_V2_SIZE"
+"PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET" = "PM_ADJUSTMENTS_V2_LT_ADJUSTMENT_BANK_OFFSET"
+"PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET" = "PM_ADJUSTMENTS_V2_LT_HSL_BANK_OFFSET"
+"PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET" = "PM_ADJUSTMENTS_V2_LT_CURVE_ACTIVE_OFFSET"
+"PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET" = "PM_ADJUSTMENTS_V2_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET"
+"PM_ADJUSTMENTS_V1_SIZE" = "PM_ADJUSTMENTS_SIZE"
+"PM_ADJUSTMENTS_V1_LT_ADJUSTMENT_BANK_OFFSET" = "PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET"
+"PM_ADJUSTMENTS_V1_LT_HSL_BANK_OFFSET" = "PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET"
+"PM_ADJUSTMENTS_V1_LT_CURVE_ACTIVE_OFFSET" = "PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET"
+"PM_ADJUSTMENTS_V1_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET" = "PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET"
 
 [parse]
 parse_deps = false

@@ -3,10 +3,10 @@
 
 mod ai_remove_cmd;
 mod liquify_cmd;
+mod mask_publish;
 mod repair_cmd;
 
 use std::path::Path;
-use std::sync::atomic::Ordering;
 
 use anyhow::{bail, Context, Result};
 use pm_engine::{auto_geometry, crop::CropSettings, point_color::PointColor};
@@ -146,33 +146,6 @@ impl Session {
             masks::build_local_overlay_rgba(analysis, mask as u8, semantic as u8)
         };
         Ok(overlay.map(|(width, height, rgba)| OverlayFrame { width, height, rgba }))
-    }
-
-    pub fn apply_custom_masks(&self, document_json: &str, crop_json: Option<&str>) -> Result<bool> {
-        let _lease = self.cancel.enter(None)?;
-        let doc: pm_render_contract::CustomMaskDocument = serde_json::from_str(document_json)?;
-        doc.validate()?;
-        let crop: Option<CropSettings> = crop_json
-            .filter(|s| !s.trim().is_empty())
-            .map(serde_json::from_str)
-            .transpose()?;
-        let needs_analysis = doc.requires_semantics() || doc.requires_recomputable_ai();
-        let next_mask_digest = if doc.slots.iter().all(|s| s.components.is_empty() && !s.invert) {
-            [0u8; 32]
-        } else {
-            pm_cache::sha256_bytes(&serde_json::to_vec(&(&doc, &crop))?)
-        };
-        if doc.requires_raster_planes() {
-            self.sync_custom_raster_planes_to_engine()?;
-        }
-        self.engine
-            .as_ref()
-            .context("no photo loaded")?
-            .set_custom_mask_document_for_crop(doc, None, crop)?;
-        self.doc.custom_masks_need_analysis.store(needs_analysis, Ordering::Release);
-        *self.doc.custom_masks_digest.lock().unwrap_or_else(|p| p.into_inner()) = next_mask_digest;
-        self.retouch_revision.fetch_add(1, Ordering::AcqRel);
-        Ok(true)
     }
 
     pub(crate) fn render_base_preview_frame(

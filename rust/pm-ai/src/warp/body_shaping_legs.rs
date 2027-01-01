@@ -23,45 +23,31 @@
 //! - Face interval overlap guard (including full enclosure) and non-anchor torso overlap guard.
 //! - 5-row, 10-vertex oriented triangle-strip mesh (`LongLegStripMesh`).
 
+mod clearance;
+mod mesh;
+mod motion;
+mod selection;
+mod sole;
+
+#[cfg(test)]
+use super::body_shaping_geometry::long_leg_budget;
 use super::body_shaping_geometry::{
-    long_leg_budget, GeometryError, HorizontalControlLine, LegOrientation, LongLegBudget,
-    LongLegGeometry, LongLegStripMesh,
+    GeometryError, HorizontalControlLine, LegOrientation, LongLegBudget, LongLegGeometry,
+    LongLegStripMesh,
 };
 use super::LiquifyParams;
-use crate::{body_parser::LocalToneSemantic, pose::PoseInstance, Face};
-use pm_render_contract::semantics::Bank;
+use crate::{pose::PoseInstance, Face};
 use std::fmt;
 
+pub use sole::measure_pose_sole_point;
+pub(super) use sole::measure_sole;
+
 const KP_CONFIDENCE: f32 = 0.3_f32;
-const MAX_HEAD_SIZE_RATIO: f32 = 0.45_f32;
 const MAX_AXIS_ANGLE_DEG: f32 = 50.0_f32;
 const MIN_HORIZONTAL_LEG_SPAN_RATIO: f32 = 0.70_f32;
-const MAX_INTER_THIGH_ANGLE_DEG: f32 = 60.0_f32;
-const KNEE_BENT_TRIGGER_DEG: f32 = 140.0_f32;
-const KNEE_DEEP_BEND_DEG: f32 = 90.0_f32;
-const BILATERAL_KNEE_MIN_DEG: f32 = 142.0_f32;
-const SEATED_THIGH_CALF_RATIO: f32 = 0.72_f32;
-const SEATED_THIGH_TORSO_RATIO: f32 = 0.65_f32;
 const MIN_SEGMENT_TORSO_RATIO: f32 = 0.30_f32;
-const BORDER_ANKLE_MARGIN_RATIO: f32 = 0.028_f32;
-const BORDER_BBOX_MARGIN_RATIO: f32 = 0.015_f32;
-const CROPPED_THIGH_CALF_MAX_RATIO: f32 = 1.75_f32;
-const CROPPED_ANKLE_MARGIN_RATIO: f32 = 0.04_f32;
-const KNEE_CALF_SHIFT_FACTOR: f32 = 0.20_f32;
-const ANKLE_COLLAR_FACTOR: f32 = 0.08_f32;
-const HORIZONTAL_HIP_OFFSET_FACTOR: f32 = 0.22_f32;
-const HORIZONTAL_HEAD_MARGIN_FRAC: f32 = 0.01_f32;
-const FALLBACK_SOLE_CALF_RESERVE: f32 = 0.44_f32;
-const SOLE_SAFETY_PAD_FRAC: f32 = 0.004_f32;
 // Signed shortening may expand the empty floor or the empty band above the head.
 const MAX_BACKGROUND_EXPANSION: f32 = 1.6_f32;
-const MAX_POSITIVE_STRAIN: f32 = 0.65_f32;
-const MIN_NEGATIVE_SPAN_RATIO: f32 = 0.35_f32;
-const MAX_TORSO_OVERLAP_RATIO: f32 = 0.20_f32;
-const MAX_TORSO_STRETCH_RATIO: f32 = 0.01_f32;
-const DUPLICATE_BOX_OVERLAP: f32 = 0.70_f32;
-const SUBSTANTIAL_GROUP_AREA_RATIO: f32 = 0.40_f32;
-const ACTIVE_AGGREGATE_AREA_RATIO: f32 = 0.25_f32;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RawLegParams {
@@ -203,6 +189,151 @@ impl PreparedLegWarp {
     }
 }
 
+/// Prepare long-leg warp geometry without external mask sole points (uses tight bbox + fallback).
+pub fn prepare_long_legs(
+    poses: &[PoseInstance],
+    faces: &[Face],
+    params: &LiquifyParams,
+    active_face: Option<usize>,
+    canvas: [f32; 2],
+) -> Result<PreparedLegWarp, LegPrepareError> {
+    prepare_long_legs_with_soles(poses, faces, params, active_face, canvas, &[])
+}
+
+/// Prepare long-leg warp geometry with optional per-pose forwarded sole points measured from
+/// the whole-person segmentation mask.
+pub fn prepare_long_legs_with_soles(
+    poses: &[PoseInstance],
+    faces: &[Face],
+    params: &LiquifyParams,
+    active_face: Option<usize>,
+    canvas: [f32; 2],
+    sole_points: &[Option<[f32; 2]>],
+) -> Result<PreparedLegWarp, LegPrepareError> {
+    let scene = Scene {
+        poses,
+        faces,
+        canvas,
+    };
+    let mut report = PreparedLegWarp::requested(params, &scene)?;
+    match report.resolve(&scene, active_face, sole_points) {
+        Ok(()) => Ok(report),
+        Err(Stop::Unavailable(reason)) => {
+            report.disposition = LegDisposition::NotApplicable(reason);
+            Ok(report)
+        }
+        Err(Stop::Overflow(reason)) => Err(LegPrepareError {
+            raw_params: report.raw_params,
+            reason,
+        }),
+    }
+}
+
+struct Scene<'a> {
+    poses: &'a [PoseInstance],
+    faces: &'a [Face],
+    canvas: [f32; 2],
+}
+
+// Ineligible geometry preserves the last successful preparation stage for
+// diagnostics. Arithmetic overflow is an invalid request, not a disabled edit.
+enum Stop {
+    Unavailable(LegNotApplicable),
+    Overflow(&'static str),
+}
+
+impl From<LegNotApplicable> for Stop {
+    fn from(reason: LegNotApplicable) -> Self {
+        Self::Unavailable(reason)
+    }
+}
+
+impl PreparedLegWarp {
+    fn requested(params: &LiquifyParams, scene: &Scene<'_>) -> Result<Self, LegPrepareError> {
+        let canvas = scene.canvas;
+        let faces = scene.faces;
+        let raw_params = RawLegParams {
+            parent: params.long_legs,
+            thigh_offset: params.long_legs_thigh,
+            calf_offset: params.long_legs_calf,
+        };
+        let error = |reason| LegPrepareError { raw_params, reason };
+        if !canvas.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Err(error("canvas dimensions must be finite and positive"));
+        }
+        if ![
+            raw_params.parent,
+            raw_params.thigh_offset,
+            raw_params.calf_offset,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return Err(error("long-leg raw parameters must be finite"));
+        }
+        let p = raw_params.parent * 0.01_f32;
+        let u = 1.0_f32 + raw_params.thigh_offset * 0.01_f32;
+        let v = 1.0_f32 + raw_params.calf_offset * 0.01_f32;
+        let t = (u * p) * 0.88_f32;
+        let c = v * p;
+        if ![p, u, v, t, c].iter().all(|v| v.is_finite()) {
+            return Err(error("long-leg parameter coupling overflow"));
+        }
+        if faces.iter().any(|f| {
+            !f.score.is_finite()
+                || !f.bbox.iter().all(|v| v.is_finite())
+                || f.bbox[0] > f.bbox[2]
+                || f.bbox[1] > f.bbox[3]
+        }) {
+            return Err(error(
+                "face guard requires finite scores and finite ordered bboxes",
+            ));
+        }
+
+        Ok(Self {
+            raw_params,
+            strengths: [t, c],
+            disposition: LegDisposition::Identity,
+            chosen_pose_index: None,
+            orientation: None,
+            geometry: None,
+            budget: None,
+            lowest_side_is_left: None,
+            bounded: false,
+            canvas,
+            mesh: None,
+        })
+    }
+
+    fn resolve(
+        &mut self,
+        scene: &Scene<'_>,
+        active_face: Option<usize>,
+        sole_points: &[Option<[f32; 2]>],
+    ) -> Result<(), Stop> {
+        let segments = selection::select(scene, active_face, sole_points)?;
+        self.chosen_pose_index = Some(segments.pose_index);
+        self.orientation = Some(segments.orientation);
+        self.geometry = Some(segments.geometry);
+        self.lowest_side_is_left = Some(segments.lowest_side_is_left);
+
+        let effective = segments.enabled_strengths(self.strengths);
+        if effective == [0.0, 0.0] {
+            return Ok(());
+        }
+        let plan = motion::allocate(scene, &segments, effective)?;
+        self.budget = Some(plan.budget);
+        let targets = plan.targets(&segments)?;
+        let Some(mesh) = mesh::build(scene, &segments, &plan, &targets)? else {
+            return Ok(());
+        };
+        self.bounded = targets.bounded;
+        self.mesh = Some(mesh);
+        self.disposition = LegDisposition::Applicable(plan.topology);
+        Ok(())
+    }
+}
+
 fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
@@ -223,18 +354,6 @@ fn angle_deg(u: [f32; 2], v: [f32; 2]) -> f32 {
     }
     let cos = ((u[0] * v[0] + u[1] * v[1]) / (nu * nv)).clamp(-1.0, 1.0);
     cos.acos().to_degrees()
-}
-
-fn bbox_area(b: [f32; 4]) -> f32 {
-    (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
-}
-
-fn bbox_intersection_area(a: [f32; 4], b: [f32; 4]) -> f32 {
-    let x0 = a[0].max(b[0]);
-    let y0 = a[1].max(b[1]);
-    let x1 = a[2].min(b[2]);
-    let y1 = a[3].min(b[3]);
-    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
 }
 
 fn is_full_canvas_bbox(b: [f32; 4], canvas: [f32; 2]) -> bool {
@@ -272,1006 +391,6 @@ fn detect_orientation(
         return Some(orientation);
     }
     None
-}
-
-/// Measure one pose's farthest whole-person mask point beyond its ankles in source top-left
-/// coordinates (continuous boundary convention `+0.5` applied), ready to be forwarded through
-/// upstream warp stages before leg preparation.
-pub fn measure_pose_sole_point(
-    pose: &PoseInstance,
-    bank: &[u8],
-    proxy_dims: [u32; 2],
-    source_dims: [u32; 2],
-) -> Option<[f32; 2]> {
-    let bank = Bank::new(bank, proxy_dims[0] as usize, proxy_dims[1] as usize)?;
-    measure_sole(pose, bank, None, proxy_dims, source_dims)
-}
-
-pub(super) fn measure_sole(
-    pose: &PoseInstance,
-    bank: Bank<'_>,
-    owner: Option<usize>,
-    proxy_dims: [u32; 2],
-    source_dims: [u32; 2],
-) -> Option<[f32; 2]> {
-    let (pw, ph) = (proxy_dims[0] as usize, proxy_dims[1] as usize);
-    let (sw, sh) = (source_dims[0] as f32, source_dims[1] as f32);
-    if pw == 0 || ph == 0 || sw <= 0.0 || sh <= 0.0 {
-        return None;
-    }
-    if [5, 6, 11, 12, 13, 14, 15, 16]
-        .iter()
-        .any(|&i| !pose.keypoints[i][2].is_finite() || pose.keypoints[i][2] <= KP_CONFIDENCE)
-    {
-        return None;
-    }
-    let pt = |i: usize| [pose.keypoints[i][0] + 0.5, pose.keypoints[i][1] + 0.5];
-    let (lsh, rsh) = (pt(5), pt(6));
-    let (lh, rh) = (pt(11), pt(12));
-    let (lk, rk) = (pt(13), pt(14));
-    let (la, ra) = (pt(15), pt(16));
-    let msh = mid(lsh, rsh);
-    let mhp = mid(lh, rh);
-    let torso_len = distance(msh, mhp);
-    if !torso_len.is_finite() || torso_len <= 1e-3 {
-        return None;
-    }
-    let orientation = detect_orientation(sub(mhp, msh), sub(la, lh), sub(ra, rh), torso_len)?;
-    let calf_len = distance(lk, la).max(distance(rk, ra));
-    let canvas = [sw, sh];
-    let la_o = orientation.to_oriented(la, canvas);
-    let ra_o = orientation.to_oriented(ra, canvas);
-    let cross_pad = 0.6_f32 * calf_len;
-    let c_lo = (la_o[0].min(ra_o[0]) - cross_pad).max(0.0);
-    let c_hi = (la_o[0].max(ra_o[0]) + cross_pad).min(orientation.cross_len(canvas));
-    let a_hi = la_o[1].max(ra_o[1]).min(orientation.axis_len(canvas));
-    if a_hi <= 0.0 || c_hi <= c_lo {
-        return None;
-    }
-    let whole_person = LocalToneSemantic::WholePerson as usize;
-    let is_person = |px: usize, py: usize| -> bool {
-        let pixel = py * pw + px;
-        match owner {
-            Some(slot) => bank.slot(pixel, slot)[whole_person] >= 128,
-            None => (0..bank.slots()).any(|slot| bank.slot(pixel, slot)[whole_person] >= 128),
-        }
-    };
-    let mut best_along = f32::INFINITY;
-    let mut best_cross = 0.5 * (la_o[0] + ra_o[0]);
-    match orientation {
-        LegOrientation::VerticalDown => {
-            let x0 = ((c_lo * pw as f32 / sw).floor() as isize).clamp(0, pw as isize - 1) as usize;
-            let x1 = ((c_hi * pw as f32 / sw).ceil() as isize).clamp(x0 as isize + 1, pw as isize)
-                as usize;
-            let y0 = (((sh - a_hi) * ph as f32 / sh).floor() as isize).clamp(0, ph as isize - 1)
-                as usize;
-            for py in (y0..ph).rev() {
-                if let Some(px) = (x0..x1).find(|&px| is_person(px, py)) {
-                    let y_src = (py + 1) as f32 * sh / ph as f32;
-                    best_along = sh - y_src;
-                    best_cross = (px as f32 + 0.5) * sw / pw as f32;
-                    break;
-                }
-            }
-        }
-        LegOrientation::VerticalUp => {
-            let x0 = ((c_lo * pw as f32 / sw).floor() as isize).clamp(0, pw as isize - 1) as usize;
-            let x1 = ((c_hi * pw as f32 / sw).ceil() as isize).clamp(x0 as isize + 1, pw as isize)
-                as usize;
-            let y1 = ((a_hi * ph as f32 / sh).ceil() as isize).clamp(1, ph as isize) as usize;
-            for py in 0..y1 {
-                if let Some(px) = (x0..x1).find(|&px| is_person(px, py)) {
-                    best_along = py as f32 * sh / ph as f32;
-                    best_cross = (px as f32 + 0.5) * sw / pw as f32;
-                    break;
-                }
-            }
-        }
-        LegOrientation::HorizontalRight => {
-            let y0 = ((c_lo * ph as f32 / sh).floor() as isize).clamp(0, ph as isize - 1) as usize;
-            let y1 = ((c_hi * ph as f32 / sh).ceil() as isize).clamp(y0 as isize + 1, ph as isize)
-                as usize;
-            let x0 = (((sw - a_hi) * pw as f32 / sw).floor() as isize).clamp(0, pw as isize - 1)
-                as usize;
-            for px in (x0..pw).rev() {
-                if let Some(py) = (y0..y1).find(|&py| is_person(px, py)) {
-                    let x_src = (px + 1) as f32 * sw / pw as f32;
-                    best_along = sw - x_src;
-                    best_cross = (py as f32 + 0.5) * sh / ph as f32;
-                    break;
-                }
-            }
-        }
-        LegOrientation::HorizontalLeft => {
-            let y0 = ((c_lo * ph as f32 / sh).floor() as isize).clamp(0, ph as isize - 1) as usize;
-            let y1 = ((c_hi * ph as f32 / sh).ceil() as isize).clamp(y0 as isize + 1, ph as isize)
-                as usize;
-            let x1 = ((a_hi * pw as f32 / sw).ceil() as isize).clamp(1, pw as isize) as usize;
-            for px in 0..x1 {
-                if let Some(py) = (y0..y1).find(|&py| is_person(px, py)) {
-                    best_along = px as f32 * sw / pw as f32;
-                    best_cross = (py as f32 + 0.5) * sh / ph as f32;
-                    break;
-                }
-            }
-        }
-    }
-    if !best_along.is_finite() {
-        return None;
-    }
-    Some(orientation.from_oriented([best_cross, best_along], canvas))
-}
-
-#[derive(Debug, Clone)]
-struct LegPoseCandidate {
-    pose_index: usize,
-    orientation: LegOrientation,
-    hip_along: f32,
-    knee_raw_along: f32,
-    knee_along: f32,
-    ankle_protected_along: f32,
-    ankle_low_along: f32,
-    torso_length: f32,
-    torso_area_score: f32,
-    bbox_area: f32,
-    bbox: [f32; 4],
-    selected_calf_length: f32,
-    lowest_side_is_left: bool,
-    sole_along: f32,
-    head_cap_along: Option<f32>,
-}
-
-enum PoseEvaluation {
-    Eligible(LegPoseCandidate),
-    PostureRejected,
-    Incomplete,
-}
-
-fn evaluate_pose_candidate(
-    pose_index: usize,
-    pose: &PoseInstance,
-    faces: &[Face],
-    canvas: [f32; 2],
-    sole_point: Option<[f32; 2]>,
-) -> PoseEvaluation {
-    if !pose.score.is_finite()
-        || !pose.reliability.is_finite()
-        || !pose.keypoints.iter().flatten().all(|v| v.is_finite())
-        || !pose.bbox.iter().all(|v| v.is_finite())
-    {
-        return PoseEvaluation::Incomplete;
-    }
-    if [5, 6, 11, 12, 13, 14, 15, 16]
-        .iter()
-        .any(|&i| pose.keypoints[i][2] <= KP_CONFIDENCE)
-    {
-        return PoseEvaluation::Incomplete;
-    }
-    let pt = |i: usize| [pose.keypoints[i][0], pose.keypoints[i][1]];
-    let (lsh, rsh) = (pt(5), pt(6));
-    let (lh, rh) = (pt(11), pt(12));
-    let (lk, rk) = (pt(13), pt(14));
-    let (la, ra) = (pt(15), pt(16));
-    let msh = mid(lsh, rsh);
-    let mhp = mid(lh, rh);
-    let torso_length = distance(msh, mhp);
-    if !torso_length.is_finite() || torso_length <= 0.0 {
-        return PoseEvaluation::Incomplete;
-    }
-
-    let Some(orientation) =
-        detect_orientation(sub(mhp, msh), sub(la, lh), sub(ra, rh), torso_length)
-    else {
-        return PoseEvaluation::PostureRejected;
-    };
-    let axis_len = orientation.axis_len(canvas);
-    let cross_len = orientation.cross_len(canvas);
-
-    // Close-up head-size guard (maxHeadSize = 0.45).
-    if let Some(fi) = pose.face_index {
-        if let Some(face) = faces.get(fi) {
-            let head_extent = if orientation.is_horizontal() {
-                (face.bbox[2] - face.bbox[0]).abs()
-            } else {
-                (face.bbox[3] - face.bbox[1]).abs()
-            };
-            if head_extent / axis_len > MAX_HEAD_SIZE_RATIO {
-                return PoseEvaluation::PostureRejected;
-            }
-        }
-    } else if pose.keypoints[0][2] > KP_CONFIDENCE {
-        if distance(pt(0), msh) / axis_len > MAX_HEAD_SIZE_RATIO {
-            return PoseEvaluation::PostureRejected;
-        }
-    }
-
-    let to_o = |p: [f32; 2]| orientation.to_oriented(p, canvas);
-    let (lh_o, rh_o) = (to_o(lh), to_o(rh));
-    let (lk_o, rk_o) = (to_o(lk), to_o(rk));
-    let (la_o, ra_o) = (to_o(la), to_o(ra));
-
-    // Both hips must sit inside canvas cross bounds and upper axis bound; ankles not beyond far edge.
-    if lh_o[0] < 0.0
-        || lh_o[0] > cross_len
-        || rh_o[0] < 0.0
-        || rh_o[0] > cross_len
-        || lh_o[1] <= 0.0
-        || rh_o[1] <= 0.0
-        || lh_o[1] > axis_len
-        || rh_o[1] > axis_len
-        || la_o[1].min(ra_o[1]) >= axis_len
-    {
-        return PoseEvaluation::PostureRejected;
-    }
-
-    // Both leg chains must strictly descend toward feet in oriented coordinates.
-    if !(lh_o[1] > lk_o[1] && lk_o[1] > la_o[1] && rh_o[1] > rk_o[1] && rk_o[1] > ra_o[1]) {
-        return PoseEvaluation::PostureRejected;
-    }
-
-    // Knee and inter-thigh angle gates (reject seated / crouched / deeply bent poses).
-    let lk_angle = angle_deg(sub(lh, lk), sub(la, lk));
-    let rk_angle = angle_deg(sub(rh, rk), sub(ra, rk));
-    let inter_thigh = angle_deg(sub(lk, lh), sub(rk, rh));
-    if (inter_thigh > MAX_INTER_THIGH_ANGLE_DEG
-        || lk_angle < KNEE_BENT_TRIGGER_DEG
-        || rk_angle < KNEE_BENT_TRIGGER_DEG)
-        && lk_angle < KNEE_DEEP_BEND_DEG
-        && rk_angle < KNEE_DEEP_BEND_DEG
-    {
-        return PoseEvaluation::PostureRejected;
-    }
-    if lk_angle < BILATERAL_KNEE_MIN_DEG && rk_angle < BILATERAL_KNEE_MIN_DEG {
-        return PoseEvaluation::PostureRejected;
-    }
-
-    // Foreshortened-thigh seated gate: seated frontal poses collapse femur projection relative
-    // to both shin length and torso height.
-    let avg_thigh_len = 0.5 * (distance(lh, lk) + distance(rh, rk));
-    let avg_calf_len = 0.5 * (distance(lk, la) + distance(rk, ra));
-    let avg_thigh_along = 0.5 * ((lh_o[1] - lk_o[1]) + (rh_o[1] - rk_o[1]));
-    if avg_calf_len > 1e-3
-        && (avg_thigh_len / avg_calf_len) < SEATED_THIGH_CALF_RATIO
-        && (avg_thigh_along / torso_length) < SEATED_THIGH_TORSO_RATIO
-    {
-        return PoseEvaluation::PostureRejected;
-    }
-
-    // Control positions along oriented foot-to-head axis.
-    let left_lowest = ra_o[1] > la_o[1]; // equal ankles choose right
-    let left_calf_len = distance(lk, la);
-    let right_calf_len = distance(rk, ra);
-    let selected_calf_length = if left_lowest {
-        left_calf_len
-    } else {
-        right_calf_len
-    };
-    let max_calf_len = left_calf_len.max(right_calf_len);
-
-    // Lower hip protects anchor torso when pelvis is tilted.
-    let mut hip_along = lh_o[1].min(rh_o[1]);
-    let knee_raw_along = lk_o[1].min(rk_o[1]);
-    let ankle_low_along = la_o[1].min(ra_o[1]);
-    let ankle_high_along = la_o[1].max(ra_o[1]);
-
-    // Segment completeness guard on raw projected spans (catches cropped ankles piled at border).
-    let raw_thigh_ratio = (hip_along - knee_raw_along) / torso_length;
-    let raw_calf_ratio = (knee_raw_along - ankle_low_along) / torso_length;
-    if raw_thigh_ratio < MIN_SEGMENT_TORSO_RATIO || raw_calf_ratio < MIN_SEGMENT_TORSO_RATIO {
-        return PoseEvaluation::PostureRejected;
-    }
-
-    // Border pileup guard for cropped-shin half-body photos.
-    let full_box = is_full_canvas_bbox(pose.bbox, canvas);
-    let bbox_near_margin = match orientation {
-        LegOrientation::VerticalDown => canvas[1] - pose.bbox[3],
-        LegOrientation::VerticalUp => pose.bbox[1],
-        LegOrientation::HorizontalRight => canvas[0] - pose.bbox[2],
-        LegOrientation::HorizontalLeft => pose.bbox[0],
-    };
-    if ankle_low_along < BORDER_ANKLE_MARGIN_RATIO * axis_len
-        && !full_box
-        && bbox_near_margin < BORDER_BBOX_MARGIN_RATIO * axis_len
-    {
-        return PoseEvaluation::PostureRejected;
-    }
-    if avg_calf_len > 1e-3
-        && (avg_thigh_len / avg_calf_len) > CROPPED_THIGH_CALF_MAX_RATIO
-        && ankle_low_along < CROPPED_ANKLE_MARGIN_RATIO * axis_len
-    {
-        return PoseEvaluation::PostureRejected;
-    }
-
-    // Horizontal orientation hip offset and head-boundary guard.
-    let mut head_cap_along = None;
-    if orientation.is_horizontal() {
-        let head_extent = (0..5)
-            .filter(|&i| pose.keypoints[i][2] > KP_CONFIDENCE)
-            .map(|i| to_o(pt(i))[1])
-            .fold(f32::INFINITY, f32::min);
-        if head_extent.is_finite() {
-            let cap = head_extent - HORIZONTAL_HEAD_MARGIN_FRAC * axis_len;
-            head_cap_along = Some(cap);
-            hip_along = hip_along.min(cap);
-        }
-        let shifted_hip = hip_along - HORIZONTAL_HIP_OFFSET_FACTOR * torso_length;
-        if shifted_hip > knee_raw_along {
-            hip_along = shifted_hip;
-        }
-    }
-
-    // Shifted knee placement (`-0.20 * L`) and footwear-preserving ankle collar (`+0.08 * L`).
-    let knee_along = knee_raw_along - KNEE_CALF_SHIFT_FACTOR * max_calf_len;
-    let ankle_protected_along = ankle_high_along + ANKLE_COLLAR_FACTOR * max_calf_len;
-
-    // Measure actual sole clearance from forwarded mask sole point + tight bbox, else fallback.
-    let mut sole_along = if let Some(sp) = sole_point.filter(|p| p[0].is_finite() && p[1].is_finite()) {
-        to_o(sp)[1]
-    } else {
-        ankle_low_along - FALLBACK_SOLE_CALF_RESERVE * selected_calf_length
-    };
-    if !full_box
-        && bbox_near_margin > 1.0
-        && bbox_near_margin < axis_len
-        && (ankle_low_along - bbox_near_margin) > 0.10 * max_calf_len
-    {
-        sole_along = sole_along.min(bbox_near_margin);
-    }
-
-    let hip_width = distance(lh, rh);
-    let torso_area_score = torso_length * hip_width.max(1.0);
-
-    PoseEvaluation::Eligible(LegPoseCandidate {
-        pose_index,
-        orientation,
-        hip_along,
-        knee_raw_along,
-        knee_along,
-        ankle_protected_along,
-        ankle_low_along,
-        torso_length,
-        torso_area_score,
-        bbox_area: bbox_area(pose.bbox),
-        bbox: pose.bbox,
-        selected_calf_length,
-        lowest_side_is_left: left_lowest,
-        sole_along,
-        head_cap_along,
-    })
-}
-
-/// Prepare long-leg warp geometry without external mask sole points (uses tight bbox + fallback).
-pub fn prepare_long_legs(
-    poses: &[PoseInstance],
-    faces: &[Face],
-    params: &LiquifyParams,
-    active_face: Option<usize>,
-    canvas: [f32; 2],
-) -> Result<PreparedLegWarp, LegPrepareError> {
-    prepare_long_legs_with_soles(poses, faces, params, active_face, canvas, &[])
-}
-
-/// Prepare long-leg warp geometry with optional per-pose forwarded sole points measured from
-/// the whole-person segmentation mask.
-pub fn prepare_long_legs_with_soles(
-    poses: &[PoseInstance],
-    faces: &[Face],
-    params: &LiquifyParams,
-    active_face: Option<usize>,
-    canvas: [f32; 2],
-    sole_points: &[Option<[f32; 2]>],
-) -> Result<PreparedLegWarp, LegPrepareError> {
-    let raw_params = RawLegParams {
-        parent: params.long_legs,
-        thigh_offset: params.long_legs_thigh,
-        calf_offset: params.long_legs_calf,
-    };
-    let error = |reason| LegPrepareError { raw_params, reason };
-    if !canvas.iter().all(|v| v.is_finite() && *v > 0.0) {
-        return Err(error("canvas dimensions must be finite and positive"));
-    }
-    if ![
-        raw_params.parent,
-        raw_params.thigh_offset,
-        raw_params.calf_offset,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
-    {
-        return Err(error("long-leg raw parameters must be finite"));
-    }
-    let p = raw_params.parent * 0.01_f32;
-    let u = 1.0_f32 + raw_params.thigh_offset * 0.01_f32;
-    let v = 1.0_f32 + raw_params.calf_offset * 0.01_f32;
-    let t = (u * p) * 0.88_f32;
-    let c = v * p;
-    if ![p, u, v, t, c].iter().all(|v| v.is_finite()) {
-        return Err(error("long-leg parameter coupling overflow"));
-    }
-    if faces.iter().any(|f| {
-        !f.score.is_finite()
-            || !f.bbox.iter().all(|v| v.is_finite())
-            || f.bbox[0] > f.bbox[2]
-            || f.bbox[1] > f.bbox[3]
-    }) {
-        return Err(error(
-            "face guard requires finite scores and finite ordered bboxes",
-        ));
-    }
-
-    let mut prepared = PreparedLegWarp {
-        raw_params,
-        strengths: [t, c],
-        disposition: LegDisposition::Identity,
-        chosen_pose_index: None,
-        orientation: None,
-        geometry: None,
-        budget: None,
-        lowest_side_is_left: None,
-        bounded: false,
-        canvas,
-        mesh: None,
-    };
-
-    if active_face.is_some_and(|i| i >= faces.len()) {
-        prepared.disposition = LegDisposition::NotApplicable(LegNotApplicable::InvalidActiveFace);
-        return Ok(prepared);
-    }
-
-    // Evaluate all poses in scope (and all poses for global primary/group checks).
-    let mut evals = Vec::with_capacity(poses.len());
-    let mut eligible = Vec::new();
-    let mut saw_posture_reject = false;
-    for (index, pose) in poses.iter().enumerate() {
-        let sole = sole_points.get(index).copied().flatten();
-        let eval = evaluate_pose_candidate(index, pose, faces, canvas, sole);
-        let in_scope = active_face.is_none_or(|face_idx| pose.face_index == Some(face_idx));
-        match &eval {
-            PoseEvaluation::Eligible(cand) if in_scope => eligible.push(cand.clone()),
-            PoseEvaluation::PostureRejected if in_scope => saw_posture_reject = true,
-            _ => {}
-        }
-        evals.push(eval);
-    }
-
-    if eligible.is_empty() {
-        prepared.disposition = LegDisposition::NotApplicable(if saw_posture_reject {
-            LegNotApplicable::PostureNotApplicable
-        } else {
-            LegNotApplicable::NoReliablePose
-        });
-        return Ok(prepared);
-    }
-
-    // Multi-person global eligibility & substantial-subject selection.
-    let active_group: Vec<LegPoseCandidate> = if active_face.is_none() && poses.len() > 1 {
-        let mut non_dup: Vec<(usize, f32)> = Vec::new();
-        for (i, pose) in poses.iter().enumerate() {
-            let ba = bbox_area(pose.bbox);
-            let is_eligible = matches!(evals[i], PoseEvaluation::Eligible(_));
-            let is_dup = !is_eligible
-                && ba > 0.0
-                && eligible.iter().any(|ec| {
-                    ec.bbox_area > ba
-                        && bbox_intersection_area(pose.bbox, ec.bbox) / ba >= DUPLICATE_BOX_OVERLAP
-                });
-            if !is_dup {
-                non_dup.push((i, ba));
-            }
-        }
-        let max_ba = non_dup.iter().map(|&(_, ba)| ba).fold(0.0_f32, f32::max);
-        // Primary foreground subject (largest non-duplicate bbox) must be eligible.
-        if max_ba > 0.0 {
-            let primary_idx = non_dup
-                .iter()
-                .copied()
-                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .map(|(i, _)| i)
-                .unwrap();
-            if !matches!(evals[primary_idx], PoseEvaluation::Eligible(_)) {
-                prepared.disposition =
-                    LegDisposition::NotApplicable(LegNotApplicable::PostureNotApplicable);
-                return Ok(prepared);
-            }
-            // Any other substantial non-duplicate pose with confident legs failing a posture gate
-            // (e.g., seated group where one subject looks borderline upright) vetoes global mode.
-            for &(i, ba) in &non_dup {
-                if ba >= SUBSTANTIAL_GROUP_AREA_RATIO * max_ba
-                    && matches!(evals[i], PoseEvaluation::PostureRejected)
-                {
-                    prepared.disposition =
-                        LegDisposition::NotApplicable(LegNotApplicable::PostureNotApplicable);
-                    return Ok(prepared);
-                }
-            }
-        }
-        let primary_cand = eligible
-            .iter()
-            .max_by(|a, b| {
-                a.bbox_area
-                    .total_cmp(&b.bbox_area)
-                    .then_with(|| a.torso_area_score.total_cmp(&b.torso_area_score))
-                    .then_with(|| b.pose_index.cmp(&a.pose_index))
-            })
-            .unwrap();
-        let primary_orient = primary_cand.orientation;
-        eligible
-            .iter()
-            .filter(|c| {
-                c.orientation == primary_orient
-                    && (c.torso_area_score >= ACTIVE_AGGREGATE_AREA_RATIO * primary_cand.torso_area_score
-                        || c.bbox_area >= ACTIVE_AGGREGATE_AREA_RATIO * primary_cand.bbox_area)
-            })
-            .cloned()
-            .collect()
-    } else {
-        eligible
-    };
-
-    // Representative skeleton: largest projected torso-size score (tie-break: lowest ankle, then pose order).
-    let rep = active_group
-        .iter()
-        .max_by(|a, b| {
-            a.torso_area_score
-                .total_cmp(&b.torso_area_score)
-                .then_with(|| b.ankle_low_along.total_cmp(&a.ankle_low_along))
-                .then_with(|| b.pose_index.cmp(&a.pose_index))
-        })
-        .unwrap();
-
-    let orientation = rep.orientation;
-    let axis_len = orientation.axis_len(canvas);
-    let r_ref = rep.torso_length;
-
-    // Independent-minima aggregation across substantial eligible subjects:
-    // - hip = min (lowest hip protects every standing person's torso)
-    // - knee = min
-    // - ankle = max (highest collar-protected ankle protects every standing person's shoes)
-    // - sole = min (lowest sole protects every standing person from bottom clipping)
-    let mut hip_along = active_group
-        .iter()
-        .map(|c| c.hip_along)
-        .fold(f32::INFINITY, f32::min);
-    let knee_raw_along = active_group
-        .iter()
-        .map(|c| c.knee_raw_along)
-        .fold(f32::INFINITY, f32::min);
-    let mut knee_along = active_group
-        .iter()
-        .map(|c| c.knee_along)
-        .fold(f32::INFINITY, f32::min);
-    let mut ankle_along = active_group
-        .iter()
-        .map(|c| c.ankle_protected_along)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let ankle_low_along = active_group
-        .iter()
-        .map(|c| c.ankle_low_along)
-        .fold(f32::INFINITY, f32::min);
-    let sole_along = active_group
-        .iter()
-        .map(|c| c.sole_along)
-        .fold(f32::INFINITY, f32::min);
-
-    if let Some(cap) = active_group
-        .iter()
-        .filter_map(|c| c.head_cap_along)
-        .reduce(f32::min)
-    {
-        hip_along = hip_along.min(cap);
-        knee_along = knee_along.min(cap);
-    }
-
-    // Per-segment 0.30 * R suppression (suppressing calf protects lifted shoes in the calf zone).
-    let mut thigh_active = (hip_along - knee_along) / r_ref >= MIN_SEGMENT_TORSO_RATIO;
-    let calf_active = (knee_along - ankle_along) / r_ref >= MIN_SEGMENT_TORSO_RATIO;
-    if !calf_active {
-        let clamped_knee = knee_raw_along.max(ankle_along);
-        thigh_active = (hip_along - clamped_knee) / r_ref >= MIN_SEGMENT_TORSO_RATIO;
-        if thigh_active {
-            knee_along = clamped_knee;
-            // Place ankle row strictly below knee for valid 5-row strip (zero calf shift => rigid below knee).
-            ankle_along = ankle_low_along
-                .min(knee_along - 1.0_f32)
-                .max(0.5_f32 * knee_along.min(1.0_f32));
-        }
-    }
-    if !thigh_active && !calf_active {
-        prepared.disposition =
-            LegDisposition::NotApplicable(LegNotApplicable::PostureNotApplicable);
-        return Ok(prepared);
-    }
-    if hip_along <= knee_along || knee_along <= ankle_along {
-        prepared.disposition =
-            LegDisposition::NotApplicable(LegNotApplicable::PostureNotApplicable);
-        return Ok(prepared);
-    }
-
-    let geometry = LongLegGeometry {
-        hip_y: hip_along,
-        knee_y: knee_along,
-        ankle_y: ankle_along,
-        torso_length: r_ref,
-        lowest_ankle: ankle_low_along,
-        selected_calf_length: rep.selected_calf_length,
-    };
-    prepared.chosen_pose_index = Some(rep.pose_index);
-    prepared.orientation = Some(orientation);
-    prepared.geometry = Some(geometry);
-    prepared.lowest_side_is_left = Some(rep.lowest_side_is_left);
-
-    let t_eff = if thigh_active { t } else { 0.0_f32 };
-    let c_eff = if calf_active { c } else { 0.0_f32 };
-    if t_eff == 0.0 && c_eff == 0.0 {
-        return Ok(prepared);
-    }
-
-    // Segment length proportions (suppressed segment never donates its budget to the other).
-    let thigh_len = hip_along - knee_along;
-    let calf_len_eff = if calf_active {
-        knee_along - ankle_along
-    } else {
-        (knee_along - ankle_low_along).max(0.0)
-    };
-    let denominator = thigh_len + calf_len_eff;
-    if !denominator.is_finite() || denominator <= 0.0 {
-        prepared.disposition = LegDisposition::NotApplicable(LegNotApplicable::InvalidTopology(
-            GeometryError("long-leg length denominator must be finite and positive"),
-        ));
-        return Ok(prepared);
-    }
-
-    // Actual sole clearance (with resolution-scaled safety pad); never bypassed by off-canvas ankles.
-    let desired_total = 0.30_f32 * r_ref;
-    let safety_pad = (SOLE_SAFETY_PAD_FRAC * axis_len).max(1.0_f32);
-    let safe_room = if ankle_low_along > 0.0 {
-        (sole_along - safety_pad).max(0.0)
-    } else {
-        0.0
-    };
-
-    // The band above all heads can compress during extension or expand during
-    // shortening. Signed child boosts can exhaust the floor even if it would
-    // have been sufficient for a normal positive adjustment.
-    let (head_band_along, safe_top_room) = if ankle_low_along > 0.0
-        && hip_along + 4.0 < axis_len
-        && (safe_room < desired_total || t_eff < 0.0 || c_eff < 0.0)
-    {
-        let mut highest_crown_along = hip_along;
-        for pose in poses {
-            if !pose.score.is_finite() || pose.score <= KP_CONFIDENCE {
-                continue;
-            }
-            for idx in [5usize, 6] {
-                if pose.keypoints[idx][2] > KP_CONFIDENCE {
-                    let a = orientation
-                        .to_oriented([pose.keypoints[idx][0], pose.keypoints[idx][1]], canvas)[1];
-                    if a.is_finite() {
-                        highest_crown_along = highest_crown_along.max(a);
-                    }
-                }
-            }
-            let mut kp_head_hi = f32::NEG_INFINITY;
-            for idx in 0..5 {
-                if pose.keypoints[idx][2] > KP_CONFIDENCE {
-                    let a = orientation
-                        .to_oriented([pose.keypoints[idx][0], pose.keypoints[idx][1]], canvas)[1];
-                    if a.is_finite() {
-                        kp_head_hi = kp_head_hi.max(a);
-                    }
-                }
-            }
-            let pose_torso = if [5, 6, 11, 12]
-                .iter()
-                .all(|&i| pose.keypoints[i][2] > KP_CONFIDENCE)
-            {
-                let msh = mid(
-                    [pose.keypoints[5][0], pose.keypoints[5][1]],
-                    [pose.keypoints[6][0], pose.keypoints[6][1]],
-                );
-                let mhp = mid(
-                    [pose.keypoints[11][0], pose.keypoints[11][1]],
-                    [pose.keypoints[12][0], pose.keypoints[12][1]],
-                );
-                distance(msh, mhp)
-            } else {
-                r_ref
-            };
-            if kp_head_hi.is_finite() {
-                highest_crown_along = highest_crown_along.max(kp_head_hi + 0.35 * pose_torso);
-            }
-            if !is_full_canvas_bbox(pose.bbox, canvas) && pose.bbox.iter().all(|v| v.is_finite()) {
-                let bbox_far_along = match orientation {
-                    LegOrientation::VerticalDown => canvas[1] - pose.bbox[1],
-                    LegOrientation::VerticalUp => pose.bbox[3],
-                    LegOrientation::HorizontalRight => canvas[0] - pose.bbox[0],
-                    LegOrientation::HorizontalLeft => pose.bbox[2],
-                };
-                if bbox_far_along.is_finite() {
-                    highest_crown_along = highest_crown_along.max(bbox_far_along);
-                }
-            }
-        }
-        for face in faces {
-            let c0 = orientation.to_oriented([face.bbox[0], face.bbox[1]], canvas)[1];
-            let c1 = orientation.to_oriented([face.bbox[2], face.bbox[3]], canvas)[1];
-            let f_lo = c0.min(c1);
-            let f_hi = c0.max(c1);
-            let fh = (f_hi - f_lo).abs();
-            highest_crown_along = highest_crown_along.max(f_hi + 0.50 * fh);
-        }
-        let head_reserve = (0.045 * r_ref).max(2.0).min(0.08 * axis_len);
-        let head_band = (highest_crown_along + head_reserve).clamp(hip_along + 4.0, axis_len);
-        let raw_top = (axis_len - head_band).max(0.0);
-        if raw_top >= (0.015 * axis_len).max(1.0) && head_band > hip_along + 4.0 {
-            let positive_room = if safe_room < desired_total { raw_top * 0.70 } else { 0.0 };
-            (head_band, positive_room)
-        } else {
-            (axis_len, 0.0)
-        }
-    } else {
-        (axis_len, 0.0)
-    };
-
-    let total_room = safe_room + safe_top_room;
-    let positive_total = desired_total.min(total_room);
-    let make_budget = |total: f32| LongLegBudget {
-        total,
-        thigh: total * thigh_len / denominator,
-        calf: total * calf_len_eff / denominator,
-    };
-    let positive_budget = make_budget(positive_total);
-    let signed_budget = make_budget(desired_total);
-
-    let net_probe = if positive_budget.total > 0.0 {
-        t_eff * positive_budget.thigh + c_eff * positive_budget.calf
-    } else {
-        t_eff * signed_budget.thigh + c_eff * signed_budget.calf
-    };
-    if !net_probe.is_finite() {
-        return Err(error("long-leg net displacement overflow"));
-    }
-
-    let signed = net_probe < 0.0;
-    let budget = if signed {
-        signed_budget
-    } else {
-        positive_budget
-    };
-    prepared.budget = Some(budget);
-    if !signed && budget.total <= 0.0 {
-        prepared.disposition = LegDisposition::NotApplicable(LegNotApplicable::MarginUnavailable);
-        return Ok(prepared);
-    }
-
-    let mut thigh_shift = t_eff * budget.thigh;
-    let mut calf_shift = c_eff * budget.calf;
-    if !thigh_shift.is_finite() || !calf_shift.is_finite() {
-        return Err(error("long-leg target displacement overflow"));
-    }
-
-    let mut bounded = false;
-    if !signed {
-        let mut gain = 1.0_f32;
-        let total_shift = thigh_shift + calf_shift;
-        if total_shift > total_room && total_shift > 0.0 {
-            gain = gain.min(total_room / total_shift);
-        }
-        // Smooth strain cap preserves positive Jacobian margin standalone and paired with body_slim.
-        if thigh_shift > MAX_POSITIVE_STRAIN * thigh_len {
-            gain = gain.min((MAX_POSITIVE_STRAIN * thigh_len) / thigh_shift);
-        }
-        let actual_calf_span = knee_along - ankle_along;
-        if calf_active && calf_shift > MAX_POSITIVE_STRAIN * actual_calf_span {
-            gain = gain.min((MAX_POSITIVE_STRAIN * actual_calf_span) / calf_shift);
-        }
-        if gain < 1.0 {
-            thigh_shift *= gain;
-            calf_shift *= gain;
-            bounded = true;
-        }
-    }
-
-    let has_sole_row = sole_along > 2.0 && sole_along < ankle_along - 2.0;
-    let (down_shift, up_shift) = if signed {
-        // A fixed bottom and a lifted ankle stretch the shoes when there is
-        // no floor below them. Transfer only the excess lift to a rigid
-        // downward translation from crown to hip. This keeps both requested
-        // leg segment deltas intact, including the single-segment cases.
-        let lift = -(thigh_shift + calf_shift);
-        let floor_room = if has_sole_row {
-            sole_along * MAX_BACKGROUND_EXPANSION
-        } else {
-            0.0
-        };
-        let crown_room = (axis_len - head_band_along) * MAX_BACKGROUND_EXPANSION;
-        let lower_torso = (lift - floor_room).clamp(0.0, crown_room);
-        (lower_torso - lift, -lower_torso)
-    } else {
-        let total_shift = (thigh_shift + calf_shift).max(0.0);
-        let down = total_shift.min(safe_room);
-        let up = (total_shift - down).clamp(0.0, safe_top_room);
-        (down, up)
-    };
-    let use_headroom = up_shift.abs() > 1e-4 && head_band_along < axis_len - 1.0;
-
-    let hip_target = hip_along + up_shift;
-    let knee_target = knee_along + up_shift - thigh_shift;
-    let ankle_target = ankle_along + up_shift - thigh_shift - calf_shift;
-    if ![thigh_shift, calf_shift, hip_target, knee_target, ankle_target]
-        .iter()
-        .all(|v| v.is_finite())
-    {
-        return Err(error("long-leg target displacement overflow"));
-    }
-
-    // Anti-collapse guard for negative / mixed-sign shortening (guarantees zero folds).
-    let actual_calf_span = knee_along - ankle_along;
-    if (hip_target - knee_target) < MIN_NEGATIVE_SPAN_RATIO * thigh_len
-        || (knee_target - ankle_target) < MIN_NEGATIVE_SPAN_RATIO * actual_calf_span
-    {
-        prepared.disposition = LegDisposition::NotApplicable(LegNotApplicable::InvalidTopology(
-            GeometryError("long-leg segment compression exceeds fold-free limit"),
-        ));
-        return Ok(prepared);
-    }
-
-    // Build validated oriented triangle-strip mesh (5 rows + optional head_row / sole_row).
-    let near_target = if signed {
-        if ankle_low_along <= 0.0 || ankle_along <= 0.0 || ankle_target <= 0.0 {
-            prepared.disposition =
-                LegDisposition::NotApplicable(LegNotApplicable::InvalidTopology(GeometryError(
-                    "long-leg ankle crosses fixed bottom boundary",
-                )));
-            return Ok(prepared);
-        }
-        0.0_f32
-    } else {
-        -down_shift
-    };
-    let far_edge = if axis_len > hip_target {
-        axis_len
-    } else {
-        hip_target + 1.0_f32
-    };
-    let rows = [
-        HorizontalControlLine {
-            source_y: far_edge,
-            target_y: far_edge,
-        },
-        HorizontalControlLine {
-            source_y: hip_along,
-            target_y: hip_target,
-        },
-        HorizontalControlLine {
-            source_y: knee_along,
-            target_y: knee_target,
-        },
-        HorizontalControlLine {
-            source_y: ankle_along,
-            target_y: ankle_target,
-        },
-        HorizontalControlLine {
-            source_y: 0.0_f32,
-            target_y: near_target,
-        },
-    ];
-    if rows.iter().all(|r| r.source_y == r.target_y) {
-        return Ok(prepared);
-    }
-    let head_row = if use_headroom {
-        let head_target = head_band_along + up_shift;
-        if head_band_along > hip_along + 1.0
-            && head_band_along < far_edge - 1.0
-            && head_target > hip_target + 1.0
-            && head_target < far_edge - 1.0
-        {
-            Some(HorizontalControlLine {
-                source_y: head_band_along,
-                target_y: head_target,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    // For negative shortening, insert a rigid sole control row between ankle and bottom edge so
-    // footwear translates rigidly upward without vertical stretching; only pure floor below expands.
-    let sole_row = if signed && has_sole_row {
-        let ankle_lift = ankle_target - ankle_along;
-        // Clamp floor stretch ratio safely when soles sit very close to the bottom frame border.
-        let safe_sole_lift =
-            ankle_lift.min((sole_along * MAX_BACKGROUND_EXPANSION).max(ankle_lift * 0.85));
-        let sole_target = sole_along + safe_sole_lift;
-        if sole_target > 0.0 && sole_target < ankle_target - 1.0 {
-            Some(HorizontalControlLine {
-                source_y: sole_along,
-                target_y: sole_target,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mesh = match LongLegStripMesh::new_with_head_and_sole(
-        canvas,
-        orientation,
-        rows,
-        head_row,
-        sole_row,
-        budget,
-    ) {
-        Ok(mesh) => mesh,
-        Err(e) => {
-            prepared.disposition =
-                LegDisposition::NotApplicable(LegNotApplicable::InvalidTopology(e));
-            return Ok(prepared);
-        }
-    };
-
-    // Face interval overlap guard across ALL detected faces (rejects partial AND full enclosure).
-    let band_low = ankle_target.min(hip_along);
-    let band_high = ankle_target.max(hip_along);
-    for (face_index, face) in faces.iter().enumerate() {
-        let c0 = orientation.to_oriented([face.bbox[0], face.bbox[1]], canvas)[1];
-        let c1 = orientation.to_oriented([face.bbox[2], face.bbox[3]], canvas)[1];
-        let f_low = c0.min(c1);
-        let f_high = c0.max(c1);
-        if f_high.min(band_high) > f_low.max(band_low) {
-            prepared.disposition =
-                LegDisposition::NotApplicable(LegNotApplicable::FaceProtection { face_index });
-            return Ok(prepared);
-        }
-    }
-
-    // Torso contour overlap & stretch guard across ALL confident poses in the scene.
-    let active_stretch_low = if calf_active { ankle_along } else { knee_along };
-    for (pose_index, pose) in poses.iter().enumerate() {
-        if [5, 6, 11, 12]
-            .iter()
-            .any(|&i| !pose.keypoints[i][2].is_finite() || pose.keypoints[i][2] <= KP_CONFIDENCE)
-        {
-            continue;
-        }
-        let msh = mid(
-            [pose.keypoints[5][0], pose.keypoints[5][1]],
-            [pose.keypoints[6][0], pose.keypoints[6][1]],
-        );
-        let mhp = mid(
-            [pose.keypoints[11][0], pose.keypoints[11][1]],
-            [pose.keypoints[12][0], pose.keypoints[12][1]],
-        );
-        let sh_a = orientation.to_oriented(msh, canvas)[1];
-        let hp_a = orientation.to_oriented(mhp, canvas)[1];
-        if !(0.0..=axis_len).contains(&sh_a) || !(0.0..=axis_len).contains(&hp_a) {
-            continue;
-        }
-        let span = sh_a - hp_a;
-        if span <= 0.05_f32 * axis_len {
-            continue;
-        }
-        let overlap = (sh_a.min(hip_along) - hp_a.max(active_stretch_low)).max(0.0) / span;
-        let mapped_span = mesh.forward_axis(sh_a) - mesh.forward_axis(hp_a);
-        let stretch = (mapped_span / span - 1.0_f32).abs();
-        if overlap > MAX_TORSO_OVERLAP_RATIO || stretch > MAX_TORSO_STRETCH_RATIO {
-            prepared.disposition =
-                LegDisposition::NotApplicable(LegNotApplicable::TorsoOverlap { pose_index });
-            return Ok(prepared);
-        }
-    }
-
-    let topology = if signed {
-        LegTopology::SignedFixedBottom
-    } else {
-        LegTopology::RecoveredExtension
-    };
-    prepared.bounded = bounded;
-    prepared.mesh = Some(mesh);
-    prepared.disposition = LegDisposition::Applicable(topology);
-    let _ = long_leg_budget;
-    Ok(prepared)
 }
 
 #[cfg(test)]

@@ -181,15 +181,7 @@ fn plan_gpu512_stage<'a>(
         let cr = rr.min(cache.origin[0].saturating_add(base_w));
         let cb = rb.min(cache.origin[1].saturating_add(base_h));
         if cr <= cl || cb <= ct { continue; }
-        let role_scale = cache
-            .features
-            .as_ref()
-            .and_then(|f| {
-                f.rois(stage_idx)
-                    .get(entry.roi_idx)
-                    .map(|r| f.slot_stage_scale(r.slot, stage_id))
-            })
-            .unwrap_or(1.0);
+        let role_scale = entry.role_scale(cache.features.as_ref(), stage_id);
         if role_scale <= 1e-4 {
             continue;
         }

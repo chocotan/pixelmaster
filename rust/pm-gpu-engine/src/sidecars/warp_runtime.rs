@@ -10,19 +10,26 @@ use crate::{
     GpuContext,
 };
 use anyhow::{ensure, Context, Result};
-use pm_render_contract::geometry::{FaceSurgeryPlan, WarpFieldView, WarpSampling};
+use pm_render_contract::geometry::{FaceSurgeryPlan, SubjectRegions, WarpFieldView, WarpSampling};
 use std::sync::Arc;
 
 impl crate::WgpuRenderEngine {
     /// Publish normalized RGBA32F and return quarter-grid inverse dx,dy in full-source pixels.
     pub fn set_face_surgery_plan(&self, plan: Arc<FaceSurgeryPlan>) -> Result<Arc<[f32]>> {
+        self.set_face_surgery_plan_with_regions(plan, &SubjectRegions::default())
+    }
+    pub fn set_face_surgery_plan_with_regions(
+        &self,
+        plan: Arc<FaceSurgeryPlan>,
+        regions: &SubjectRegions,
+    ) -> Result<Arc<[f32]>> {
         self.context.check()?;
         let mut inner = self.inner.lock().map_err(|_| anyhow::anyhow!("GPU renderer state poisoned"))?;
         let crate::Inner { source, sidecars, pool, .. } = &mut *inner;
         let source = source.as_ref().context("face surgery requires a loaded source")?;
         ensure!(sidecars.source == Some(source.identity), "face surgery source revision mismatch");
         ensure!(plan.source_size == [source.width, source.height], "face surgery source extent mismatch");
-        sidecars.warp.slot.set_face_surgery(&self.context, pool, source.identity.0, plan)
+        sidecars.warp.slot.set_face_surgery(&self.context, pool, source.identity.0, plan, regions)
     }
 }
 
@@ -130,20 +137,22 @@ impl SidecarStore {
         self.warp.slot.content().is_some()
     }
     pub(crate) fn has_subject_warp(&self) -> bool {
-        matches!(self.warp.slot.content(), Some(WarpContent::Dense(field)) if field.sampling == WarpSampling::Subject)
+        !self.warp.slot.subject_regions().is_empty()
+            || matches!(self.warp.slot.content(), Some(WarpContent::Dense(field)) if field.sampling == WarpSampling::Subject)
     }
     pub fn replace_warp(
         &mut self,
         ctx: &GpuContext,
         pool: &mut TexturePool,
         field: WarpFieldView<'_>,
+        regions: &SubjectRegions,
     ) -> Result<()> {
         let source = self
             .source
             .ok_or_else(|| anyhow::anyhow!("warp requires a loaded source"))?;
         self.warp
             .slot
-            .set_field(ctx, pool, source.0, field)
+            .set_field(ctx, pool, source.0, field, regions)
     }
     pub fn replace_anchors(
         &mut self,
@@ -177,7 +186,8 @@ impl SidecarStore {
         if let Some(WarpContent::FaceSurgery { plan, .. }) = self.warp.slot.content() {
             ensure!(plan.source_size == size, "face surgery source extent mismatch");
             let plan = plan.clone();
-            self.warp.slot.set_face_surgery(ctx, pool, source.0, plan)?;
+            let regions = self.warp.slot.subject_regions().clone();
+            self.warp.slot.set_face_surgery(ctx, pool, source.0, plan, &regions)?;
             return Ok(());
         }
         self.warp.slot.ensure_dense(ctx, pool, source.0)?;

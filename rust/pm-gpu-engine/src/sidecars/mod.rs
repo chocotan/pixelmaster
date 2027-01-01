@@ -220,7 +220,7 @@ impl SidecarStore {
         } else {
             match self
                 .person
-                .candidate(ctx, pool, self.source.unwrap(), ai_revision, &candidate)
+                .candidate(ctx, pool, self.source.unwrap(), ai_revision, &candidate, &self.warp.slot)
             {
                 Ok(person) => Some(person),
                 Err(error) => {

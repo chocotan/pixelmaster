@@ -73,12 +73,7 @@ impl PreparedBodyProgram<'_> {
             entry.reason = outcome.reason;
         }
         if self.analytic.is_some() || !self.locals.is_empty() || self.neck_warp.is_some() {
-            self.boundary = Some(LocalBoundary {
-                masks: BodyProtectMasks::cached(a, p.body_bg_protect > 0.5),
-                torso: [FeatureKey::WaistLen, FeatureKey::UpperBodyLen]
-                    .iter()
-                    .any(|key| self.report.feature(key.as_str()).is_some_and(|s| s.applied)),
-            });
+            self.boundary = Some(BodyProtectMasks::cached(a, p.body_bg_protect > 0.5));
         }
         Ok(())
     }

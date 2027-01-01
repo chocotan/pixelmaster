@@ -9,6 +9,13 @@ use rbf::{build_engine_a_rbfs, ContourRbfField};
 
 const CONTOUR_KNOTS: usize = 33;
 
+/// The projected FaceLift and the analytic cheek basis share a slider.
+/// Exactly one route owns it, even when a UV contribution was suppressed.
+pub(super) enum SlimRoute {
+    Uv,
+    Contour,
+}
+
 #[inline]
 fn raised_cosine(x: f32, center: f32, half_width: f32) -> f32 {
     let d = ((x - center) / half_width.max(1e-4)).abs();
@@ -76,7 +83,7 @@ impl CanonicalContourField {
         face: &Face,
         frame: &FaceFrame,
         p: &LiquifyParams,
-        use_neural_slim: bool,
+        slim_route: SlimRoute,
         has_smooth_flow: bool,
         guard: Option<&SemanticWarpGuard>,
         fscale_x: f32,
@@ -228,8 +235,10 @@ impl CanonicalContourField {
         let (tp_l_t, tp_r_t) = split_strength_pair(p.temple, p.temple_left, p.temple_right);
 
         // Calibrated smooth-basis amplitudes (C² linear summation along the jawline has zero blob scalloping).
-        // Avoid adding the 106-point contour fallback over the native RBFs.
-        let slim_amp = if use_neural_slim { 0.0 } else { 0.056 * bw };
+        let slim_amp = match slim_route {
+            SlimRoute::Uv => 0.0,
+            SlimRoute::Contour => 0.056 * bw,
+        };
         let quad_curve = |t: f32| t * (0.28 + 0.72 * t.abs());
         // Positive cheekbone, jaw and temple inputs expand outward (negative inward amplitude).
         let (qg_amp_l, qg_amp_r, hg_amp_l, hg_amp_r) = if has_194_rbf {

@@ -8,6 +8,7 @@ mod scratch;
 
 pub(super) use corner_guard::{
     enforce_corner_fold_and_convergence_guard, enforce_corner_fold_and_convergence_guard_with_pin,
+    enforce_corner_guard_for_lift,
 };
 #[cfg(test)]
 pub(super) use relax::enforce_jacobian_safety;

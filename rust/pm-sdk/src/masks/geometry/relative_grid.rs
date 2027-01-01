@@ -166,11 +166,28 @@ fn verify_subcell_sampling(
         })
 }
 
-// A relative grid operates on an already rendered base. Check the composed
-// source coordinates, including nonzero cells and the clamped half-cell bands.
-fn verify_surgery_grid(
-    out: &[f32], gw: usize, gh: usize,
-    base: &OutputToSourceMapper, live: &OutputToSourceMapper,
+// A grid over an already-rendered frame can bend a stationary strand even
+// when the true field pins it. Probe nonzero cells and the outer half cells.
+#[derive(Clone, Copy)]
+enum GridAccuracy {
+    HeadNarrow,
+    FaceLift,
+}
+
+fn guarded_lift(analysis: &PhotoAnalysis, base: &AdjustParams, live: &AdjustParams) -> bool {
+    [base, live]
+        .into_iter()
+        .any(|p| p.face_slim != 0.0 || p.face_slim_left != 0.0 || p.face_slim_right != 0.0)
+        && analysis.bank().is_some()
+}
+
+fn verify_composed_grid(
+    out: &[f32],
+    gw: usize,
+    gh: usize,
+    base: &OutputToSourceMapper,
+    live: &OutputToSourceMapper,
+    accuracy: GridAccuracy,
 ) -> Result<()> {
     let (sw, sh) = live.source_size();
     let sw_u = sw as usize;
@@ -183,10 +200,14 @@ fn verify_surgery_grid(
         (t as usize, (t as usize + 1).min(n - 1), t.fract())
     };
     let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
-    // Sample at >= 2x relative-grid density (always including exact 0 and max border indices)
-    // instead of scanning all 32M full-res pixels on interactive drag frames.
-    let step_x = (sw_u / (gw * 2).max(1)).max(1);
-    let step_y = (sh_u / (gh * 2).max(1)).max(1);
+    // The guarded jaw has a narrower transition. Preserve the existing
+    // HeadNarrow tolerance; test FaceLift against the stationary-core limit.
+    let (density, limit, label) = match accuracy {
+        GridAccuracy::HeadNarrow => (2, 1.0, "HeadNarrow"),
+        GridAccuracy::FaceLift => (4, 0.5, "FaceLift"),
+    };
+    let step_x = (sw_u / (gw * density).max(1)).max(1);
+    let step_y = (sh_u / (gh * density).max(1)).max(1);
     let mut ys: Vec<usize> = (0..sh_u).step_by(step_y).collect();
     if *ys.last().unwrap() != sh_u - 1 {
         ys.push(sh_u - 1);
@@ -202,18 +223,27 @@ fn verify_surgery_grid(
             let u = (x as f64 + 0.5) / sw as f64;
             let (left, right, tx) = axis(u, gw);
             let delta = [0, 1].map(|c| {
-                let row = |j: usize| mix(out[2 * (j * gw + left) + c] as f64,
-                    out[2 * (j * gw + right) + c] as f64, tx);
+                let row = |j: usize| {
+                    mix(
+                        out[2 * (j * gw + left) + c] as f64,
+                        out[2 * (j * gw + right) + c] as f64,
+                        tx,
+                    )
+                };
                 mix(row(top), row(bottom), ty)
             });
             let uv = [u + delta[0], v + delta[1]];
-            anyhow::ensure!(uv.iter().all(|s| (0.0..=1.0).contains(s)),
-                "HeadNarrow grid leaves base at ({x},{y}); exact render required");
+            anyhow::ensure!(
+                uv.iter().all(|s| (0.0..=1.0).contains(s)),
+                "{label} grid leaves base at ({x},{y}); exact render required"
+            );
             let a = base.output_to_source_boundary(uv);
             let b = live.output_to_source_boundary([u, v]);
             let error = (a[0] - b[0]).hypot(a[1] - b[1]);
-            anyhow::ensure!(error < 1.0,
-                "HeadNarrow grid error {error}px at ({x},{y}); exact render required");
+            anyhow::ensure!(
+                error < limit,
+                "{label} grid error {error}px at ({x},{y}); exact render required"
+            );
         }
         Ok(())
     })
@@ -283,7 +313,8 @@ pub(crate) fn compute_relative_warp_grid_with_support_and_optical(
             || p.hair_volume_left != 0.0
             || p.hair_volume_right != 0.0
     };
-    let drag_edge = if surgery || hair_shape(base_params) || hair_shape(live_params) {
+    let lift = guarded_lift(analysis, base_params, live_params);
+    let drag_edge = if surgery || lift || hair_shape(base_params) || hair_shape(live_params) {
         crate::masks::constants::CACHED_WARP_FIELD_EDGE
     } else {
         (gw.max(gh) as u32).clamp(DRAG_FIELD_EDGE_MIN, DRAG_FIELD_EDGE_MAX)
@@ -305,14 +336,17 @@ pub(crate) fn compute_relative_warp_grid_with_support_and_optical(
         "relative preview requires source pixels outside the base geometry; exact render required",
         "relative preview cannot select a unique base pixel; exact render required",
     )?;
-    if surgery {
-        verify_surgery_grid(&out, gw, gh, &base, &live)?;
+    if lift {
+        verify_outer_boundary_visibility(&base, &live, gw, gh)?;
+        verify_composed_grid(&out, gw, gh, &base, &live, GridAccuracy::FaceLift)?;
+    } else if surgery {
+        verify_composed_grid(&out, gw, gh, &base, &live, GridAccuracy::HeadNarrow)?;
     }
     Ok((out, live.body_support()))
 }
 
-/// Fast relative UV displacement grid reusing the already-cached 768px `DenseWarpBuild`
-/// for both `base_params` and `live_params` (zero redundant warp-field builds).
+/// Relative UV displacement grid over a rendered RGBA8 base. Reuse the
+/// settled mappings, including the quarter-source HeadNarrow lattice.
 #[allow(dead_code)]
 pub(crate) fn compute_relative_warp_grid_cached_768(
     analysis: &PhotoAnalysis,
@@ -339,8 +373,28 @@ pub(crate) fn compute_relative_warp_grid_cached_768_with_optical(
     grid_w: u32,
     grid_h: u32,
 ) -> Result<Vec<f32>> {
+    // A single UV grid cannot reconstruct newly visible background, or
+    // undo the two-source mixture already present in the cached frame.
+    for params in [base_params, live_params] {
+        let controls = crate::masks::liquify_params_from_adjust(params);
+        let selected = (params.active_face >= 0.).then_some(params.active_face as usize);
+        let regions = pm_ai::warp::dense::body_subject_regions(analysis, &controls, selected)?;
+        anyhow::ensure!(
+            regions.is_empty(),
+            "subject reconstruction requires an exact render"
+        );
+    }
     if base_params.face_small != 0.0 || live_params.face_small != 0.0 {
-        anyhow::bail!("HeadNarrow cannot reuse a warped RGBA8 base; exact render required");
+        let (grid, _) = compute_relative_warp_grid_with_support_and_optical(
+            analysis,
+            base_params,
+            live_params,
+            optical.clone(),
+            optical,
+            grid_w,
+            grid_h,
+        )?;
+        return Ok(grid);
     }
     let (gw, gh) = clamp_grid_dims(grid_w, grid_h);
     let base = OutputToSourceMapper::new(analysis, base_params)?.with_optical(optical.clone());
@@ -360,6 +414,9 @@ pub(crate) fn compute_relative_warp_grid_cached_768_with_optical(
         "relative preview inversion failed",
     )?;
     verify_subcell_sampling(&out, gw, gh, &base, &live)?;
+    if guarded_lift(analysis, base_params, live_params) {
+        verify_composed_grid(&out, gw, gh, &base, &live, GridAccuracy::FaceLift)?;
+    }
     Ok(out)
 }
 

@@ -4,9 +4,90 @@ use crate::{
         AcceptedRepairs, CompositionResources, PreparedComposition, RepairCompositionPass,
         SourceGeometry,
     },
-    passes::s1_geometry::WarpKernel,
+    passes::s1_geometry::{GeometryTexture, OpticalLutBinding, WarpKernel},
     sidecars::repair::RepairFrame,
+    uniforms::geometry::GeometryParams,
 };
+
+/// Borrowed for one recording attempt. A retry replaces the batch and encoder.
+pub(super) struct GeometryRecording<'a> {
+    pub ctx: &'a GpuContext,
+    pub pool: &'a mut TexturePool,
+    pub graph: &'a mut RenderGraph,
+    pub batch: &'a mut Batch,
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub pending: &'a mut Vec<Pending>,
+    pub stats: &'a mut GraphStats,
+}
+
+pub(super) struct GeometrySource<'a> {
+    pub input: &'a wgpu::Texture,
+    pub key: NodeKey,
+    pub pyramid: &'a SourcePyramid,
+}
+
+pub(super) struct GeometryMaterials<'a> {
+    pub geometry: &'a GeometryParams,
+    pub warp: Option<GeometryTexture<'a>>,
+    pub person: Option<GeometryTexture<'a>>,
+    pub repair: Option<&'a RepairFrame>,
+    pub repair_revision: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GeometryTarget {
+    DirectDisplay,
+    Worker,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GeometryOutput {
+    pub roi: NodeRoi,
+    pub halo: u32,
+    pub wide: bool,
+    pub target: GeometryTarget,
+}
+
+impl GeometryOutput {
+    fn expanded_size(self) -> [u32; 2] {
+        [self.roi.width, self.roi.height].map(|v| v + 2 * self.halo)
+    }
+}
+
+impl GeometrySource<'_> {
+    fn node_key(
+        &self,
+        materials: &GeometryMaterials<'_>,
+        output: GeometryOutput,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+    ) -> NodeKey {
+        NodeKey {
+            node: NodeId::GeomWarp,
+            upstream: self.key.fingerprint(),
+            parameters: fingerprint(&(
+                output.wide,
+                GeometryPass::cache_key_with_fields_and_optical(
+                    materials.geometry,
+                    fingerprint(&self.pyramid.identity),
+                    [self.input.width(), self.input.height()],
+                    output.expanded_size(),
+                    materials.warp,
+                    materials.person,
+                    optical_lut,
+                    output.halo,
+                    true,
+                ),
+            )),
+            sidecars: fingerprint(&(
+                materials.repair_revision,
+                materials.repair.map(|r| r.strength.to_bits()),
+                optical_lut.map(|o| (o.revision, o.content_hash)),
+            )),
+            roi: output.roi,
+        }
+    }
+}
+
 pub(super) struct GeometryFrame {
     pub core: wgpu::Texture,
     pub fields: wgpu::Texture,
@@ -17,58 +98,25 @@ pub(super) struct GeometryFrame {
 impl CorePipeline {
     pub(super) fn geometry_frame(
         &mut self,
-        ctx: &GpuContext,
-        pool: &mut TexturePool,
-        graph: &mut RenderGraph,
-        batch: &mut Batch,
-        encoder: &mut wgpu::CommandEncoder,
-        pending: &mut Vec<Pending>,
-        stats: &mut GraphStats,
-        params: &RenderParams,
-        input: &wgpu::Texture,
-        source_key: NodeKey,
-        source: &SourcePyramid,
-        roi: NodeRoi,
-        halo: u32,
-        wide: bool,
-        warp: Option<crate::passes::s1_geometry::GeometryTexture<'_>>,
-        person: Option<crate::passes::s1_geometry::GeometryTexture<'_>>,
-        repair: Option<&RepairFrame>,
-        repair_revision: u64,
-        direct: bool,
+        recording: GeometryRecording<'_>,
+        source: GeometrySource<'_>,
+        materials: &GeometryMaterials<'_>,
+        output: GeometryOutput,
     ) -> Result<GeometryFrame> {
+        let GeometryRecording { ctx, pool, graph, batch, encoder, pending, stats } = recording;
+        let GeometryMaterials { geometry, warp, person, repair, .. } = *materials;
+        let GeometryOutput { roi, halo, wide, target } = output;
+        let direct = target == GeometryTarget::DirectDisplay;
         let optical_lut = self.active_optical_lut.as_ref().map(|lut| lut.binding(&ctx.device));
-        let kernel = WarpKernel::validate(warp, params.geometry.full_size)?;
+        let kernel = WarpKernel::validate(warp, geometry.full_size)?;
         let size = [roi.width, roi.height];
         // Even a full output canvas can be a small native crop of a much larger
         // source. A placeholder must go through the bounded source-window reader.
-        let windowed = source_key.roi.mip == 0
-            && [input.width(), input.height()] != [source_key.roi.width, source_key.roi.height];
-        let expanded = size.map(|v| v + 2 * halo);
-        let key = NodeKey {
-            node: NodeId::GeomWarp,
-            upstream: source_key.fingerprint(),
-            parameters: fingerprint(&(
-                wide,
-                GeometryPass::cache_key_with_fields_and_optical(
-                    &params.geometry,
-                    fingerprint(&source.identity),
-                    [input.width(), input.height()],
-                    expanded,
-                    warp,
-                    person,
-                    optical_lut,
-                    halo,
-                    true,
-                ),
-            )),
-            sidecars: fingerprint(&(
-                repair_revision,
-                repair.map(|r| r.strength.to_bits()),
-                optical_lut.map(|o| (o.revision, o.content_hash)),
-            )),
-            roi,
-        };
+        let windowed = source.key.roi.mip == 0
+            && [source.input.width(), source.input.height()] != [source.key.roi.width, source.key.roi.height];
+        let expanded = output.expanded_size();
+        let key = source.node_key(materials, output, optical_lut);
+        let GeometrySource { input, key: source_key, pyramid: source } = source;
         let cached = graph.cache.get(key);
         let fields = graph.cache.auxiliary(key, 0);
         let sampled = if halo > 0 {
@@ -152,7 +200,7 @@ impl CorePipeline {
             let mut narrow=OriginalLinear16Reader::new(source);
             let mut wide=OriginalLinearReader::new(source);
             let reader:&mut dyn SourceReader=if input.format()==wgpu::TextureFormat::Rgba32Float {&mut wide} else {&mut narrow};
-            let domain=GeometryWindowDomain { geometry:params.geometry,
+            let domain=GeometryWindowDomain { geometry:*geometry,
                 render_origin:[roi.origin_x as i32-halo as i32,roi.origin_y as i32-halo as i32],
                 render_extent:expanded,mip:WholeSourceMip {extent:[source.width,source.height],level:0} };
             let warp=warp.map(|r|GeometryWindowTexture::new(&ctx.device,r.texture,r.revision));
@@ -194,7 +242,7 @@ impl CorePipeline {
                 encoder,
                 input,
                 &scene,
-                &params.geometry,
+                geometry,
                 warp,
                 person,
                 optical_lut,
@@ -207,7 +255,7 @@ impl CorePipeline {
                 encoder,
                 input,
                 &scene,
-                &params.geometry,
+                geometry,
                 warp,
                 person,
                 optical_lut,
@@ -291,7 +339,7 @@ impl CorePipeline {
                 encoder,
                 input,
                 &core,
-                &params.geometry,
+                geometry,
                 warp,
                 person,
                 optical_lut,

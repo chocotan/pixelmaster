@@ -134,6 +134,14 @@ pub(super) fn build_roi_mask_with_gate(
     checkpoint: Checkpoint<'_>,
 ) -> Result<Arc<CachedRoiMask>> {
     checkpoint()?;
+    anyhow::ensure!(
+        roi.slot < context.slot_count(),
+        "ROI mask owner {} is outside {} semantic slots", roi.slot, context.slot_count()
+    );
+    anyhow::ensure!(
+        roi.semantic < pm_render_contract::semantics::SEMANTICS_PER_SLOT,
+        "invalid ROI semantic channel {}", roi.semantic
+    );
     anyhow::ensure!(edge > 0 && edge <= 2048, "invalid ROI mask edge");
     let [l, t, r, b] = rect;
     anyhow::ensure!(

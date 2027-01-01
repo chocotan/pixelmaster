@@ -26,6 +26,7 @@ use crate::{
     model_paths,
     scrfd::Scrfd,
     session::{pm_session_cpu, SessionRunExt},
+    tensor_boundary::landmark_f32_output,
     Face,
 };
 
@@ -678,19 +679,19 @@ fn infer_stage1_142(
         ort::inputs![val],
         |e| anyhow::anyhow!("culling landmark142 run: {e:?}"),
         |outputs| {
-            let coords142 = extract_tensor(outputs, "landmarks_142", 0)?;
+            let coords142 = landmark_f32_output(outputs, "landmarks_142", 0)?;
             anyhow::ensure!(
                 coords142.len() == lm194::FLAT_142 && coords142.iter().all(|v| v.is_finite()),
                 "unexpected landmarks_142 len {}",
                 coords142.len()
             );
-            let vis_raw = extract_tensor(outputs, "visibility_142", 1)?;
+            let vis_raw = landmark_f32_output(outputs, "visibility_142", 1)?;
             anyhow::ensure!(
                 vis_raw.len() == lm194::BASE_142 && vis_raw.iter().all(|v| v.is_finite()),
                 "unexpected visibility_142 len {}",
                 vis_raw.len()
             );
-            let pose_raw = extract_tensor(outputs, "pose_euler", 2)?;
+            let pose_raw = landmark_f32_output(outputs, "pose_euler", 2)?;
             anyhow::ensure!(
                 pose_raw.len() == lm194::POSE_EULER_LEN && pose_raw.iter().all(|v| v.is_finite()),
                 "unexpected pose_euler len {}",
@@ -718,27 +719,6 @@ fn infer_stage1_142(
         vis142,
         pose_euler,
     })
-}
-
-fn extract_tensor(
-    outputs: &ort::session::SessionOutputs<'_>,
-    name: &str,
-    fallback_idx: usize,
-) -> Result<Vec<f32>> {
-    if let Some(val) = outputs.get(name) {
-        let (_, data) = val
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        return Ok(data.to_vec());
-    }
-    let (_, val) = outputs
-        .iter()
-        .nth(fallback_idx)
-        .with_context(|| format!("missing output {name} (#{fallback_idx})"))?;
-    let (_, data) = val
-        .try_extract_tensor::<f32>()
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    Ok(data.to_vec())
 }
 
 fn sample_bilinear_imagenet(

@@ -44,25 +44,20 @@ struct CachedSession {
 static M1_SESSION: Mutex<Option<CachedSession>> = Mutex::new(None);
 static M2_SESSION: Mutex<Option<CachedSession>> = Mutex::new(None);
 
-fn resolve_file(models_dir: &Path, filename: &str) -> Option<PathBuf> {
-    let organized = models_dir.join("retouch").join(filename);
-    if organized.is_file() {
-        return Some(organized);
-    }
-    let flat = models_dir.join(filename);
-    flat.is_file().then_some(flat)
-}
-
 pub fn m1_path(models_dir: &Path) -> Option<PathBuf> {
-    resolve_file(models_dir, "neck_wrinkles_coarse.onnx")
+    crate::model_paths::native_model(models_dir, "neck_wrinkles", "neck_wrinkles_coarse.onnx")
 }
 
 pub fn m2_path(models_dir: &Path) -> Option<PathBuf> {
-    resolve_file(models_dir, "neck_wrinkles_detail.onnx")
+    crate::model_paths::native_file(models_dir, "neck_wrinkles_detail.onnx")
+}
+
+pub fn installed_files(models_dir: &Path) -> Option<[PathBuf; 2]> {
+    Some([m1_path(models_dir)?, m2_path(models_dir)?])
 }
 
 pub fn is_installed(models_dir: &Path) -> bool {
-    m1_path(models_dir).is_some() && m2_path(models_dir).is_some()
+    installed_files(models_dir).is_some()
 }
 
 pub fn provider_label() -> &'static str {

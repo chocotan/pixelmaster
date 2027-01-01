@@ -11,7 +11,7 @@
 use image::{GrayImage, RgbImage};
 use serde::{Deserialize, Serialize};
 
-pub use crate::subject_ranking::box_sharpness;
+pub use crate::subject_ranking::{box_sharpness, covers as covers_face_center};
 use crate::{
     depth::DepthMap,
     person_detector::MAX_DETECTIONS,
@@ -205,7 +205,7 @@ pub fn combine_passerby_masks_with_bokeh(
             }
         }
         if any_solid {
-            let d_in_sq = crate::inpaint::edt_sq_2d(&inv_solid);
+            let d_in_sq = crate::geometry::edt_sq_2d(&inv_solid);
             let core_erode = (min_edge * 0.008).clamp(4.0, 12.0);
             let core_erode_sq = core_erode * core_erode;
             let wu = width as usize;

@@ -1,4 +1,5 @@
 //! Native textured smoothing using optional FP17 or the installed FaceSkin plane.
+use super::affine::Similarity;
 use super::*;
 use anyhow::ensure;
 use sha2::{Digest, Sha256};
@@ -40,152 +41,106 @@ fn template(model: &mut RetouchEndpointModel) -> Result<Points> {
         .map_err(|_| anyhow!("Textured requires exactly 142 points"))
 }
 
-#[derive(Clone, Copy)]
-struct Fit {
-    a: f64,
-    b: f64,
-    y_sign: f64,
-    tx: f64,
-    ty: f64,
+// A single reflected canvas axis reverses the winding of the ordered
+// landmarks. Restore it before fitting, and include it in both warps.
+fn fit_landmarks(src: &Points, dst: &Points, y_sign: f64) -> Result<Similarity> {
+    let fit = Similarity::fit_non_collinear(src, dst, y_sign)
+        .context("degenerate primary landmarks")?;
+    let scale = fit.a.hypot(fit.b);
+    ensure!(scale.is_finite() && scale > 1e-9, "invalid similarity scale");
+    Ok(fit)
 }
 
-impl Fit {
-    // A single reflected canvas axis reverses the winding of the ordered
-    // landmarks. Restore it before fitting, and include it in both warps.
-    fn new(src: &Points, dst: &Points, y_sign: f64) -> Result<Self> {
-        let mean = |p: &Points, c: usize| p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 142.;
-        let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
-        let (mut xx, mut yy, mut xy, mut dot, mut cross) = (0., 0., 0., 0., 0.);
-        for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (s[0] as f64 - sx, y_sign * (s[1] as f64 - sy));
-            let (u, v) = (t[0] as f64 - dx, t[1] as f64 - dy);
-            xx += x * x;
-            yy += y * y;
-            xy += x * y;
-            dot += x * u + y * v;
-            cross += x * v - y * u;
-        }
-        ensure!(xx * yy - xy * xy > 1e-8, "degenerate primary landmarks");
-        let (a, b) = (dot / (xx + yy), cross / (xx + yy));
-        ensure!(
-            a.hypot(b).is_finite() && a.hypot(b) > 1e-9,
-            "invalid similarity scale"
-        );
-        Ok(Self {
-            a,
-            b,
-            y_sign,
-            tx: dx - a * sx + b * y_sign * sy,
-            ty: dy - b * sx - a * y_sign * sy,
-        })
-    }
-    fn project(self, x: f64, y: f64) -> [f64; 2] {
-        let y = self.y_sign * y;
-        [
-            self.a * x - self.b * y + self.tx,
-            self.b * x + self.a * y + self.ty,
-        ]
-    }
-    fn inverse(self) -> Self {
-        let det = self.a * self.a + self.b * self.b;
-        let (a, b) = (self.a / det, -self.y_sign * self.b / det);
-        Self {
-            a,
-            b,
-            y_sign: self.y_sign,
-            tx: -a * self.tx + b * self.y_sign * self.ty,
-            ty: -b * self.tx - a * self.y_sign * self.ty,
-        }
-    }
-    fn roi(self, full: (u32, u32)) -> [u32; 4] {
-        let inv = self.inverse();
-        let mut rect = [full.0 - 1, full.1 - 1, 0, 0];
-        for x in [0., W as f64] {
-            for y in [0., H as f64] {
-                let p = inv.project(x, y);
-                for (i, n) in [full.0, full.1].into_iter().enumerate() {
-                    let q = (p[i] as f32).floor();
-                    rect[i] = rect[i].min(q as u32);
-                    rect[i + 2] = rect[i + 2].max(((q + 1.) as u32).min(n - 1));
-                }
+fn projected_roi(fit: Similarity, full: (u32, u32)) -> [u32; 4] {
+    let inv = fit.inverse();
+    let mut rect = [full.0 - 1, full.1 - 1, 0, 0];
+    for x in [0., W as f64] {
+        for y in [0., H as f64] {
+            let p = inv.project(x, y);
+            for (i, n) in [full.0, full.1].into_iter().enumerate() {
+                let q = (p[i] as f32).floor();
+                rect[i] = rect[i].min(q as u32);
+                rect[i + 2] = rect[i + 2].max(((q + 1.) as u32).min(n - 1));
             }
         }
-        rect
     }
-    // OpenCV INTER_LINEAR uses a 10-bit affine accumulator and 5-bit sample fractions.
-    fn warp(self, src: &[u8], sw: usize, dw: usize, dh: usize, border: u8) -> Vec<u8> {
-        let sh = src.len() / 3 / sw;
-        let fixed = |v: f64| (v * 1024.).round_ties_even() as i64;
-        let mut out = vec![0; dw * dh * 3];
-        out.par_chunks_exact_mut(dw * 3)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let y = self.y_sign * y as f64;
-                let ox = fixed(self.tx - self.b * y) + 16;
-                let oy = fixed(self.ty + self.a * y) + 16;
-                for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
-                    let fx = (ox + fixed(self.a * x as f64)) >> 5;
-                    let fy = (oy + fixed(self.b * x as f64)) >> 5;
-                    let (i, j) = (fx >> 5, fy >> 5);
-                    let (u, v) = ((fx & 31) as u32, (fy & 31) as u32);
-                    let mut acc = [512u32; 3];
-                    for (px, py, w) in [
-                        (i, j, (32 - u) * (32 - v)),
-                        (i + 1, j, u * (32 - v)),
-                        (i, j + 1, (32 - u) * v),
-                        (i + 1, j + 1, u * v),
-                    ] {
-                        let q = if (px as usize) < sw && (py as usize) < sh {
-                            &src[(py as usize * sw + px as usize) * 3..][..3]
-                        } else {
-                            &[border; 3]
-                        };
-                        for c in 0..3 {
-                            acc[c] += q[c] as u32 * w;
-                        }
-                    }
+    rect
+}
+
+// OpenCV INTER_LINEAR uses a 10-bit affine accumulator and 5-bit sample fractions.
+fn warp(fit: Similarity, src: &[u8], sw: usize, [dw, dh]: [usize; 2], border: u8) -> Vec<u8> {
+    let sh = src.len() / 3 / sw;
+    let fixed = |v: f64| (v * 1024.).round_ties_even() as i64;
+    let mut out = vec![0; dw * dh * 3];
+    out.par_chunks_exact_mut(dw * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let y = fit.y_sign * y as f64;
+            let ox = fixed(fit.tx - fit.b * y) + 16;
+            let oy = fixed(fit.ty + fit.a * y) + 16;
+            for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+                let fx = (ox + fixed(fit.a * x as f64)) >> 5;
+                let fy = (oy + fixed(fit.b * x as f64)) >> 5;
+                let (i, j) = (fx >> 5, fy >> 5);
+                let (u, v) = ((fx & 31) as u32, (fy & 31) as u32);
+                let mut acc = [512u32; 3];
+                for (px, py, w) in [
+                    (i, j, (32 - u) * (32 - v)),
+                    (i + 1, j, u * (32 - v)),
+                    (i, j + 1, (32 - u) * v),
+                    (i + 1, j + 1, u * v),
+                ] {
+                    let q = if (px as usize) < sw && (py as usize) < sh {
+                        &src[(py as usize * sw + px as usize) * 3..][..3]
+                    } else {
+                        &[border; 3]
+                    };
                     for c in 0..3 {
-                        pixel[c] = (acc[c] >> 10) as u8;
+                        acc[c] += q[c] as u32 * w;
                     }
                 }
-            });
-        out
-    }
-    fn align(self, src: &[u8], width: usize, k: usize) -> Vec<u8> {
-        let scale = (1 << k) as f64;
-        let m = Self {
-            a: self.a * scale,
-            b: self.b * scale,
-            y_sign: self.y_sign,
-            tx: self.tx * scale,
-            ty: self.ty * scale,
-        };
-        let mut data = m.inverse().warp(src, width, W << k, H << k, 0);
-        for level in (0..k).rev() {
-            let w = W << level;
-            let mut dst = vec![0; w * (H << level) * 3];
-            for (p, rgb) in dst.chunks_exact_mut(3).enumerate() {
-                let i = (p / w * 4 * w + p % w * 2) * 3;
                 for c in 0..3 {
-                    let j = i + c;
-                    rgb[c] = ((data[j] as u16
-                        + data[j + 3] as u16
-                        + data[j + 6 * w] as u16
-                        + data[j + 6 * w + 3] as u16
-                        + 2)
-                        >> 2) as u8;
+                    pixel[c] = (acc[c] >> 10) as u8;
                 }
             }
-            data = dst;
+        });
+    out
+}
+
+fn align(fit: Similarity, src: &[u8], width: usize, k: usize) -> Vec<u8> {
+    let scale = (1 << k) as f64;
+    let m = Similarity {
+        a: fit.a * scale,
+        b: fit.b * scale,
+        y_sign: fit.y_sign,
+        tx: fit.tx * scale,
+        ty: fit.ty * scale,
+    };
+    let mut data = warp(m.inverse(), src, width, [W << k, H << k], 0);
+    for level in (0..k).rev() {
+        let w = W << level;
+        let mut dst = vec![0; w * (H << level) * 3];
+        for (p, rgb) in dst.chunks_exact_mut(3).enumerate() {
+            let i = (p / w * 4 * w + p % w * 2) * 3;
+            for c in 0..3 {
+                let j = i + c;
+                rgb[c] = ((data[j] as u16
+                    + data[j + 3] as u16
+                    + data[j + 6 * w] as u16
+                    + data[j + 6 * w + 3] as u16
+                    + 2)
+                    >> 2) as u8;
+            }
         }
-        data
+        data = dst;
     }
+    data
 }
 
 struct Face {
     rect: [u32; 4],
     role_scale: f32,
-    fit: Fit,
+    fit: Similarity,
     k: usize,
     src: Vec<u8>,
     after: Vec<u8>,
@@ -277,7 +232,7 @@ impl Textured {
                     *p = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
                 }
             }
-            let rect = Fit::new(&points, &target, y_sign)?.roi(full);
+            let rect = projected_roi(fit_landmarks(&points, &target, y_sign)?, full);
             let [x, y, r, b] = rect;
             if r <= x || b <= y {
                 pm_ai::portrait_trace::event(
@@ -288,7 +243,7 @@ impl Textured {
             }
             let (w, h) = ((r - x) as usize, (b - y) as usize);
             let local = points.map(|[px, py]| [px - x as f32, py - y as f32]);
-            let fit = Fit::new(&local, &target, y_sign)?;
+            let fit = fit_landmarks(&local, &target, y_sign)?;
             let k = (-(fit.a.hypot(fit.b) as f32).log2()).clamp(0., 2.) as usize;
             let slot = ctx.slot_faces[..ctx.slot_count()]
                 .iter()
@@ -313,7 +268,7 @@ impl Textured {
                 src.len() == w * h * 3,
                 "Textured native RGB extent mismatch"
             );
-            let aligned = fit.align(&src, w, k);
+            let aligned = align(fit, &src, w, k);
             cancel.check()?;
             let pred = model
                 .prepare_textured_aligned(&aligned)
@@ -408,7 +363,7 @@ impl Textured {
                     }
                 }
             }
-            let before = f.fit.align(&src, w, f.k);
+            let before = align(f.fit, &src, w, f.k);
             let fd = d * f.role_scale;
             let es: Vec<_> = f
                 .after
@@ -419,7 +374,7 @@ impl Textured {
                     ((e as f32 * fd) as f64 + (1. - fd as f64) * 127.) as u8
                 })
                 .collect();
-            let er = f.fit.warp(&es, W, w, h, 127);
+            let er = warp(f.fit, &es, W, [w, h], 127);
             f.delta.resize(w * h * 3, 0);
             f.delta
                 .par_chunks_exact_mut(3 * w)

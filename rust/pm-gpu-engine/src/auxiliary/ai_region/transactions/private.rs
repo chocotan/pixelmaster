@@ -34,25 +34,6 @@ pub(super) struct PrivateState {
     checkpoints: u64,
     tickets: u64,
 }
-fn same_epoch(a: &AiTransaction, b: &AiTransaction) -> bool {
-    (
-        a.model,
-        a.source_id,
-        a.source_revision,
-        a.source_analysis_revision,
-        a.tensor_revision,
-        a.ai_revision,
-        a.auxiliary_revision,
-    ) == (
-        b.model,
-        b.source_id,
-        b.source_revision,
-        b.source_analysis_revision,
-        b.tensor_revision,
-        b.ai_revision,
-        b.auxiliary_revision,
-    )
-}
 impl Transactions {
     pub fn begin_private_job(&mut self, epoch: AiTransaction) -> Result<PrivateAiJob> {
         epoch.validate()?;
@@ -112,7 +93,7 @@ impl Transactions {
         t: AiTransaction,
     ) -> Result<AiTicket> {
         self.check_private_job(job)?;
-        ensure!(same_epoch(&job.epoch, &t), "private batch epoch differs");
+        ensure!(job.epoch.same_epoch(&t), "private batch epoch differs");
         let ticket = self.begin(t)?;
         self.private.as_mut().unwrap().batch.push(ticket.clone());
         Ok(ticket)

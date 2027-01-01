@@ -3,6 +3,8 @@
 //! - Interceptor (`RenderInterceptor` / `InterceptorChain`) for render lifecycle hooks
 //! - Observer (`EventBus` / `DomainEvent`) for decoupled domain notifications
 pub(crate) mod analysis_models;
+#[cfg(feature = "wgpu-backend")]
+pub(crate) mod display;
 pub mod events;
 pub(crate) mod execution_chain;
 pub mod gpu_budget;

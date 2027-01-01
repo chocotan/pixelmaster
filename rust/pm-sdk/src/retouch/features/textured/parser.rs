@@ -1,5 +1,5 @@
 use super::super::occlusion::{hand_guard, GLASSES_SUPPORT};
-use super::{CancellationToken, Context, Fit, Points};
+use super::{CancellationToken, Context, Points, Similarity};
 use anyhow::{ensure, Result};
 use pm_ai::parser::TexturedParser;
 use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
@@ -67,7 +67,7 @@ pub(super) fn visible_skin(
 }
 
 // The parser is centered above the landmark envelope, independently of the main network fit.
-fn parsing_fit(points: &Points, y_sign: f64) -> Fit {
+fn parsing_fit(points: &Points, y_sign: f64) -> Similarity {
     let eye = |offset: usize, c: usize| {
         [18, 19, 20, 21, 22, 23, 24, 25, 35, 27, 31]
             .into_iter()
@@ -91,7 +91,7 @@ fn parsing_fit(points: &Points, y_sign: f64) -> Fit {
     let (cx, cy) = (x + (w + dx) * 0.5, y_sign * (y + h * 0.5) + dy * 0.5);
     let scale = 0.6 * 384. / (w + dx.abs()).max(h + dy.abs());
     let (a, b) = (cos * scale, -sin * scale);
-    Fit {
+    Similarity {
         a,
         b,
         y_sign,

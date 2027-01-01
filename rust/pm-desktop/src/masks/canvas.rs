@@ -2,7 +2,7 @@ mod guides;
 mod radial;
 
 use super::{
-    document, edit::save, is_editing_text, Geometry, Masks, Operation, PendingAiMaskKind,
+    document, edit::save, Geometry, Masks, Operation, PendingAiMaskKind,
     PendingLiveStroke, Tool,
 };
 use crate::{i18n::tr, render::LocalAiMaskRequest, style::ACCENT};
@@ -431,7 +431,7 @@ impl Masks {
             )
         });
 
-        if escape && self.draft.is_none() && !is_editing_text(ctx) {
+        if escape && self.draft.is_none() && !crate::widgets::editing_text(ctx) {
             self.smart_select.box_drag = None;
             ctx.request_repaint();
             return false;
@@ -613,7 +613,7 @@ impl Masks {
             primary_released
         };
         let erase_modifier = alt || (right_brush && (secondary_pressed || secondary_down));
-        if escape && self.draft.is_none() && !is_editing_text(ctx) {
+        if escape && self.draft.is_none() && !crate::widgets::editing_text(ctx) {
             let drag = self.drag.take();
             if drag.is_none() && self.pick.is_none() {
                 if self.editing_stroke {

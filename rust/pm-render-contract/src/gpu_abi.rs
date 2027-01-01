@@ -289,7 +289,19 @@ pub mod color_constants {
 pub mod retouch_constants {
     pub const MASK_ALPHA_NORM: f32 = 0.80;
     pub const MAKEUP_PROTECT_MAX: f32 = 0.95;
+    pub const ROI_FEATHER_FRACTION: f32 = 0.12;
+    pub const ROI_FEATHER_MIN_PX: f32 = 2.0;
+    pub const QHQ_PROTECT_MIN: f32 = 0.005;
     pub const QHQ_PROTECT_STRENGTH: f32 = 0.88;
+    pub const SXB_SHADOW_LUMA_START: f32 = 0.04;
+    pub const SXB_SHADOW_LUMA_WIDTH: f32 = 0.18;
+    pub const SXB_SHADOW_ABSORPTION: [f32; 3] = [0.125, 0.148, 0.162];
+
+    /// Confidence calibration and spatial support are separate ramps.
+    pub const BLEMISH_CONFIDENCE_START: f32 = 0.12;
+    pub const BLEMISH_CONFIDENCE_WIDTH: f32 = 0.14;
+    pub const BLEMISH_MASK_START: f32 = 0.04;
+    pub const BLEMISH_MASK_END: f32 = 0.45;
 
     pub const KEEP_TEX_NEUTRAL: f32 = 0.5;
     pub const KEEP_TEX_NG_DEGREE_EPS: f32 = 1e-4;
@@ -315,6 +327,11 @@ pub mod retouch_constants {
     pub const TRANSFER_L3_MIN_CLEAN_NB_EDGE: u32 = 8;
     pub const TRANSFER_L3_NB_CHANGE_DECAY: f32 = 32.0;
     pub const TRANSFER_L3_NB_COLOR_DECAY: f32 = 12.0;
+    pub const TRANSFER_L3_NB_RATIO_DECAY: f32 = 2.5;
+    pub const TRANSFER_L3_DOUBLE_LIFT_RATIO: f32 = 2.8;
+    pub const TRANSFER_L3_DOUBLE_LIFT_DIFF: f32 = 0.15;
+    pub const TRANSFER_L3_CENTER_CHANGE_MIN: f32 = 0.015;
+    pub const TRANSFER_L3_NEIGHBOR_CHANGE_MIN: f32 = 0.004;
     pub const TRANSFER_L3_NB_WEIGHT_EPS: f32 = 1e-3;
     pub const TRANSFER_L3_NB_WEIGHT_SUM_MIN: f32 = 0.15;
     pub const TRANSFER_L3_NB_WEIGHT_SUM_SPAN: f32 = 1.35;
@@ -515,11 +532,24 @@ pub fn emit_wgsl_abi_header() -> String {
         "PM_RETOUCH_MAKEUP_PROTECT_MAX",
         retouch_constants::MAKEUP_PROTECT_MAX,
     );
-    push_f32(
-        &mut out,
-        "PM_RETOUCH_QHQ_PROTECT_STRENGTH",
-        retouch_constants::QHQ_PROTECT_STRENGTH,
-    );
+    let [red, green, blue] = retouch_constants::SXB_SHADOW_ABSORPTION;
+    for (name, value) in [
+        ("PM_RETOUCH_ROI_FEATHER_FRACTION", retouch_constants::ROI_FEATHER_FRACTION),
+        ("PM_RETOUCH_ROI_FEATHER_MIN_PX", retouch_constants::ROI_FEATHER_MIN_PX),
+        ("PM_RETOUCH_QHQ_PROTECT_MIN", retouch_constants::QHQ_PROTECT_MIN),
+        ("PM_RETOUCH_QHQ_PROTECT_STRENGTH", retouch_constants::QHQ_PROTECT_STRENGTH),
+        ("PM_RETOUCH_SXB_SHADOW_LUMA_START", retouch_constants::SXB_SHADOW_LUMA_START),
+        ("PM_RETOUCH_SXB_SHADOW_LUMA_WIDTH", retouch_constants::SXB_SHADOW_LUMA_WIDTH),
+        ("PM_RETOUCH_SXB_SHADOW_RED", red),
+        ("PM_RETOUCH_SXB_SHADOW_GREEN", green),
+        ("PM_RETOUCH_SXB_SHADOW_BLUE", blue),
+        ("PM_RETOUCH_BLEMISH_CONFIDENCE_START", retouch_constants::BLEMISH_CONFIDENCE_START),
+        ("PM_RETOUCH_BLEMISH_CONFIDENCE_WIDTH", retouch_constants::BLEMISH_CONFIDENCE_WIDTH),
+        ("PM_RETOUCH_BLEMISH_MASK_START", retouch_constants::BLEMISH_MASK_START),
+        ("PM_RETOUCH_BLEMISH_MASK_END", retouch_constants::BLEMISH_MASK_END),
+    ] {
+        push_f32(&mut out, name, value);
+    }
 
     // 5. Keep-texture flags & constants
     push_u32(&mut out, "PM_KT_FLAG_HAS_MASK", RetouchKeepTextureFlags::HAS_MASK.bits());
@@ -567,6 +597,23 @@ pub fn emit_wgsl_abi_header() -> String {
         "PM_TRANSFER_L3_MAX_RATIO",
         retouch_constants::TRANSFER_L3_MAX_RATIO,
     );
+    push_u32(&mut out, "PM_TRANSFER_L3_MIN_CLEAN_NB_EDGE", retouch_constants::TRANSFER_L3_MIN_CLEAN_NB_EDGE);
+    for (name, value) in [
+        ("PM_TRANSFER_L3_IDENTITY_EPS", retouch_constants::TRANSFER_L3_IDENTITY_EPS),
+        ("PM_TRANSFER_L3_NB_CHANGE_DECAY", retouch_constants::TRANSFER_L3_NB_CHANGE_DECAY),
+        ("PM_TRANSFER_L3_NB_COLOR_DECAY", retouch_constants::TRANSFER_L3_NB_COLOR_DECAY),
+        ("PM_TRANSFER_L3_NB_RATIO_DECAY", retouch_constants::TRANSFER_L3_NB_RATIO_DECAY),
+        ("PM_TRANSFER_L3_DOUBLE_LIFT_RATIO", retouch_constants::TRANSFER_L3_DOUBLE_LIFT_RATIO),
+        ("PM_TRANSFER_L3_DOUBLE_LIFT_DIFF", retouch_constants::TRANSFER_L3_DOUBLE_LIFT_DIFF),
+        ("PM_TRANSFER_L3_CENTER_CHANGE_MIN", retouch_constants::TRANSFER_L3_CENTER_CHANGE_MIN),
+        ("PM_TRANSFER_L3_NEIGHBOR_CHANGE_MIN", retouch_constants::TRANSFER_L3_NEIGHBOR_CHANGE_MIN),
+        ("PM_TRANSFER_L3_NB_WEIGHT_EPS", retouch_constants::TRANSFER_L3_NB_WEIGHT_EPS),
+        ("PM_TRANSFER_L3_NB_WEIGHT_SUM_MIN", retouch_constants::TRANSFER_L3_NB_WEIGHT_SUM_MIN),
+        ("PM_TRANSFER_L3_NB_WEIGHT_SUM_SPAN", retouch_constants::TRANSFER_L3_NB_WEIGHT_SUM_SPAN),
+        ("PM_TRANSFER_L3_DIFF_SMOOTH_SPAN", retouch_constants::TRANSFER_L3_DIFF_SMOOTH_SPAN),
+    ] {
+        push_f32(&mut out, name, value);
+    }
 
     // 7. Warp Mode B layout, ops, and protect flags
     push_u32(&mut out, "PM_WARP_ROWS_PER_FACE", warp_mode_b::ROWS_PER_FACE as u32);

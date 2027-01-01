@@ -1,5 +1,7 @@
 //! Region is a display of canonical model material over source pixels, never a new NN canvas.
 use super::*;
+#[cfg(feature = "wgpu-backend")]
+use crate::runtime::display::{Attempt, Attempt::Declined, Reason, Route};
 
 pub(in crate::retouch) struct ZoomMaterial {
     key: crate::execution::ArtifactKey,
@@ -43,7 +45,7 @@ impl Session {
             &params, self.config.retouch_models_dir.as_deref(), true,
         )?;
         let tags = cache.stages.iter().map(|s| s.as_ref().map_or(0, |s| s.gpu_tag)).collect::<Vec<_>>();
-        let r_hash = crate::structured_hash::recipe_hash(&recipe)?;
+        let r_hash = self.sync.active_luts.recipe_hash(&recipe)?;
         Ok(Some(crate::structured_hash::fast_artifact_key(
             "retouch/zoom-material",
             2,
@@ -268,44 +270,57 @@ impl Session {
 
 #[cfg(feature = "wgpu-backend")]
 impl Session {
+    /// Both the warmer and the live projector must defer features that need
+    /// the composited viewport. Keep their distinct recipe/prepared parameters
+    /// and re-check the actual material and device when projecting.
+    fn zoom_requires_viewport(&self, params: &AdjustParams) -> bool {
+        // Compare incoming 0..100 controls directly. Equality at these
+        // thresholds still permits direct zoom for the respective feature.
+        const TEXTURED_SMOOTH_LIMIT: f32 = 1.0;
+        const EYE_BAG_LIMIT: f32 = 0.1;
+        const DARK_CIRCLE_LIMIT: f32 = 0.1;
+        let dir = self.config.retouch_models_dir.as_deref();
+        let cache = self.retouch.caches[View::Preview.slot()].as_ref();
+        params.retouch_textured_smooth > TEXTURED_SMOOTH_LIMIT
+            || params.retouch_hair_smooth > 0.0
+            || params.clothes_bands() != [[0.0; 2]; 2]
+            || params.retouch_eye_bag > EYE_BAG_LIMIT
+            || params.retouch_jawline > 0.0
+            || features::Glasses::active(cache, params.retouch_glasses_glare)
+            || ((params.retouch_teeth_blemish > 0.0 || params.retouch_teeth_edge > 0.0)
+                && !features::Teeth::active(cache, &self.retouch_degrees(params)).is_empty())
+            || (params.dark_circle > DARK_CIRCLE_LIMIT && features::Hyq::enabled(dir))
+            || (params.deoil > 0.0 && features::QygV21::enabled(dir))
+            || (params.retouch_eyelid > 0.0 && features::EyelidV2::enabled(dir))
+            || params.retouch_neutral_gray > 0.0
+            || (params.skin_smooth > 0.0
+                && features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Flat768))
+            || ((params.neutral_gray_stereoscopic > 0.0
+                || params.retouch_feature_lighting > 0.0
+                || params.retouch_contour_lighting > 0.0)
+                && features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Stereo768))
+            || (params.retouch_double_chin > 0.0 && features::SxbV2::enabled(dir))
+            || (params.retouch_neck_wrinkles > 0.0 && features::JwV6::enabled(dir))
+            || ((params.retouch_nasolabial_folds > 0.0
+                || params.retouch_nasolabial_folds_left > 0.0
+                || params.retouch_nasolabial_folds_right > 0.0
+                || params.retouch_forehead_wrinkles > 0.0
+                || params.retouch_crow_feet > 0.0
+                || params.retouch_marionette_lines > 0.0
+                || params.retouch_frown_wrinkles > 0.0
+                || params.retouch_nasal_wrinkles > 0.0
+                || params.retouch_cheek_wrinkles > 0.0
+                || params.retouch_perioral_wrinkles > 0.0)
+                && features::Wrinkles323Stage::enabled(dir))
+            || (params.retouch_lip_wrinkles > 0.0 && features::CwV6::enabled(dir))
+    }
+
     /// Stage the already-composited portrait for subsequent display-only zooms.
     /// No inference, resolution changes or source raster generation are allowed here.
     pub fn warm_zoom_display(&self, recipe: &Recipe, device: &wgpu::Device) {
-        if self.owns_renderer || self.tools.is_active() || recipe.params.retouch_textured_smooth > 1.0 || recipe.params.retouch_hair_smooth > 0.0
-            || recipe.params.clothes_bands() != [[0.0; 2]; 2]
-            || recipe.params.retouch_eye_bag > 0.1
-            || recipe.params.retouch_jawline > 0.0
-            || features::Glasses::active(self.retouch.caches[View::Preview.slot()].as_ref(), recipe.params.retouch_glasses_glare)
-            || ((recipe.params.retouch_teeth_blemish > 0.0 || recipe.params.retouch_teeth_edge > 0.0)
-                && !features::Teeth::active(self.retouch.caches[View::Preview.slot()].as_ref(), &self.retouch_degrees(&recipe.params)).is_empty())
-            || (recipe.params.dark_circle > 0.1 && features::Hyq::enabled(self.config.retouch_models_dir.as_deref()))
-            || (recipe.params.deoil > 0.0 && features::QygV21::enabled(self.config.retouch_models_dir.as_deref()))
-            || (recipe.params.retouch_eyelid > 0.0 && features::EyelidV2::enabled(self.config.retouch_models_dir.as_deref()))
-            || recipe.params.retouch_neutral_gray > 0.0
-            || (recipe.params.skin_smooth > 0.0
-                && features::SkinDbStage::enabled(self.config.retouch_models_dir.as_deref(), pm_ai::skin_db::Role::Flat768))
-            || ((recipe.params.neutral_gray_stereoscopic > 0.0
-                || recipe.params.retouch_feature_lighting > 0.0
-                || recipe.params.retouch_contour_lighting > 0.0)
-                && features::SkinDbStage::enabled(self.config.retouch_models_dir.as_deref(), pm_ai::skin_db::Role::Stereo768))
-            || (recipe.params.retouch_double_chin > 0.0
-                && features::SxbV2::enabled(self.config.retouch_models_dir.as_deref()))
-            || (recipe.params.retouch_neck_wrinkles > 0.0
-                && features::JwV6::enabled(self.config.retouch_models_dir.as_deref()))
-            || ((recipe.params.retouch_nasolabial_folds > 0.0
-                || recipe.params.retouch_nasolabial_folds_left > 0.0
-                || recipe.params.retouch_nasolabial_folds_right > 0.0
-                || recipe.params.retouch_forehead_wrinkles > 0.0
-                || recipe.params.retouch_crow_feet > 0.0
-                || recipe.params.retouch_marionette_lines > 0.0
-                || recipe.params.retouch_frown_wrinkles > 0.0
-                || recipe.params.retouch_nasal_wrinkles > 0.0
-                || recipe.params.retouch_cheek_wrinkles > 0.0
-                || recipe.params.retouch_perioral_wrinkles > 0.0)
-                && features::Wrinkles323Stage::enabled(self.config.retouch_models_dir.as_deref()))
-            || (recipe.params.retouch_lip_wrinkles > 0.0
-                && features::CwV6::enabled(self.config.retouch_models_dir.as_deref()))
-        { return; }
+        if self.owns_renderer || self.tools.is_active() || self.zoom_requires_viewport(&recipe.params) {
+            return;
+        }
         let Some(material) = self.retouch.zoom_material.as_ref() else { return };
         if material.gpu.get().is_some() { return; }
         let Some(params) = self.sync.last_params.as_ref() else { return };
@@ -325,42 +340,10 @@ impl Session {
     pub(crate) fn project_zoom_display(
         &self, recipe: &Recipe, params: &AdjustParams, full: [u32; 2],
         tile: ([u32; 2], [u32; 4]), target: &wgpu::Texture, device: &wgpu::Device, queue: &wgpu::Queue,
-    ) -> Result<bool> {
-        if params.retouch_textured_smooth > 1.0 || params.retouch_hair_smooth > 0.0
-            || params.clothes_bands() != [[0.0; 2]; 2]
-            || params.retouch_eye_bag > 0.1
-            || params.retouch_jawline > 0.0
-            || features::Glasses::active(self.retouch.caches[View::Preview.slot()].as_ref(), params.retouch_glasses_glare)
-            || ((params.retouch_teeth_blemish > 0.0 || params.retouch_teeth_edge > 0.0)
-                && !features::Teeth::active(self.retouch.caches[View::Preview.slot()].as_ref(), &self.retouch_degrees(params)).is_empty())
-            || (params.dark_circle > 0.1 && features::Hyq::enabled(self.config.retouch_models_dir.as_deref()))
-            || (params.deoil > 0.0 && features::QygV21::enabled(self.config.retouch_models_dir.as_deref()))
-            || (params.retouch_eyelid > 0.0 && features::EyelidV2::enabled(self.config.retouch_models_dir.as_deref()))
-            || params.retouch_neutral_gray > 0.0
-            || (params.skin_smooth > 0.0
-                && features::SkinDbStage::enabled(self.config.retouch_models_dir.as_deref(), pm_ai::skin_db::Role::Flat768))
-            || ((params.neutral_gray_stereoscopic > 0.0
-                || params.retouch_feature_lighting > 0.0
-                || params.retouch_contour_lighting > 0.0)
-                && features::SkinDbStage::enabled(self.config.retouch_models_dir.as_deref(), pm_ai::skin_db::Role::Stereo768))
-            || (params.retouch_double_chin > 0.0
-                && features::SxbV2::enabled(self.config.retouch_models_dir.as_deref()))
-            || (params.retouch_neck_wrinkles > 0.0
-                && features::JwV6::enabled(self.config.retouch_models_dir.as_deref()))
-            || ((params.retouch_nasolabial_folds > 0.0
-                || params.retouch_nasolabial_folds_left > 0.0
-                || params.retouch_nasolabial_folds_right > 0.0
-                || params.retouch_forehead_wrinkles > 0.0
-                || params.retouch_crow_feet > 0.0
-                || params.retouch_marionette_lines > 0.0
-                || params.retouch_frown_wrinkles > 0.0
-                || params.retouch_nasal_wrinkles > 0.0
-                || params.retouch_cheek_wrinkles > 0.0
-                || params.retouch_perioral_wrinkles > 0.0)
-                && features::Wrinkles323Stage::enabled(self.config.retouch_models_dir.as_deref()))
-            || (params.retouch_lip_wrinkles > 0.0
-                && features::CwV6::enabled(self.config.retouch_models_dir.as_deref()))
-        { return Ok(false); }
+    ) -> Result<Attempt> {
+        if self.zoom_requires_viewport(params) {
+            return Ok(Declined(Reason::ZoomRequiresViewport));
+        }
         let native = self.retouch_native_params(params);
         let source_params = display_source_params(native).unwrap_or(native);
         let hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
@@ -369,21 +352,27 @@ impl Session {
         let engine = self.engine.as_deref().context("display renderer unavailable")?;
         if !self.retouch_enabled(params) {
             // Native beauty still needs its full-canvas statistics.
-            if display_source_params(native).is_some() { return Ok(false); }
-            match engine.render_display(target, &hp, Some(tile)) {
-                Ok(()) => return Ok(true),
-                Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {
-                    return Ok(false);
-                }
-                Err(err) => return Err(err),
+            if display_source_params(native).is_some() {
+                return Ok(Declined(Reason::ZoomRequiresViewport));
             }
+            return Attempt::from_render(engine.render_display(target, &hp, Some(tile)), || {
+                Route::ZoomNative
+            });
         }
-        let Some(material) = &self.retouch.zoom_material else { return Ok(false) };
+        let Some(material) = &self.retouch.zoom_material else {
+            return Ok(Declined(Reason::MaterialNotReady));
+        };
         if tile.0[0] < material.canonical.width || tile.0[1] < material.canonical.height
             || self.zoom_key(recipe, params, full)?.as_ref() != Some(&material.key)
-        { return Ok(false); }
-        let Some(Some((owner, gpu))) = material.gpu.get() else { return Ok(false) };
-        if owner != device { return Ok(false); }
+        {
+            return Ok(Declined(Reason::MaterialMismatch));
+        }
+        let Some(Some((owner, gpu))) = material.gpu.get() else {
+            return Ok(Declined(Reason::ProjectorNotReady));
+        };
+        if owner != device {
+            return Ok(Declined(Reason::DeviceMismatch));
+        }
         let target_size = target.size();
         let input = {
             let mut slot = material.zoom_input.lock().unwrap_or_else(|e| e.into_inner());
@@ -408,15 +397,10 @@ impl Session {
                 tex
             }
         };
-        match engine.render_display(&input, &hp, Some(tile)) {
-            Ok(()) => {}
-            Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
-        }
-        gpu.submit(device, queue, &input, target, tile.0, [tile.1[0], tile.1[1]]);
-        Ok(true)
+        Attempt::from_render(engine.render_display(&input, &hp, Some(tile)), || {
+            gpu.submit(device, queue, &input, target, tile.0, [tile.1[0], tile.1[1]]);
+            Route::ZoomProjector
+        })
     }
 }
 

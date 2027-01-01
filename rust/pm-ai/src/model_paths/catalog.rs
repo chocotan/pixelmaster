@@ -701,10 +701,10 @@ impl ModelCatalogSnapshot {
             .map_err(|e| format!("精修模型 {preset}: {e:#}"))
     }
 
-    fn retouch_binding(&self, directory: &Path, preset: &str) -> Result<VerifiedRuntimeBinding> {
-        let rel_model = if let Some(entry) = self.config().retouch_models.get(preset) {
+    fn retouch_relative_path(&self, preset: &str) -> Result<String> {
+        if let Some(entry) = self.config().retouch_models.get(preset) {
             validate_retouch_relative_path(preset, &entry.model)?;
-            entry.model.clone()
+            Ok(entry.model.clone())
         } else {
             ensure!(
                 !preset.is_empty()
@@ -713,8 +713,20 @@ impl ModelCatalogSnapshot {
                         .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
                 "非法精修预设名: {preset}"
             );
-            format!("retouch/{preset}.onnx")
-        };
+            Ok(format!("retouch/{preset}.onnx"))
+        }
+    }
+
+    /// A missing optional graph can allow GPU fallback. An invalid binding,
+    /// broken link or unreadable file must reach the regular verification path.
+    pub fn retouch_graph_missing(&self, directory: &Path, preset: &str) -> bool {
+        let Ok(rel) = self.retouch_relative_path(preset) else { return false };
+        directory.join(rel).symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    fn retouch_binding(&self, directory: &Path, preset: &str) -> Result<VerifiedRuntimeBinding> {
+        let rel_model = self.retouch_relative_path(preset)?;
         let root = std::fs::canonicalize(directory)
             .with_context(|| format!("模型目录不可用 {}", directory.display()))?;
         let file = root.join(&rel_model);

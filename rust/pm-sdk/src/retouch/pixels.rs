@@ -290,7 +290,7 @@ pub(crate) fn ensure_composed_l2_arc(
     strict_upstream: bool,
 ) -> Result<(u64, Arc<[u8]>)> {
     let sub_key = compose_sub_key(sub);
-    let keep_tex_q = (keep_texture.clamp(0.0, 1.0) * 1000.0).round() as u32;
+    let keep_tex_q = crate::retouch::keys::keep_texture_key(keep_texture);
     if let Some((cached_strengths, cached_sub, cached_kt, cached_rgba)) = cache.composed_l2.as_deref() {
         if *cached_strengths == strengths
             && *cached_sub == sub_key

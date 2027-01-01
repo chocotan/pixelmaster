@@ -1,7 +1,11 @@
-//! Cached S1 person coverage: derived from all semantic owners.
+//! Cached S1 person coverage: RGB derived from semantic owners, A from the
+//! regional reconstruction policy of the currently published inverse warp.
+mod regions;
+
 use super::{masks::MaskSlot, SidecarStore};
 use crate::{
-    passes::s1_geometry::GeometryTexture,
+    graph::node::fingerprint,
+    passes::{s1_geometry::GeometryTexture, warp_build::WarpSlot},
     texture_pool::{PoolTexture, TextureKey, TexturePool},
     GpuContext,
 };
@@ -12,6 +16,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 struct PersonHost {
     key: ((u64, u64), u64),
+    region_revision: Option<u64>,
     size: [u32; 2],
     rgba: Arc<[u8]>,
 }
@@ -33,9 +38,18 @@ impl PersonHost {
         let rgba = rgba.into();
         Ok(Self {
             key: (source, revision),
+            region_revision: None,
             size: [mask.metadata.width, mask.metadata.height],
             rgba,
         })
+    }
+    fn with_regions(mut self, warp: &WarpSlot) -> Self {
+        let revision = warp.region_revision();
+        if self.region_revision != revision {
+            regions::project(Arc::make_mut(&mut self.rgba), self.size, warp.subject_regions());
+            self.region_revision = revision;
+        }
+        self
     }
     fn upload(&self, ctx: &GpuContext, pool: &mut TexturePool) -> Result<PoolTexture> {
         ctx.check()?;
@@ -136,6 +150,13 @@ impl PersonMask {
         Ok(u64::from(metadata.width) * u64::from(metadata.height) * 4)
     }
     pub(super) fn retained_host_bytes(&self)->u64 {self.host.as_ref().map_or(0,|h|h.rgba.len()as u64)}
+    pub(super) fn current_host_bytes(&self, warp: &WarpSlot) -> u64 {
+        // A stale plane is charged as retained storage but also needs room for
+        // a complete new host candidate before it can be replaced.
+        self.host.as_ref()
+            .filter(|h| h.region_revision == warp.region_revision())
+            .map_or(0, |h| h.rgba.len() as u64)
+    }
     /// Existing resident views update transactionally; unused banks stay lazy.
     pub(super) fn candidate(
         &self,
@@ -144,11 +165,12 @@ impl PersonMask {
         source: (u64, u64),
         revision: u64,
         mask: &MaskSlot,
+        warp: &WarpSlot,
     ) -> Result<Self> {
         if !mask.metadata.is_semantic() || self.host.is_none() {
             return Ok(Self::default());
         }
-        let host = PersonHost::derive(source, revision, mask)?;
+        let host = PersonHost::derive(source, revision, mask)?.with_regions(warp);
         let gpu = if self.gpu.is_some() {
             Some(host.upload(ctx, pool)?)
         } else {
@@ -175,17 +197,21 @@ impl PersonMask {
         source: (u64, u64),
         revision: u64,
         mask: &MaskSlot,
+        warp: &WarpSlot,
     ) -> Result<Option<GeometryTexture<'_>>> {
         // 1/20/48-channel banks do not enable source_bridge.cpp's local_masks slot.
         if !mask.metadata.is_semantic() {
             return Ok(None);
         }
-        if self
-            .host
-            .as_ref()
-            .is_none_or(|host| host.key != (source, revision))
-        {
-            let host = PersonHost::derive(source, revision, mask)?;
+        let region_revision = warp.region_revision();
+        let current = self.host.as_ref().filter(|host| host.key == (source, revision));
+        if current.is_none_or(|host| host.region_revision != region_revision) {
+            // A changed warp may reuse RGB without re-reading the semantic bank.
+            // Keep the last valid host and texture until the candidate uploads.
+            let host = match current {
+                Some(host) => host.clone(),
+                None => PersonHost::derive(source, revision, mask)?,
+            }.with_regions(warp);
             let gpu = host.upload(ctx, pool)?;
             self.commit(
                 Self {
@@ -199,7 +225,7 @@ impl PersonMask {
         }
         Ok(self.gpu.as_ref().map(|gpu| GeometryTexture {
             texture: &gpu.texture,
-            revision,
+            revision: region_revision.map_or(revision, |r| fingerprint(&(revision, r))),
         }))
     }
 }
@@ -215,7 +241,7 @@ impl SidecarStore {
             "person mask belongs to another source revision"
         );
         self.person
-            .ensure(ctx, pool, source, self.ai_revision, &self.ai)
+            .ensure(ctx, pool, source, self.ai_revision, &self.ai, &self.warp.slot)
     }
 }
 #[cfg(test)]

@@ -78,18 +78,6 @@ impl Panel {
         changed
     }
 
-    pub(crate) fn is_ready(&self) -> bool {
-        self.status.ready
-    }
-
-    pub(crate) fn analysis_settled(&self) -> bool {
-        self.status.analysis_settled
-    }
-
-    pub(crate) fn faces_count(&self) -> u32 {
-        self.status.faces_count
-    }
-
     pub fn recheck(&mut self, worker: &Worker) {
         if self.checks.recheck(worker) {
             self.status.ready = false;

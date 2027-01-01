@@ -44,11 +44,7 @@ struct CachedSession {
 static SESSIONS: [Mutex<Option<CachedSession>>; 2] = [const { Mutex::new(None) }; 2];
 
 pub fn provider_label(role: Role) -> &'static str {
-    SESSIONS[role as usize]
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|c| c.target.label()))
-        .unwrap_or("CPU")
+    crate::session::slots::provider_label(&SESSIONS[role as usize], |cached| cached.target.label())
 }
 
 pub fn target_is_cpu(target: &StandaloneTarget) -> bool {
@@ -56,41 +52,32 @@ pub fn target_is_cpu(target: &StandaloneTarget) -> bool {
 }
 
 pub fn model_path(models_dir: &Path, role: Role) -> Option<PathBuf> {
-    let name = role.filename();
-    let organized = models_dir.join("retouch").join(name);
-    if organized.is_file() {
-        return Some(organized);
-    }
-    let flat = models_dir.join(name);
-    flat.is_file().then_some(flat)
+    let key = match role {
+        Role::Remover => "eyelid_remover",
+        Role::Generator => "eyelid_enhance",
+    };
+    crate::model_paths::native_model(models_dir, key, role.filename())
 }
 
 pub fn template_path(models_dir: &Path) -> Option<PathBuf> {
-    for rel in ["retouch/eyelid_gen.template.bin", "eyelid_gen.template.bin"] {
-        let p = models_dir.join(rel);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    crate::model_paths::native_file(models_dir, "eyelid_gen.template.bin")
+}
+
+/// Resolve Remover, Generator and the alignment template in execution order.
+pub fn installed_files(models_dir: &Path) -> Option<[PathBuf; 3]> {
+    Some([
+        model_path(models_dir, Role::Remover)?,
+        model_path(models_dir, Role::Generator)?,
+        template_path(models_dir)?,
+    ])
 }
 
 pub fn is_installed(models_dir: &Path) -> bool {
-    template_path(models_dir).is_some()
-        && model_path(models_dir, Role::Remover).is_some()
-        && model_path(models_dir, Role::Generator).is_some()
+    installed_files(models_dir).is_some()
 }
 
 pub fn unload_idle_sessions() -> usize {
-    let mut unloaded = 0;
-    for slot in &SESSIONS {
-        if let Ok(mut guard) = slot.lock() {
-            if guard.take().is_some() {
-                unloaded += 1;
-            }
-        }
-    }
-    unloaded
+    crate::session::slots::unload_idle_sessions(&SESSIONS)
 }
 
 fn validate_io(session: &Session, role: Role) -> Result<()> {

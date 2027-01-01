@@ -1,6 +1,6 @@
 use super::{GlobalGpuBudgetCoordinator, PhysicalVramSample};
 use pm_render_contract::gpu_budget::{
-    peak_reservation_bytes, GpuAdmissionDecision, GpuBudgetCoordinator, GpuBudgetTierConfig,
+    peak_reservation_bytes, GpuAdmissionDecision, GpuBudgetCoordinator, GpuBudgetSnapshot, GpuBudgetTierConfig,
     GpuConsumerKind, GpuModelSlotState, GpuOwnerFootprint, GpuPriority, GpuReservationRequest,
 };
 use std::collections::HashMap;
@@ -86,9 +86,10 @@ impl LedgerState {
         floor_override: Option<u64>,
     ) -> Result<(), String> {
         let cap = tier.app_cap_bytes.saturating_sub(headroom);
-        if delta > cap.saturating_sub(self.total_bytes()) || self.total_bytes() > cap {
+        let total = self.total_bytes();
+        if delta > cap.saturating_sub(total) || total > cap {
             return Err(format!("{} GPU ledger {} + {} exceeds cap {} (headroom {})",
-                tier.tier_name, self.total_bytes(), delta, cap, headroom));
+                tier.tier_name, total, delta, cap, headroom));
         }
         if let Some(s) = sample {
             let pending = self.pending_bytes();
@@ -160,12 +161,18 @@ impl LedgerState {
     }
 
     pub(super) fn total_bytes(&self) -> u64 {
-        self.wgpu_working_set_bytes
-            .saturating_add(self.wgpu_idle_pool_bytes)
-            .saturating_add(self.ort_session_bytes)
-            .saturating_add(self.active_workspace_bytes)
-            .saturating_add(self.cuda_context_bytes)
-            .saturating_add(self.pipeline_build_bytes)
+        // Project only the charges. This runs under the ledger lock, so it
+        // must not call the coordinator's snapshot() or probe physical VRAM.
+        GpuBudgetSnapshot {
+            wgpu_working_set_bytes: self.wgpu_working_set_bytes,
+            wgpu_idle_pool_bytes: self.wgpu_idle_pool_bytes,
+            ort_session_bytes: self.ort_session_bytes,
+            active_workspace_bytes: self.active_workspace_bytes,
+            cuda_context_bytes: self.cuda_context_bytes,
+            pipeline_build_bytes: self.pipeline_build_bytes,
+            ..Default::default()
+        }
+        .total_ledger_bytes()
     }
 
     pub(super) fn recompute_peaks(&mut self, sample: Option<PhysicalVramSample>) {

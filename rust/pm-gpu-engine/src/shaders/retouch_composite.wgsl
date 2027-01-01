@@ -10,34 +10,67 @@ struct CompositeParams {
 
 struct TransferParams {
     extent: vec4u,      // [out_w, out_h, l2_offset_x, l2_offset_y]
-    l1_extent: vec4u,   // [base_w, base_h, use_clean_nb, linear_io]
+    l1_extent: vec4u,   // [base_w, base_h, transfer_flags, linear_io]
     thresholds: vec4f,  // [eps, l2_diff_thr, desat_frac, max_ratio]
 }
 
-const FLAG_HAS_MASK: u32 = 1u;
-const FLAG_HAS_BODY_MASK: u32 = 2u;
-const FLAG_HAS_WOCAN_MASK: u32 = 4u;
-const FLAG_HAS_MULTIHEAD: u32 = 8u;
-const FLAG_HAS_HIGH_FREQ: u32 = 16u;
-const FLAG_DO_FEATHER: u32 = 32u;
-const FLAG_MASK_DIV_080: u32 = 64u;
-const FLAG_LINEAR_WORKING: u32 = 128u;
-const FLAG_QUANTIZE_F16: u32 = 256u;
-const FLAG_ROI_DISPATCH: u32 = 512u;
+// build.rs resolves these declarations from the renderer contract before pipeline creation.
+override FLAG_HAS_MASK: u32;
+override FLAG_HAS_BODY_MASK: u32;
+override FLAG_HAS_WOCAN_MASK: u32;
+override FLAG_HAS_MULTIHEAD: u32;
+override FLAG_HAS_HIGH_FREQ: u32;
+override FLAG_DO_FEATHER: u32;
+override FLAG_MASK_DIV_080: u32;
+override FLAG_LINEAR_WORKING: u32;
+override FLAG_QUANTIZE_F16: u32;
+override FLAG_ROI_DISPATCH: u32;
 
-const MODE_STANDARD: u32 = 0u;
-const MODE_BLEMISH_MULTIHEAD: u32 = 1u;
-const MODE_BODY_MASK_080: u32 = 2u;
-const MODE_BODY_NEUTRAL_GRAY_SAT: u32 = 3u;
-const MODE_WOCAN_KEEP: u32 = 4u;
-const MODE_SXB: u32 = 5u;
-const MODE_FLW_LEFT_RIGHT: u32 = 6u;
-const MODE_QHQ_PROTECT: u32 = 7u;
-const MODE_CLOTHES_TOP_BOTTOM: u32 = 8u;
-const MODE_LERP_ENDPOINT: u32 = 9u;
-const MODE_MASK_SUPPORT_ONLY: u32 = 10u;
-// The snapshot command (11) is a texture copy on the command encoder.
-const MODE_MAKEUP_RESTORE: u32 = 12u;
+override MODE_STANDARD: u32;
+override MODE_BLEMISH_MULTIHEAD: u32;
+override MODE_BODY_MASK_080: u32;
+override MODE_BODY_NEUTRAL_GRAY_SAT: u32;
+override MODE_WOCAN_KEEP: u32;
+override MODE_SXB: u32;
+override MODE_FLW_LEFT_RIGHT: u32;
+override MODE_QHQ_PROTECT: u32;
+override MODE_CLOTHES_TOP_BOTTOM: u32;
+override MODE_LERP_ENDPOINT: u32;
+override MODE_MASK_SUPPORT_ONLY: u32;
+// MakeupSnapshot is a texture copy on the command encoder.
+override MODE_MAKEUP_RESTORE: u32;
+
+override MASK_ALPHA_NORM: f32;
+override ROI_FEATHER_FRACTION: f32;
+override ROI_FEATHER_MIN_PX: f32;
+override QHQ_PROTECT_MIN: f32;
+override QHQ_PROTECT_STRENGTH: f32;
+override SXB_SHADOW_LUMA_START: f32;
+override SXB_SHADOW_LUMA_WIDTH: f32;
+override SXB_SHADOW_RED: f32;
+override SXB_SHADOW_GREEN: f32;
+override SXB_SHADOW_BLUE: f32;
+override BLEMISH_CONFIDENCE_START: f32;
+override BLEMISH_CONFIDENCE_WIDTH: f32;
+override BLEMISH_MASK_START: f32;
+override BLEMISH_MASK_END: f32;
+
+override TRANSFER_L3_FLAG_CLEAN_NEIGHBORHOOD: u32;
+override TRANSFER_L3_FLAG_QUANTIZE_F16: u32;
+override TRANSFER_L3_FLAG_L3_IS_U8: u32;
+override TRANSFER_L3_IDENTITY_EPS: f32;
+override TRANSFER_L3_MIN_CLEAN_NB_EDGE: u32;
+override TRANSFER_L3_DOUBLE_LIFT_RATIO: f32;
+override TRANSFER_L3_DOUBLE_LIFT_DIFF: f32;
+override TRANSFER_L3_CENTER_CHANGE_MIN: f32;
+override TRANSFER_L3_NEIGHBOR_CHANGE_MIN: f32;
+override TRANSFER_L3_NB_CHANGE_DECAY: f32;
+override TRANSFER_L3_NB_COLOR_DECAY: f32;
+override TRANSFER_L3_NB_RATIO_DECAY: f32;
+override TRANSFER_L3_NB_WEIGHT_EPS: f32;
+override TRANSFER_L3_NB_WEIGHT_SUM_MIN: f32;
+override TRANSFER_L3_NB_WEIGHT_SUM_SPAN: f32;
+override TRANSFER_L3_DIFF_SMOOTH_SPAN: f32;
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var delta_tex: texture_2d<f32>;
@@ -75,10 +108,14 @@ struct KeepTextureParams {
     weights: vec4f,     // [gain, pad, pad, pad]
 }
 
-const KT_FLAG_HAS_MASK: u32 = 1u;
-const KT_FLAG_SOFTEN: u32 = 2u;
-const KT_FLAG_LINEAR_WORKING: u32 = 4u;
-const KT_FLAG_QUANTIZE_F16: u32 = 8u;
+override KT_FLAG_HAS_MASK: u32;
+override KT_FLAG_SOFTEN: u32;
+override KT_FLAG_LINEAR_WORKING: u32;
+override KT_FLAG_QUANTIZE_F16: u32;
+override KT_MASK_EPS: f32;
+override KT_WEIGHT_MAX: f32;
+override KT_HF_CLAMP: f32;
+override KT_BOX_RADIUS: u32;
 
 @group(0) @binding(19) var kt_post_tex: texture_2d<f32>;
 @group(0) @binding(20) var kt_src_tex: texture_2d<f32>;
@@ -165,8 +202,8 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
 
     var feather = 1.0;
     if (flags & FLAG_DO_FEATHER) != 0u {
-        let bw = max(full_roi_size.x * 0.12, 2.0);
-        let bh = max(full_roi_size.y * 0.12, 2.0);
+        let bw = max(full_roi_size.x * ROI_FEATHER_FRACTION, ROI_FEATHER_MIN_PX);
+        let bh = max(full_roi_size.y * ROI_FEATHER_FRACTION, ROI_FEATHER_MIN_PX);
         let dx = min(full_l.x + 0.5, full_roi_size.x - full_l.x - 0.5);
         let dy = min(full_l.y + 0.5, full_roi_size.y - full_l.y - 0.5);
         let tx_f = clamp(dx / bw, 0., 1.);
@@ -185,7 +222,7 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
     // Conditioned RGB endpoints retain zero support, without a second soft-mask blend.
     let support_only = mode == MODE_QHQ_PROTECT || mode == MODE_MASK_SUPPORT_ONLY || mode == MODE_FLW_LEFT_RIGHT;
     let base_alpha = select(
-        select(mask_val, clamp(mask_val / 0.80, 0., 1.), (flags & FLAG_HAS_MASK) != 0u && mask_080) * feather,
+        select(mask_val, clamp(mask_val / MASK_ALPHA_NORM, 0., 1.), (flags & FLAG_HAS_MASK) != 0u && mask_080) * feather,
         feather, support_only);
     var out_canon = canon;
 
@@ -198,9 +235,9 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
             // Match stages::blemish_coverage. Filter the total and spot
             // confidences once, before weighting their disjoint components.
             let raw = vec2f(max(mm.x, max(mm.y, mm.z)), mm.z);
-            let db_t = clamp((raw - vec2f(0.12)) / 0.14, vec2f(0.), vec2f(1.));
+            let db_t = clamp((raw - vec2f(BLEMISH_CONFIDENCE_START)) / BLEMISH_CONFIDENCE_WIDTH, vec2f(0.), vec2f(1.));
             let masks = raw * (db_t * db_t * (vec2f(3.) - 2. * db_t));
-            let mask_gate = smoothstep(0.04, 0.45, mask_val);
+            let mask_gate = smoothstep(BLEMISH_MASK_START, BLEMISH_MASK_END, mask_val);
             let eff_p = ((masks.x - masks.y) * a_val + masks.y * f_val) * mask_gate;
             let alpha = clamp(deg * eff_p, 0., 1.) * feather;
             if alpha > 1e-4 {
@@ -213,7 +250,7 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
         }
     } else if mode == MODE_BODY_MASK_080 {
         let bm = select(mask_val, bilerp_s(body_mask_tex, i0, i1, t), (flags & FLAG_HAS_BODY_MASK) != 0u) * feather;
-        let ratio = clamp(bm / 0.80, 0., 1.) * deg;
+        let ratio = clamp(bm / MASK_ALPHA_NORM, 0., 1.) * deg;
         if ratio > 1e-4 {
             out_canon = clamp(canon + (delta_raw * feather) * ratio, vec3f(0.), vec3f(1.));
         }
@@ -254,10 +291,11 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
                     let sw = clamp(sxb_yy * jm * yy_mask, 0., 1.);
                     if sw > 1e-4 {
                         let lum = dot(rgb, vec3f(0.299, 0.587, 0.114));
-                        let ht = clamp((lum - 0.04) / 0.18, 0., 1.);
+                        let ht = clamp((lum - SXB_SHADOW_LUMA_START) / SXB_SHADOW_LUMA_WIDTH, 0., 1.);
                         let head = ht * ht * (3. - 2. * ht);
                         let eff = sw * head;
-                        rgb = clamp(rgb * (1. - vec3f(0.125, 0.148, 0.162) * eff), vec3f(0.), vec3f(1.));
+                        let absorption = vec3f(SXB_SHADOW_RED, SXB_SHADOW_GREEN, SXB_SHADOW_BLUE);
+                        rgb = clamp(rgb * (1. - absorption * eff), vec3f(0.), vec3f(1.));
                     }
                 }
                 out_canon = rgb;
@@ -278,9 +316,9 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
         if any(delta_raw != vec3f(0.)) {
             let hp = clamp(p.weights0.w, 0., 1.);
             var eff = deg;
-            if hp > 0.005 && (flags & FLAG_HAS_WOCAN_MASK) != 0u {
+            if hp > QHQ_PROTECT_MIN && (flags & FLAG_HAS_WOCAN_MASK) != 0u {
                 let bc = clamp(bilerp_s(wocan_mask_tex, i0, i1, t), 0., 1.);
-                eff = deg * clamp(1.0 - 0.88 * hp * bc, 0., 1.);
+                eff = deg * clamp(1.0 - QHQ_PROTECT_STRENGTH * hp * bc, 0., 1.);
             }
             if eff > 1e-4 {
                 out_canon = clamp(canon + (delta_raw * base_alpha) * eff, vec3f(0.), vec3f(1.));
@@ -294,7 +332,7 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
         }
         if eff_deg > 1e-4 {
             let bm = select(1., bilerp_s(body_mask_tex, i0, i1, t), (flags & FLAG_HAS_BODY_MASK) != 0u);
-            let ratio = select(eff_deg, clamp(bm / 0.80, 0., 1.) * eff_deg, (flags & FLAG_HAS_BODY_MASK) != 0u);
+            let ratio = select(eff_deg, clamp(bm / MASK_ALPHA_NORM, 0., 1.) * eff_deg, (flags & FLAG_HAS_BODY_MASK) != 0u);
             if ratio > 1e-4 {
                 out_canon = clamp(canon + (delta_raw * feather) * ratio, vec3f(0.), vec3f(1.));
             }
@@ -331,7 +369,7 @@ fn eval_transfer_l3(out_xy: vec2i) -> vec4f {
     let max_out = vec2i(tp.extent.xy) - 1;
     let max_base = vec2i(tp.l1_extent.xy) - 1;
     let linear_io = tp.l1_extent.w != 0u;
-    let l3_is_u8 = (tp.l1_extent.z & 4u) != 0u;
+    let l3_is_u8 = (tp.l1_extent.z & TRANSFER_L3_FLAG_L3_IS_U8) != 0u;
 
     let raw1 = textureLoad(l1_tex, clamp(base_xy, vec2i(0), max_base), 0);
     let raw2 = textureLoad(l2_tex, clamp(base_xy, vec2i(0), max_base), 0);
@@ -345,10 +383,10 @@ fn eval_transfer_l3(out_xy: vec2i) -> vec4f {
     let s1 = select(clamp(raw1.rgb, vec3f(0.), vec3f(1.)), lin_to_srgb(l1), linear_io);
     let s2 = select(clamp(raw2.rgb, vec3f(0.), vec3f(1.)), lin_to_srgb(l2), linear_io);
 
-    if all(abs(l2 - l1) < vec3f(1e-6)) {
+    if all(abs(l2 - l1) < vec3f(TRANSFER_L3_IDENTITY_EPS)) {
         return raw3;
     }
-    if all(abs(l3 - l1) < vec3f(1e-6)) {
+    if all(abs(l3 - l1) < vec3f(TRANSFER_L3_IDENTITY_EPS)) {
         return select(vec4f(s2, raw3.a), vec4f(raw2.rgb, raw3.a), linear_io);
     }
 
@@ -356,13 +394,14 @@ fn eval_transfer_l3(out_xy: vec2i) -> vec4f {
     let max_ratio = tp.thresholds.w;
     var mr = min((l3 + eps) / (l1 + eps), vec3f(max_ratio));
 
-    if (tp.l1_extent.z & 1u) != 0u && all(tp.extent.xy >= vec2u(8u)) {
+    if (tp.l1_extent.z & TRANSFER_L3_FLAG_CLEAN_NEIGHBORHOOD) != 0u && all(tp.extent.xy >= vec2u(TRANSFER_L3_MIN_CLEAN_NB_EDGE)) {
         let d21 = abs(s2 - s1);
         let l2_diff = max(d21.r, max(d21.g, d21.b));
         if l2_diff > tp.thresholds.y {
             let c_l3d = abs(l3 - l1);
             let center_l3_mag = max(c_l3d.r, max(c_l3d.g, c_l3d.b));
-            let is_double_lift = max(mr.r, max(mr.g, mr.b)) > 2.8 && l2_diff > 0.15;
+            let is_double_lift = max(mr.r, max(mr.g, mr.b)) > TRANSFER_L3_DOUBLE_LIFT_RATIO
+                && l2_diff > TRANSFER_L3_DOUBLE_LIFT_DIFF;
             let mr_norm = mr / max(mr.r + mr.g + mr.b, eps);
             var ring = array<vec2i, 16>(
                 vec2i(-8, 0), vec2i(8, 0), vec2i(0, -8), vec2i(0, 8),
@@ -384,7 +423,7 @@ fn eval_transfer_l3(out_xy: vec2i) -> vec4f {
                 let nl3 = select(srgb_to_lin(nr3), max(clean3(nr3), vec3f(0.)), linear_io);
                 let nl3_d = abs(nl3 - nl1);
                 let nb_l3_mag = max(nl3_d.r, max(nl3_d.g, nl3_d.b));
-                if center_l3_mag > 0.015 && nb_l3_mag < 0.004 {
+                if center_l3_mag > TRANSFER_L3_CENTER_CHANGE_MIN && nb_l3_mag < TRANSFER_L3_NEIGHBOR_CHANGE_MIN {
                     continue;
                 }
                 let ns1 = select(clamp(nr1, vec3f(0.), vec3f(1.)), lin_to_srgb(nl1), linear_io);
@@ -400,16 +439,17 @@ fn eval_transfer_l3(out_xy: vec2i) -> vec4f {
                     dot(abs(nb_mr_norm - mr_norm), vec3f(1.0)),
                     is_double_lift,
                 );
-                let w = exp(-nb_change * 32. - nb_col_dist * 12.) * exp(-mr_diff * 2.5);
-                if w > 1e-3 {
+                let w = exp(-nb_change * TRANSFER_L3_NB_CHANGE_DECAY - nb_col_dist * TRANSFER_L3_NB_COLOR_DECAY)
+                    * exp(-mr_diff * TRANSFER_L3_NB_RATIO_DECAY);
+                if w > TRANSFER_L3_NB_WEIGHT_EPS {
                     sum_mr = sum_mr + w * nb_mr;
                     w_sum = w_sum + w;
                 }
             }
-            if w_sum > 0.15 {
-                let t = clamp((l2_diff - tp.thresholds.y) / 0.060, 0., 1.);
+            if w_sum > TRANSFER_L3_NB_WEIGHT_SUM_MIN {
+                let t = clamp((l2_diff - tp.thresholds.y) / TRANSFER_L3_DIFF_SMOOTH_SPAN, 0., 1.);
                 let smooth_t = t * t * (3. - 2. * t);
-                let conf = clamp((w_sum - 0.15) / 1.35, 0., 1.);
+                let conf = clamp((w_sum - TRANSFER_L3_NB_WEIGHT_SUM_MIN) / TRANSFER_L3_NB_WEIGHT_SUM_SPAN, 0., 1.);
                 let blend = smooth_t * conf;
                 mr = mix(mr, sum_mr / w_sum, blend);
             }
@@ -434,7 +474,7 @@ fn eval_transfer_l3(out_xy: vec2i) -> vec4f {
 fn transfer_l3(@builtin(global_invocation_id) id: vec3u) {
     if any(id.xy >= tp.extent.xy) { return; }
     let out_xy = vec2i(id.xy);
-    let quant_f16 = (tp.l1_extent.z & 2u) != 0u;
+    let quant_f16 = (tp.l1_extent.z & TRANSFER_L3_FLAG_QUANTIZE_F16) != 0u;
     textureStore(l3_out, out_xy, maybe_quant_f16(eval_transfer_l3(out_xy), quant_f16));
 }
 
@@ -511,7 +551,7 @@ fn keep_texture(@builtin(global_invocation_id) id: vec3u) {
             let t = fpos - floor(fpos);
             m = bilerp_s(kt_mask_tex, i0, i1, t);
         }
-        if m <= 1e-4 {
+        if m <= KT_MASK_EPS {
             textureStore(kt_dst_tex, xy, maybe_quant_f16(post_px, quant_f16));
             return;
         }
@@ -525,10 +565,11 @@ fn keep_texture(@builtin(global_invocation_id) id: vec3u) {
     var acc = vec3f(0.);
     var cnt = 0.0;
     var src_center = vec3f(0.);
-    for (var dy = -2; dy <= 2; dy++) {
+    let radius = i32(KT_BOX_RADIUS);
+    for (var dy = -radius; dy <= radius; dy++) {
         let ny = xy.y + dy * kt_step;
         if ny < 0 || ny >= i32(dims.y) { continue; }
-        for (var dx = -2; dx <= 2; dx++) {
+        for (var dx = -radius; dx <= radius; dx++) {
             let nx = xy.x + dx * kt_step;
             if nx < 0 || nx >= i32(dims.x) { continue; }
             let raw = textureLoad(kt_src_tex, vec2i(nx, ny), 0).rgb;
@@ -543,10 +584,10 @@ fn keep_texture(@builtin(global_invocation_id) id: vec3u) {
     let low = acc / cnt;
     let post_excess = select(vec3f(0.), max(clean3(post_px.rgb) - 1., vec3f(0.)), is_linear);
     let post_canon = select(clean3(post_px.rgb), lin_to_srgb(post_px.rgb), is_linear);
-    let w = clamp(gain * m, 0.0, 0.85);
+    let w = clamp(gain * m, 0.0, KT_WEIGHT_MAX);
     var out_canon: vec3f;
     if !is_soften {
-        let hf = clamp(src_center - low, vec3f(-0.12), vec3f(0.12));
+        let hf = clamp(src_center - low, vec3f(-KT_HF_CLAMP), vec3f(KT_HF_CLAMP));
         out_canon = clamp(post_canon + hf * w, vec3f(0.), vec3f(1.));
     } else {
         out_canon = clamp(post_canon + (low - post_canon) * w, vec3f(0.), vec3f(1.));

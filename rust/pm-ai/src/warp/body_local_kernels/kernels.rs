@@ -4,15 +4,14 @@
 
 use std::f32::consts::PI;
 
-use super::masks::{BodyProtectMasks, LimbProtection};
+use super::masks::{BodyProtectMasks, ForegroundBand, LimbProtection};
 
 /// Protection flags for a single analytic warp kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProtectFlags {
     pub(crate) face: bool,
     pub(super) limbs: LimbProtection,
-    /// `0` = no bg mask, `1` = tight foreground keep (slimming), `2` = wider foreground keep (expansion).
-    pub(crate) bg_mode: u8,
+    pub(super) foreground: ForegroundBand,
 }
 
 /// One raised-cosine directional push/pull control point.
@@ -275,7 +274,7 @@ impl AnalyticOp {
                         0.035,
                         c.protect.face,
                         c.protect.limbs,
-                        c.protect.bg_mode,
+                        c.protect.foreground,
                     );
                     let self_grad = (2.0 * c.gain.abs()).max(0.0);
                     max_lip = max_lip.max(self_grad + peak_disp * grad_mask);
@@ -300,7 +299,7 @@ impl AnalyticOp {
                         0.05,
                         s.protect.face,
                         s.protect.limbs,
-                        s.protect.bg_mode,
+                        s.protect.foreground,
                     );
                     let lip = s.shift.abs() * (0.5 * PI / s.radius + grad_mask);
                     stroke_substeps.push(substeps_from_lipschitz(lip, MAX_STROKE_SUBSTEPS));
@@ -705,7 +704,7 @@ fn estimate_cosine_lipschitz(
         return 0.0;
     }
     let grad_mask = if let Some(u) = uniform_protect_of(controls) {
-        masks.max_combined_weight_grad_in(bounds, edge_frac, u.face, u.limbs, u.bg_mode)
+        masks.max_combined_weight_grad_in(bounds, edge_frac, u.face, u.limbs, u.foreground)
     } else {
         let mut g = 0.0_f32;
         for c in controls {
@@ -720,7 +719,7 @@ fn estimate_cosine_lipschitz(
                 edge_frac,
                 c.protect.face,
                 c.protect.limbs,
-                c.protect.bg_mode,
+                c.protect.foreground,
             ));
         }
         g
@@ -787,11 +786,7 @@ fn protect_weight(x: f32, y: f32, flags: ProtectFlags, masks: &BodyProtectMasks)
         LimbProtection::ArmsAndHands | LimbProtection::StationaryArms => masks.arm_hand_at(x, y),
     };
     keep *= flags.limbs.keep(coverage);
-    if flags.bg_mode == 1 {
-        keep *= masks.fg_slim_keep(x, y);
-    } else if flags.bg_mode == 2 {
-        keep *= masks.fg_expand_keep(x, y);
-    }
+    keep *= masks.foreground_keep(flags.foreground, x, y);
     keep.clamp(0.0, 1.0)
 }
 

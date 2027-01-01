@@ -19,7 +19,6 @@ use pm_render_contract::eye_highlight::{
     EYE_HIGHLIGHT_MAX_EYES, EYE_HIGHLIGHT_ROI,
 };
 use pm_render_contract::semantics::LocalToneSemantic;
-use pm_render_contract::SourceEncoding;
 
 /// Legacy 106-point fallback eye contours (only used when synthetic test fixtures omit `landmarks_194`).
 const LM106_LEFT_EYE_CONTOUR: [usize; 8] = [35, 41, 40, 42, 39, 37, 33, 36];
@@ -331,32 +330,14 @@ fn compatibility_eye_box(contour: &[[f32; 2]; 8], width: usize, height: usize) -
     (x1 - x0 >= 4 && y1 - y0 >= 4).then_some(EyeBox { x0, y0, x1, y1 })
 }
 
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let (exponent, fraction) = ((bits >> 10) & 0x1f, f32::from(bits & 0x03ff));
-    match exponent {
-        0 => sign * fraction * 2f32.powi(-24),
-        0x1f if fraction == 0.0 => sign * f32::INFINITY,
-        0x1f => f32::NAN,
-        e => sign * (1.0 + fraction / 1024.0) * 2f32.powi(i32::from(e) - 15),
-    }
-}
-
-fn linear_to_display(v: f32) -> f32 {
-    let v = v.clamp(0.0, 1.0);
-    if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
-}
-
 /// Display-referred 8-bit luma (`0.299/0.587/0.114`, OpenCV `COLOR_RGB2GRAY`) of the eye crop.
 fn gray_roi(decoded: &DecodedImage, eye: EyeBox) -> Vec<u8> {
     let width = decoded.width as usize;
     let channel = |offset: usize| {
-        let bits = u16::from_le_bytes([decoded.pixels_f16[offset], decoded.pixels_f16[offset + 1]]);
-        let value = f16_to_f32(bits);
-        let display = match decoded.encoding {
-            SourceEncoding::LinearSrgb => linear_to_display(value),
-            SourceEncoding::GammaSrgb => value.clamp(0.0, 1.0),
-        };
+        let display = super::display_mask_channel(
+            [decoded.pixels_f16[offset], decoded.pixels_f16[offset + 1]],
+            decoded.encoding,
+        );
         u32::from((display * 255.0).round() as u8)
     };
     let mut out = Vec::with_capacity((eye.x1 - eye.x0) * (eye.y1 - eye.y0));

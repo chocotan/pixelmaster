@@ -1,6 +1,8 @@
 use anyhow::Result;
 use pm_ai::analyzer::PhotoAnalysis;
-use pm_ai::warp::LiquifyParams;
+use pm_ai::warp::{BodySupportReport, DenseWarpBuild, DenseWarpField, LiquifyParams};
+use pm_render_contract::{geometry::{FaceSurgeryPlan, SubjectRegions}, GpuIdentity};
+use std::sync::{Arc, Mutex, OnceLock};
 use pm_cache::SmallLru;
 use pm_engine::{AdjustParams, RenderBackend};
 
@@ -23,7 +25,7 @@ pub(super) fn build_dense_warp_cached(
     analysis: &PhotoAnalysis,
     params: &AdjustParams,
     max_edge: u32,
-) -> Result<std::sync::Arc<pm_ai::warp::DenseWarpBuild>> {
+) -> Result<Arc<DenseWarpBuild>> {
     cached_mapping(analysis, params, max_edge, None)
 }
 
@@ -32,8 +34,7 @@ fn cached_mapping(
     params: &AdjustParams,
     max_edge: u32,
     publish: Option<&dyn RenderBackend>,
-) -> Result<std::sync::Arc<pm_ai::warp::DenseWarpBuild>> {
-    use std::sync::{Arc, Mutex, OnceLock};
+) -> Result<Arc<DenseWarpBuild>> {
     let mut resolved = *params;
     resolved.canonicalize_reshape_sides()?;
     let mut liquify = liquify_params_from_adjust(&resolved);
@@ -48,24 +49,29 @@ fn cached_mapping(
     liquify.gum_reduce_left = 0.0;
     liquify.gum_reduce_right = 0.0;
     let surgery = params.face_small != 0.0;
+    use pm_render_contract::semantics::ActiveFace;
+    let active_face = match ActiveFace::try_from(params.active_face).map_err(anyhow::Error::msg)? {
+        ActiveFace::All => None,
+        ActiveFace::Index(id) => Some(id as usize),
+    };
     if surgery {
-        anyhow::ensure!(params.active_face == -1.0 || (params.active_face >= 0.0
-            && params.active_face.fract() == 0.0
-            && (params.active_face as usize) < analysis.context.faces.len()),
+        anyhow::ensure!(active_face.is_none_or(|i| i < analysis.context.faces.len()),
             "HeadNarrow: invalid selected face {}", params.active_face);
     }
     let max_edge = if surgery { 768 } else { max_edge };
-    let active_face = if params.active_face >= 0.0 {
-        Some(params.active_face as usize)
-    } else {
-        None
-    };
     let role_policy = crate::retouch::role_routing::policy_from_params(params);
+    let selection = pm_ai::warp::dense::WarpSelection::resolve(analysis, active_face, &role_policy);
     let mut sig_bits: Vec<u32> = liquify.as_sig_vec().into_iter().map(f32::to_bits).collect();
     if role_policy.is_active() {
         let rk = crate::retouch::role_routing::role_policy_key(params);
         sig_bits.push(rk as u32);
         sig_bits.push((rk >> 32) as u32);
+        if let Some(scales) = selection.role_scales() {
+            sig_bits.push(scales.len() as u32);
+            for &(index, factor) in scales {
+                sig_bits.extend([index as u32, factor.to_bits()]);
+            }
+        }
     }
     if surgery {
         for face in &analysis.context.faces {
@@ -85,74 +91,98 @@ fn cached_mapping(
         sig_bits,
     };
     const WARP_CACHE_LIMIT: usize = 6;
-    type WarpCacheEntry = (
-        Arc<pm_ai::warp::DenseWarpBuild>,
-        Option<Arc<pm_render_contract::geometry::FaceSurgeryPlan>>,
-    );
     static CACHE: OnceLock<Mutex<SmallLru<WarpFieldCacheKey, WarpCacheEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(SmallLru::new(WARP_CACHE_LIMIT)));
-    // Always consult LRU cache BEFORE running `prepare_face_surgery` / GPU readback:
-    // re-publishing the identical `Arc<FaceSurgeryPlan>` hits `Arc::ptr_eq` in `WarpSlot`
-    // in < 1 ms instead of paying full GPU surgery + readback latency every frame.
-    let hit = {
-        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        guard.get(&key).cloned()
-    };
-    if let Some((built, cached_plan)) = hit {
-        if let Some(engine) = publish {
-            if let Some(plan) = cached_plan {
-                let _ = engine.set_face_surgery_plan(plan)?;
-            } else {
-                publish_dense(engine, &built, &liquify)?;
+    // Cache the plan, including when the first consumer is a mask or a support
+    // query. A replayed XY buffer alone would lose the native sampling mode.
+    let entry = SmallLru::try_get_or_insert_with(cache, key, || -> Result<WarpCacheEntry> {
+        let subject_regions = || pm_ai::warp::dense::body_subject_regions(analysis, &liquify, active_face);
+        if surgery {
+            if let Some((plan, report)) = selection.prepare_face_surgery(&liquify)? {
+                return Ok(WarpCacheEntry::Surgery(Arc::new(CachedSurgery {
+                    plan: Arc::new(plan),
+                    report,
+                    regions: subject_regions()?,
+                    field: Mutex::new(None),
+                })));
             }
         }
-        return Ok(built);
+        #[cfg(test)]
+        DENSE_WARP_BUILD_COUNT.with(|count| count.set(count.get() + 1));
+        let built = selection.build(&liquify, max_edge)?;
+        Ok(WarpCacheEntry::Dense { build: Arc::new(built), regions: subject_regions()? })
+    })?;
+    match entry {
+        WarpCacheEntry::Surgery(cached) => cached.materialize(publish),
+        WarpCacheEntry::Dense { build, regions } => {
+            if let Some(engine) = publish {
+                publish_dense(engine, &build, &regions)?;
+            }
+            Ok(build)
+        }
     }
-    if let Some(engine) = publish.filter(|_| surgery) {
-        if let Some((plan, body_support)) = pm_ai::warp::dense::prepare_face_surgery(
-            analysis, &liquify, active_face,
-        )? {
-            let [width, height] = plan.field_size();
-            let plan = Arc::new(plan);
-            let xy = engine.set_face_surgery_plan(plan.clone())?;
-            anyhow::ensure!(xy.len() == width as usize * height as usize * 2,
-                "HeadNarrow: invalid GPU readback size");
-            let built = Arc::new(pm_ai::warp::DenseWarpBuild {
-                field: pm_ai::warp::DenseWarpField {
-                    width, height, source_width: analysis.source_width,
-                    source_height: analysis.source_height, xy: xy.to_vec(),
-                },
-                body_support,
+}
+
+#[derive(Clone)]
+enum WarpCacheEntry {
+    Dense { build: Arc<DenseWarpBuild>, regions: SubjectRegions },
+    Surgery(Arc<CachedSurgery>),
+}
+
+struct CachedSurgery {
+    plan: Arc<FaceSurgeryPlan>,
+    report: BodySupportReport,
+    regions: SubjectRegions,
+    field: Mutex<Option<SurgeryField>>,
+}
+
+struct SurgeryField {
+    build: Arc<DenseWarpBuild>,
+    device: Option<GpuIdentity>,
+}
+
+impl CachedSurgery {
+    fn materialize(&self, publish: Option<&dyn RenderBackend>) -> Result<Arc<DenseWarpBuild>> {
+        let snapshot = || self.field.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(engine) = publish {
+            // This also rebinds a trimmed device slot. Publication is never
+            // skipped on a host hit, and no renderer runs under our locks.
+            let xy = engine.set_face_surgery_plan_with_regions(
+                self.plan.clone(),
+                &self.regions,
+            )?;
+            let [width, height] = self.plan.field_size();
+            anyhow::ensure!(
+                xy.len() == width as usize * height as usize * 2,
+                "HeadNarrow: invalid GPU readback size"
+            );
+            let device = engine.backend_identity();
+            if let Some(cached) = snapshot().as_ref() {
+                if cached.device.as_ref() == Some(device) {
+                    return Ok(cached.build.clone());
+                }
+            }
+            let [source_width, source_height] = self.plan.source_size;
+            let build = Arc::new(DenseWarpBuild {
+                field: DenseWarpField { width, height, source_width, source_height, xy: xy.to_vec() },
+                body_support: self.report.clone(),
             });
-            cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(key, (built.clone(), Some(plan)));
-            return Ok(built);
+            let old = snapshot().replace(SurgeryField {
+                build: build.clone(),
+                device: Some(device.clone()),
+            });
+            drop(old);
+            return Ok(build);
         }
+        if let Some(cached) = snapshot().as_ref() {
+            return Ok(cached.build.clone());
+        }
+        let build = Arc::new(pm_ai::warp::dense::replay_face_surgery(&self.plan, self.report.clone())?);
+        // A concurrent publication may already have a more precise readback.
+        let mut slot = snapshot();
+        let result = slot.get_or_insert_with(|| SurgeryField { build: build.clone(), device: None });
+        Ok(result.build.clone())
     }
-    #[cfg(test)]
-    DENSE_WARP_BUILD_COUNT.with(|count| count.set(count.get() + 1));
-    let built = Arc::new(pm_ai::warp::build_dense_warp_with_role_policy(
-        analysis,
-        &liquify,
-        active_face,
-        &role_policy,
-        max_edge,
-    )?);
-    let (result, evicted, unused_built) = {
-        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some((existing, _)) = guard.get(&key).cloned() {
-            (existing, None, Some(built))
-        } else {
-            let evicted = guard.insert(key, (built.clone(), None));
-            (built, evicted, None)
-        }
-    };
-    drop(evicted);
-    drop(unused_built);
-    if let Some(engine) = publish { publish_dense(engine, &result, &liquify)?; }
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -203,7 +233,7 @@ pub(crate) fn upload_geometry_anchors(
 fn publish_dense(
     engine: &dyn RenderBackend,
     built: &pm_ai::warp::DenseWarpBuild,
-    params: &LiquifyParams,
+    regions: &SubjectRegions,
 ) -> Result<()> {
     use pm_render_contract::geometry::{WarpFieldView, WarpSampling};
     let field = &built.field;
@@ -211,15 +241,11 @@ fn publish_dense(
         if field.is_identity() {
             engine.set_warp_field(1, 1, &[0.0, 0.0])
         } else {
-            let protected = params.body_bg_protect > 0.5
-                && ["upperBodyLen", "waistLen", "shoulderWidth", "rightShoulder"]
-                    .iter()
-                    .any(|key| built.body_support.feature(key).is_some_and(|f| f.applied));
-            engine.set_dense_warp(WarpFieldView {
+            engine.set_dense_warp_with_regions(WarpFieldView {
                 size: [field.width, field.height],
                 xy: &field.xy,
-                sampling: if protected { WarpSampling::Subject } else { WarpSampling::WholeImage },
-            })
+                sampling: if regions.is_empty() { WarpSampling::WholeImage } else { WarpSampling::Subject },
+            }, regions)
         }
     })
 }

@@ -40,10 +40,7 @@ pub(super) enum Edit {
     Append(Geometry),
 }
 
-pub(super) fn save(photo: &mut PhotoEntry, i: usize, layer: &CustomMaskSlot) -> Result<()> {
-    photo.local_masks[key(i)]["mask"] = serde_json::to_value(layer)?;
-    Ok(())
-}
+pub(super) use super::records::save;
 
 fn copy_record(photo: &PhotoEntry, src: usize, invert: bool) -> Result<Value> {
     let fields = photo.local_masks[key(src)]
@@ -143,7 +140,7 @@ impl Masks {
     ) -> Result<()> {
         let adding_range = matches!(edit, Edit::Region(..));
         let mut next_operation = Operation::Add;
-        let (dst, mut entry, source, tool, edit_label) = match edit {
+        let (dst, entry, source, tool, edit_label) = match edit {
             Edit::Create(tool) => (
                 free.with_context(limit_text)?,
                 serde_json::json!({}),
@@ -286,6 +283,9 @@ impl Masks {
                     }
                 }
                 for record in records {
+                    if pm_engine::project::local_record(record_key(record)).is_none() {
+                        continue;
+                    }
                     if let Some(map) = photo.local_masks.as_object_mut() {
                         map.remove(record_key(record));
                     }
@@ -319,8 +319,7 @@ impl Masks {
             }
         };
         doc.validate().with_context(|| tr("蒙版组件或画笔点数已达上限"))?;
-        entry["mask"] = serde_json::to_value(&doc.slots[dst])?;
-        photo.local_masks[key(dst)] = entry;
+        super::records::insert(photo, dst, entry, &doc.slots[dst])?;
         if let Some(src) = source {
             adjustments::duplicate(photo, src, custom_record(dst));
             if src < AI_RECORDS {

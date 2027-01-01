@@ -16,7 +16,8 @@ use std::collections::VecDeque;
 use image::{GrayImage, RgbImage, RgbaImage};
 
 use crate::guided_filter::box_mean_f32;
-use crate::inpaint::{dilate_disk_mask, edt_sq_2d};
+use crate::geometry::edt_sq_2d;
+use crate::inpaint::dilate_disk_mask;
 use crate::matting_refine::{refine_mask_auto_with_config, MattingRefineConfig, MattingRefiner};
 
 pub(crate) struct SeamShieldPlan {

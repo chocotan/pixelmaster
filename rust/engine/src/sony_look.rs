@@ -19,6 +19,7 @@
 //!    smooth hue-preserving BT.601 highlight-chroma & sRGB gamut compression, and BT.601 return.
 //! 5. **`BW` / `Sepia` Effect**: Monochrome and tapered warm sepia tint (`0x74c5`).
 
+use crate::color_math::mat3_mul_vec_f32;
 use crate::decode::{linear_to_srgb, srgb_to_linear};
 use crate::sony_sr2::{
     find_donor_for_look, CreativeLookIlluminant, CreativeLookSource, SonyChromaSuppress,
@@ -337,7 +338,7 @@ impl SonyLookEvaluator {
         // Stage 1: Hue-segmented LinearMatrix16 + positive quadratic lift.
         let mut lm = apply_linear_matrix16(&self.matrix_table, sscs_rgb);
         if self.color_space_adobe {
-            lm = mul3(&ADOBE_RGB_TO_SRGB, lm);
+            lm = mat3_mul_vec_f32(&ADOBE_RGB_TO_SRGB, lm);
             lm = [lm[0].max(0.0), lm[1].max(0.0), lm[2].max(0.0)];
         }
 
@@ -483,7 +484,7 @@ fn bake_sr2_lut(
                 let k = k_exp + (1.0 - k_exp) * (tw * tw * (3.0 - 2.0 * tw));
                 let anchored = [sr * k, sg * k, sb * k];
 
-                let mut cam_rgb = mul3(&srgb_to_cam, anchored);
+                let mut cam_rgb = mat3_mul_vec_f32(&srgb_to_cam, anchored);
                 cam_rgb = [cam_rgb[0].max(0.0), cam_rgb[1].max(0.0), cam_rgb[2].max(0.0)];
 
                 let mapped = eval.eval_camera_rgb(cam_rgb);
@@ -600,14 +601,14 @@ fn apply_sscs(rgb: [f32; 3], p: &SonySscsParams) -> [f32; 3] {
 fn apply_linear_matrix16(table: &[[[f32; 3]; 3]; 1024], rgb: [f32; 3]) -> [f32; 3] {
     let m = table[hue_index(rgb)];
     let sq = [rgb[0] * rgb[0], rgb[1] * rgb[1], rgb[2] * rgb[2]];
+    let linear = mat3_mul_vec_f32(&m, rgb);
     let mut out = [0.0_f32; 3];
     for r in 0..3 {
-        let lin = (m[r][0] * rgb[0] + m[r][1] * rgb[1]) + m[r][2] * rgb[2];
         let im0 = if r == 0 { 1.0 - m[0][0] } else { -m[r][0] };
         let im1 = if r == 1 { 1.0 - m[1][1] } else { -m[r][1] };
         let im2 = if r == 2 { 1.0 - m[2][2] } else { -m[r][2] };
         let q = ((im0 * sq[0] + im1 * sq[1]) + im2 * sq[2]) * 0.5;
-        out[r] = (lin + q.max(0.0)).max(0.0);
+        out[r] = (linear[r] + q.max(0.0)).max(0.0);
     }
     out
 }
@@ -881,7 +882,7 @@ fn apply_bw_effect(srgb: [f32; 3]) -> [f32; 3] {
         srgb_to_linear(srgb[1]),
         srgb_to_linear(srgb[2]),
     ];
-    let work_lin = mul3(&EFFECT_M_FWD_SRGB, lin);
+    let work_lin = mat3_mul_vec_f32(&EFFECT_M_FWD_SRGB, lin);
     let w = [
         gamma22_encode(work_lin[0]),
         gamma22_encode(work_lin[1]),
@@ -897,7 +898,7 @@ fn apply_sepia_effect(srgb: [f32; 3], tr: f32, tb: f32) -> [f32; 3] {
         srgb_to_linear(srgb[1]),
         srgb_to_linear(srgb[2]),
     ];
-    let work_lin = mul3(&EFFECT_M_FWD_SRGB, lin);
+    let work_lin = mat3_mul_vec_f32(&EFFECT_M_FWD_SRGB, lin);
     let w = [
         gamma22_encode(work_lin[0]) * LUMA_FULL_SCALE,
         gamma22_encode(work_lin[1]) * LUMA_FULL_SCALE,
@@ -916,7 +917,7 @@ fn apply_sepia_effect(srgb: [f32; 3], tr: f32, tb: f32) -> [f32; 3] {
     let bo = ((l709 + wb) / LUMA_FULL_SCALE).clamp(0.0, 1.0);
     let go = ((l709 - (wr * 0.509_277_34 + wb * 0.194_091_8)) / LUMA_FULL_SCALE).clamp(0.0, 1.0);
 
-    let out_lin = mul3(
+    let out_lin = mat3_mul_vec_f32(
         &EFFECT_M_INV_SRGB,
         [gamma22_decode(ro), gamma22_decode(go), gamma22_decode(bo)],
     );
@@ -924,15 +925,6 @@ fn apply_sepia_effect(srgb: [f32; 3], tr: f32, tb: f32) -> [f32; 3] {
         linear_to_srgb(out_lin[0]).clamp(0.0, 1.0),
         linear_to_srgb(out_lin[1]).clamp(0.0, 1.0),
         linear_to_srgb(out_lin[2]).clamp(0.0, 1.0),
-    ]
-}
-
-#[inline]
-fn mul3(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
     ]
 }
 

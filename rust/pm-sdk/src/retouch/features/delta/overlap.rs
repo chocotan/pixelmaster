@@ -7,8 +7,8 @@ pub(super) fn patch_feather_weight(
     full_rw: usize,
     full_rh: usize,
 ) -> f32 {
-    let bw = (full_rw as f32 * 0.12).max(2.0);
-    let bh = (full_rh as f32 * 0.12).max(2.0);
+    let bw = feather_width_px(full_rw);
+    let bh = feather_width_px(full_rh);
     let dx = (full_lx as f32 + 0.5).min((full_rw - full_lx) as f32 - 0.5);
     let dy = (full_ly as f32 + 0.5).min((full_rh - full_ly) as f32 - 0.5);
     let tx = (dx / bw).clamp(0.0, 1.0);

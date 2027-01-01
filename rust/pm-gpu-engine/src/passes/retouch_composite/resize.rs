@@ -56,6 +56,7 @@ pub(crate) struct RetouchRgba8ResizePass {
     horizontal: wgpu::ComputePipeline,
     vertical: wgpu::ComputePipeline,
     upscale: wgpu::ComputePipeline,
+    project_residual: wgpu::ComputePipeline,
 }
 
 impl RetouchRgba8ResizePass {
@@ -81,11 +82,61 @@ impl RetouchRgba8ResizePass {
             horizontal: pipeline("resize_horizontal"),
             vertical: pipeline("resize_vertical"),
             upscale: pipeline("resize_upscale"),
+            project_residual: pipeline("project_residual"),
         };
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("RetouchRgba8ResizePass validation failed: {error}");
         }
         Ok(pass)
+    }
+
+    /// Match the settled viewport: shrink the signed correction only. The
+    /// viewport's own source render supplies the actual pixels and alpha.
+    pub(crate) fn encode_residual(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        canonical: &wgpu::Texture,
+        reference: &wgpu::Texture,
+        source: &wgpu::Texture,
+        dst: &wgpu::Texture,
+    ) -> Result<()> {
+        ensure!(
+            canonical.size() == reference.size()
+                && source.size() == dst.size()
+                && dst.width() <= canonical.width()
+                && dst.height() <= canonical.height(),
+            "display residual requires matching canonical and display pairs"
+        );
+        let inputs = [canonical, reference, source];
+        ensure!(
+            dst.format() == wgpu::TextureFormat::Rgba8Unorm
+                && dst.usage().contains(wgpu::TextureUsages::STORAGE_BINDING)
+                && inputs.iter().all(|&t| {
+                    t != dst && t.format() == wgpu::TextureFormat::Rgba8Unorm
+                        && t.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                }),
+            "display residual requires sampled RGBA8 inputs and a distinct RGBA8 output"
+        );
+        let views = [canonical, dst, reference, source].map(|t| t.create_view(&Default::default()));
+        let bindings = [0, 2, 6, 7];
+        let entries = std::array::from_fn::<_, 4, _>(|i| wgpu::BindGroupEntry {
+            binding: bindings[i],
+            resource: wgpu::BindingResource::TextureView(&views[i]),
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Retouch display residual"),
+            layout: &self.project_residual.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Retouch display residual"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.project_residual);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(dst.width().div_ceil(8), dst.height().div_ceil(8), 1);
+        Ok(())
     }
 
     pub(crate) fn encode(

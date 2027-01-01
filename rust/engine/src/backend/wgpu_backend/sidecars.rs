@@ -133,15 +133,20 @@ impl WgpuBackend {
     pub(super) fn publish_face_surgery(
         &self,
         plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,
+        regions: &pm_render_contract::geometry::SubjectRegions,
     ) -> Result<std::sync::Arc<[f32]>> {
         let state = self.state()?;
         state.source.context("face surgery requires source")?;
-        self.engine.set_face_surgery_plan(plan)
+        self.engine.set_face_surgery_plan_with_regions(plan, regions)
     }
-    pub(super) fn publish_warp(&self, field: pm_render_contract::geometry::WarpFieldView<'_>) -> Result<()> {
+    pub(super) fn publish_warp(
+        &self,
+        field: pm_render_contract::geometry::WarpFieldView<'_>,
+        regions: &pm_render_contract::geometry::SubjectRegions,
+    ) -> Result<()> {
         let state = self.state()?;
         state.source.context("warp requires source")?;
-        self.engine.set_dense_warp(field)
+        self.engine.set_dense_warp_with_regions(field, regions)
     }
     pub fn set_optical_lut(
         &self,
@@ -210,28 +215,9 @@ impl WgpuBackend {
         &self,
         bank: &crate::local_pro_grading::LocalProGradingBank,
     ) -> Result<()> {
-        use crate::cube_lut::CubeLut3D;
+        use crate::cube_lut::resolve_local_lut;
         use pm_gpu_engine::passes::local_pro_grading::{
             LocalPointColorGpu, ProGradingRecordGpu, FLAG_DETAIL, FLAG_LUT_3D, FLAG_POINT_COLOR,
-        };
-        use std::{
-            collections::HashMap,
-            sync::{Arc, Mutex, OnceLock},
-        };
-
-        static LUT_CACHE: OnceLock<Mutex<HashMap<String, Arc<CubeLut3D>>>> = OnceLock::new();
-        let resolve_cached_lut = |spec: &str| -> Result<Arc<CubeLut3D>> {
-            let cache = LUT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-            if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(spec).cloned() {
-                return Ok(hit);
-            }
-            let parsed = Arc::new(CubeLut3D::resolve_ref(spec)?);
-            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.len() >= 32 {
-                guard.clear();
-            }
-            guard.insert(spec.to_owned(), parsed.clone());
-            Ok(parsed)
         };
 
         let mut records = Vec::new();
@@ -275,17 +261,16 @@ impl WgpuBackend {
             let mut lut_domain_max = [1.0_f32; 4];
             let mut lut_strength = 0.0_f32;
             if entry.has_lut() {
-                if let Some(spec) = entry.lut_3d.path.as_deref() {
-                    if let Ok(lut) = resolve_cached_lut(spec) {
-                        let offset = lut_data.len() as u32;
-                        lut_data.extend_from_slice(lut.packed_gpu_rgba32f());
-                        lut_meta = [offset, lut.size, 0, 0];
-                        lut_domain_min = [lut.domain_min[0], lut.domain_min[1], lut.domain_min[2], 0.0];
-                        lut_domain_max = [lut.domain_max[0], lut.domain_max[1], lut.domain_max[2], 0.0];
-                        lut_strength = entry.lut_3d.strength.clamp(0.0, 1.0);
-                        flags |= FLAG_LUT_3D;
-                    }
-                }
+                let spec = entry.lut_3d.path.as_deref().context("missing local LUT path")?;
+                let lut = resolve_local_lut(spec)
+                    .with_context(|| format!("load local LUT for record {rec_idx}"))?;
+                let offset = lut_data.len() as u32;
+                lut_data.extend_from_slice(lut.packed_gpu_rgba32f());
+                lut_meta = [offset, lut.size, 0, 0];
+                lut_domain_min = [lut.domain_min[0], lut.domain_min[1], lut.domain_min[2], 0.0];
+                lut_domain_max = [lut.domain_max[0], lut.domain_max[1], lut.domain_max[2], 0.0];
+                lut_strength = entry.lut_3d.strength.clamp(0.0, 1.0);
+                flags |= FLAG_LUT_3D;
             }
 
             if entry.has_detail() {

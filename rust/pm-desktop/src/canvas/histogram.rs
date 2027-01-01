@@ -1,16 +1,29 @@
 use crate::{
     i18n::is_en,
     library::widgets::Palette,
+    render::Target,
     style,
     widgets::card,
 };
 use egui::{pos2, vec2, Color32, CursorIcon, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 
-type Bins = Box<[[u32; 256]; 4]>;
+pub(crate) type HistogramBins = [[u32; 256]; 4];
+
+struct Sample {
+    source: u64,
+    edit: u64,
+    bins: Box<HistogramBins>,
+}
+
+impl Sample {
+    fn matches(&self, source: u64, edit: u64) -> bool {
+        self.source == source && self.edit == edit
+    }
+}
 
 #[derive(Default)]
 pub struct Histogram {
-    bins: Option<Bins>,
+    sample: Option<Sample>,
     bounds: Option<Rect>,
     shapes: Vec<Shape>,
     pub shadow_clipping: bool,
@@ -18,12 +31,28 @@ pub struct Histogram {
 }
 
 impl Histogram {
-    pub fn update(&mut self, bins: Bins) {
-        self.bins = Some(bins);
+    /// Only an edited overview represents the whole photo. Keep the producer's
+    /// revision through asynchronous readback, even when the inspector has moved on.
+    pub fn publish(&mut self, target: Target, bins: Box<HistogramBins>) {
+        if target.original || target.liquify_compare || target.region.is_some() {
+            return;
+        }
+        self.sample = Some(Sample {
+            source: target.source,
+            edit: target.edit,
+            bins,
+        });
         self.bounds = None;
     }
 
-    pub fn show(&mut self, ui: &Ui, r: Rect, p: Palette) {
+    pub fn bins(&self, source: u64, edit: u64) -> Option<&HistogramBins> {
+        self.sample
+            .as_ref()
+            .filter(|s| s.matches(source, edit))
+            .map(|s| s.bins.as_ref())
+    }
+
+    pub fn show(&mut self, ui: &Ui, r: Rect, p: Palette, source: u64, edit: u64) {
         card(ui, r, p.histogram_well, style::R_MD);
         let inner = r.shrink(6.0);
         for n in 1..4 {
@@ -34,7 +63,9 @@ impl Histogram {
             );
         }
 
-        let (shadow_pct, highlight_pct) = if let Some(bins) = self.bins.as_deref() {
+        let sample = self.sample.as_ref().filter(|s| s.matches(source, edit));
+        let (shadow_pct, highlight_pct) = if let Some(sample) = sample {
+            let bins = sample.bins.as_ref();
             if self.bounds != Some(inner) {
                 self.bounds = Some(inner);
                 self.shapes.clear();
@@ -132,7 +163,7 @@ fn clipping_triangle(
     resp.clicked()
 }
 
-fn build(shapes: &mut Vec<Shape>, r: Rect, bins: &[[u32; 256]; 4]) {
+fn build(shapes: &mut Vec<Shape>, r: Rect, bins: &HistogramBins) {
     let peak = bins
         .iter()
         .flat_map(|channel| &channel[2..254])

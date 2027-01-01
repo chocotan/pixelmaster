@@ -1,15 +1,10 @@
-//! Unified dense displacement field composer (`DenseWarpField`).
+//! Dense backward mapping for preview, export and retouch mask projection.
+//! The field stores offsets in full-source pixels (`src = dst + warp`).
+//! Interactive grids derive relative coordinates from the base and live maps.
 //!
-//! Composes all facial and body reshaping into one single backward pixel-space
-//! displacement field (`src = dst + warp`) shared identically by:
-//!   1. Halide L1 preview & export (sampled once with Catmull-Rom bicubic),
-//!   2. Real-time WebGL2 drag preview (`compute_relative_warp_grid`), and
-//!   3. L2 AI retouch mask alignment (inverse-warped semantic masks).
-//!
-//! Faces are sampled in backward order: neural flows, small-face mesh, cranial
-//! arch, UV mesh, contour, symmetry, then organ tables. Only this face field
-//! gets border fade, displacement cap and Jacobian relaxation. Body composition
-//! samples the face field at the body program's inverse pixel center.
+//! The face solver evaluates each layer at the previous layer's mapped
+//! coordinates. Body composition then samples the face field at the body
+//! program's inverse pixel center, preserving the half-pixel convention.
 
 mod body_field;
 mod body_protect;
@@ -30,14 +25,16 @@ mod organ;
 mod semantic;
 mod small_face;
 mod surgery;
-pub use surgery::prepare_face_surgery;
+pub use surgery::{prepare_face_surgery, replay_face_surgery};
 mod symmetry;
 
 use super::body_shaping_program::BodySupportReport;
 use crate::analyzer::PhotoAnalysis;
+use crate::geometry::smoothstep;
 use crate::warp::LiquifyParams;
 use anyhow::{ensure, Result};
 use cache::{build_body_grid_cached, build_face_only_dense_cached, BodyBackmap};
+pub use cache::body_subject_regions;
 #[cfg(test)]
 use execute::build_face_only_dense;
 pub(super) use body_field::{build_stage_lattice, BodyFieldContext, BodyStage};
@@ -45,6 +42,7 @@ pub use identity::register_analysis_warp_identity;
 pub(crate) use identity::warp_analysis_identity;
 pub(super) use organ::eval_mode_b_tables;
 pub(super) use semantic::{EyeSymSemanticStats, SemanticWarpGuard};
+pub(super) use execute::{FaceProtection, LiftLimits};
 
 const MAX_FIELD_EDGE: u32 = 768;
 
@@ -118,16 +116,6 @@ impl DenseWarpField {
     }
 }
 
-#[inline]
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let denom = edge1 - edge0;
-    if denom.abs() < 1e-6 {
-        return if x < edge0 { 0.0 } else { 1.0 };
-    }
-    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// Build the unified dense backward displacement field for one photo and parameter state
 /// at full production quality (native HeadNarrow uses floor(source / 4)).
 pub fn build_dense_warp_field(
@@ -164,8 +152,66 @@ pub fn build_dense_warp_with_role_policy(
     policy: &crate::person_role::RoleBeautyPolicy,
     max_edge: u32,
 ) -> Result<DenseWarpBuild> {
+    WarpSelection::resolve(analysis, active_face, policy).build(liquify, max_edge)
+}
+
+/// Resolve sidecar predictions once for cache identity and execution. The
+/// prediction store may be populated later, independently of the photo ID.
+pub struct WarpSelection<'a> {
+    analysis: &'a PhotoAnalysis,
+    active: Option<usize>,
+    scales: Option<Vec<(usize, f32)>>,
+}
+
+impl<'a> WarpSelection<'a> {
+    pub fn resolve(
+        analysis: &'a PhotoAnalysis,
+        active: Option<usize>,
+        policy: &crate::person_role::RoleBeautyPolicy,
+    ) -> Self {
+        Self { analysis, active, scales: selected_face_scales(analysis, active, policy) }
+    }
+
+    pub fn role_scales(&self) -> Option<&[(usize, f32)]> {
+        self.scales.as_deref()
+    }
+
+    pub fn prepare_face_surgery(
+        &self,
+        params: &LiquifyParams,
+    ) -> Result<Option<(pm_render_contract::geometry::FaceSurgeryPlan, BodySupportReport)>> {
+        surgery::prepare_selected(self.analysis, params, self.active, self.role_scales())
+    }
+
+    pub fn build(&self, params: &LiquifyParams, max_edge: u32) -> Result<DenseWarpBuild> {
+        build_selected_warp(self.analysis, params, self.active, self.role_scales(), max_edge)
+    }
+}
+
+/// Eligibility for writing a mesh or claiming a moving jaw ribbon. Faces
+/// outside this set can still contribute occlusion and overlap evidence.
+fn face_participates(
+    index: usize,
+    selected: Option<usize>,
+    scales: Option<&[(usize, f32)]>,
+) -> bool {
+    selected.is_none_or(|id| id == index)
+        && scales.is_none_or(|entries| {
+            entries
+                .iter()
+                .any(|&(id, scale)| id == index && scale.is_finite() && scale > 1e-4)
+        })
+}
+
+/// None preserves the unfiltered pipeline. An empty selection explicitly
+/// excludes every face, without suppressing independent body edits.
+fn selected_face_scales(
+    analysis: &PhotoAnalysis,
+    active_face: Option<usize>,
+    policy: &crate::person_role::RoleBeautyPolicy,
+) -> Option<Vec<(usize, f32)>> {
     if !policy.is_active() || analysis.context.faces.is_empty() {
-        return build_dense_warp_with_report(analysis, liquify, active_face, max_edge);
+        return None;
     }
     let roles = crate::person_role::roles_for_analysis(analysis);
     let active_i32 = active_face.map(|i| i as i32);
@@ -181,16 +227,28 @@ pub fn build_dense_warp_with_role_policy(
         })
         .collect();
 
-    // Fast path: every face is unselected/zero-scale (e.g., child-only photo with smart protection).
-    if face_scales.is_empty() {
-        let zero_face = liquify.scale_face_controls(0.0);
-        return build_dense_warp_with_report(analysis, &zero_face, active_face, max_edge);
-    }
-    // Fast path: all detected faces share scale ~1.0 (e.g., female-only photo).
     if face_scales.len() == analysis.context.faces.len()
         && face_scales.iter().all(|&(_, s)| (s - 1.0).abs() < 1e-4)
     {
+        return None;
+    }
+    Some(face_scales)
+}
+
+fn build_selected_warp(
+    analysis: &PhotoAnalysis,
+    liquify: &LiquifyParams,
+    active_face: Option<usize>,
+    scales: Option<&[(usize, f32)]>,
+    max_edge: u32,
+) -> Result<DenseWarpBuild> {
+    let Some(face_scales) = scales else {
         return build_dense_warp_with_report(analysis, liquify, active_face, max_edge);
+    };
+    if liquify.face_small != 0.0 {
+        if let Some((plan, report)) = surgery::prepare_selected(analysis, liquify, active_face, scales)? {
+            return replay_face_surgery(&plan, report);
+        }
     }
 
     // Reuse each person's field while a body slider moves. For a face-only
@@ -200,7 +258,7 @@ pub fn build_dense_warp_with_role_policy(
     let analysis_id = warp_analysis_identity(analysis);
     let body_grid = build_body_grid_cached(analysis, analysis_id, liquify, active_face, max_edge)?;
     let mut combined: Option<DenseWarpField> = None;
-    for (fi, scale) in face_scales {
+    for &(fi, scale) in face_scales {
         let scaled = liquify.scale_face_controls(scale);
         let cached;
         let owned;
@@ -231,7 +289,10 @@ pub fn build_dense_warp_with_role_policy(
             *dst += src;
         }
     }
-    let face_field = combined.unwrap_or_else(|| DenseWarpField::identity(sw, sh));
+    let mut face_field = combined.unwrap_or_else(|| DenseWarpField::identity(sw, sh));
+    if !face_field.is_identity() && face_scales.len() < analysis.context.faces.len() {
+        surgery::protect_excluded_faces(analysis, active_face, face_scales, &mut face_field);
+    }
     let field = if let Some(body) = &body_grid.backmap {
         // Per-role fields may overlap or cancel. Use the existing identity
         // tolerance after summing and sample the entire non-identity result.
@@ -260,7 +321,7 @@ pub fn build_dense_warp_with_report(
         "non-finite reshape parameter"
     );
     if let Some((plan, report)) = prepare_face_surgery(analysis, liquify, active_face)? {
-        return surgery::replay(plan, report);
+        return replay_face_surgery(&plan, report);
     }
     // Body uses one canonical sampling lattice across live/settled/export.
     let max_edge = if liquify.body_active() { MAX_FIELD_EDGE } else { max_edge };

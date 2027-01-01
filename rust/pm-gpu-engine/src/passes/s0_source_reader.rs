@@ -140,7 +140,59 @@ impl SourcePyramid {
     }
 }
 
-struct Rows { pending:Option<Vec<[f32;4]>>, child:Option<Box<Rows>> }
+/// Stream one mip level at a time, retaining only the unpaired row at each level.
+/// Odd extents repeat their last column and row, just as in `downsample`.
+pub(in crate::passes) struct Rows {
+    pending: Option<Vec<[f32; 4]>>,
+    child: Option<Box<Rows>>,
+}
+
+impl Rows {
+    pub(in crate::passes) fn new(level: u32) -> Self {
+        Self {
+            pending: None,
+            child: (level > 0).then(|| Box::new(Self::new(level - 1))),
+        }
+    }
+
+    pub(in crate::passes) fn push(
+        &mut self,
+        row: Vec<[f32; 4]>,
+        out: &mut Vec<[f32; 4]>,
+    ) -> Result<()> {
+        let Some(child) = &mut self.child else {
+            out.extend(row);
+            return Ok(());
+        };
+        if let Some(top) = self.pending.take() {
+            child.push(Self::pair(&top, &row)?, out)
+        } else {
+            self.pending = Some(row);
+            Ok(())
+        }
+    }
+
+    fn pair(top: &[[f32; 4]], bottom: &[[f32; 4]]) -> Result<Vec<[f32; 4]>> {
+        let mut row = Vec::new();
+        row.try_reserve_exact(top.len().div_ceil(2))?;
+        for x in (0..top.len()).step_by(2) {
+            let next = (x + 1).min(top.len() - 1);
+            row.push(average([top[x], top[next], bottom[x], bottom[next]]));
+        }
+        Ok(row)
+    }
+
+    pub(in crate::passes) fn finish(&mut self, out: &mut Vec<[f32; 4]>) -> Result<()> {
+        if let Some(child) = &mut self.child {
+            if let Some(top) = self.pending.take() {
+                child.push(Self::pair(&top, &top)?, out)?;
+            }
+            child.finish(out)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[path = "s0_source_reader_raw_timing_tests.rs"]
 mod raw_timing_tests;
@@ -175,22 +227,5 @@ mod raw_timing_tests;
     #[test] fn nonfinite_f32_reader_is_rejected_without_a_source() {
         let mut values=vec![1.;5*3*4];values[9]=f32::NAN;
         assert!(SourcePyramid::from_f32_reader(reader(values),(2,1)).is_err());
-    }
-}
-
-impl Rows {
-    fn new(level:u32)->Self { Self{pending:None,child:(level>0).then(||Box::new(Self::new(level-1)))} }
-    fn push(&mut self,row:Vec<[f32;4]>,out:&mut Vec<[f32;4]>)->Result<()> {
-        if self.child.is_none() { out.extend(row); return Ok(()); }
-        if let Some(top)=self.pending.take() { self.pair(&top,&row,out) } else { self.pending=Some(row); Ok(()) }
-    }
-    fn pair(&mut self,top:&[[f32;4]],bottom:&[[f32;4]],out:&mut Vec<[f32;4]>)->Result<()> {
-        let mut row=Vec::new(); row.try_reserve_exact(top.len().div_ceil(2))?;
-        for x in (0..top.len()).step_by(2) { let next=(x+1).min(top.len()-1); row.push(average([top[x],top[next],bottom[x],bottom[next]])); }
-        self.child.as_mut().unwrap().push(row,out)
-    }
-    fn finish(&mut self,out:&mut Vec<[f32;4]>)->Result<()> {
-        if let Some(top)=self.pending.take() { self.pair(&top,&top,out)?; }
-        if let Some(child)=&mut self.child { child.finish(out)?; } Ok(())
     }
 }

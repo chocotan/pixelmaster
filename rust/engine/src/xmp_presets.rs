@@ -437,7 +437,7 @@ pub fn parse_xmp_preset_bytes(bytes: &[u8], fallback_name: &str) -> Result<XmpIm
     }
 
     let name = title.unwrap_or_else(|| fallback_name.to_string());
-    let preset = EditPreset::capture_modular(
+    let preset = EditPreset::capture_legacy_style(
         name,
         Some("Lightroom XMP".into()),
         params,

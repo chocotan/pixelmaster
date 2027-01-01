@@ -38,19 +38,31 @@ fn source_tree(root: &Path, dir: &Path, extensions: &[&str], hash: &mut Sha256) 
     }
 }
 
+fn implementation(root: &Path, package: &str, hash: &mut Sha256) {
+    let dir = root.join("rust").join(package);
+    source_file(root, &dir.join("Cargo.toml"), hash);
+    let build = dir.join("build.rs");
+    if build.is_file() {
+        source_file(root, &build, hash);
+    }
+    source_tree(root, &dir.join("src"), &["rs", "wgsl"], hash);
+}
+
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
     let manifest = std::path::PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.parent().unwrap().parent().unwrap();
     let mut hash = Sha256::new();
-    let sources = &["rs", "wgsl"];
-    for tree in [
-        "rust/pm-sdk/src",
-        "rust/engine/src",
-        "rust/pm-ai/src",
-        "rust/pm-render-contract/src",
+    // The renderer's workspace dependency closure includes shared identity and
+    // cache code. Client-only changes and mutable, per-recipe LUTs stay outside.
+    for package in [
+        "pm-sdk",
+        "engine",
+        "pm-ai",
+        "pm-render-contract",
+        "pm-domain",
+        "pm-cache",
     ] {
-        source_tree(root, &root.join(tree), sources, &mut hash);
+        implementation(root, package, &mut hash);
     }
     for file in [
         "rust/pm-ai/src/warp/assets/face_uv_atlas.bin",
@@ -65,13 +77,7 @@ fn main() {
         source_file(root, &root.join("config/local-retouch.json"), &mut hash);
     }
     if env::var_os("CARGO_FEATURE_WGPU_BACKEND").is_some() {
-        source_tree(
-            root,
-            &root.join("rust/pm-gpu-engine/src"),
-            sources,
-            &mut hash,
-        );
-        source_file(root, &root.join("rust/pm-gpu-engine/build.rs"), &mut hash);
+        implementation(root, "pm-gpu-engine", &mut hash);
         // Only data embedded in the GPU renderer. No documentation or runtime model directory.
         source_tree(
             root,

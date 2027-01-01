@@ -9,6 +9,7 @@
 //! 5. Apply the slider, protection and ±1 lookup on the HD grid. Strong attention
 //!    selects the corrected HD image. Elsewhere project only the residual.
 
+use super::affine::Affine2x3;
 use super::resize::{axis, resize_u8};
 use super::*;
 use crate::masks::hlf::fill_polygon_u8;
@@ -25,97 +26,39 @@ const VIEW_SIDE: usize = 384;
 const PROTECTION_KERNEL: usize = 25;
 const POLY_IDS: [usize; 8] = [108, 120, 110, 0, 9, 140, 130, 108];
 
-#[derive(Clone, Copy)]
-struct Affine2x3 {
-    m: [[f64; 3]; 2],
-}
-
-impl Affine2x3 {
-    /// Undo only the output-axis flips and quarter turns. The fitted crop,
-    /// straightening, lens and warp geometry remain in the projected landmarks.
-    fn output_to_upright(
-        (quarter_turns, flip_h, flip_v): (u8, bool, bool),
-        full: (u32, u32),
-    ) -> Result<((u32, u32), Self)> {
-        use pm_engine::crop::{CropSettings, SourceSize};
-        let orientation = pm_render_contract::orientation::Orientation::new((quarter_turns, flip_h, flip_v));
-        let size = orientation.axes(full.0, full.1);
-        let crop = CropSettings {
-            quarter_turns,
-            flip_h,
-            flip_v,
-            ..Default::default()
-        };
-        let frame = crop
-            .frame(SourceSize {
-                width: size.0,
-                height: size.1,
-            })
-            .map_err(anyhow::Error::msg)?;
-        // CropFrame maps normalized pixel boundaries. The HD fit uses pixel indices.
-        let [a, b, c, d, e, f] = frame.affine;
-        let row = |x: f64, y: f64, offset: f64| {
-            let (x, y) = (x / f64::from(full.0), y / f64::from(full.1));
-            [x, y, offset + 0.5 * (x + y - 1.0)]
-        };
-        Ok((
-            size,
-            Self {
-                m: [row(a, b, c), row(d, e, f)],
-            },
-        ))
-    }
-
-    #[inline]
-    fn apply(&self, x: f64, y: f64) -> [f64; 2] {
-        [
-            self.m[0][0] * x + self.m[0][1] * y + self.m[0][2],
-            self.m[1][0] * x + self.m[1][1] * y + self.m[1][2],
-        ]
-    }
-
-    fn compose(&self, rhs: &Self) -> Self {
-        let a = &self.m;
-        let b = &rhs.m;
-        Self {
-            m: [
-                [
-                    a[0][0] * b[0][0] + a[0][1] * b[1][0],
-                    a[0][0] * b[0][1] + a[0][1] * b[1][1],
-                    a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2],
-                ],
-                [
-                    a[1][0] * b[0][0] + a[1][1] * b[1][0],
-                    a[1][0] * b[0][1] + a[1][1] * b[1][1],
-                    a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2],
-                ],
-            ],
-        }
-    }
-
-    fn invert(&self) -> Option<Self> {
-        let a = self.m[0][0];
-        let b = self.m[0][1];
-        let tx = self.m[0][2];
-        let c = self.m[1][0];
-        let d = self.m[1][1];
-        let ty = self.m[1][2];
-        let det = a * d - b * c;
-        if !det.is_finite() || det.abs() < 1e-12 {
-            return None;
-        }
-        let inv = 1.0 / det;
-        let ia = d * inv;
-        let ib = -b * inv;
-        let ic = -c * inv;
-        let id = a * inv;
-        Some(Self {
-            m: [
-                [ia, ib, -(ia * tx + ib * ty)],
-                [ic, id, -(ic * tx + id * ty)],
-            ],
+/// Undo only the output-axis flips and quarter turns. The fitted crop,
+/// straightening, lens and warp geometry remain in the projected landmarks.
+fn output_to_upright(
+    (quarter_turns, flip_h, flip_v): (u8, bool, bool),
+    full: (u32, u32),
+) -> Result<((u32, u32), Affine2x3)> {
+    use pm_engine::crop::{CropSettings, SourceSize};
+    let orientation = pm_render_contract::orientation::Orientation::new((quarter_turns, flip_h, flip_v));
+    let size = orientation.axes(full.0, full.1);
+    let crop = CropSettings {
+        quarter_turns,
+        flip_h,
+        flip_v,
+        ..Default::default()
+    };
+    let frame = crop
+        .frame(SourceSize {
+            width: size.0,
+            height: size.1,
         })
-    }
+        .map_err(anyhow::Error::msg)?;
+    // CropFrame maps normalized pixel boundaries. The HD fit uses pixel indices.
+    let [a, b, c, d, e, f] = frame.affine;
+    let row = |x: f64, y: f64, offset: f64| {
+        let (x, y) = (x / f64::from(full.0), y / f64::from(full.1));
+        [x, y, offset + 0.5 * (x + y - 1.0)]
+    };
+    Ok((
+        size,
+        Affine2x3 {
+            m: [row(a, b, c), row(d, e, f)],
+        },
+    ))
 }
 
 /// 3x3 square max dilation (`cv2.dilate(src, ones((3, 3)))`).
@@ -374,7 +317,7 @@ fn shoulder_line(
     upright_to_canvas: Affine2x3,
 ) -> Option<[f64; 3]> {
     let pose = ctx.pose_for_slot(slot, ctx.slot_faces[slot])?;
-    let to_upright = upright_to_canvas.invert()?;
+    let to_upright = upright_to_canvas.try_inverse()?;
     let shoulder = |[x, y, confidence]: [f32; 3]| {
         // Match the visible clavicle ROI's confidence requirement. A pose
         // still needs both shoulders, the correct owner and plausible span.
@@ -888,8 +831,8 @@ impl JwV6 {
             "JW v6 requires nonempty native and semantic canvases"
         );
         let (upright_size, full_to_upright) =
-            Affine2x3::output_to_upright(ctx.crop_orientation, full)?;
-        let upright_to_full = full_to_upright.invert().context("invalid JW orientation")?;
+            output_to_upright(ctx.crop_orientation, full)?;
+        let upright_to_full = full_to_upright.try_inverse().context("invalid JW orientation")?;
         let sx = f64::from(ctx.canvas.0) / f64::from(full.0);
         let sy = f64::from(ctx.canvas.1) / f64::from(full.1);
         let upright_to_canvas = Affine2x3 {
@@ -930,7 +873,7 @@ impl JwV6 {
             let Some(upright_to_hd) = compute_jw_affine(&lm142, &masks) else {
                 continue;
             };
-            let Some(hd_to_upright) = upright_to_hd.invert() else {
+            let Some(hd_to_upright) = upright_to_hd.try_inverse() else {
                 continue;
             };
             // Compose once, keeping RGB sampling and delta writeback in the

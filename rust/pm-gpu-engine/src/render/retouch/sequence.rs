@@ -521,7 +521,7 @@ impl WgpuRenderEngine {
 
     /// Zero-readback direct-to-GPU grading path with active L2 beauty: renders live L3 into a
     /// pooled GPU texture, applies 16-tap `TransferL3Pass::encode_u8` against cached `(L1, L2)`,
-    /// and writes directly into `target` (resizing on GPU if `target` differs from `base_extent`).
+    /// and projects only the correction onto a source-sized display render when shrinking.
     #[allow(clippy::too_many_arguments)]
     pub fn render_adjusted_with_l3_transfer_to_texture(
         &self,
@@ -562,38 +562,38 @@ impl WgpuRenderEngine {
         );
         self.context.check()?;
 
-        let l3_tex = {
-            let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
-            acquire_tex(
-                &mut inner.pool,
-                &self.context.device,
-                base_w,
-                base_h,
-                wgpu::TextureFormat::Rgba8Unorm,
-            )?
-        };
-        if let Err(err) = self.render_adjusted_to_portrait_target(
-            params,
-            curves,
-            records,
-            local_color,
-            portrait,
-            None,
-            &l3_tex.texture,
-        ) {
-            if let Ok(mut inner) = self.inner.lock() {
-                inner.pool.recycle(l3_tex);
+        let mut scratch = SequencePoolScratch::default();
+        let resizing = [display_w, display_h] != base_extent;
+        let shrinking = resizing && display_w <= base_w && display_h <= base_h;
+        let render_pass = |slot: &mut Option<PoolTexture>, p: &crate::uniforms::RenderParams| {
+            let [w, h] = p.geometry.canvas_size;
+            {
+                let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+                *slot = Some(acquire_tex(
+                    &mut inner.pool, &self.context.device, w, h, wgpu::TextureFormat::Rgba8Unorm,
+                )?);
             }
-            return Err(err);
-        }
-
+            self.render_adjusted_to_portrait_target(
+                p, curves, records, local_color, portrait, None, tex(slot),
+            )
+        };
+        ensure!(params.geometry.canvas_size == base_extent, "L3 base canvas mismatch");
+        let rendered = render_pass(&mut scratch.l3_u8, params).and_then(|()| {
+            if !shrinking {
+                return Ok(());
+            }
+            // The window and the canonical pass cover the same source bounds,
+            // but the source pyramid and filter footprint depend on output size.
+            let mut display = params.clone();
+            display.geometry.canvas_size = [display_w, display_h];
+            display.color.canvas = [display_w as f32, display_h as f32, 0.0, 0.0];
+            render_pass(&mut scratch.display_u8, &display)
+        });
         let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
         let Inner { pool, retouch_atlases, retouch_runtime, .. } = &mut *inner;
-        let runtime = RetouchSequenceRuntime::ensure_initialized(retouch_runtime, &self.context, pool)?;
-        let mut scratch = SequencePoolScratch::default();
-        scratch.l3_u8 = Some(l3_tex);
-        let resizing = [display_w, display_h] != base_extent;
         let res = (|| -> Result<()> {
+            rendered?;
+            let runtime = RetouchSequenceRuntime::ensure_initialized(retouch_runtime, &self.context, pool)?;
             let (device, queue) = (&self.context.device, &self.context.queue);
             let l1_tex = retouch_atlases.rgba8_input_tagged(
                 0,
@@ -637,7 +637,7 @@ impl WgpuRenderEngine {
                     base_h,
                     wgpu::TextureFormat::Rgba8Unorm,
                 )?);
-                if display_w < base_w || display_h < base_h {
+                if !shrinking && (display_w < base_w || display_h < base_h) {
                     scratch.resize_scratch = Some(acquire_tex(
                         pool,
                         device,
@@ -659,13 +659,17 @@ impl WgpuRenderEngine {
                     },
                     tex(&scratch.out_u8),
                 )?;
-                runtime.resize.encode(
-                    device,
-                    &mut encoder,
-                    tex(&scratch.out_u8),
-                    target,
-                    scratch.resize_scratch.as_ref().map(|t| &t.texture),
-                )?;
+                if shrinking {
+                    runtime.resize.encode_residual(
+                        device, &mut encoder, tex(&scratch.out_u8), tex(&scratch.l3_u8),
+                        tex(&scratch.display_u8), target,
+                    )?;
+                } else {
+                    runtime.resize.encode(
+                        device, &mut encoder, tex(&scratch.out_u8), target,
+                        scratch.resize_scratch.as_ref().map(|t| &t.texture),
+                    )?;
+                }
             }
             queue.submit(Some(encoder.finish()));
             Ok(())

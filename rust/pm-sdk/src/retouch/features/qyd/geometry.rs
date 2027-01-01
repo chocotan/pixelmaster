@@ -1,4 +1,5 @@
 //! Qyd's 1024 LM194 alignment and unmirrored, rectangular eye/strip windows.
+use super::super::affine::Similarity;
 use super::super::resize::{axis, resize_u8};
 use anyhow::{ensure, Result};
 use rayon::prelude::*;
@@ -7,129 +8,92 @@ pub(super) const N: usize = 1024;
 pub(super) type Points = [[f32; 2]; 194];
 pub(super) type Window = [usize; 4];
 
-#[derive(Clone, Copy)]
-struct Fit {
-    a: f64,
-    b: f64,
-    y_sign: f64,
-    tx: f64,
-    ty: f64,
+fn fit_landmarks(src: &Points, dst: &Points, y_sign: f64) -> Result<Similarity> {
+    let mean = |p: &Points, c: usize| p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.;
+    let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
+    let (mut var, mut dot, mut cross) = (0., 0., 0.);
+    for (s, t) in src.iter().zip(dst) {
+        let (x, y, u, v) = (
+            f64::from(s[0]) - sx,
+            y_sign * (f64::from(s[1]) - sy),
+            f64::from(t[0]) - dx,
+            f64::from(t[1]) - dy,
+        );
+        var += x * x + y * y;
+        dot += x * u + y * v;
+        cross += x * v - y * u;
+    }
+    ensure!(var > 1e-12 && var.is_finite(), "Qyd degenerate LM194");
+    let (a, b) = (dot / var, cross / var);
+    let fit = Similarity::from_centers([a, b], y_sign, [sx, sy], [dx, dy]);
+    ensure!(
+        fit.scale_squared() > 1e-20 && [a, b, fit.tx, fit.ty].iter().all(|v| v.is_finite()),
+        "Qyd invalid similarity fit"
+    );
+    Ok(fit)
 }
 
-impl Fit {
-    fn new(src: &Points, dst: &Points, y_sign: f64) -> Result<Self> {
-        let mean = |p: &Points, c: usize| p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.;
-        let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
-        let (mut var, mut dot, mut cross) = (0., 0., 0.);
-        for (s, t) in src.iter().zip(dst) {
-            let (x, y, u, v) = (
-                f64::from(s[0]) - sx,
-                y_sign * (f64::from(s[1]) - sy),
-                f64::from(t[0]) - dx,
-                f64::from(t[1]) - dy,
+// Match OpenCV's affine INTER_LINEAR coordinate table (5 fractional bits).
+fn coordinates(fit: Similarity, [w, h]: [usize; 2]) -> Result<Vec<(i64, i64)>> {
+    let inv = fit.inverse();
+    let fixed = |v: f64| (v * 1024.).round_ties_even() as i64;
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let [u, v] = inv.project(0., y as f64);
+        let ox = fixed(u) + 16;
+        let oy = fixed(v) + 16;
+        for x in 0..w {
+            let fx = ox.saturating_add(fixed(inv.a * x as f64));
+            let fy = oy.saturating_add(fixed(inv.b * x as f64));
+            ensure!(
+                fx.unsigned_abs() < 1 << 31 && fy.unsigned_abs() < 1 << 31,
+                "Qyd affine coordinate overflow"
             );
-            var += x * x + y * y;
-            dot += x * u + y * v;
-            cross += x * v - y * u;
-        }
-        ensure!(var > 1e-12 && var.is_finite(), "Qyd degenerate LM194");
-        let (a, b) = (dot / var, cross / var);
-        let fit = Self {
-            a,
-            b,
-            y_sign,
-            tx: dx - a * sx + b * y_sign * sy,
-            ty: dy - b * sx - a * y_sign * sy,
-        };
-        ensure!(
-            fit.det() > 1e-20 && [a, b, fit.tx, fit.ty].iter().all(|v| v.is_finite()),
-            "Qyd invalid similarity fit"
-        );
-        Ok(fit)
-    }
-    fn det(self) -> f64 {
-        self.a * self.a + self.b * self.b
-    }
-    fn at(self, x: f64, y: f64) -> [f64; 2] {
-        let y = self.y_sign * y;
-        [
-            self.a * x - self.b * y + self.tx,
-            self.b * x + self.a * y + self.ty,
-        ]
-    }
-    fn inverse(self) -> Self {
-        let (a, b) = (self.a / self.det(), -self.y_sign * self.b / self.det());
-        Self {
-            a,
-            b,
-            y_sign: self.y_sign,
-            tx: -a * self.tx + b * self.y_sign * self.ty,
-            ty: -b * self.tx - a * self.y_sign * self.ty,
+            out.push((fx >> 5, fy >> 5));
         }
     }
-    // Match OpenCV's affine INTER_LINEAR coordinate table (5 fractional bits).
-    fn coordinates(self, w: usize, h: usize) -> Result<Vec<(i64, i64)>> {
-        let inv = self.inverse();
-        let fixed = |v: f64| (v * 1024.).round_ties_even() as i64;
-        let mut out = Vec::with_capacity(w * h);
-        for y in 0..h {
-            let [u, v] = inv.at(0., y as f64);
-            let ox = fixed(u) + 16;
-            let oy = fixed(v) + 16;
-            for x in 0..w {
-                let fx = ox.saturating_add(fixed(inv.a * x as f64));
-                let fy = oy.saturating_add(fixed(inv.b * x as f64));
-                ensure!(
-                    fx.unsigned_abs() < 1 << 31 && fy.unsigned_abs() < 1 << 31,
-                    "Qyd affine coordinate overflow"
-                );
-                out.push((fx >> 5, fy >> 5));
-            }
-        }
-        Ok(out)
-    }
-    fn warp<const C: usize>(
-        self,
-        src: &[f32],
-        sw: usize,
-        sh: usize,
-        dw: usize,
-        dh: usize,
-    ) -> Result<Vec<f32>> {
-        ensure!(src.len() == sw * sh * C, "Qyd warp shape mismatch");
-        let coordinates = self.coordinates(dw, dh)?;
-        let mut out = vec![0.; dw * dh * C];
-        out.par_chunks_exact_mut(C)
-            .zip(coordinates.par_iter())
-            .for_each(|(dst, &(fx, fy))| {
-                let (x, y, u, v) = (
-                    fx >> 5,
-                    fy >> 5,
-                    (fx & 31) as f32 * (1. / 32.),
-                    (fy & 31) as f32 * (1. / 32.),
-                );
-                for (i, j, k) in [
-                    (x, y, (1. - u) * (1. - v)),
-                    (x + 1, y, u * (1. - v)),
-                    (x, y + 1, (1. - u) * v),
-                    (x + 1, y + 1, u * v),
-                ] {
-                    if (i as usize) < sw && (j as usize) < sh {
-                        for c in 0..C {
-                            dst[c] += src[(j as usize * sw + i as usize) * C + c] * k;
-                        }
+    Ok(out)
+}
+
+fn warp<const C: usize>(
+    fit: Similarity,
+    src: &[f32],
+    [sw, sh]: [usize; 2],
+    [dw, dh]: [usize; 2],
+) -> Result<Vec<f32>> {
+    ensure!(src.len() == sw * sh * C, "Qyd warp shape mismatch");
+    let coordinates = coordinates(fit, [dw, dh])?;
+    let mut out = vec![0.; dw * dh * C];
+    out.par_chunks_exact_mut(C)
+        .zip(coordinates.par_iter())
+        .for_each(|(dst, &(fx, fy))| {
+            let (x, y, u, v) = (
+                fx >> 5,
+                fy >> 5,
+                (fx & 31) as f32 * (1. / 32.),
+                (fy & 31) as f32 * (1. / 32.),
+            );
+            for (i, j, k) in [
+                (x, y, (1. - u) * (1. - v)),
+                (x + 1, y, u * (1. - v)),
+                (x, y + 1, (1. - u) * v),
+                (x + 1, y + 1, u * v),
+            ] {
+                if (i as usize) < sw && (j as usize) < sh {
+                    for c in 0..C {
+                        dst[c] += src[(j as usize * sw + i as usize) * C + c] * k;
                     }
                 }
-            });
-        Ok(out)
-    }
+            }
+        });
+    Ok(out)
 }
 
 pub(super) struct Geometry {
     pub(super) rect: [u32; 4],
     pub(super) points: Points,
     pub(super) windows: Vec<(&'static str, Window)>,
-    fit: Fit,
+    fit: Similarity,
 }
 impl Geometry {
     pub(super) fn new(
@@ -148,12 +112,12 @@ impl Geometry {
                     .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
             "Qyd requires valid PM142 visibility"
         );
-        let inv = Fit::new(points, target, y_sign)?.inverse();
+        let inv = fit_landmarks(points, target, y_sign)?.inverse();
         let corners = [
-            inv.at(0., 0.),
-            inv.at(0., N as f64),
-            inv.at(N as f64, 0.),
-            inv.at(N as f64, N as f64),
+            inv.project(0., 0.),
+            inv.project(0., N as f64),
+            inv.project(N as f64, 0.),
+            inv.project(N as f64, N as f64),
         ];
         ensure!(
             corners
@@ -185,8 +149,8 @@ impl Geometry {
             return Ok(None);
         }
         let local = points.map(|[x, y]| [x - l as f32, y - t as f32]);
-        let fit = Fit::new(&local, target, y_sign)?;
-        let aligned = local.map(|[x, y]| fit.at(f64::from(x), f64::from(y)).map(|v| v as f32));
+        let fit = fit_landmarks(&local, target, y_sign)?;
+        let aligned = local.map(|[x, y]| fit.project(f64::from(x), f64::from(y)).map(|v| v as f32));
         let x = |i: usize| aligned[i][0];
         let y = |i: usize| aligned[i][1];
         let (dl, dr) = (x(54) - x(109), x(141) - x(54));
@@ -277,9 +241,7 @@ impl Geometry {
     pub(super) fn canonical(&self, src: &[u8]) -> Result<Vec<u8>> {
         let [l, t, r, b] = self.rect;
         let rgb: Vec<_> = src.iter().map(|&v| v as f32).collect();
-        Ok(self
-            .fit
-            .warp::<3>(&rgb, (r - l) as usize, (b - t) as usize, N, N)?
+        Ok(warp::<3>(self.fit, &rgb, [(r - l) as usize, (b - t) as usize], [N; 2])?
             .into_iter()
             .map(|v| (v + 0.5) as u8)
             .collect())
@@ -287,9 +249,7 @@ impl Geometry {
     pub(super) fn canonical_gray(&self, src: &[u8]) -> Result<Vec<u8>> {
         let [l, t, r, b] = self.rect;
         let p: Vec<_> = src.iter().map(|&v| v as f32).collect();
-        Ok(self
-            .fit
-            .warp::<1>(&p, (r - l) as usize, (b - t) as usize, N, N)?
+        Ok(warp::<1>(self.fit, &p, [(r - l) as usize, (b - t) as usize], [N; 2])?
             .into_iter()
             .map(|v| (v + 0.5) as u8)
             .collect())
@@ -301,15 +261,18 @@ impl Geometry {
         let scale = N as f64 / side as f64;
         move |x, y| {
             let pos = |i: usize| (i as f64 + 0.5) * scale - 0.5;
-            let [u, v] = inv.at(pos(x), pos(y));
+            let [u, v] = inv.project(pos(x), pos(y));
             [u + l as f64, v + t as f64]
         }
     }
     pub(super) fn back<const C: usize>(&self, src: &[f32]) -> Result<Vec<f32>> {
         let [l, t, r, b] = self.rect;
-        self.fit
-            .inverse()
-            .warp::<C>(src, N, N, (r - l) as usize, (b - t) as usize)
+        warp::<C>(
+            self.fit.inverse(),
+            src,
+            [N; 2],
+            [(r - l) as usize, (b - t) as usize],
+        )
     }
 }
 

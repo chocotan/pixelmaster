@@ -38,10 +38,7 @@ impl Export {
         let mut count = 0usize;
         let mut hdr_ok = true;
 
-        let was_editing_text = ui
-            .ctx()
-            .memory(|m| m.focused())
-            .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+        let was_editing_text = crate::widgets::editing_text(ui.ctx());
 
         let scroll_top = o + vec2(0., 46.);
         let max_scroll_h = (ui.ctx().screen_rect().height() - 168.).clamp(260., 760.);
@@ -146,10 +143,7 @@ impl Export {
         ui.set_min_size(vec2(DIALOG_W, footer.bottom() - o.y));
         let (dismiss, mut submit) = self.footer(ui, p, footer, photo, count, ready);
         // Let Enter trigger export immediately (Ctrl+E -> Enter) when not typing in an input or popup.
-        let editing_text = ui
-            .ctx()
-            .memory(|m| m.focused())
-            .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+        let editing_text = crate::widgets::editing_text(ui.ctx());
         if ready
             && !was_editing_text
             && !editing_text

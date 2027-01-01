@@ -1,7 +1,9 @@
 use super::*;
 use crate::execution::ModelOutputServices;
 use crate::retouch::registry::{ExecKind, StageId};
+use pm_render_contract::gpu_abi::retouch_constants as blend;
 
+mod blemish;
 mod cached;
 mod inference;
 mod live;
@@ -33,6 +35,17 @@ pub(in crate::retouch) struct CachedFeatureDelta512 {
     pub(in crate::retouch) wocan_512: Option<Arc<[f32]>>,
     pub(in crate::retouch) multihead_masks_512: Option<Arc<[f32]>>,
     pub(in crate::retouch) high_freq_512: Option<Arc<[f32]>>,
+}
+
+impl CachedFeatureDelta512 {
+    /// Empty ROIs may have been omitted from the batch. The stored ROI index,
+    /// not the batch position, identifies the owner on both GPU and HD paths.
+    pub(in crate::retouch) fn role_scale(&self, ctx: Option<&Context>, stage: StageId) -> f32 {
+        let Some(ctx) = ctx else { return 1.0 };
+        ctx.rois(stage.index())
+            .get(self.roi_idx)
+            .map_or(1.0, |roi| ctx.slot_stage_scale(roi.slot, stage))
+    }
 }
 
 struct ComputedRoi512 {
@@ -86,8 +99,14 @@ fn endpoint_alpha(stage: StageId, mask: f32) -> f32 {
             0.0
         }
     } else {
-        (mask / 0.80).clamp(0.0, 1.0)
+        (mask / blend::MASK_ALPHA_NORM).clamp(0.0, 1.0)
     }
+}
+
+/// Tile clips must use the full ROI for the same transition width as the GPU.
+#[inline]
+fn feather_width_px(full_extent: usize) -> f32 {
+    (full_extent as f32 * blend::ROI_FEATHER_FRACTION).max(blend::ROI_FEATHER_MIN_PX)
 }
 
 struct UpsampleStdParams<'a> {

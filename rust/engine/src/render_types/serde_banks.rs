@@ -1,3 +1,18 @@
+/// Row-wise conversion preserves controls which an older writer cannot express.
+/// Deserializers start from zero. Native overlays start from the current document.
+pub(crate) fn overlay_local_values(
+    destination: &mut [f32; crate::LOCAL_ADJUSTMENT_BANK_LEN],
+    source: &[f32],
+    source_width: usize,
+) {
+    for (dst, src) in destination
+        .chunks_exact_mut(crate::LOCAL_ADJUSTMENT_VALUES)
+        .zip(source.chunks_exact(source_width))
+    {
+        dst[..source_width].copy_from_slice(src);
+    }
+}
+
 pub(super) mod serde_local_adjustment_bank {
     use crate::{LOCAL_ADJUSTMENT_BANK_LEN, LOCAL_ADJUSTMENT_SEMANTICS, LOCAL_ADJUSTMENT_VALUES};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -39,13 +54,9 @@ pub(super) mod serde_local_adjustment_bank {
             }
             migrated
         } else if values.len() == 110 * 12 {
-            let mut migrated = vec![0.0; LOCAL_ADJUSTMENT_BANK_LEN];
-            for record in 0..110 {
-                let old = record * 12;
-                let new = record * LOCAL_ADJUSTMENT_VALUES;
-                migrated[new..new + 12].copy_from_slice(&values[old..old + 12]);
-            }
-            migrated
+            let mut migrated = [0.0; LOCAL_ADJUSTMENT_BANK_LEN];
+            super::overlay_local_values(&mut migrated, &values, 12);
+            return Ok(migrated);
         } else {
             values
         };

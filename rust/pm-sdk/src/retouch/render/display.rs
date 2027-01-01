@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "wgpu-backend")]
+use crate::runtime::display::{Attempt, Attempt::Declined, Reason, Route};
 
 impl Session {
     pub(super) fn render_retouch_display(
@@ -27,7 +29,7 @@ impl Session {
         let (width, height) = (plan.rect.width, plan.rect.height);
         let keep_texture = (params.keep_texture / 100.0).clamp(0.0, 1.0);
         let sub_key = compose_sub_key(sub);
-        let keep_tex_q = (keep_texture.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        let keep_tex_q = crate::retouch::keys::keep_texture_key(keep_texture);
         // Fast interactive L3 color-drag path when AI retouch is active:
         // Instead of rendering Halide L3 at 2048px (~47ms) + 3x 11MB clones + 16-tap exp()
         // + downscaling 2048->1024 on CPU, cache a downscaled (base_l1, l2) pair at the
@@ -449,13 +451,10 @@ impl Session {
         {
             return;
         }
-        let non_warp_l3_sig = crate::structured_hash::structured_hash(&(
-            strip_liquify_params(params),
-            plan.recipe.dcp_profile_path.as_deref(),
-            plan.recipe.lens_profile_override.as_deref(),
-            &self.sync.last_curves_sig,
-        ))
-        .unwrap_or(0);
+        let Some(non_warp_l3_sig) = self.non_warp_signature(plan.recipe, params) else {
+            self.retouch.interactive_warp_base = None;
+            return;
+        };
         let current_sig = self.fast_retouch_models_sig(params, plan.request.dir);
         if let Some(model_stamps_sig) = plan.model_stamps_sig.filter(|&frozen| {
             plan.model_generation == self.retouch.model_generation && current_sig == Some(frozen)
@@ -487,7 +486,7 @@ impl Session {
         recipe: &Recipe,
         target: &wgpu::Texture,
         interactive: bool,
-    ) -> Result<bool> {
+    ) -> Result<Attempt> {
         let p = &recipe.params;
         if self.owns_renderer
             || self.tools.is_active()
@@ -498,21 +497,24 @@ impl Session {
             || !recipe.makeup_face_overrides.is_empty()
             || crate::overlays::has_active_overlays(p)
             || self.sync.raw_owned.has_source()
-            || self.doc.decoded.is_none()
-            || self.doc.analysis.is_none()
         {
-            return Ok(false);
+            return Ok(Declined(Reason::UnsupportedMode));
+        }
+        if self.doc.decoded.is_none() {
+            return Ok(Declined(Reason::SourceNotReady));
+        }
+        if self.doc.analysis.is_none() {
+            return Ok(Declined(Reason::AnalysisNotReady));
         }
         if target.format() != wgpu::TextureFormat::Rgba8Unorm
             || !target
                 .usage()
                 .contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
-            || !self
-                .engine
-                .as_deref()
-                .is_some_and(|e| e.supports_gpu_retouch_composite())
         {
-            return Ok(false);
+            return Ok(Declined(Reason::UnsupportedTarget));
+        }
+        if !self.engine.as_deref().is_some_and(|e| e.supports_gpu_retouch_composite()) {
+            return Ok(Declined(Reason::BackendUnavailable));
         }
         let dir = self.config.retouch_models_dir.as_deref();
         let mut eff_p = recipe.params;
@@ -521,53 +523,47 @@ impl Session {
         }
         let strengths = released_degrees(&eff_p, dir);
         if !strengths.iter().any(|&s| s != 0.0) {
-            return Ok(false);
+            return Ok(Declined(Reason::NoActiveStages));
         }
         let l1_p = l1_params(&eff_p);
         let sub = SparseSubParams::from_params(&eff_p);
         let sub_key = compose_sub_key(sub);
-        let keep_tex_q = ((eff_p.keep_texture / 100.0).clamp(0.0, 1.0) * 1000.0).round() as u32;
-        let mp_flag = u8::from(eff_p.makeup_protect > 0.5);
-        let role_key = crate::retouch::role_routing::role_policy_key(&eff_p);
-
+        let keep_tex_q = keys::keep_texture_key(eff_p.keep_texture / 100.0);
         let Some((base_w, base_h, cached_key)) = self
             .retouch
             .caches[View::Preview.slot()]
             .as_ref()
             .map(|c| (c.base.width, c.base.height, c.key.clone()))
         else {
-            return Ok(false);
+            return Ok(Declined(Reason::MaterialNotReady));
         };
         let (tw, th) = (target.width(), target.height());
         if tw == 0 || th == 0 || tw > base_w || th > base_h {
-            return Ok(false);
+            return Ok(Declined(Reason::UnsupportedTarget));
         }
         if !interactive && (tw != base_w || th != base_h) {
-            return Ok(false);
+            return Ok(Declined(Reason::UnsupportedTarget));
         }
 
-        let provenance = self.render_l1_material_identity(true)?;
-        let material_scope: String = provenance.0.iter().map(|v| format!("{v:02x}")).collect();
+        let scope = MaterialScope::capture(self, &eff_p)?;
         let l1_key_str = l1_cache_key(
             &l1_p,
             recipe.dcp_profile_path.as_deref(),
             recipe.lens_profile_override.as_deref(),
         )?;
-        let expected_key = format!(
-            "{material_scope}:{mp_flag}:{role_key:x}:0:0:{base_w}:{base_h}:{l1_key_str}"
-        );
+        let req_rect = pm_render_contract::ViewportRect::new(0, 0, base_w, base_h);
+        let expected_key = scope.frame(req_rect, &l1_key_str);
         if cached_key != expected_key {
-            return Ok(false);
+            return Ok(Declined(Reason::MaterialMismatch));
         }
 
         let halo_pad = HALO
             * (0..COUNT)
                 .filter(|&i| is_tiled_stage(i) && strengths[i] != 0.0)
                 .count() as u32;
-        let req_rect = pm_render_contract::ViewportRect::new(0, 0, base_w, base_h);
         {
             let Some(cache) = self.retouch.caches[View::Preview.slot()].as_ref() else {
-                return Ok(false);
+                return Ok(Declined(Reason::MaterialNotReady));
             };
             for &i in &EXEC_ORDER {
                 if strengths[i] == 0.0 {
@@ -584,7 +580,7 @@ impl Session {
                     .as_ref()
                     .is_some_and(|s| s.quality == StageQuality::Exact && s.upstream == expected_up)
                 {
-                    return Ok(false);
+                    return Ok(Declined(Reason::InexactStage));
                 }
                 if !self.retouch.stage_coverage_valid(
                     cache,
@@ -593,7 +589,7 @@ impl Session {
                     halo_pad,
                     &expected_up,
                 ) {
-                    return Ok(false);
+                    return Ok(Declined(Reason::IncompleteCoverage));
                 }
             }
         }
@@ -649,7 +645,7 @@ impl Session {
             || self.cancel.check(),
         )?
         else {
-            return Ok(false);
+            return Ok(Declined(Reason::Busy));
         };
         let prepared = self.prepare_materialized_recipe(recipe, false)?;
         let native_p = strip_native_retouch_stages(prepared, &strengths);
@@ -664,7 +660,7 @@ impl Session {
         let cache = self.retouch.caches[View::Preview.slot()]
             .as_ref()
             .context("preview cache missing")?;
-        match engine.render_display_with_l3_transfer(
+        let result = engine.render_display_with_l3_transfer(
             target,
             &l3_hp,
             Some((base_id, l2_id)),
@@ -672,15 +668,11 @@ impl Session {
             &cache.base.rgba,
             &l2_arc,
             true,
-        ) {
-            Ok(()) => {}
-            Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
-        }
-        self.sync.base_preview_cache = None;
-        self.sync.base_preview_artifact = None;
-        Ok(true)
+        );
+        Attempt::from_render(result, || {
+            self.sync.base_preview_cache = None;
+            self.sync.base_preview_artifact = None;
+            Route::BeautyL3
+        })
     }
 }

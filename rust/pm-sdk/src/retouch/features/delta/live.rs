@@ -71,31 +71,37 @@ pub(in crate::retouch) fn sparse_deltas(
         let entry = &completed[entry_idx];
         let delta_512 = &entry.delta_512;
         let wocan_512 = entry.wocan_512.as_deref();
-        let multihead_masks_512 = entry.multihead_masks_512.as_deref();
-        let high_freq_512 = entry.high_freq_512.as_deref();
 
         let rw = (r - l) as usize;
         let rh = (b - t) as usize;
+        let area = PatchOverlapMeta {
+            rect,
+            off_x: 0,
+            off_y: 0,
+            full_rw: rw,
+            full_rh: rh,
+        };
+        if stage_id == StageId::FaceBlemish && entry.multihead_masks_512.is_some() {
+            let scale = entry.role_scale(cache.features.as_ref(), stage_id);
+            if scale > 1e-4 {
+                patches.push(blemish::project(
+                    entry,
+                    area,
+                    Some(&cached_mask.gate_roi),
+                    scale,
+                )?);
+                patch_meta.push(area);
+            }
+            continue;
+        }
         let mut delta_roi = vec![0.0f32; rw * rh * 3];
-        let mut body_mask_roi = if stage_id == StageId::BodyNeutralGray
-            || (stage_id == StageId::FaceBlemish && multihead_masks_512.is_some())
-        {
+        let mut body_mask_roi = if stage_id == StageId::BodyNeutralGray {
             Some(vec![0.0f32; rw * rh])
         } else {
             None
         };
         let mut wocan_mask_roi = if wocan_512.is_some() {
             Some(vec![0.0f32; rw * rh])
-        } else {
-            None
-        };
-        let mut multihead_masks_roi = if multihead_masks_512.is_some() {
-            Some(vec![0.0f32; rw * rh * 3])
-        } else {
-            None
-        };
-        let mut high_freq_roi = if high_freq_512.is_some() {
-            Some(vec![0.0f32; rw * rh * 3])
         } else {
             None
         };
@@ -116,94 +122,12 @@ pub(in crate::retouch) fn sparse_deltas(
             x1s.push((ix0 + 1).min(max_e));
             xts.push((fx - ix0 as f64) as f32);
         }
-        let bw_f = (rw as f32 * 0.12).max(2.0);
-        let bh_f = (rh as f32 * 0.12).max(2.0);
+        let bw_f = feather_width_px(rw);
+        let bh_f = feather_width_px(rh);
 
         let gate_roi = &cached_mask.gate_roi;
         let delta_512_ref = delta_512.as_ref();
-        if let (Some(mm_roi), Some(hf_roi), Some(mm_512), Some(hf_512)) = (
-            &mut multihead_masks_roi,
-            &mut high_freq_roi,
-            multihead_masks_512,
-            high_freq_512,
-        ) {
-            let mut bm_fallback = Vec::new();
-            let bm_slice = body_mask_roi.as_deref_mut().unwrap_or(&mut bm_fallback);
-            let has_bm = bm_slice.len() == rw * rh;
-            delta_roi
-                .par_chunks_exact_mut(rw * 3)
-                .zip(mm_roi.par_chunks_exact_mut(rw * 3))
-                .zip(hf_roi.par_chunks_exact_mut(rw * 3))
-                .enumerate()
-                .for_each(|(ly, ((d_row, m_row), h_row))| {
-                    let fy = ((ly as f64 + 0.5) * edge_f / rh_f - 0.5).clamp(0.0, max_e as f64);
-                    let iy0 = fy.floor() as usize;
-                    let iy1 = (iy0 + 1).min(max_e);
-                    let ty = (fy - iy0 as f64) as f32;
-                    let ity = 1.0 - ty;
-                    let row0 = iy0 * edge;
-                    let row1 = iy1 * edge;
-                    let gate_row = ly * rw;
-                    for lx in 0..rw {
-                        if gate_roi[gate_row + lx] == 0 {
-                            continue;
-                        }
-                        let ix0 = x0s[lx];
-                        let ix1 = x1s[lx];
-                        let tx = xts[lx];
-                        let itx = 1.0 - tx;
-                        let i00 = (row0 + ix0) * 3;
-                        let i10 = (row0 + ix1) * 3;
-                        let i01 = (row1 + ix0) * 3;
-                        let i11 = (row1 + ix1) * 3;
-                        let dst = lx * 3;
-                        for c in 0..3 {
-                            let d_top = delta_512_ref[i00 + c] * itx + delta_512_ref[i10 + c] * tx;
-                            let d_bot = delta_512_ref[i01 + c] * itx + delta_512_ref[i11 + c] * tx;
-                            d_row[dst + c] = d_top * ity + d_bot * ty;
-
-                            let m_top = mm_512[i00 + c] * itx + mm_512[i10 + c] * tx;
-                            let m_bot = mm_512[i01 + c] * itx + mm_512[i11 + c] * tx;
-                            m_row[dst + c] = (m_top * ity + m_bot * ty).clamp(0.0, 1.0);
-
-                            let h_top = hf_512[i00 + c] * itx + hf_512[i10 + c] * tx;
-                            let h_bot = hf_512[i01 + c] * itx + hf_512[i11 + c] * tx;
-                            h_row[dst + c] = h_top * ity + h_bot * ty;
-                        }
-                    }
-                });
-            if has_bm {
-                bm_slice
-                    .par_chunks_exact_mut(rw)
-                    .enumerate()
-                    .for_each(|(ly, bm_row)| {
-                        let fy = ((ly as f64 + 0.5) * edge_f / rh_f - 0.5).clamp(0.0, max_e as f64);
-                        let iy0 = fy.floor() as usize;
-                        let iy1 = (iy0 + 1).min(max_e);
-                        let ty = (fy - iy0 as f64) as f32;
-                        let ity = 1.0 - ty;
-                        let row0 = iy0 * edge;
-                        let row1 = iy1 * edge;
-                        let gate_row = ly * rw;
-                        for lx in 0..rw {
-                            if gate_roi[gate_row + lx] == 0 {
-                                continue;
-                            }
-                            let ix0 = x0s[lx];
-                            let ix1 = x1s[lx];
-                            let tx = xts[lx];
-                            let itx = 1.0 - tx;
-                            let m00 = mask_px[row0 + ix0];
-                            let m10 = mask_px[row0 + ix1];
-                            let m01 = mask_px[row1 + ix0];
-                            let m11 = mask_px[row1 + ix1];
-                            bm_row[lx] = ((m00 * itx + m10 * tx) * ity
-                                + (m01 * itx + m11 * tx) * ty)
-                                .clamp(0.0, 1.0);
-                        }
-                    });
-            }
-        } else if let Some(bm) = &mut body_mask_roi {
+        if let Some(bm) = &mut body_mask_roi {
             delta_roi
                 .par_chunks_exact_mut(rw * 3)
                 .zip(bm.par_chunks_exact_mut(rw))
@@ -431,20 +355,14 @@ pub(in crate::retouch) fn sparse_deltas(
                 &mut delta_roi,
             );
         }
-        patch_meta.push(PatchOverlapMeta {
-            rect,
-            off_x: 0,
-            off_y: 0,
-            full_rw: rw,
-            full_rh: rh,
-        });
+        patch_meta.push(area);
         patches.push(SparseDeltaPatch {
             rect,
             delta: delta_roi,
             body_mask: body_mask_roi,
             wocan_mask: wocan_mask_roi,
-            multihead_masks: multihead_masks_roi,
-            high_freq_rgb: high_freq_roi,
+            multihead_masks: None,
+            high_freq_rgb: None,
         });
     }
     trace_cpu_phase(stage_id, "delta_projection", projection_started, 0.0);

@@ -1168,8 +1168,9 @@ pub(crate) fn canvas_gizmo(
 
     let anchor = p
         .relight_anchor
-        .or(info_anchor)
-        .unwrap_or([0.5, 0.42, 0.35, 0.0]);
+        // The lightweight summary describes the primary face only.
+        .or_else(|| info_anchor.filter(|_| matches!(p.active_face, -1.0 | 0.0)))
+        .unwrap_or(pm_engine::DEFAULT_RELIGHT_ANCHOR);
     let crop_frame = source_size.and_then(|src| p.crop.frame(src).ok().map(|f| (f, src)));
     let anchor_out = project_src_uv_to_output([anchor[0], anchor[1]], crop_frame);
     if !anchor_out[0].is_finite()

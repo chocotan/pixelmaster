@@ -1,6 +1,6 @@
 //! The deployed RGBM endpoint predicts a composed correction. Keep its
 //! input in the same framing as the training crops, with separate ownership masks.
-use super::{Context, MaskMode, Roi};
+use super::{bounds::BoundsClass, Context, MaskMode, Roi};
 use pm_ai::body_parser::{FineSemantic as Part, LocalToneSemantic as Sem};
 
 pub(super) struct StretchMarks {
@@ -147,7 +147,7 @@ impl Context {
         let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
         let (w, h) = (f64::from(a.source_width), f64::from(a.source_height));
         let (sx, sy) = (w / pw as f64, h / ph as f64);
-        let [l, t, r, b] = self.raw_bounds[slot][2];
+        let [l, t, r, b] = self.owner_bounds[slot].rect(BoundsClass::BodySkin).edges();
         if l >= r || t >= b {
             return None;
         }

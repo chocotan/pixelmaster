@@ -3,6 +3,9 @@ mod finish;
 #[path = "execute/retouch_bridge.rs"]
 mod retouch_bridge;
 
+use crate::core_pipeline::geometry::{
+    GeometryMaterials, GeometryOutput, GeometryRecording, GeometrySource, GeometryTarget,
+};
 use crate::core_pipeline::{local, output, CoreOutput, CorePipeline};
 use crate::core_resources::Batch;
 use crate::export::{ExportFormat, OutputContract};
@@ -552,10 +555,27 @@ impl CorePipeline {
                 let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.geometryFrame", "backend.wgpu");
                 let first_input = &prepared_state.as_ref().unwrap().0;
                 let first_source_key = prepared_state.as_ref().unwrap().1;
+                let materials = GeometryMaterials {
+                    geometry: &params.geometry,
+                    warp: warp_tex,
+                    person: person_tex,
+                    repair: repair.as_ref(),
+                    repair_revision,
+                };
+                let output = GeometryOutput {
+                    roi,
+                    halo,
+                    wide: s1_wide,
+                    target: if direct { GeometryTarget::DirectDisplay } else { GeometryTarget::Worker },
+                };
                 match self.geometry_frame(
-                    ctx, pool, graph, &mut batch, encoder.as_mut().unwrap(), &mut pending,
-                    &mut stats, params, first_input, first_source_key, source, roi, halo, s1_wide,
-                    warp_tex, person_tex, repair.as_ref(), repair_revision, direct,
+                    GeometryRecording {
+                        ctx, pool, graph, batch: &mut batch, encoder: encoder.as_mut().unwrap(),
+                        pending: &mut pending, stats: &mut stats,
+                    },
+                    GeometrySource { input: first_input, key: first_source_key, pyramid: source },
+                    &materials,
+                    output,
                 ) {
                     Ok(frame) => frame,
                     Err(error) if direct => return Err(error),
@@ -592,9 +612,13 @@ impl CorePipeline {
                         if retry_hit { stats.hits += 1; } else { stats.dirty.insert(NodeId::SourcePyramid); }
                         encoder = Some(ctx.device.create_command_encoder(&Default::default()));
                         let retry_frame = self.geometry_frame(
-                            ctx, pool, graph, &mut batch, encoder.as_mut().unwrap(), &mut pending,
-                            &mut stats, params, &retry_input, retry_key, source, roi, halo,
-                            s1_wide, warp_tex, person_tex, repair.as_ref(), repair_revision, false,
+                            GeometryRecording {
+                                ctx, pool, graph, batch: &mut batch, encoder: encoder.as_mut().unwrap(),
+                                pending: &mut pending, stats: &mut stats,
+                            },
+                            GeometrySource { input: &retry_input, key: retry_key, pyramid: source },
+                            &materials,
+                            GeometryOutput { roi, target: GeometryTarget::Worker, ..output },
                         )?;
                         let retry_guide = if need_guide {
                             Some(self.resources.guide(ctx, pool, graph, source, &self.denoise, false)?)

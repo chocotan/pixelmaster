@@ -1,5 +1,4 @@
-use std::sync::Arc;
-
+use crate::canvas::HistogramBins;
 use super::widgets::*;
 use egui::{
     self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense,
@@ -188,7 +187,7 @@ pub(super) fn global(
     ui: &mut Ui,
     bank: &mut CurveBank,
     p: &mut AdjustParams,
-    histogram: Option<&[[u32; 256]; 4]>,
+    histogram: Option<&HistogramBins>,
 ) -> bool {
     let mut changed = false;
     ui.add_enabled_ui(p.apply_curve > 0.5, |ui| {
@@ -216,7 +215,7 @@ pub(super) fn global(
     changed | super::toggle(ui, "应用曲线", &mut p.apply_curve)
 }
 
-pub fn curves(ui: &mut Ui, bank: &mut CurveBank) -> bool {
+pub fn curves(ui: &mut Ui, bank: &mut CurveBank, histogram: Option<&HistogramBins>) -> bool {
     let flags = bank_modified_flags(bank, None);
     let (channel, reset, reset_all) = channels(ui, false, flags);
     let mut changed = false;
@@ -228,7 +227,7 @@ pub fn curves(ui: &mut Ui, bank: &mut CurveBank) -> bool {
             }
         }
     }
-    changed | channel_editor(ui, bank, channel, reset, None)
+    changed | channel_editor(ui, bank, channel, reset, histogram)
 }
 
 /// Self-heal malformed or duplicate-X imported curves so the curve editor never bricks.
@@ -272,7 +271,7 @@ fn channel_editor(
     bank: &mut CurveBank,
     channel: usize,
     reset: bool,
-    histogram: Option<&[[u32; 256]; 4]>,
+    histogram: Option<&HistogramBins>,
 ) -> bool {
     sanitize_curve_points(&mut bank[channel]);
     let reset = reset && bank[channel].as_slice() != IDENTITY;
@@ -531,7 +530,7 @@ fn parametric(
     ui: &mut Ui,
     p: &mut AdjustParams,
     reset: bool,
-    histogram: Option<&[[u32; 256]; 4]>,
+    histogram: Option<&HistogramBins>,
 ) -> bool {
     let before = (p.parametric_regions, p.parametric_splits);
     if reset {
@@ -826,16 +825,9 @@ fn draw_histogram_backdrop(
     plot: Rect,
     channel: usize,
     color: Color32,
-    direct_bins: Option<&[[u32; 256]; 4]>,
+    histogram: Option<&HistogramBins>,
 ) {
-    let cached = if direct_bins.is_none() {
-        ui.ctx().data(|d| {
-            d.get_temp::<Arc<[[u32; 256]; 4]>>(egui::Id::new("pm-live-histogram-bins"))
-        })
-    } else {
-        None
-    };
-    let Some(bins) = direct_bins.or(cached.as_deref()) else {
+    let Some(bins) = histogram else {
         return;
     };
     let ch = channel.min(3);
@@ -866,7 +858,7 @@ fn draw(
     selected: usize,
     hover: Option<usize>,
     preview_omit: Option<usize>,
-    histogram: Option<&[[u32; 256]; 4]>,
+    histogram: Option<&HistogramBins>,
 ) {
     let palette = Palette::get(ui.ctx());
     let color = channel_color(palette, channel);

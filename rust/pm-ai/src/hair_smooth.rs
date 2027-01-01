@@ -19,14 +19,7 @@ struct CachedSession {
 static SESSIONS: [Mutex<Option<CachedSession>>; 2] = [const { Mutex::new(None) }; 2];
 
 pub fn provider_label() -> &'static str {
-    for slot in &SESSIONS {
-        if let Ok(guard) = slot.lock() {
-            if let Some(cached) = guard.as_ref() {
-                return cached.provider;
-            }
-        }
-    }
-    "CPU"
+    crate::session::slots::first_provider_label(&SESSIONS, |cached| cached.provider)
 }
 
 /// Run M0 (448², RGB+alpha) or M1 (384², detail+aux) in flat NCHW FP32.

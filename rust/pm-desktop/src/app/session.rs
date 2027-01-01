@@ -373,7 +373,7 @@ impl Desktop {
             self.workspace.presets = None;
             self.workspace.preset_name = None;
             self.workspace.delete_preset = None;
-            self.workspace.sync = false;
+            self.workspace.sync = None;
         } else if !self.strip.selected.contains(&index) {
             self.strip.selected = vec![index];
         }
@@ -416,6 +416,7 @@ impl Desktop {
             Err(err) => {
                 // 回滚 photo 与 committed 快照，防止历史游标与当前状态失步导致工程无法保存。
                 photo.restore_snapshot(&previous);
+                editor.masks.restore_edit_state(photo);
                 editor.committed = Some(previous);
                 editor.edit += 1;
                 self.error = Some(if crate::i18n::is_en() {
@@ -492,7 +493,7 @@ impl Desktop {
                 self.editor.ai_remove.clear_selection();
                 self.worker.reset_ai_remove_photo();
             }
-            self.editor.masks.clear_pending_live();
+            self.editor.masks.restore_edit_state(photo);
             self.editor.committed = Some(snapshot);
             self.editor.liquify_commit_until_edit = None;
             self.editor.edit += 1;

@@ -14,7 +14,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod catalog;
+mod native;
 pub use catalog::{ModelCatalogGuard, ModelCatalogSnapshot, VerifiedRuntimeBinding};
+pub(crate) use native::{native_file, native_file_by_directory, native_model};
+pub use native::textured_companions;
 
 pub use crate::retouch_endpoint::RetouchPaths;
 

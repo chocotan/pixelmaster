@@ -97,14 +97,7 @@ struct CachedSession {
 static SESSIONS: [Mutex<Option<CachedSession>>; 3] = [const { Mutex::new(None) }; 3];
 
 pub fn provider_label() -> &'static str {
-    for slot in &SESSIONS {
-        if let Ok(guard) = slot.lock() {
-            if let Some(cached) = guard.as_ref() {
-                return cached.provider;
-            }
-        }
-    }
-    "CPU"
+    crate::session::slots::first_provider_label(&SESSIONS, |cached| cached.provider)
 }
 
 /// Run front_155 (0), side_318 (1), or side_377 (2) on native-sized interleaved RGB8.

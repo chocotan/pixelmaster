@@ -203,8 +203,8 @@ impl Pipelines {
             .collect();
         entries.extend([
             wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: binding(masks.face) },
-            wgpu::BindGroupEntry { binding: 5, resource: binding(masks.semantics.unwrap_or(masks.face)) },
+            wgpu::BindGroupEntry { binding: 4, resource: masks.face.binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: masks.semantics.unwrap_or(masks.face).binding() },
             wgpu::BindGroupEntry { binding: 9, resource: highlights.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 10, resource: luts.buffer.as_entire_binding() },
         ]);
@@ -232,11 +232,4 @@ impl Pipelines {
         pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
         Ok(())
     }
-}
-fn binding(value: crate::aux::local_controls::PackedMask<'_>) -> wgpu::BindingResource<'_> {
-    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-        buffer: value.buffer,
-        offset: 0,
-        size: wgpu::BufferSize::new(value.byte_len.div_ceil(4) * 4),
-    })
 }

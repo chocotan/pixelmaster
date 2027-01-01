@@ -64,23 +64,6 @@ pub struct Filmstrip {
 }
 
 impl Filmstrip {
-    pub fn is_culling_running(&self) -> bool {
-        self.culling.is_running()
-    }
-
-    pub(crate) fn culling_has_results(&self) -> bool {
-        self.culling.has_results()
-    }
-
-    pub(crate) fn visible_count(&self) -> usize {
-        self.view.visible.len()
-    }
-
-    pub(crate) fn culling_counts_summary(&self, doc: &Document) -> (usize, usize, usize, usize) {
-        let c = self.culling.counts(doc);
-        (c.analyzed, c.best_picks, c.closed_eyes, c.blurry)
-    }
-
     pub fn start_ai_culling(&mut self, ctx: &egui::Context, doc: &Document) {
         self.culling.start(ctx, doc);
     }

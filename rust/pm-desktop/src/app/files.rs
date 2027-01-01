@@ -337,9 +337,9 @@ impl Desktop {
                     self.queued_save = None;
                     self.leave = None;
                     self.save_error = Some(if is_en() {
-                        format!("Could not complete project save (edits preserved, please retry) · {e:#}")
+                        format!("Project not saved. Current edits are preserved. {e:#}")
                     } else {
-                        format!("项目保存流程未完成，当前编辑仍保留，请重试 · {e:#}")
+                        format!("未保存工程，当前编辑仍保留。{e:#}")
                     });
                     // A disconnected worker may have exited before requesting a repaint.
                     ctx.request_repaint();
@@ -354,7 +354,7 @@ impl Desktop {
         let Some(doc) = &self.doc else {
             return false;
         };
-        if doc.project.path.is_none() {
+        if !doc.allows_autosave() {
             return false;
         }
         let mut launch_snapshot = false;
@@ -641,13 +641,13 @@ impl Desktop {
                 if !warnings.is_empty() {
                     self.error = Some(if is_en() {
                         format!(
-                            "Auto-repaired {} issue(s) when opening project: {}",
+                            "Found {} issue(s) while opening the project. {}",
                             warnings.len(),
                             warnings[0]
                         )
                     } else {
                         format!(
-                            "打开项目时已自动修复 {} 项异常：{}",
+                            "打开项目时发现 {} 项异常。{}",
                             warnings.len(),
                             warnings[0]
                         )

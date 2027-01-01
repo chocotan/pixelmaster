@@ -17,6 +17,7 @@ struct Params {
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var warp: texture_2d<f32>;
 // R = person union, G = background hint, B = enclosed object.
+// A is a nearest-sampled policy tag (mapped 0, receding 128, silhouette 255).
 @group(0) @binding(4) var person_mask: texture_2d<f32>;
 @group(0) @binding(5) var source_fields: texture_storage_2d<rgba32float, write>;
 struct OpticalLut {
@@ -164,12 +165,18 @@ fn sample_optical_vig(r_norm: f32) -> f32 {
 }
 // Both addresses are after optical projection. Never interpolate the address
 // across a foreground edge: that drags background lines through the subject.
+struct RevealedSurface {
+    origin: vec2<f32>,
+    // In semantic texels. A zero vector needs no new background.
+    motion: vec2<f32>,
+}
 struct GeometrySample {
     mapped: vec4<f32>,
     stationary: vec4<f32>,
     background: f32,
+    revealed: RevealedSurface,
 }
-fn moving_coverage(p: vec2<f32>) -> f32 {
+fn surface_coverage(p: vec2<f32>, carry_enclosed: bool) -> f32 {
     let cell = (p + 0.5) * params.resources.xy - 0.5;
     let lo = vec2<i32>(floor(cell));
     let f = fract(cell);
@@ -179,9 +186,111 @@ fn moving_coverage(p: vec2<f32>) -> f32 {
         let corner = vec2<i32>(i & 1, i >> 1);
         let w = select(1.0 - f, f, corner > vec2<i32>(0));
         let mask = textureLoad(person_mask, clamp(lo + corner, vec2<i32>(0), last), 0);
-        coverage += max(mask.r, mask.b) * w.x * w.y;
+        coverage += select(mask.r, max(mask.r, mask.b), carry_enclosed) * w.x * w.y;
     }
     return coverage;
+}
+fn moving_coverage(p: vec2<f32>) -> f32 {
+    return surface_coverage(p, true);
+}
+fn reconstruction_at(p: vec2<f32>) -> f32 {
+    let cell = vec2<i32>(floor((p + 0.5) * params.resources.xy));
+    let last = vec2<i32>(textureDimensions(person_mask)) - 1;
+    return textureLoad(person_mask, clamp(cell, vec2<i32>(0), last), 0).a;
+}
+
+// An inward edit never needs to import a distant background stripe. Keep the
+// visible exterior in place, and extend just the narrow transition abutting
+// the old silhouette over the newly revealed pixels.
+fn receding_edge(base: vec2<f32>, moved: vec2<f32>, original: f32, source: f32) -> vec2<f32> {
+    if original < 0.5 { return base; }
+    if source >= 0.5 { return moved; }
+    var inside = base;
+    var outside = moved;
+    for (var i = 0; i < 8; i++) {
+        let mid = mix(inside, outside, 0.5);
+        if surface_coverage(mid, false) > 0.5 {
+            inside = mid;
+        } else {
+            outside = mid;
+        }
+    }
+    return outside;
+}
+
+fn surface_pixel(p: vec2<f32>) -> vec4<f32> {
+    return bilinear(native_divide(fma(p+0.5, params.mip_window.xy, vec2<f32>(0.0)), params.full_canvas.xy) - 0.5);
+}
+
+fn color_distance(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return length(a - b) / max(0.04, length(a) + length(b));
+}
+
+// A single sample on the old contour can smear clothing or an isolated line
+// across the entire reveal. Find a coherent patch on the exterior side of
+// the boundary. All tap addresses depend only on geometry and coverage, so
+// the source-window bounds pass visits exactly the same source pixels.
+fn adjacent_background(edge: vec2<f32>, surface: RevealedSurface, fallback: vec4<f32>) -> vec4<f32> {
+    let normal = normalize(surface.motion);
+    let tangent = vec2<f32>(-normal.y, normal.x);
+    // Estimate one stationary patch for the whole reveal. Tying its size to
+    // the local displacement would move the witnesses while dragging.
+    let extent = vec2f(textureDimensions(person_mask));
+    let reach = max(4.0, min(extent.x, extent.y) / 32.0);
+    // A single bright or dark stripe can dominate the nearest sample.
+    // Estimate the local mean and variance, then reject isolated colors
+    // continuously. Sample positions stay fixed between the two passes.
+    var color = fallback.rgb;
+    var variance = 0.0;
+    var count = 0.0;
+    for (var pass_index = 0u; pass_index < 2u; pass_index++) {
+        var total = vec3f(0.0);
+        var weight = 0.0;
+        var norm2 = 0.0;
+        for (var i = 0u; i < 21u; i++) {
+            let outward = 0.25 + 0.6 * f32(i / 7u);
+            let across = 0.5 * (f32(i % 7u) - 3.0);
+            let delta = normal * outward + tangent * across;
+            let p = edge + delta * reach / params.resources.xy;
+            if all(p >= vec2f(0.0)) && all(p < params.full_canvas.xy) && surface_coverage(p, false) < 0.15 {
+                let tap = surface_pixel(p);
+                if tap.a > 0.99 {
+                    var w = 1.0;
+                    if pass_index != 0u {
+                        let residual = tap.rgb - color;
+                        let relative = dot(residual, residual) / max(0.0001, variance * 0.125);
+                        let cauchy = 1.0 / (1.0 + relative);
+                        w = cauchy * cauchy;
+                    }
+                    total += w * tap.rgb;
+                    norm2 += w * dot(tap.rgb, tap.rgb);
+                    weight += w;
+                }
+            }
+        }
+        if weight > 0.0 {
+            color = total / weight;
+            variance = max(0.0, norm2 / weight - dot(color, color));
+        }
+        if pass_index == 0u { count = weight; }
+    }
+    let prior = surface_pixel(surface.origin);
+    let near = surface_pixel(edge + normal * 3.0 / params.resources.xy);
+    if count == 0.0 || prior.a < 0.99 { return fallback; }
+    // A soft semantic edge may include already visible texture. Preserve it
+    // at its exact old address if it still agrees with the exterior material.
+    let stable = min(color_distance(prior.rgb, near.rgb), color_distance(prior.rgb, color));
+    if surface_coverage(surface.origin, false) < 0.99 && stable < 0.12 {
+        return prior;
+    }
+    // The interior of the gap needs background estimation. At the moving
+    // edge carry the original transition with the garment instead of covering
+    // its antialiased contour with the surrounding mean.
+    let travel = length(surface.motion);
+    let from_edge = length((edge - surface.origin) * params.resources.xy);
+    let contour = smoothstep(0.0, 1.0, from_edge / max(travel, 1e-4));
+    let surface_color = mix(color, fallback.rgb, contour);
+    return vec4f(mix(prior.rgb, surface_color, smoothstep(0.0, 1.0, travel)), fallback.a);
 }
 // A receding silhouette uncovers pixels absent from the photograph. Restrict
 // their support to the immediately adjacent background instead of importing a
@@ -334,15 +443,28 @@ fn coordinates(pixel: vec2<u32>) -> GeometrySample {
     let disp_len = length(disp);
     var stationary = vec4<f32>(base, bounds, 0.0);
     var background = 0.0;
+    var revealed = RevealedSurface(base, vec2f(0.0));
     if params.reserved.x > 0.5 && disp_len > 1e-4 && all(textureDimensions(person_mask) > vec2<u32>(1u)) {
-        let source = moving_coverage(displaced);
-        let original = moving_coverage(base);
-        background = 1.0 - smoothstep(0.45, 0.98, source);
-        if original > 0.035 && source < 0.15 {
-            let exterior = uncovered_background(base, displaced);
-            stationary = vec4<f32>(mix(base, exterior, smoothstep(0.035, 0.12, original)), bounds, 0.0);
-        } else if original > 0.035 {
-            background *= 1.0 - smoothstep(0.035, 0.12, original);
+        let policy = reconstruction_at(base);
+        if policy > 0.25 {
+            let inward = policy < 0.75;
+            let source = surface_coverage(displaced, !inward);
+            let original = surface_coverage(base, !inward);
+            if inward {
+                background = 1.0 - smoothstep(0.45, 0.98, source);
+                if original > 0.3 && source < 0.98 && original > source {
+                    stationary = vec4f(receding_edge(base, displaced, original, source), bounds, 0.0);
+                    revealed.motion = disp * params.resources.xy;
+                }
+            } else {
+                background = 1.0 - smoothstep(0.45, 0.98, source);
+                if original > 0.035 && source < 0.15 {
+                    let exterior = uncovered_background(base, displaced);
+                    stationary = vec4<f32>(mix(base, exterior, smoothstep(0.035, 0.12, original)), bounds, 0.0);
+                } else if original > 0.035 {
+                    background *= 1.0 - smoothstep(0.035, 0.12, original);
+                }
+            }
         }
     }
     if disp_len > 1e-4 && (abs(kd) > 1e-4 || opt_has_geom) {
@@ -353,7 +475,7 @@ fn coordinates(pixel: vec2<u32>) -> GeometrySample {
                * smooth_unit((final_uv.y + feather.y) / feather.y)
                * smooth_unit((1.0 + feather.y - final_uv.y) / feather.y);
     }
-    return GeometrySample(vec4<f32>(displaced, bounds, disp_len), stationary, background);
+    return GeometrySample(vec4<f32>(displaced, bounds, disp_len), stationary, background, revealed);
 }
 
 fn person_mask_at(p: vec2<i32>, mask_size: vec2<i32>) -> vec2<f32> {
@@ -416,7 +538,7 @@ fn bokeh_normconv_ch(eff: vec2<f32>, disp: f32, c: i32, bokeh: f32, mask_size: v
     return select(disp, sum_v / max(sum_w, 1e-4), sum_w > 1e-4);
 }
 
-fn sample_projected(coord: vec4<f32>) -> vec4<f32> {
+fn sample_projected(coord: vec4<f32>, revealed: RevealedSurface) -> vec4<f32> {
     let sample_p = native_divide(fma(coord.xy+0.5,params.mip_window.xy,vec2<f32>(0.0)),params.full_canvas.xy) - 0.5;
     let opt_has_dist = (optical_lut.flags & 1u) != 0u;
     let opt_has_tca = (optical_lut.flags & 2u) != 0u;
@@ -441,6 +563,9 @@ fn sample_projected(coord: vec4<f32>) -> vec4<f32> {
         }
     }
     base = finite4(base);
+    if any(revealed.motion != vec2f(0.0)) {
+        base = adjacent_background(coord.xy, revealed, base);
+    }
     var vig_gain = 1.0;
     if opt_has_vig {
         let vig_r = length((coord.xy + 0.5) - optical_lut.optical_center_px) * optical_lut.inv_r_vig_px;
@@ -525,10 +650,12 @@ fn sample_projected(coord: vec4<f32>) -> vec4<f32> {
 }
 
 fn sample_geometry(point: GeometrySample) -> vec4<f32> {
-    let coord = select(point.mapped, point.stationary, point.background >= 1.0);
-    let color = sample_projected(coord);
-    if point.background <= 0.0 || point.background >= 1.0 { return color; }
-    return mix(color, sample_projected(point.stationary), point.background);
+    let stationary = point.background >= 1.0;
+    let coord = select(point.mapped, point.stationary, stationary);
+    let motion = select(vec2f(0.0), point.revealed.motion, stationary);
+    let color = sample_projected(coord, RevealedSurface(point.revealed.origin, motion));
+    if point.background <= 0.0 || stationary { return color; }
+    return mix(color, sample_projected(point.stationary, point.revealed), point.background);
 }
 
 @compute @workgroup_size(8, 8)

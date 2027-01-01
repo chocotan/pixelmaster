@@ -224,7 +224,7 @@ pub trait RenderBackend: RawDenoiseBackend {
         unsupported("custom mask banks")
     }
     fn set_custom_mask_raster_planes(&self, _packed_planes: &[u8]) -> Result<()> {
-        Ok(())
+        unsupported("custom mask raster planes")
     }
     fn set_custom_mask_document_for_crop(
         &self,
@@ -233,6 +233,27 @@ pub trait RenderBackend: RawDenoiseBackend {
         _crop: Option<CropSettings>,
     ) -> Result<Option<Vec<u8>>> {
         unsupported("custom masks")
+    }
+    /// Commit the document and its referenced planes together. A missing payload reuses
+    /// the installed planes for this source or clears them for a raster-free document.
+    /// Verify immediately before the irreversible swap. The callback must not re-enter the backend.
+    fn publish_custom_masks(
+        &self,
+        source: (u64, u64),
+        document: CustomMaskDocument,
+        crop: Option<CropSettings>,
+        packed_planes: Option<&[u8]>,
+        verify: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        // Legacy backends can still accept vector documents. Two separate writes cannot
+        // guarantee rollback when their document setter fails after uploading planes.
+        if packed_planes.is_some() || document.requires_raster_planes() {
+            return unsupported("atomic custom raster mask publication");
+        }
+        ensure!(self.source_identity() == Some(source), "custom mask source changed");
+        verify()?;
+        self.set_custom_mask_document_for_crop(document, None, crop)?;
+        Ok(())
     }
     fn set_geometry_anchors(&self, _faces: &[[[f32; 4]; 64]]) -> Result<()> {
         unsupported("geometry anchors")
@@ -247,6 +268,16 @@ pub trait RenderBackend: RawDenoiseBackend {
     ) -> Result<std::sync::Arc<[f32]>> {
         anyhow::bail!("backend does not support FaceSurgery RGBA32F")
     }
+    fn set_face_surgery_plan_with_regions(
+        &self,
+        plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,
+        regions: &pm_render_contract::geometry::SubjectRegions,
+    ) -> Result<std::sync::Arc<[f32]>> {
+        if !regions.is_empty() {
+            return unsupported("regional subject reconstruction with face surgery");
+        }
+        self.set_face_surgery_plan(plan)
+    }
     fn set_warp_field(&self, _width: u32, _height: u32, _warp_xy: &[f32]) -> Result<()> {
         unsupported("warp fields")
     }
@@ -257,6 +288,16 @@ pub trait RenderBackend: RawDenoiseBackend {
             }
             pm_render_contract::geometry::WarpSampling::Subject => unsupported("subject warp sampling"),
         }
+    }
+    fn set_dense_warp_with_regions(
+        &self,
+        field: pm_render_contract::geometry::WarpFieldView<'_>,
+        regions: &pm_render_contract::geometry::SubjectRegions,
+    ) -> Result<()> {
+        if !regions.is_empty() {
+            return unsupported("regional subject reconstruction");
+        }
+        self.set_dense_warp(field)
     }
     fn set_optical_lut(
         &self,
@@ -435,12 +476,9 @@ pub use pm_gpu_engine::{
     RetouchBlendMode, RetouchColorSpace, RetouchPatchDesc,
 };
 
-fn validate_face_selection(value: f32) -> Result<()> {
-    ensure!(
-        value.is_finite() && value.fract() == 0. && (-1.0..pm_render_contract::semantics::PERSON_SLOTS as f32).contains(&value),
-        "activeFace must be -1 or an integer index 0..49"
-    );
-    Ok(())
+#[cfg(any(feature = "wgpu-backend", test))]
+pub(crate) fn validate_face_selection(value: f32) -> Result<pm_render_contract::semantics::ActiveFace> {
+    pm_render_contract::semantics::ActiveFace::try_from(value).map_err(anyhow::Error::msg)
 }
 
 fn unsupported<T>(operation: &str) -> Result<T> {

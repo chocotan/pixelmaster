@@ -39,8 +39,6 @@ pub const PROTECT_SEM_GLASSES: u32 = 1 << 7;
 pub const PROTECT_SEM_BROWS: u32 = 1 << 8;
 pub const PROTECT_SEM_BG: u32 = 1 << 9;
 
-/// Fixed-layout metadata passed to the worker. `anchor_count` remains the actual
-/// number of rows; the native bridge pads this table to Halide's 4x512 input.
 pub(crate) mod body_local_kernels;
 pub mod body_shaping_controls;
 pub mod body_shaping_geometry;
@@ -68,6 +66,8 @@ pub use dense::{prewarm_semantic_guard, register_analysis_warp_identity, build_d
 pub use body_shaping_program::{BodyFeatureSupport, BodySupportReport, BodySupportStatus, PreparedBodyProgram};
 pub use face::{build_anchors, build_geometry_table, build_geometry_tables};
 
+/// Each anchor is a row of four little-endian f32 coordinates. The count
+/// excludes padding that may be required by the receiving backend.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WarpAnchorTable {
     pub anchor_count: u32,

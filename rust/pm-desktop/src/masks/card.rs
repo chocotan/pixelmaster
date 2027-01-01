@@ -1,7 +1,7 @@
 use super::{
     custom_record, default_name,
     edit::{limit_text, Edit},
-    key, name, targets,
+    name, targets,
     widgets::*,
     CustomMaskSlot, Geometry, Masks, Operation,
 };
@@ -139,7 +139,10 @@ impl Masks {
                 };
                 let changed = value != title;
                 if changed {
-                    photo.local_masks[key(i)]["name"] = value.into();
+                    if let Err(error) = super::records::set_name(photo, i, value) {
+                        self.error = Some(format!("{error:#}"));
+                        return false;
+                    }
                 }
                 self.draft = None;
                 return changed;

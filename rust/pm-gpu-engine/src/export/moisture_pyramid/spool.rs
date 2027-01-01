@@ -93,13 +93,7 @@ impl PackedSpool {
         self.check()
     }
     pub fn check(&self) -> Result<()> {
-        self.backing.check()?;
-        ensure!(self.modified.is_some(), "private spool unsealed");
-        let valid = self.backing.file.metadata().is_ok_and(|m|
-            m.len() == self.byte_len() && m.modified().ok() == self.modified);
-        if !valid { self.backing.discard(); }
-        ensure!(valid, "private spool unsealed/changed/short");
-        Ok(())
+        self.backing.verify_sealed(self.byte_len(), self.modified)
     }
     pub fn read(&mut self, window: SourceWindow, destination: &mut [NativeYuv]) -> Result<()> {
         self.check()?;

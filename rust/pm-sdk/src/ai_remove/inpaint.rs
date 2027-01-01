@@ -17,7 +17,7 @@ use pm_ai::{
         MODEL_FILENAME as MATTING_REFINE_FILENAME,
     },
     model_paths::ModelCatalogSnapshot,
-    passerby::{bokeh_blur_factor, classify_passersby_with_faces, ScoredPerson},
+    passerby::{bokeh_blur_factor, classify_passersby_with_faces, covers_face_center, ScoredPerson},
     person_detector::{PersonDetector, MAX_DETECTIONS},
     sam2::{Sam2Point, Sam2Segmenter},
     AIContext,
@@ -518,7 +518,7 @@ impl AiRemoveRuntime {
             .and_then(|f| {
                 scored
                     .iter()
-                    .filter(|p| !p.is_passerby && super::mask::covers_face(p.bbox_norm, f.0))
+                    .filter(|p| !p.is_passerby && covers_face_center(p.bbox_norm, f.0))
                     .max_by(|a, b| a.subject_score.total_cmp(&b.subject_score))
             })
             .map(|p| p.id);

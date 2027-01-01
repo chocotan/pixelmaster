@@ -32,30 +32,21 @@ pub fn provider_label() -> &'static str {
 
 /// Resolve the installed `face_deoil.onnx` model path under `models_dir`.
 pub fn model_path(models_dir: &Path) -> Option<PathBuf> {
-    let organized = models_dir.join("retouch/face_deoil.onnx");
-    if organized.is_file() {
-        return Some(organized);
-    }
-    let flat = models_dir.join("face_deoil.onnx");
-    if flat.is_file() {
-        return Some(flat);
-    }
-    None
+    crate::model_paths::native_model(models_dir, "face_deoil", "face_deoil.onnx")
 }
 
 /// Resolve the pinned 142-point binary alignment template (`142 * 8 = 1136` bytes).
 pub fn template_path(models_dir: &Path) -> Option<PathBuf> {
-    let organized = models_dir.join("retouch/face_deoil.template.bin");
-    if organized.is_file() {
-        return Some(organized);
-    }
-    let flat = models_dir.join("face_deoil.template.bin");
-    flat.is_file().then_some(flat)
+    crate::model_paths::native_file(models_dir, "face_deoil.template.bin")
 }
 
 /// True iff both the pinned 142-point QYG template and a QYG ONNX artifact are installed.
 pub fn is_installed(models_dir: &Path) -> bool {
-    template_path(models_dir).is_some() && model_path(models_dir).is_some()
+    installed_files(models_dir).is_some()
+}
+
+pub fn installed_files(models_dir: &Path) -> Option<[PathBuf; 2]> {
+    Some([model_path(models_dir)?, template_path(models_dir)?])
 }
 
 /// Unload the cached QYG V2.1 ORT session to reclaim CUDA/host memory when idle.

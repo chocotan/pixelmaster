@@ -203,15 +203,29 @@ impl RenderBackend for WgpuBackend {
         &self,
         plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,
     ) -> Result<std::sync::Arc<[f32]>> {
-        self.publish_face_surgery(plan)
+        self.publish_face_surgery(plan, &Default::default())
+    }
+    fn set_face_surgery_plan_with_regions(
+        &self,
+        plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,
+        regions: &pm_render_contract::geometry::SubjectRegions,
+    ) -> Result<std::sync::Arc<[f32]>> {
+        self.publish_face_surgery(plan, regions)
     }
     fn set_warp_field(&self, w: u32, h: u32, xy: &[f32]) -> Result<()> {
-        self.publish_warp(pm_render_contract::geometry::WarpFieldView {
+        self.set_dense_warp(pm_render_contract::geometry::WarpFieldView {
             size: [w, h], xy, sampling: Default::default(),
         })
     }
     fn set_dense_warp(&self, field: pm_render_contract::geometry::WarpFieldView<'_>) -> Result<()> {
-        self.publish_warp(field)
+        self.publish_warp(field, &Default::default())
+    }
+    fn set_dense_warp_with_regions(
+        &self,
+        field: pm_render_contract::geometry::WarpFieldView<'_>,
+        regions: &pm_render_contract::geometry::SubjectRegions,
+    ) -> Result<()> {
+        self.publish_warp(field, regions)
     }
     fn set_optical_lut(
         &self,
@@ -289,6 +303,19 @@ impl RenderBackend for WgpuBackend {
         c: Option<crate::crop::CropSettings>,
     ) -> Result<Option<Vec<u8>>> {
         self.publish_custom_document(d, s, c)
+    }
+    fn publish_custom_masks(
+        &self,
+        source: (u64, u64),
+        document: pm_render_contract::CustomMaskDocument,
+        _crop: Option<crate::crop::CropSettings>,
+        packed_planes: Option<&[u8]>,
+        verify: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        // Rasterization is source-aligned. Only a diagnostic overlay uses a crop transform.
+        let state = self.state()?;
+        ensure!(state.source.is_some(), "custom mask requires a loaded source");
+        self.engine.publish_custom_masks(source, document, packed_planes, verify)
     }
     fn repair_state(&self) -> Result<(u64, u64, u64)> {
         self.repair_call(|e| e.repair_state())

@@ -101,7 +101,7 @@ pub struct DiagnosticReport {
 #[derive(Default)]
 struct DiagnosticsStore {
     gpu: GpuDiagnosticInfo,
-    ort_ep_observed: Option<String>,
+    last_viewport_providers: Vec<&'static str>,
     timings: VecDeque<StageTimingEntry>,
     errors: VecDeque<ErrorCodeEntry>,
 }
@@ -199,18 +199,37 @@ pub fn record_gpu_adapter(adapter: &wgpu::Adapter) {
     };
 }
 
-/// Record a whitelisted ORT execution provider label (e.g. `CUDAExecutionProvider` or `CPUExecutionProvider`).
-#[allow(dead_code)]
-pub fn record_ort_ep(ep: &str) {
-    let normalized = match ep {
-        s if s.contains("CUDA") || s.eq_ignore_ascii_case("cuda") => "CUDAExecutionProvider",
-        s if s.contains("CoreML") || s.eq_ignore_ascii_case("coreml") => "CoreMLExecutionProvider",
-        s if s.contains("DirectML") || s.eq_ignore_ascii_case("dml") => "DmlExecutionProvider",
-        s if s.contains("CPU") || s.eq_ignore_ascii_case("cpu") => "CPUExecutionProvider",
-        _ => "UnknownExecutionProvider",
-    };
-    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-    guard.ort_ep_observed = Some(normalized.to_owned());
+fn provider_label(name: &str) -> Option<&'static str> {
+    match name {
+        "CUDA" | "Cuda" | "cuda" | "CUDAExecutionProvider" => Some("CUDAExecutionProvider"),
+        "CPU" | "Cpu" | "cpu" | "CPUExecutionProvider" => Some("CPUExecutionProvider"),
+        "CoreML" | "CoreMl" | "coreml" | "CoreMLExecutionProvider" => Some("CoreMLExecutionProvider"),
+        "DirectML" | "DirectMl" | "dml" | "DmlExecutionProvider" => Some("DmlExecutionProvider"),
+        _ => None,
+    }
+}
+
+/// Cached frames and platform preferences cannot establish which provider ran.
+/// Keep only the last viewport's observed provider names, never raw stage details.
+pub fn record_viewport_providers(contract: &pm_sdk::ExecutionContract) {
+    let mut providers = Vec::new();
+    for stage in &contract.stage_providers {
+        let ran_ort = stage.cache_outcome == "miss_computed"
+            && matches!(stage.hit_miss_reason.as_str(), "ort_executed" | "transient_cpu_fallback");
+        let ran_raw = stage.stage_id == "RawNindDenoise" && stage.cache_outcome == "miss";
+        if !ran_ort && !ran_raw {
+            continue;
+        }
+        for provider in stage.execution_provider.split('+').filter_map(provider_label) {
+            if !providers.contains(&provider) {
+                providers.push(provider);
+            }
+        }
+    }
+    if !providers.is_empty() {
+        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_viewport_providers = providers;
+    }
 }
 
 /// Record a sanitized numeric stage timing (zero paths, zero filenames).
@@ -295,24 +314,24 @@ fn availability_code(state: &Availability) -> &'static str {
     }
 }
 
-fn detect_ort_ep_summary(observed: Option<&str>, ort_lib_present: bool) -> String {
-    if let Some(ep) = observed {
-        return ep.to_owned();
+fn ort_ep_summary(observed: &[&str], ort_lib_present: bool) -> String {
+    if !observed.is_empty() {
+        return format!("{} (last viewport with reported inference)", observed.join(" + "));
     }
     if std::env::var("PM_AI_CPU").is_ok_and(|v| v.trim() == "1") {
-        return "CPUExecutionProvider (PM_AI_CPU=1)".into();
+        return "Not observed (CPUExecutionProvider requested by PM_AI_CPU=1)".into();
     }
-    if ort_lib_present {
-        if cfg!(target_os = "macos") {
-            "CoreMLExecutionProvider / CPUExecutionProvider".into()
-        } else if cfg!(target_os = "windows") {
-            "CUDAExecutionProvider / DmlExecutionProvider / CPUExecutionProvider".into()
-        } else {
-            "CUDAExecutionProvider / CPUExecutionProvider".into()
-        }
+    if !ort_lib_present {
+        return "Not observed (no configured ORT library found)".into();
+    }
+    let candidates = if cfg!(target_os = "macos") {
+        "CoreMLExecutionProvider / CPUExecutionProvider"
+    } else if cfg!(target_os = "windows") {
+        "CUDAExecutionProvider / DmlExecutionProvider / CPUExecutionProvider"
     } else {
-        "CPUExecutionProvider (default)".into()
-    }
+        "CUDAExecutionProvider / CPUExecutionProvider"
+    };
+    format!("Not observed (platform candidates include {candidates})")
 }
 
 /// Capture a fresh whitelist-sanitized diagnostic snapshot.
@@ -338,13 +357,13 @@ pub fn capture_report() -> DiagnosticReport {
         let guard = store().lock().unwrap_or_else(|e| e.into_inner());
         (
             guard.gpu.clone(),
-            guard.ort_ep_observed.clone(),
+            guard.last_viewport_providers.clone(),
             guard.timings.iter().cloned().collect(),
             guard.errors.iter().cloned().collect(),
         )
     };
 
-    let ort_ep = detect_ort_ep_summary(ort_observed.as_deref(), ort_library_present);
+    let ort_ep = ort_ep_summary(&ort_observed, ort_library_present);
 
     DiagnosticReport {
         schema: DIAGNOSTICS_SCHEMA,

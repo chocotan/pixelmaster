@@ -1,5 +1,6 @@
 //! Linear-light L3 color transfer over cached L2 retouch frames + neutral-gray micro-texture restore.
 use super::*;
+use pm_render_contract::gpu_abi::retouch_constants as transfer;
 
 static SRGB_TO_LIN: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|i| {
@@ -72,7 +73,9 @@ pub(super) fn transfer_l3_after_l2_slices(
         base_rgba.len() == l2_rgba.len() && live_l3.rgba.len() == out_w * out_h * 4,
         "L1/L2/L3 buffer size mismatch"
     );
-    const EPS: f32 = 0.004;
+    const EPS: f32 = transfer::TRANSFER_L3_EPS;
+    const MAX_RATIO: f32 = transfer::TRANSFER_L3_MAX_RATIO;
+    const MIN_EDGE: usize = transfer::TRANSFER_L3_MIN_CLEAN_NB_EDGE as usize;
     const RING_OFFSETS: [(isize, isize); 16] = [
         (-8, 0), (8, 0), (0, -8), (0, 8),
         (-6, -6), (6, -6), (-6, 6), (6, 6),
@@ -82,7 +85,7 @@ pub(super) fn transfer_l3_after_l2_slices(
     let srgb_to_lin = &*SRGB_TO_LIN;
     let base_stride = base_w * 4;
     let out_stride = out_w * 4;
-    let use_clean_nb = !fast_interactive && out_w >= 8 && out_h >= 8;
+    let use_clean_nb = !fast_interactive && out_w >= MIN_EDGE && out_h >= MIN_EDGE;
     let l3_src = if use_clean_nb {
         live_l3.rgba.clone()
     } else {
@@ -120,21 +123,22 @@ pub(super) fn transfer_l3_after_l2_slices(
                 let l3g = srgb_to_lin[g3 as usize];
                 let l3b = srgb_to_lin[b3 as usize];
 
-                let mut mr = ((l3r + EPS) / (l1r + EPS)).min(16.0);
-                let mut mg = ((l3g + EPS) / (l1g + EPS)).min(16.0);
-                let mut mb = ((l3b + EPS) / (l1b + EPS)).min(16.0);
+                let mut mr = ((l3r + EPS) / (l1r + EPS)).min(MAX_RATIO);
+                let mut mg = ((l3g + EPS) / (l1g + EPS)).min(MAX_RATIO);
+                let mut mb = ((l3b + EPS) / (l1b + EPS)).min(MAX_RATIO);
 
                 if use_clean_nb {
                     let l2_diff = ((r2 as i32 - r1 as i32).abs())
                         .max((g2 as i32 - g1 as i32).abs())
                         .max((b2 as i32 - b1 as i32).abs()) as f32
                         * (1.0 / 255.0);
-                    if l2_diff > 0.025 {
+                    if l2_diff > transfer::TRANSFER_L3_L2_DIFF_THRESHOLD {
                         let center_l3_mag = (l3r - l1r)
                             .abs()
                             .max((l3g - l1g).abs())
                             .max((l3b - l1b).abs());
-                        let is_double_lift = mr.max(mg).max(mb) > 2.8 && l2_diff > 0.15;
+                        let is_double_lift = mr.max(mg).max(mb) > transfer::TRANSFER_L3_DOUBLE_LIFT_RATIO
+                            && l2_diff > transfer::TRANSFER_L3_DOUBLE_LIFT_DIFF;
                         let mr_sum = (mr + mg + mb).max(EPS);
                         let (mr_nr, mr_ng, mr_nb) = (mr / mr_sum, mg / mr_sum, mb / mr_sum);
                         let mut w_sum = 0.0f32;
@@ -160,7 +164,9 @@ pub(super) fn transfer_l3_after_l2_slices(
                                 .abs()
                                 .max((nl3g - nl1g).abs())
                                 .max((nl3b - nl1b).abs());
-                            if center_l3_mag > 0.015 && nb_l3_mag < 0.004 {
+                            if center_l3_mag > transfer::TRANSFER_L3_CENTER_CHANGE_MIN
+                                && nb_l3_mag < transfer::TRANSFER_L3_NEIGHBOR_CHANGE_MIN
+                            {
                                 continue;
                             }
                             let (nr2, ng2, nb2) =
@@ -175,9 +181,9 @@ pub(super) fn transfer_l3_after_l2_slices(
                                 + (nb2 as i32 - b2 as i32).abs())
                                 as f32
                                 * (1.0 / (3.0 * 255.0));
-                            let nb_mr = ((nl3r + EPS) / (nl1r + EPS)).min(16.0);
-                            let nb_mg = ((nl3g + EPS) / (nl1g + EPS)).min(16.0);
-                            let nb_mb = ((nl3b + EPS) / (nl1b + EPS)).min(16.0);
+                            let nb_mr = ((nl3r + EPS) / (nl1r + EPS)).min(MAX_RATIO);
+                            let nb_mg = ((nl3g + EPS) / (nl1g + EPS)).min(MAX_RATIO);
+                            let nb_mb = ((nl3b + EPS) / (nl1b + EPS)).min(MAX_RATIO);
                             let mr_diff = if is_double_lift {
                                 let ns = (nb_mr + nb_mg + nb_mb).max(EPS);
                                 (nb_mr / ns - mr_nr).abs()
@@ -186,20 +192,23 @@ pub(super) fn transfer_l3_after_l2_slices(
                             } else {
                                 (nb_mr - mr).abs() + (nb_mg - mg).abs() + (nb_mb - mb).abs()
                             };
-                            let w = (-nb_change * 32.0 - nb_col_dist * 12.0).exp()
-                                * (-mr_diff * 2.5).exp();
-                            if w > 1e-3 {
+                            let w = (-nb_change * transfer::TRANSFER_L3_NB_CHANGE_DECAY
+                                - nb_col_dist * transfer::TRANSFER_L3_NB_COLOR_DECAY).exp()
+                                * (-mr_diff * transfer::TRANSFER_L3_NB_RATIO_DECAY).exp();
+                            if w > transfer::TRANSFER_L3_NB_WEIGHT_EPS {
                                 sum_mr += w * nb_mr;
                                 sum_mg += w * nb_mg;
                                 sum_mb += w * nb_mb;
                                 w_sum += w;
                             }
                         }
-                        if w_sum > 0.15 {
+                        if w_sum > transfer::TRANSFER_L3_NB_WEIGHT_SUM_MIN {
                             let inv_w = 1.0 / w_sum;
-                            let t = ((l2_diff - 0.025) / 0.060).clamp(0.0, 1.0);
+                            let t = ((l2_diff - transfer::TRANSFER_L3_L2_DIFF_THRESHOLD)
+                                / transfer::TRANSFER_L3_DIFF_SMOOTH_SPAN).clamp(0.0, 1.0);
                             let smooth = t * t * (3.0 - 2.0 * t);
-                            let conf = ((w_sum - 0.15) / 1.35).clamp(0.0, 1.0);
+                            let conf = ((w_sum - transfer::TRANSFER_L3_NB_WEIGHT_SUM_MIN)
+                                / transfer::TRANSFER_L3_NB_WEIGHT_SUM_SPAN).clamp(0.0, 1.0);
                             let blend = smooth * conf;
                             mr += (sum_mr * inv_w - mr) * blend;
                             mg += (sum_mg * inv_w - mg) * blend;
@@ -214,8 +223,8 @@ pub(super) fn transfer_l3_after_l2_slices(
 
                 let c1 = l1r.max(l1g).max(l1b) - l1r.min(l1g).min(l1b);
                 let c3 = l3r.max(l3g).max(l3b) - l3r.min(l3g).min(l3b);
-                if c1 > 0.004 && c3 < c1 * 0.25 {
-                    let sat_ratio = (c3 / (c1 * 0.25)).clamp(0.0, 1.0);
+                if c1 > EPS && c3 < c1 * transfer::TRANSFER_L3_DESAT_FRAC {
+                    let sat_ratio = (c3 / (c1 * transfer::TRANSFER_L3_DESAT_FRAC)).clamp(0.0, 1.0);
                     let y_out = 0.2126 * or + 0.7152 * og + 0.0722 * ob;
                     or = y_out + (or - y_out) * sat_ratio;
                     og = y_out + (og - y_out) * sat_ratio;

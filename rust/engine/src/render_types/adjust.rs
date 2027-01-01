@@ -1,3 +1,5 @@
+mod clothes;
+
 use super::*;
 use pm_render_contract::{FaceEdit, SkinTextureOverrides, SkinTextureValues, SkinTexturePreset};
 use crate::{crop, point_color};
@@ -35,20 +37,6 @@ impl AdjustParams {
     /// Role inputs used when binding per-person masks and retouch stages.
     pub fn role_selection(&self) -> (bool, u8, [u8; 16]) {
         (self.role_beauty_enabled > 0.5, self.active_role_filter, self.face_role_overrides)
-    }
-
-    /// Normalized [coarse, detail] per region; old child-only edits remain active.
-    pub fn clothes_bands(&self) -> [[f32; 2]; 2] {
-        if let Some(v) = self.retouch_clothes_v2 {
-            let [t, tc, td, b, bc, bd] = v.map(|x| x / 100.0);
-            return [[t * tc, t * td], [b * bc, b * bd]];
-        }
-        let region = |c: f32, d: f32| [
-            ((self.retouch_clothes_coarse + c) / 100.0_f32).clamp(0.0, 1.0),
-            ((self.retouch_clothes_detail + d) / 100.0_f32).clamp(0.0, 1.0),
-        ];
-        [region(self.retouch_clothes_top_coarse, self.retouch_clothes_top_detail),
-         region(self.retouch_clothes_bottom_coarse, self.retouch_clothes_bottom_detail)]
     }
 
     /// Includes the revision itself so v1 readers can reject even a marker-only request.
@@ -150,9 +138,8 @@ impl AdjustParams {
         if self.skin_texture_values() != SkinTextureValues::default()
             || self.skin_texture_overrides.iter().any(Option::is_some)
         {
-            anyhow::ensure!(self.active_face.fract() == 0. &&
-                (-1.0..pm_render_contract::semantics::PERSON_SLOTS as f32).contains(&self.active_face),
-                "activeFace must be -1 or a valid face index");
+            pm_render_contract::semantics::ActiveFace::try_from(self.active_face)
+                .map_err(anyhow::Error::msg)?;
         }
         pm_render_contract::validate_skin_texture_overrides(&self.skin_texture_overrides)
             .map_err(anyhow::Error::msg)

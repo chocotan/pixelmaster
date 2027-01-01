@@ -37,26 +37,21 @@ struct CachedSession {
 
 static SESSION: Mutex<Option<CachedSession>> = Mutex::new(None);
 
-fn resolve_file(models_dir: &Path, filename: &str) -> Option<PathBuf> {
-    let organized = models_dir.join("retouch").join(filename);
-    if organized.is_file() {
-        return Some(organized);
-    }
-    let flat = models_dir.join(filename);
-    flat.is_file().then_some(flat)
-}
-
 pub fn model_path(models_dir: &Path) -> Option<PathBuf> {
-    resolve_file(models_dir, "face_wrinkles.onnx")
+    crate::model_paths::native_model(models_dir, "face_wrinkles", "face_wrinkles.onnx")
 }
 
 pub fn template_path(models_dir: &Path) -> Option<PathBuf> {
-    resolve_file(models_dir, "face_wrinkles.template.bin")
-        .or_else(|| resolve_file(models_dir, "eye_dark_circles.template.bin"))
+    crate::model_paths::native_file(models_dir, "face_wrinkles.template.bin")
+        .or_else(|| crate::model_paths::native_file(models_dir, "eye_dark_circles.template.bin"))
+}
+
+pub fn installed_files(models_dir: &Path) -> Option<[PathBuf; 2]> {
+    Some([model_path(models_dir)?, template_path(models_dir)?])
 }
 
 pub fn is_installed(models_dir: &Path) -> bool {
-    model_path(models_dir).is_some() && template_path(models_dir).is_some()
+    installed_files(models_dir).is_some()
 }
 
 pub fn provider_label() -> &'static str {

@@ -3,7 +3,7 @@
 //! GPU-only DCP evaluation, and exact `RawHostBudget` accounting.
 use super::*;
 use crate::aux::raw_denoise::{image::ReplayWorkspace, PreparedRaw, RawJobKey};
-use crate::passes::s0_source_pyramid::{average, downsample, SourceUpload, MAX_PROXY_DIMENSION};
+use crate::passes::s0_source_pyramid::{downsample, Rows, SourceUpload, MAX_PROXY_DIMENSION};
 use std::sync::Mutex;
 
 /// Immutable proxy mip pyramids for `original` and post-DCP `cleaned`, plus the exact
@@ -570,47 +570,4 @@ fn read_f32_window(reader: &mut dyn SourceReader, w: SourceWindow) -> Result<Vec
         "RAW lazy reader changed or nonfinite"
     );
     Ok(values)
-}
-
-struct Rows {
-    pending: Option<Vec<[f32; 4]>>,
-    child: Option<Box<Rows>>,
-}
-impl Rows {
-    fn new(level: u32) -> Self {
-        Self {
-            pending: None,
-            child: (level > 0).then(|| Box::new(Self::new(level - 1))),
-        }
-    }
-    fn push(&mut self, row: Vec<[f32; 4]>, out: &mut Vec<[f32; 4]>) -> Result<()> {
-        if self.child.is_none() {
-            out.extend(row);
-            return Ok(());
-        }
-        if let Some(top) = self.pending.take() {
-            self.pair(&top, &row, out)
-        } else {
-            self.pending = Some(row);
-            Ok(())
-        }
-    }
-    fn pair(&mut self, top: &[[f32; 4]], bottom: &[[f32; 4]], out: &mut Vec<[f32; 4]>) -> Result<()> {
-        let mut row = Vec::new();
-        row.try_reserve_exact(top.len().div_ceil(2))?;
-        for x in (0..top.len()).step_by(2) {
-            let next = (x + 1).min(top.len() - 1);
-            row.push(average([top[x], top[next], bottom[x], bottom[next]]));
-        }
-        self.child.as_mut().unwrap().push(row, out)
-    }
-    fn finish(&mut self, out: &mut Vec<[f32; 4]>) -> Result<()> {
-        if let Some(top) = self.pending.take() {
-            self.pair(&top, &top, out)?;
-        }
-        if let Some(child) = &mut self.child {
-            child.finish(out)?;
-        }
-        Ok(())
-    }
 }

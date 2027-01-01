@@ -95,7 +95,7 @@ impl AiRemove {
         }
         if !ui.is_enabled()
             || self.editing_text
-            || editing_text(ui)
+            || crate::widgets::editing_text(ui.ctx())
             || ui.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
         {
             return None;
@@ -726,9 +726,4 @@ impl AiRemove {
 enum BrushKind {
     Mask { target: MaskTarget, add: bool },
     EraseBack,
-}
-
-fn editing_text(ui: &egui::Ui) -> bool {
-    ui.memory(|m| m.focused())
-        .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some())
 }

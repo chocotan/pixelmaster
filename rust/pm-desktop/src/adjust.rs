@@ -1,5 +1,4 @@
-use std::sync::Arc;
-
+use crate::canvas::HistogramBins;
 use egui::{self, pos2, vec2, Align2, FontId, Id, Rect, Ui, UiBuilder};
 use pm_engine::{
     native_wb_tables::native_wb_matrix, point_color::PointColor, project::PhotoEntry,
@@ -27,7 +26,6 @@ pub(crate) use widgets::{
 };
 
 const COLOR_PICK_TARGET_ID: &str = "pm-color-pick-target";
-const LIVE_HISTOGRAM_BINS_ID: &str = "pm-live-histogram-bins";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ColorPickTarget {
@@ -44,11 +42,6 @@ pub(crate) fn color_pick_target(ctx: &egui::Context) -> ColorPickTarget {
 
 pub(crate) fn set_color_pick_target(ctx: &egui::Context, target: ColorPickTarget) {
     ctx.data_mut(|d| d.insert_temp(Id::new(COLOR_PICK_TARGET_ID), target));
-}
-
-#[allow(dead_code)]
-pub(crate) fn publish_live_histogram_bins(ctx: &egui::Context, bins: Arc<[[u32; 256]; 4]>) {
-    ctx.data_mut(|d| d.insert_temp(Id::new(LIVE_HISTOGRAM_BINS_ID), bins));
 }
 
 fn uses_kelvin_wb(p: &AdjustParams, info: &LoadedPhotoInfo) -> bool {
@@ -377,9 +370,13 @@ fn calibration_modified_count(p: &AdjustParams) -> usize {
         + usize::from(p.calibration_version != 0)
 }
 
+pub(crate) fn is_raw_for_edit(photo: &PhotoEntry, info: Option<&LoadedPhotoInfo>) -> bool {
+    info.map_or_else(|| pm_engine::decode::is_raw_path(&photo.path), |i| i.is_raw)
+}
+
 pub(crate) fn is_modified(photo: &PhotoEntry, info: Option<&LoadedPhotoInfo>) -> bool {
-    let is_raw = info.is_some_and(|i| i.is_raw);
-    let raw_noise = if is_raw { 25. } else { 0. };
+    let is_raw = is_raw_for_edit(photo, info);
+    let raw_noise = pm_engine::project::default_color_noise(is_raw);
     let p = &photo.params;
     profile_modified_count(photo, is_raw)
         + film::film_modified_count(photo)
@@ -400,24 +397,12 @@ pub(crate) fn is_modified(photo: &PhotoEntry, info: Option<&LoadedPhotoInfo>) ->
         > 0
 }
 
-pub fn panel(
-    ui: &mut Ui,
-    photo: &mut PhotoEntry,
-    info: &LoadedPhotoInfo,
-    picking: &mut bool,
-) -> bool {
-    let cached_hist = ui
-        .ctx()
-        .data(|d| d.get_temp::<Arc<[[u32; 256]; 4]>>(Id::new(LIVE_HISTOGRAM_BINS_ID)));
-    panel_with_histogram(ui, photo, info, picking, cached_hist.as_deref())
-}
-
 pub fn panel_with_histogram(
     ui: &mut Ui,
     photo: &mut PhotoEntry,
     info: &LoadedPhotoInfo,
     picking: &mut bool,
-    histogram: Option<&[[u32; 256]; 4]>,
+    histogram: Option<&HistogramBins>,
 ) -> bool {
     let mut changed = false;
     let ctx = ui.ctx().clone();
@@ -1215,7 +1200,7 @@ fn effects(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo, picking:
     let mut changed = false;
     let ctx = ui.ctx().clone();
     let en = crate::i18n::is_en();
-    let raw_noise = if info.is_raw { 25. } else { 0. };
+    let raw_noise = pm_engine::project::default_color_noise(info.is_raw);
 
     // 7. 细节
     let detail_count = detail_modified_count(&photo.params, raw_noise);
@@ -1529,6 +1514,16 @@ pub(super) fn toggle(ui: &mut Ui, label: &str, value: &mut f32) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+fn panel(
+    ui: &mut Ui,
+    photo: &mut PhotoEntry,
+    info: &LoadedPhotoInfo,
+    picking: &mut bool,
+) -> bool {
+    panel_with_histogram(ui, photo, info, picking, None)
 }
 
 #[cfg(test)]

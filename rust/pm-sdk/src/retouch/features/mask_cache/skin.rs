@@ -2,6 +2,7 @@
 use super::MaskRequest;
 use crate::retouch::dsp::dilate_blur_2d;
 use crate::retouch::features::{
+    bounds::BoundsClass,
     occlusion::{glasses_guard, hand_guard_with_margin, GLASSES_CUTOFF, HAND_CUTOFF},
     rois::SemanticPoint,
     MaskMode,
@@ -61,7 +62,7 @@ pub(super) fn sample(request: MaskRequest<'_>) -> Result<SkinChannels> {
     if !guard_accessories && roi.mode != MaskMode::BlemishVisibleEyeSafe {
         return standard();
     }
-    let [l, t, r, b] = context.raw_bounds[roi.slot][1];
+    let [l, t, r, b] = context.owner_bounds[roi.slot].rect(BoundsClass::FaceSkin).edges();
     if r <= l || b <= t {
         return standard();
     }

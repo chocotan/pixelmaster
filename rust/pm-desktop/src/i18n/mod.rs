@@ -115,7 +115,6 @@ pub fn tr_str(s: &str) -> Cow<'_, str> {
 }
 
 /// Convenience helper for selecting between Chinese and English slices.
-#[allow(dead_code)]
 #[inline]
 pub fn pick<'a>(zh: &'a str, en: &'a str) -> &'a str {
     if is_en() { en } else { zh }

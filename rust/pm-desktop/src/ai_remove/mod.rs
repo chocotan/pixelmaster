@@ -60,8 +60,6 @@ pub enum PanelEvent {
     Reprocess,
     ClearSelection,
     ClearPasserbyBrush,
-    UndoMask,
-    RedoMask,
 }
 
 pub struct SubmitSpec {
@@ -761,7 +759,6 @@ impl AiRemove {
     }
 
     /// Context-free mask undo entry point for `Desktop::history` (`Ctrl+Z` / top bar).
-    #[allow(dead_code)]
     pub fn queue_mask_undo(&mut self) -> bool {
         let Some(spec) = self.undo_mask_edit() else {
             return false;
@@ -773,7 +770,6 @@ impl AiRemove {
     }
 
     /// Context-free mask redo entry point for `Desktop::history` (`Ctrl+Shift+Z` / `Ctrl+Y`).
-    #[allow(dead_code)]
     pub fn queue_mask_redo(&mut self) -> bool {
         let Some(spec) = self.redo_mask_edit() else {
             return false;

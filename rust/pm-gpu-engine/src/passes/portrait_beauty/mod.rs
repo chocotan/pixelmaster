@@ -44,6 +44,18 @@ pub struct BeautyInputs<'a> {
     pub tile_origin: [u32; 2],
 }
 impl BeautyInputs<'_> {
+    /// Keep the original field order and coverage encoding. Nodes with extra
+    /// inputs can append their revisions before computing the fingerprint.
+    fn mask_geometry_key(&self) -> impl std::hash::Hash {
+        (
+            self.mask_revision,
+            self.geometry_revision,
+            self.canvas,
+            self.tile_origin,
+            self.coverage as u8,
+        )
+    }
+
     fn validate(&self, width: u32, height: u32) -> Result<()> {
         ensure!(self.canvas==[width,height]&&self.tile_origin==[0,0],"S3 portrait passes require a full canvas; explicit tile ROI/halo scheduling is not yet integrated");
         ensure!(

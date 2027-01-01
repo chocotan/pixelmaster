@@ -1,6 +1,7 @@
 use super::{pro_grading, record_key, targets, widgets::*, AI_RECORDS};
 use crate::{
     adjust,
+    canvas::HistogramBins,
     i18n::{is_en, tr, tr_str},
 };
 use egui::{vec2, Rect, Ui};
@@ -72,7 +73,7 @@ pub(super) fn has_adjustments(photo: &PhotoEntry, record: usize) -> bool {
 
 pub(super) fn active(photo: &PhotoEntry, record: usize) -> bool {
     if record < AI_RECORDS {
-        has_adjustments(photo, record)
+        pm_engine::project::local_record(record_key(record)).is_some() && has_adjustments(photo, record)
     } else {
         photo.local_masks.get(record_key(record)).is_some() || has_adjustments(photo, record)
     }
@@ -92,11 +93,8 @@ pub(super) fn clear(photo: &mut PhotoEntry, record: usize) {
     photo.params.lt_curve_active[record] = 0;
     photo.local_curves.remove(&(record as u8));
     photo.set_local_pro_grading_for(record as u8, Default::default());
-    if record < AI_RECORDS {
-        if let Some(map) = photo.local_masks.as_object_mut() {
-            map.remove(record_key(record));
-        }
-    }
+    // Resetting the banks must not delete names, templates or unknown record
+    // fields. Explicit removal deletes the record in apply_edit.
 }
 
 pub(super) fn duplicate(photo: &mut PhotoEntry, src: usize, dst: usize) {
@@ -184,6 +182,7 @@ pub(super) fn panel(
     record: usize,
     open: &mut [bool; 7],
     axis: &mut usize,
+    histogram: Option<&HistogramBins>,
 ) -> bool {
     let palette = Palette::get(ui.ctx());
     let key = record as u8;
@@ -380,7 +379,7 @@ pub(super) fn panel(
                             Some(bank) => bank,
                             None => new_bank.insert(std::array::from_fn(|_| IDENTITY.to_vec())),
                         };
-                        if adjust::curves(ui, bank) {
+                        if adjust::curves(ui, bank, histogram) {
                             if bank.iter().all(|curve| curve.as_slice() == IDENTITY) {
                                 photo.local_curves.remove(&key);
                                 p.lt_curve_active[record] = 0;

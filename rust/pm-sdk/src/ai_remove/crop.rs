@@ -2,7 +2,7 @@
 //! for AI Object & Passerby Removal.
 
 use image::GrayImage;
-use pm_ai::passerby::PersonDetection;
+use pm_ai::passerby::{covers_face_center, PersonDetection};
 
 const OVERLAY_MAX_EDGE: u32 = 768;
 const BRUSH_RADIUS_NORM_MIN: f32 = 0.0015;
@@ -222,11 +222,7 @@ pub(super) fn build_person_detections_from_norm_faces(
                 (p.bbox[2] / w).clamp(0.0, 1.0),
                 (p.bbox[3] / h).clamp(0.0, 1.0),
             ];
-            let has_face = norm_faces.iter().any(|(fb, _)| {
-                let fcx = 0.5 * (fb[0] + fb[2]);
-                let fcy = 0.5 * (fb[1] + fb[3]);
-                fcx >= bx[0] && fcx <= bx[2] && fcy >= bx[1] && fcy <= bx[3]
-            });
+            let has_face = norm_faces.iter().any(|(fb, _)| covers_face_center(bx, *fb));
             if !has_face && p.score < pm_ai::person_detector::REMOVAL_THRESHOLD {
                 return None;
             }
@@ -239,17 +235,10 @@ pub(super) fn build_person_detections_from_norm_faces(
         .collect();
 
     for &(fb, score) in norm_faces {
-        let fcx = 0.5 * (fb[0] + fb[2]);
-        let fcy = 0.5 * (fb[1] + fb[3]);
-        if !(0.0..=1.0).contains(&fcx) || !(0.0..=1.0).contains(&fcy) {
+        if !covers_face_center([0.0, 0.0, 1.0, 1.0], fb) {
             continue;
         }
-        let covered = detections.iter().any(|d| {
-            fcx >= d.bbox_norm[0]
-                && fcx <= d.bbox_norm[2]
-                && fcy >= d.bbox_norm[1]
-                && fcy <= d.bbox_norm[3]
-        });
+        let covered = detections.iter().any(|d| covers_face_center(d.bbox_norm, fb));
         if !covered {
             let fw = (fb[2] - fb[0]).abs();
             let fh = (fb[3] - fb[1]).abs();

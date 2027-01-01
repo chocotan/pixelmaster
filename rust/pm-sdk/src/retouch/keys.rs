@@ -241,6 +241,11 @@ pub(super) fn feature_delta_key_sub(
     }
 }
 
+/// Cache precision for normalized texture retention, shared by CPU, GPU and drag replay.
+pub(super) fn keep_texture_key(unit_strength: f32) -> u32 {
+    (unit_strength.clamp(0.0, 1.0) * 1000.0).round() as u32
+}
+
 pub(super) fn compose_sub_key(sub: SparseSubParams) -> [u32; 24] {
     let mut key = sub.cache_key();
     key[0] = sub.wocan_keep.clamp(0.0, 1.0).to_bits();

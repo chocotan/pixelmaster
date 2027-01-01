@@ -1,5 +1,6 @@
 //! Native QYG V2.1 (`rgb_skin [1,4,640,512] -> signed_residual [1,3,640,512]`) 142-pt aligned de-oil.
 //! Requires the matching `face_deoil.onnx` and `face_deoil.template.bin` pair.
+use super::affine::Similarity;
 use super::occlusion::{hand_guard, GLASSES_SUPPORT, HAND_CUTOFF};
 use super::*;
 use anyhow::ensure;
@@ -34,155 +35,75 @@ fn load_template(dir: &Path) -> Result<Points142> {
     Ok(pts)
 }
 
-#[derive(Clone, Copy)]
-struct Fit142 {
-    a: f64,
-    b: f64,
-    y_sign: f64,
-    tx: f64,
-    ty: f64,
+fn fit_landmarks(src: &Points142, dst: &Points142, y_sign: f64) -> Result<Similarity> {
+    let fit = Similarity::fit_non_collinear(src, dst, y_sign)
+        .context("QYG V2.1 degenerate 142 landmarks")?;
+    let det = fit.scale_squared();
+    ensure!(det.is_finite() && det > 1e-12, "QYG V2.1 singular similarity");
+    Ok(fit)
 }
 
-impl Fit142 {
-    fn new(src: &Points142, dst: &Points142, y_sign: f64) -> Result<Self> {
-        let mean = |p: &Points142, c: usize| p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 142.0;
-        let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
-        let (mut xx, mut yy, mut xy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (f64::from(s[0]) - sx, y_sign * (f64::from(s[1]) - sy));
-            let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
-            xx += x * x;
-            yy += y * y;
-            xy += x * y;
-            dot += x * u + y * v;
-            cross += x * v - y * u;
-        }
-        ensure!(
-            xx * yy - xy * xy > 1e-8,
-            "QYG V2.1 degenerate 142 landmarks"
-        );
-        let (a, b) = (dot / (xx + yy), cross / (xx + yy));
-        let det = a * a + b * b;
-        ensure!(
-            det.is_finite() && det > 1e-12,
-            "QYG V2.1 singular similarity"
-        );
-        Ok(Self {
-            a,
-            b,
-            y_sign,
-            tx: dx - a * sx + b * y_sign * sy,
-            ty: dy - b * sx - a * y_sign * sy,
-        })
+fn projected_roi(fit: Similarity, full: (u32, u32)) -> Result<[u32; 4]> {
+    let inv = fit.inverse();
+    let (mut x0, mut y0, mut x1, mut y1) = (full.0 as i64 - 1, full.1 as i64 - 1, 0_i64, 0_i64);
+    for (cx, cy) in [(0.0, 0.0), (0.0, 1280.0), (1024.0, 0.0), (1024.0, 1280.0)] {
+        let px = (inv.a * cx - inv.b * inv.y_sign * cy + inv.tx).floor() as i64;
+        let py = (inv.b * cx + inv.a * inv.y_sign * cy + inv.ty).floor() as i64;
+        x0 = x0.min(px);
+        y0 = y0.min(py);
+        x1 = x1.max(px + 1);
+        y1 = y1.max(py + 1);
     }
+    let l = x0.clamp(0, full.0 as i64 - 1) as u32;
+    let t = y0.clamp(0, full.1 as i64 - 1) as u32;
+    let r = x1.clamp(0, full.0 as i64 - 1) as u32;
+    let b = y1.clamp(0, full.1 as i64 - 1) as u32;
+    ensure!(r > l && b > t, "QYG V2.1 empty projected ROI");
+    Ok([l, t, r, b])
+}
 
-    fn inverse(self) -> Self {
-        let det = self.a * self.a + self.b * self.b;
-        let (a, b) = (self.a / det, -self.y_sign * self.b / det);
-        Self {
-            a,
-            b,
-            y_sign: self.y_sign,
-            tx: -a * self.tx + b * self.y_sign * self.ty,
-            ty: -b * self.tx - a * self.y_sign * self.ty,
-        }
-    }
-
-    fn roi(self, full: (u32, u32)) -> Result<[u32; 4]> {
-        let inv = self.inverse();
-        let (mut x0, mut y0, mut x1, mut y1) = (full.0 as i64 - 1, full.1 as i64 - 1, 0_i64, 0_i64);
-        for (cx, cy) in [(0.0, 0.0), (0.0, 1280.0), (1024.0, 0.0), (1024.0, 1280.0)] {
-            let px = (inv.a * cx - inv.b * inv.y_sign * cy + inv.tx).floor() as i64;
-            let py = (inv.b * cx + inv.a * inv.y_sign * cy + inv.ty).floor() as i64;
-            x0 = x0.min(px);
-            y0 = y0.min(py);
-            x1 = x1.max(px + 1);
-            y1 = y1.max(py + 1);
-        }
-        let l = x0.clamp(0, full.0 as i64 - 1) as u32;
-        let t = y0.clamp(0, full.1 as i64 - 1) as u32;
-        let r = x1.clamp(0, full.0 as i64 - 1) as u32;
-        let b = y1.clamp(0, full.1 as i64 - 1) as u32;
-        ensure!(r > l && b > t, "QYG V2.1 empty projected ROI");
-        Ok([l, t, r, b])
-    }
-
-    /// Warp `src` (u8, `ch` channels) with forward transform `self` onto `(dw, dh)` (zero border).
-    fn warp_u8(self, src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, ch: usize) -> Vec<u8> {
-        let inv = self.inverse();
-        let fixed = |v: f64| (v * 1024.0).round_ties_even() as i64;
-        let mut out = vec![0u8; dw * dh * ch];
-        out.par_chunks_exact_mut(dw * ch)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let ox = fixed(inv.tx - inv.b * inv.y_sign * y as f64) + 16;
-                let oy = fixed(inv.ty + inv.a * inv.y_sign * y as f64) + 16;
-                for x in 0..dw {
-                    let fx = (ox + fixed(inv.a * x as f64)) >> 5;
-                    let fy = (oy + fixed(inv.b * x as f64)) >> 5;
-                    let (i, j) = (fx >> 5, fy >> 5);
-                    let (u, v) = ((fx & 31) as u32, (fy & 31) as u32);
-                    let dst = &mut row[x * ch..(x + 1) * ch];
-                    let mut acc = [512u32; 3];
-                    for (px, py, w) in [
-                        (i, j, (32 - u) * (32 - v)),
-                        (i + 1, j, u * (32 - v)),
-                        (i, j + 1, (32 - u) * v),
-                        (i + 1, j + 1, u * v),
-                    ] {
-                        if px >= 0 && (px as usize) < sw && py >= 0 && (py as usize) < sh {
-                            let s = (py as usize * sw + px as usize) * ch;
-                            for c in 0..ch {
-                                acc[c] += u32::from(src[s + c]) * w;
-                            }
-                        }
-                    }
-                    for c in 0..ch {
-                        dst[c] = (acc[c] >> 10).min(255) as u8;
+/// Warp `src` (f32, 3 channels) with forward transform `fit` onto `(dw, dh)` (zero border).
+fn warp_f32_rgb(
+    fit: Similarity,
+    src: &[f32],
+    [sw, sh]: [usize; 2],
+    [dw, dh]: [usize; 2],
+) -> Vec<f32> {
+    let inv = fit.inverse();
+    let mut out = vec![0.0_f32; dw * dh * 3];
+    out.par_chunks_exact_mut(dw * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let yf = inv.y_sign * y as f64;
+            for x in 0..dw {
+                let xf = x as f64;
+                let sx = inv.a * xf - inv.b * yf + inv.tx;
+                let sy = inv.b * xf + inv.a * yf + inv.ty;
+                let i = sx.floor() as isize;
+                let j = sy.floor() as isize;
+                let u = (sx - i as f64) as f32;
+                let v = (sy - j as f64) as f32;
+                let mut acc = [0.0_f32; 3];
+                for (px, py, w) in [
+                    (i, j, (1.0 - u) * (1.0 - v)),
+                    (i + 1, j, u * (1.0 - v)),
+                    (i, j + 1, (1.0 - u) * v),
+                    (i + 1, j + 1, u * v),
+                ] {
+                    if px >= 0 && (px as usize) < sw && py >= 0 && (py as usize) < sh {
+                        let s = (py as usize * sw + px as usize) * 3;
+                        acc[0] += src[s] * w;
+                        acc[1] += src[s + 1] * w;
+                        acc[2] += src[s + 2] * w;
                     }
                 }
-            });
-        out
-    }
-
-    /// Warp `src` (f32, 3 channels) with forward transform `self` onto `(dw, dh)` (zero border).
-    fn warp_f32_rgb(self, src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
-        let inv = self.inverse();
-        let mut out = vec![0.0_f32; dw * dh * 3];
-        out.par_chunks_exact_mut(dw * 3)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let yf = inv.y_sign * y as f64;
-                for x in 0..dw {
-                    let xf = x as f64;
-                    let sx = inv.a * xf - inv.b * yf + inv.tx;
-                    let sy = inv.b * xf + inv.a * yf + inv.ty;
-                    let i = sx.floor() as isize;
-                    let j = sy.floor() as isize;
-                    let u = (sx - i as f64) as f32;
-                    let v = (sy - j as f64) as f32;
-                    let mut acc = [0.0_f32; 3];
-                    for (px, py, w) in [
-                        (i, j, (1.0 - u) * (1.0 - v)),
-                        (i + 1, j, u * (1.0 - v)),
-                        (i, j + 1, (1.0 - u) * v),
-                        (i + 1, j + 1, u * v),
-                    ] {
-                        if px >= 0 && (px as usize) < sw && py >= 0 && (py as usize) < sh {
-                            let s = (py as usize * sw + px as usize) * 3;
-                            acc[0] += src[s] * w;
-                            acc[1] += src[s + 1] * w;
-                            acc[2] += src[s + 2] * w;
-                        }
-                    }
-                    let d = x * 3;
-                    row[d] = acc[0];
-                    row[d + 1] = acc[1];
-                    row[d + 2] = acc[2];
-                }
-            });
-        out
-    }
+                let d = x * 3;
+                row[d] = acc[0];
+                row[d + 1] = acc[1];
+                row[d + 2] = acc[2];
+            }
+        });
+    out
 }
 
 fn downsample_2x_u8(src: &[u8], w: usize, h: usize, ch: usize) -> Vec<u8> {
@@ -428,10 +349,10 @@ impl QygV21 {
             if !pts.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
-            let Ok(fit_full) = Fit142::new(&pts, &tpl, y_sign) else {
+            let Ok(fit_full) = fit_landmarks(&pts, &tpl, y_sign) else {
                 continue;
             };
-            let Ok(rect) = fit_full.roi(full) else {
+            let Ok(rect) = projected_roi(fit_full, full) else {
                 continue;
             };
             let (rw, rh) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
@@ -461,14 +382,14 @@ impl QygV21 {
             } else {
                 std::array::from_fn(|i| [tpl[i][0] * 0.5, tpl[i][1] * 0.5])
             };
-            let fit_local = Fit142::new(&local_pts, &local_tpl, y_sign)?;
+            let fit_local = fit_landmarks(&local_pts, &local_tpl, y_sign)?;
             let (gw, gh) = if big {
                 (QYG_V21_WIDTH * 2, QYG_V21_HEIGHT * 2)
             } else {
                 (QYG_V21_WIDTH, QYG_V21_HEIGHT)
             };
-            let warped_rgb = fit_local.warp_u8(&src, rw, rh, gw, gh, 3);
-            let warped_mask = fit_local.warp_u8(&mask, rw, rh, gw, gh, 1);
+            let warped_rgb = fit_local.warp_u8::<3>(&src, [rw, rh], [gw, gh], 0);
+            let warped_mask = fit_local.warp_u8::<1>(&mask, [rw, rh], [gw, gh], 0);
             let (rgb_640, mask_640) = if big {
                 (
                     downsample_2x_u8(&warped_rgb, gw, gh, 3),
@@ -493,7 +414,7 @@ impl QygV21 {
             } else {
                 res_640
             };
-            let mut residual = fit_local.inverse().warp_f32_rgb(&res_grid, gw, gh, rw, rh);
+            let mut residual = warp_f32_rgb(fit_local.inverse(), &res_grid, [gw, gh], [rw, rh]);
             crate::retouch::refiners::face_skin_guard::attenuate_qyg_v21_paint_gap_residual(
                 &src,
                 &mask,

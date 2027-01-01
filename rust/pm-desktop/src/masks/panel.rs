@@ -6,6 +6,7 @@ use super::{
     CustomMaskDocument, Masks, PanelAction, Scope, Tool, AI_RECORDS, SLOTS,
 };
 use crate::{
+    canvas::HistogramBins,
     i18n::{is_en, tr},
     layout::INSPECTOR_CONTENT,
 };
@@ -19,6 +20,7 @@ impl Masks {
         ui: &mut Ui,
         photo: &mut PhotoEntry,
         worker: &crate::render::Worker,
+        histogram: Option<&HistogramBins>,
     ) -> PanelAction {
         self.sync_selection(photo);
         self.panel_document = None;
@@ -34,7 +36,7 @@ impl Masks {
             ui.set_width(ui.available_width().min(INSPECTOR_CONTENT));
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.spacing_mut().interact_size.y = 16.;
-            let mut action = self.editor(ui, photo, worker).unwrap_or_else(|e| {
+            let mut action = self.editor(ui, photo, worker, histogram).unwrap_or_else(|e| {
                 self.error = Some(format!("{e:#}"));
                 PanelAction::None
             });
@@ -55,6 +57,7 @@ impl Masks {
         ui: &mut Ui,
         photo: &mut PhotoEntry,
         worker: &crate::render::Worker,
+        histogram: Option<&HistogramBins>,
     ) -> Result<PanelAction> {
         let mut indices = [0; SLOTS];
         let mut count = 0;
@@ -97,7 +100,7 @@ impl Masks {
                 ui.add_space(12.);
                 let slider_changed = ui
                     .push_id(("adjustments", record), |ui| {
-                        adjustments::panel(ui, photo, record, &mut self.open, &mut self.hsl_axis)
+                        adjustments::panel(ui, photo, record, &mut self.open, &mut self.hsl_axis, histogram)
                     })
                     .inner;
                 if slider_changed {

@@ -224,10 +224,10 @@ stateDiagram-v2
 
 1. **执行域一：UI 主线程与 Direct-GPU 零回读快路径（`rust/pm-desktop/src/app/session.rs`）**
    - `PhotoSession` 通过单调递增的 `source`（切图纪元）与 `edit`（编辑修订号）追踪文档演进，并以 `Activity` 枚举保证同一时刻仅有一个工具独占画布手势；任何切图、历史跳转或面板切换均须经 `finish_exclusive_activity` 结算（未提交的 `Compose` 草稿或未执行的 `AiRemove` 选区会自动弹出内联去留确认栏，绝不静默丢失或跨图串扰）。
-   - 在 `Activity::Adjust` 下拖动调色或局部蒙版滑杆时，若视口源窗口与蒙版已在显存驻留，主线程直接在共享 `wgpu::Device` 上调用 `Session::try_render_display_with_fidelity()` 零 CPU 回读直写屏幕纹理（由 `TransferL3Pass` 毫秒级传递 L1→L2 精修增量）；若遇视口未驻留，则捕获类型化 `DisplayRoiNotResident` 无缝回退至前台工作组。
+   - 调色或局部蒙版交互先检查[同设备直显](../../rust/pm-desktop/src/render/direct.rs)条件。渲染器忙或所需资源尚未驻留时，窗口交给预览线程处理。[SDK 提交结果](../../rust/pm-sdk/src/runtime/display.rs)区分已提交、拒绝、取消和错误。一次 GPU 提交可能只写入中间纹理，屏幕呈现要看相应帧的日志。
 2. **执行域二：前台四线程 `Worker` 协作组（`rust/pm-desktop/src/render.rs`）**
    为防止重型分割或生成式修复阻塞滑杆交互，`Worker` 内部按职责拆分为四个固定栈命名线程：
-   - **`pm-preview`（`8 MiB` 栈）**：持有前台预览 `Session`（`PipelineCacheSlotKind::Ui`，与主窗口共享 `wgpu::Device`）。由无竞态 `RenderGate`（追踪 `next_seq`、`running_seq`、`cancelled_up_to`）精确取消过时渲染而不误伤后续 `Overlay`、`Tool`、`Sample` 或 `Geometry` 命令；`Target::advances()` 严格保证迟到的交互近似帧绝不覆盖定稿帧或对比视图。
+   - **`pm-preview`（8 MiB 栈）**　[预览线程](../../rust/pm-desktop/src/render/preview.rs)独占前台渲染器时，[取消控制](../../rust/pm-desktop/src/render/foreground.rs)按照片来源和渲染序号登记当前会话。无论会话来自预热还是临时创建，每帧都要登记。取消信号在锁外发出，预览线程等已发信号返回后才复位会话令牌，避免旧取消误伤下一个命令。`Target::advances()` 限制迟到的交互帧覆盖范围。
    - **`pm-local-masks`（`8 MiB` 栈，`render/analysis.rs`）**：异步执行多人检测与语义蒙版推理，绑定每图独立的 `Foreground::interest` 取消令牌；日志经独立 `pm-mask-log` 异步通道落盘，杜绝磁盘抖动阻塞推理。
    - **`pm-ai-remove`（`8 MiB` 栈，`render/ai_remove.rs`）**：采用**三阶段无锁协议**——阶段 1 短锁提取参考帧与保护掩码，阶段 2 **完全释放 `Renderer` 锁**独立运行 `SAM 2`、`Depth Anything V2`、`D-FINE-S` 与 `Big-LaMa`，阶段 3 短锁将补丁定向写入 `manualRepair` 快照，全程不卡死主界面预览。
    - **`pm-fast-preview`（`4 MiB` 栈）**：基于 `Condvar` 唤醒极速解码 `1600 px` 内嵌缩略图；配合 `< 140 ms` 连续切图自动识别 `rapid_switch`，实现海量 RAW 胶片带零延迟翻片反馈。
@@ -271,7 +271,7 @@ flowchart LR
 
 | 并发或异常场景 | 状态跃迁与底层拦截链路 | 零脏写 / 零泄漏工程不变量 |
 |---|---|---|
-| **手工笔触或异步分析中途快速切图**（`source: N → N+1`） | ① `finish_exclusive_activity(true)` 结算或拦停未决草稿；② `PhotoSession::change_source` 将 `source` 递增至 `N+1`（间隔 `< 140 ms` 置位 `rapid_switch`）；③ `Worker::select_source(N+1)` 原子交换 `Foreground::source`，取出旧图 `interest` 令牌执行 `cancel()`（触发 `RunOptions::terminate()` 中断旧图 ORT 分析），调用 `cancel_all_renders()` 更新 `cancelled_up_to`，并向 `pm-ai-remove` 投递 `Msg::ResetPhoto`。 | 旧图 `source == N` 的任何在途 `Analysis`、`Overlay`、`Geometry` 或 `AiRemove` 返回结果均因纪元失配被静默丢弃，绝不污染新图 `PhotoEntry` 或显存纹理。 |
+| **手工笔触或异步分析中途快速切图** | 切图先处理未完成操作。`PhotoSession::change_source` 增加来源版本，`Foreground::select_source` 在同一临界区更新来源、记录旧请求截止序号并取出旧图分析令牌。随后在锁外取消旧分析和渲染。 | 新请求不会使用旧图的分析令牌。已取消的帧返回 `RenderCancelled`，不发布画面。 |
 | **导出中途用户取消或源文件被外部篡改** | ① 用户触发取消时，`ExportCancel::cancel()` 置位原子标志并穿透调用导出 `Session` 的 `CancellationToken::cancel()`，中断在途分块渲染或推理；② 即便编码已完成并写入 `.pm-export-*` 临时文件，`write_with_policy` 在最终发布闭包内依次执行 `verify_export_inputs`（比对源文件 `VerifiedSourceToken` / `FileStamp`）与 `with_current_operation_commit(&operation, ...)`（在同一取消互斥锁下二次核验 `OperationStamp` 未过期）后，才允许 `persist_with_policy` 原子重命名。 | 取消发生在重命名临界区前任意微秒均返回 `SdkCancellation` 并由 `NamedTempFile` 自动清退临时文件；磁盘上要么不存在目标文件，要么是完整且源校验通过的成品，**零半成品残片**。 |
 | **桌面百张批导遭遇单张损坏 RAW 或内部异常** | `pm-export` 线程对单张任务包覆 `std::panic::catch_unwind`，捕获异常后封装为 `FailedItem` 上报 `Event::Done` 并继续推进后续照片；仅当检测到 `SdkCancellation` 或 `ExportCancel::is_cancelled()` 时才整体跳出循环并在退出前调用 `session.close()`。 | 单张坏片绝不拖垮整批导出任务，也不会毒化共享 `pm-cache` 或泄露 GPU 会话句柄。 |
 
@@ -303,6 +303,16 @@ pm-cli batch ./shoot_raws -o ./delivery_jpg --preset studio_clean.xmp --format j
 
 ---
 
+### 3.5 参数同步、预设和撤销
+
+[引擎参数族](../../rust/engine/src/project/transfer.rs)定义同类调整的比较与转移。存在相互依赖的字段由专用类型处理，例如[衣服去褶](../../rust/engine/src/render_types/adjust/clothes.rs)按上、下装的粗褶与细褶有效量插值，写入时保持新旧表示互斥。追色强度、颜色统计和参考文件属于同一同步组。预设和跨图同步的可选范围分别定义。
+
+桌面在[同步计划](../../rust/pm-desktop/src/app/dialogs/transfer.rs)里按每个目标的格式、人物和已有配方投影。当前预设卡片复用该图应用前的基准，其他预设的批量命令只改各目标当前状态中的所选成员。[批量事务](../../rust/pm-desktop/src/app/batch_edits.rs)在照片副本上验证结果并记录历史，全部成功后才写回工程。若某个目标已被再次编辑，批量撤销会跳过它。照片序号和历史游标都可能被复用，撤销时还要核对具体的历史步骤。
+
+### 3.6 精修画面的复用范围
+
+[渲染身份](../../rust/pm-sdk/src/retouch/render/identity.rs)使用来源、模型和材料摘要、护妆设置、角色与各自需要的区域信息。蒙版额外核对选中人物和裁切。缓存的预览仅在[交互复用条件](../../rust/pm-sdk/src/retouch/render/interactive.rs)满足时用于相对形变。若网格无法安全重现原始取样位置，渲染器先把实际形变提交给设备，再走精确路径。
+
 ## 4. 架构设计权衡与跨篇技术导航
 
 ### 4.1 核心架构权衡对比表
@@ -326,5 +336,6 @@ pm-cli batch ./shoot_raws -o ./delivery_jpg --preset studio_clean.xmp --format j
 - **第五篇**：[57 阶段本地 AI 人像精修 DAG、双网协同与高低频肤质引擎](portrait-retouch-engine.md) — 解析需求反推 57 阶段 `DomainMask` DAG、双中性灰高低频护肤、五组双网协同与程序化美妆合成。
 - **第六篇**：[神经位移场、全身比例求解与无折叠雅可比实时 GPU 液化](geometric-sculpting-and-liquify.md) — 拆解四层复合形变场、正雅可比行列式（`det J > 0`）防折叠松弛与 60fps `wgpu` 实时液化。
 - **第七篇**：[SAM 2 + LaMa 交互式智能消除、深度辅助祛路人与无缝泊松修复](smart-removal-and-healing.md) — 阐述毫秒级 `SAM 2` 点框吸附、`Big-LaMa` 结构重建、空间景深自动祛路人与多网格泊松融合。
-- **第八篇**：[自适应显存分级治理、48 GiB 九分区缓存、5K 选片与 `.pmn` 容器](caching-vram-and-culling.md) — 详解 `6/12/24 GB` 显存准入、48 GiB 内容寻址缓存、5,000+ 图选片管线与崩溃自愈 `.pmn` v2 容器。
+- [工程容器与自动备份](caching-vram-and-culling.md)说明 `.pmn` v2/v3 的写入选择、自动备份与恢复保护。
+- [原生引擎 C 接口](native-engine-abi.md)说明 V1 与 V2 布局、参数写入和失败后重试。
 - **第九篇**：[模型训练算法、抗弱正例塌缩损失体系与双层闭环验收](model-training.md) — 涵盖五类任务网络分流、弱信号连续监督损失、纯 FP32 零算子污染导出与双层实拍闭环门禁。

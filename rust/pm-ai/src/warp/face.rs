@@ -156,7 +156,7 @@ pub(crate) fn build_organ_geometry_tables(
     build_organ_geometry_tables_with_eye_sym(face, p, source_width, source_height, None, None)
 }
 
-/// Build all 64-row Halide geometry sidecar blocks for one face using Mode B
+/// Build all 64-row geometry sidecar blocks for one face using Mode B
 /// (`EyeRefine_Liquid` / `Local_WarpTranslate` + two-sided organ protection).
 pub fn build_geometry_tables(
     face: &Face,
@@ -175,7 +175,7 @@ pub fn build_geometry_tables(
     encode_ops_chunks(&ops, &frame, source_width, source_height)
 }
 
-/// Build the primary 64-row Halide geometry sidecar block (`[f32; 4] x 64`) for one face.
+/// Build the primary 64-row geometry sidecar block (`[f32; 4] x 64`) for one face.
 pub fn build_geometry_table(
     face: &Face,
     p: &LiquifyParams,

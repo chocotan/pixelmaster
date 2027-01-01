@@ -1,3 +1,5 @@
+use super::batch_edits::BatchUndo;
+use super::dialogs::{SyncDialog, SyncGroups};
 use super::*;
 use crate::adjust::{ColorPickTarget, PendingColorSample};
 use crate::i18n::{is_en, tr};
@@ -14,81 +16,9 @@ pub(super) enum InspectorTab {
     History,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct SyncGroups {
-    pub white_balance: bool,
-    pub color: bool,
-    pub tone: bool,
-    pub curves: bool,
-    pub global: bool,
-    pub local_masks: bool,
-    pub beauty_skin: bool,
-    pub beauty_makeup: bool,
-    pub beauty_reshape: bool,
-}
-
-impl SyncGroups {
-    pub(super) fn any(self) -> bool {
-        self.white_balance
-            || self.color
-            || self.tone
-            || self.curves
-            || self.global
-            || self.local_masks
-            || self.beauty_skin
-            || self.beauty_makeup
-            || self.beauty_reshape
-    }
-
-    pub(super) fn all() -> Self {
-        Self {
-            white_balance: true,
-            color: true,
-            tone: true,
-            curves: true,
-            global: true,
-            local_masks: true,
-            beauty_skin: true,
-            beauty_makeup: true,
-            beauty_reshape: true,
-        }
-    }
-
-    pub(super) fn summary_labels(self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if self.white_balance {
-            out.push(tr("白平衡"));
-        }
-        if self.color {
-            out.push(tr("颜色"));
-        }
-        if self.tone {
-            out.push(tr("影调"));
-        }
-        if self.curves {
-            out.push(tr("曲线"));
-        }
-        if self.global {
-            out.push(tr("细节与特效"));
-        }
-        if self.local_masks {
-            out.push(tr("局部蒙版"));
-        }
-        if self.beauty_skin {
-            out.push(tr("人像美肤"));
-        }
-        if self.beauty_makeup {
-            out.push(tr("妆容与发色"));
-        }
-        if self.beauty_reshape {
-            out.push(tr("面部与美体塑形"));
-        }
-        out
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct CopiedSettings {
+    pub relight_anchor: Option<super::dialogs::RelightFaceAnchor>,
     pub source_is_raw: bool,
     pub params: pm_engine::AdjustParams,
     pub curves: pm_engine::project::CurveBank,
@@ -102,14 +32,6 @@ pub(super) struct CopiedSettings {
     pub summary: String,
 }
 
-#[derive(Clone)]
-pub(super) struct BatchUndo {
-    pub id: u64,
-    pub label: String,
-    /// `(photo_index, expected_history_cursor)` for every photo modified by the last batch op.
-    pub entries: Vec<(usize, usize)>,
-}
-
 pub(super) struct Workspace {
     pub gallery: bool,
     pub(super) inspector: InspectorTab,
@@ -121,11 +43,7 @@ pub(super) struct Workspace {
     pub(super) tasks: super::feedback::TaskCenter,
     pub(super) preparation: super::preparation::Preparation,
     pub details: bool,
-    pub sync: bool,
-    pub(super) sync_initialized: bool,
-    pub(super) sync_scope: crate::filmstrip::BatchScope,
-    pub(super) sync_hidden: bool,
-    pub(super) sync_groups: SyncGroups,
+    pub(super) sync: Option<SyncDialog>,
     pub(super) sync_mask_mode: pm_engine::project::MaskSyncMode,
     pub(super) copied: Option<CopiedSettings>,
     pub(super) last_batch_undo: Option<BatchUndo>,
@@ -153,11 +71,7 @@ impl Default for Workspace {
             tasks: Default::default(),
             preparation: Default::default(),
             details: false,
-            sync: false,
-            sync_initialized: false,
-            sync_scope: Default::default(),
-            sync_hidden: false,
-            sync_groups: Default::default(),
+            sync: None,
             sync_mask_mode: Default::default(),
             copied: None,
             last_batch_undo: None,
@@ -176,10 +90,7 @@ impl Default for Workspace {
 
 impl Workspace {
     pub(super) fn open_sync(&mut self) {
-        self.sync_initialized = false;
-        self.sync_scope = Default::default();
-        self.sync_hidden = false;
-        self.sync = true;
+        self.sync = Some(SyncDialog::default());
     }
 
     pub(super) fn open_tool_panel(&mut self) {
@@ -192,7 +103,7 @@ impl Desktop {
     pub(super) fn dialog_open(&self) -> bool {
         self.leave.is_some()
             || self.export.open
-            || self.workspace.sync
+            || self.workspace.sync.is_some()
             || self.workspace.remove.is_some()
             || self.workspace.preset_name.is_some()
             || self.workspace.delete_preset.is_some()
@@ -228,6 +139,16 @@ impl Desktop {
         }
     }
 
+    fn poll_histogram(&mut self, ctx: &egui::Context, defer_interactive_dispatch: bool) {
+        let canvas = &mut self.editor.canvas;
+        if let Some((target, bins)) = self
+            .display
+            .histogram(ctx, canvas.displayed, defer_interactive_dispatch)
+        {
+            canvas.histogram.publish(target, bins);
+        }
+    }
+
     pub(super) fn workspace(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.editor.sync_tools) {
             let photo = &self.doc.as_ref().unwrap().project.photos[self.editor.index];
@@ -240,12 +161,7 @@ impl Desktop {
             }
             self.editor.ai_remove.sync_photo(photo);
         }
-        if let Some(bins) = self
-            .display
-            .histogram(ctx, self.editor.canvas.displayed, self.editor.gesture)
-        {
-            self.editor.canvas.histogram.update(bins);
-        }
+        self.poll_histogram(ctx, self.editor.gesture);
         self.bottom(ctx);
         self.inspector(ctx);
         if let Activity::Compose(draft) = &mut self.editor.activity {
@@ -407,14 +323,7 @@ impl Desktop {
                     self.restore_comparison();
                     self.direct_preview();
                 }
-                if let Some(bins) = self.display.histogram(
-                    ctx,
-                    self.editor.canvas.displayed,
-                    self.presented.is_some(),
-                ) {
-                    crate::adjust::publish_live_histogram_bins(ctx, std::sync::Arc::new(*bins));
-                    self.editor.canvas.histogram.update(bins);
-                }
+                self.poll_histogram(ctx, self.presented.is_some());
                 self.sync_overlay();
                 let mut liquify_key = None;
                 let mut live_liquify_bound = false;

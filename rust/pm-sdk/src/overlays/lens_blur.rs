@@ -16,32 +16,6 @@ use pm_ai::{
 use pm_engine::AdjustParams;
 use rayon::prelude::*;
 
-#[inline]
-fn f16_to_f32(lo: u8, hi: u8) -> f32 {
-    let bits = u16::from_le_bytes([lo, hi]);
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = (bits >> 10) & 0x1f;
-    let frac = (bits & 0x03ff) as u32;
-    let out_bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let mut e = 127i32 - 15 + 1;
-            let mut f = frac;
-            while (f & 0x0400) == 0 {
-                f <<= 1;
-                e -= 1;
-            }
-            sign | ((e as u32) << 23) | ((f & 0x03ff) << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7f80_0000 | (frac << 13)
-    } else {
-        sign | (((exp as u32) + (127 - 15)) << 23) | (frac << 13)
-    };
-    f32::from_bits(out_bits)
-}
-
 pub(crate) fn resolve_depth_model_path(models_dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let candidates = [
         models_dir.join("pretrained/depth/depth_anything_v2_small.onnx"),
@@ -58,12 +32,7 @@ pub(crate) fn resolve_depth_model_path(models_dir: &std::path::Path) -> Option<s
 
 #[inline]
 fn linear_to_srgb_u8(v: f32) -> u8 {
-    let v = v.clamp(0.0, 1.0);
-    let enc = if v <= 0.0031308 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    };
+    let enc = pm_engine::decode::linear_to_srgb_clamped(v);
     (enc * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
@@ -87,9 +56,10 @@ pub(crate) fn build_depth_probe_rgb(
             for x in 0..dw {
                 let sx = ((x as u64 * sw as u64) / dw as u64).min((sw - 1) as u64) as usize;
                 let off = (sy * sw as usize + sx) * 8;
-                let r = f16_to_f32(decoded.pixels_f16[off], decoded.pixels_f16[off + 1]);
-                let g = f16_to_f32(decoded.pixels_f16[off + 2], decoded.pixels_f16[off + 3]);
-                let b = f16_to_f32(decoded.pixels_f16[off + 4], decoded.pixels_f16[off + 5]);
+                let read = |i: usize| crate::decoded_pixels::read_f16_le([
+                    decoded.pixels_f16[i], decoded.pixels_f16[i + 1],
+                ]);
+                let (r, g, b) = (read(off), read(off + 2), read(off + 4));
                 let px = if linear {
                     [linear_to_srgb_u8(r), linear_to_srgb_u8(g), linear_to_srgb_u8(b)]
                 } else {

@@ -43,7 +43,7 @@ flowchart TD
 | **05** | **[57 阶段本地 AI 人像精修 DAG、双网协同与高低频肤质引擎](technical/portrait-retouch-engine.md)** | 需求反推 57 阶段 `DomainMask` DAG（调强度零 ORT 重跑）、多头解耦祛痘与 `768²` 平整/立体双中性灰、五组高难部位双阶段协同（服装去褶金字塔/AI 双眼皮/佩戴门控去眼镜反光/祛眼袋护卧蚕/多视角下颌线）、组边界零重复衰减妆容保护 |
 | **06** | **[神经位移场、全身比例求解与无折叠雅可比实时 GPU 液化](technical/geometric-sculpting-and-liquify.md)** | 解析核 + MLS + UV 网格 + 神经流四层复合形变、30+ 五官与 20+ 全身比例等距积分求解、正雅可比行列式（`det J > 0`）调和松弛防折叠算法、60fps `wgpu` 实时液化与一键语义冻结遮罩 |
 | **07** | **[SAM 2 + LaMa 交互式智能消除、深度辅助祛路人与无缝泊松修复](technical/smart-removal-and-healing.md)** | 图像编码复用毫秒级 `SAM 2` 点/框吸附、`Big-LaMa` 结构重建与快速纹理修补双引擎、`D-FINE-S + Depth Anything V2` 空间景深自动识别路人、双向接缝防误伤护盾与多网格泊松无缝融合画笔 |
-| **08** | **[自适应显存分级治理、48 GiB 九分区缓存、5K 选片与 `.pmn` 容器](technical/caching-vram-and-culling.md)** | `6/12/24 GB` 动态显存准入与 ORT/`wgpu` 协同避让、2 GiB `.ort` 图缓存、48 GiB 九分区不互借持久化缓存、LIFO `ThumbPool` 5,000+ 张秒级看图与离线 AI 智能选片、秒开索引头 + `$pmBlob` 跨历史去重的崩溃自愈 `.pmn` v2 格式 |
+| **08** | **[自适应显存分级治理、48 GiB 九分区缓存、5K 选片与 `.pmn` 容器](technical/caching-vram-and-culling.md)** | `6/12/24 GB` 动态显存准入与 ORT/`wgpu` 协同避让、2 GiB `.ort` 图缓存、48 GiB 九分区不互借持久化缓存、LIFO `ThumbPool` 5,000+ 张秒级看图与离线 AI 智能选片、`.pmn` v2/v3 工程与命名快照、跨记录工具块去重、分版本备份和不完整恢复时的写入保护 |
 | **09** | **[模型训练算法、抗弱正例塌缩损失体系与双层闭环验收](technical/model-training.md)** | 五类物理本质网络分流、`0.5–3 u8` 弱信号连续监督与 5 肤色平场 `DC <= 0.10 u8` 零偏色复合损失、四桶分层采样与 SHA-256 零泄漏防火墙、纯 FP32 `Erf=0/BN=0/IN=0` 融合导出、裸模型定量 + 真实 Rust `pm-sdk/wgpu` 双层上线门禁 |
 
 ---
@@ -53,6 +53,7 @@ flowchart TD
 | 章节 | 专题文档 | 内容 |
 |---|---|---|
 | **A** | **[Windows 构建与 GPU 后端](technical/windows-build-and-gpu-backend.md)** | MSVC 和 GNU 工具链、链接检查与副本修复、DX12 着色器诊断和 Vulkan 设备选择 |
+| **B** | **[原生引擎 C 接口](technical/native-engine-abi.md)** | 旧头文件适用范围、V1 与 V2 参数布局、调用顺序、失败恢复与资源释放 |
 
 ---
 

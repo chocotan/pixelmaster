@@ -19,6 +19,21 @@ use crate::body_parser::LocalToneSemantic;
 const MASK_MAX_EDGE: u32 = 384;
 const MASK_CACHE_CAPACITY: usize = 6;
 
+/// Controls how much space the inverse solver may use outside a silhouette.
+/// Actual background reconstruction is decided separately by the moving stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForegroundBand {
+    None,
+    Tight,
+    Wide,
+}
+
+impl ForegroundBand {
+    pub(super) fn for_direction(inward: bool) -> Self {
+        if inward { Self::Tight } else { Self::Wide }
+    }
+}
+
 /// The arm may be the target, an adjacent moving surface (e.g. clothing),
 /// or a separate limb crossing a waist correction. The same weight is used
 /// by the integration step estimator and the final inverse sampler.
@@ -310,19 +325,20 @@ impl BodyProtectMasks {
     }
 
     #[inline]
-    pub(crate) fn fg_slim_keep(&self, px: f32, py: f32) -> f32 {
+    fn foreground_plane(&self, band: ForegroundBand) -> Option<&[f32]> {
         if !self.has_fg {
-            return 1.0;
+            return None;
         }
-        self.sample(&self.fg_slim, px, py)
+        match band {
+            ForegroundBand::None => None,
+            ForegroundBand::Tight => Some(&self.fg_slim),
+            ForegroundBand::Wide => Some(&self.fg_expand),
+        }
     }
 
     #[inline]
-    pub(crate) fn fg_expand_keep(&self, px: f32, py: f32) -> f32 {
-        if !self.has_fg {
-            return 1.0;
-        }
-        self.sample(&self.fg_expand, px, py)
+    pub(super) fn foreground_keep(&self, band: ForegroundBand, px: f32, py: f32) -> f32 {
+        self.foreground_plane(band).map_or(1.0, |plane| self.sample(plane, px, py))
     }
 
     #[inline]
@@ -464,7 +480,7 @@ impl BodyProtectMasks {
         edge_frac: f32,
         face: bool,
         limbs: LimbProtection,
-        bg_mode: u8,
+        foreground: ForegroundBand,
     ) -> f32 {
         if self.w < 2 || self.h < 2 {
             return 0.0;
@@ -477,9 +493,8 @@ impl BodyProtectMasks {
         let use_face = face && self.has_face;
         let use_arm = limbs != LimbProtection::Hands && self.has_arm_hand;
         let use_hand = limbs == LimbProtection::Hands && self.has_hand;
-        let use_slim = bg_mode == 1 && self.has_fg;
-        let use_exp = bg_mode == 2 && self.has_fg;
-        if !touches_border && !use_face && !use_arm && !use_hand && !use_slim && !use_exp {
+        let foreground = self.foreground_plane(foreground);
+        if !touches_border && !use_face && !use_arm && !use_hand && foreground.is_none() {
             return 0.0;
         }
         let (x0, y0, x1, y1) = self.grid_range(bounds);
@@ -512,10 +527,8 @@ impl BodyProtectMasks {
             } else if use_hand {
                 w *= limbs.keep(self.hand[idx]);
             }
-            if use_slim {
-                w *= self.fg_slim[idx];
-            } else if use_exp {
-                w *= self.fg_expand[idx];
+            if let Some(plane) = foreground {
+                w *= plane[idx];
             }
             w.clamp(0.0, 1.0)
         };

@@ -1,4 +1,4 @@
-//! Lossless 128-bit content identity hashing and weak-handle caching for `PhotoAnalysis`.
+//! Content identity and weak-handle caching for `PhotoAnalysis`.
 
 use crate::analyzer::PhotoAnalysis;
 use crate::body_shaping_v1::BodyShapingFlowField;
@@ -74,7 +74,7 @@ impl WarpHasher {
     }
 }
 
-/// Lossless 128-bit full-content digest of all `PhotoAnalysis` fields consumed by face/body warps
+/// Full-content digest of the `PhotoAnalysis` fields consumed by face/body warps
 /// and local body-shaping controls (zero sub-sampling, safe iteration, tagged `Option` slots).
 pub(crate) fn compute_full_warp_analysis_identity(analysis: &PhotoAnalysis) -> [u64; 2] {
     let mut h = WarpHasher::new();
@@ -82,6 +82,8 @@ pub(crate) fn compute_full_warp_analysis_identity(analysis: &PhotoAnalysis) -> [
     h.mix(analysis.source_height as u64);
     h.mix(analysis.proxy_width as u64);
     h.mix(analysis.proxy_height as u64);
+    // An unassigned body can still shield a neighboring cheek.
+    h.mix(analysis.person_count as u64);
     for s in analysis.slot_faces() {
         h.mix(s as i64 as u64);
     }

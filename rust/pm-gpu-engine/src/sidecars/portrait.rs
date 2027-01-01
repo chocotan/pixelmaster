@@ -166,14 +166,15 @@ impl SidecarStore {
                     + layers + meshes + xy.len() as u64 * 4
             }
             crate::passes::warp_build::WarpContent::Anchors(a)=>a.rows().len()as u64*16});
-        analysis+warp+self.person.retained_host_bytes()+self.color.retained_host_bytes()
+        let regions = std::mem::size_of_val(self.warp.slot.subject_regions().cells()) as u64;
+        analysis+warp+regions+self.person.retained_host_bytes()+self.color.retained_host_bytes()
             +self.optical.retained_host_bytes()
             +self.portrait.skin_texture.as_ref().map_or(0, |bank| bank.bytes())
             +self.portrait.hlf.as_ref().map_or(0,|h|h.host.len() as u64)
             +self.custom.as_ref().map_or(0,|c|c.retained_host_bytes(&source.host))
             +self.repair.automatic.iter().map(|(_,p,_)|p.len()as u64).sum::<u64>()
     }
-    pub(crate) fn export_person_host_bytes(&self)->u64 {self.person.retained_host_bytes()}
+    pub(crate) fn export_person_host_bytes(&self)->u64 {self.person.current_host_bytes(&self.warp.slot)}
     pub(crate) fn raw_publication_revision(&self)->u64 {
         fingerprint(&(self.revision(),self.portrait.revision,self.portrait.skin_texture.as_ref().map(|b| b.revision),self.warp.slot.revision(),
             self.optical.revision(),self.repair.revision,self.repair.strength.to_bits()))

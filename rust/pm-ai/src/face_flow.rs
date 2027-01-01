@@ -224,36 +224,40 @@ impl FaceFlowField {
     pub fn smoothed_residual_field(&self) -> Self {
         let w = self.width as usize;
         let h = self.height as usize;
-        if w < 3 || h < 3 || self.primary_xy.len() != w * h * 2 {
+        let components = w.checked_mul(h).and_then(|pixels| pixels.checked_mul(2));
+        if w < 3 || h < 3 || components != Some(self.primary_xy.len()) {
             return self.clone();
         }
-        // Cache by buffer identity + sample fingerprint so repeated `faceFluency` drags skip CPU blur.
-        let mut fp = (w as u64)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (h as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (self.primary_xy.len() as u64);
-        let stride = (self.primary_xy.len() / 64).max(1);
-        let mut idx = 0usize;
-        while idx < self.primary_xy.len() {
-            fp = fp.rotate_left(7) ^ u64::from(self.primary_xy[idx].to_bits());
-            idx += stride;
+        // Allocator addresses can recur on the next photo. A regular stride
+        // through the interleaved field can also miss both cheeks and every
+        // vertical component. The filter depends on the full XY plane and size.
+        use pm_cache::SmallLru;
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, Mutex, OnceLock};
+        const MAX_FIELDS: usize = 16;
+        type FilterCache = SmallLru<([u32; 2], [u8; 32]), Arc<Vec<f32>>>;
+        static CACHE: OnceLock<Mutex<FilterCache>> = OnceLock::new();
+        let mut digest = Sha256::new();
+        for value in &self.primary_xy {
+            digest.update(value.to_le_bytes());
         }
-        let cache_key = (self.primary_xy.as_ptr() as usize, self.primary_xy.len(), fp);
-        static SMOOTH_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<((usize, usize, u64), Vec<f32>)>>> =
-            std::sync::OnceLock::new();
-        let cache = SMOOTH_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(16)));
-        if let Ok(guard) = cache.lock() {
-            if let Some((_, cached_xy)) = guard.iter().find(|(k, _)| *k == cache_key) {
-                return Self {
-                    width: self.width,
-                    height: self.height,
-                    flow_from_source: self.flow_from_source,
-                    source_from_flow_rot: self.source_from_flow_rot,
-                    primary_xy: cached_xy.clone(),
-                    subtle_xy: self.subtle_xy.clone(),
-                };
-            }
+        let key = ([self.width, self.height], digest.finalize().into());
+        let cache = CACHE.get_or_init(|| Mutex::new(SmallLru::new(MAX_FIELDS)));
+        let filtered = SmallLru::get_or_insert_with(cache, key, || {
+            Arc::new(self.filter_primary_xy(w, h))
+        });
+
+        Self {
+            width: self.width,
+            height: self.height,
+            flow_from_source: self.flow_from_source,
+            source_from_flow_rot: self.source_from_flow_rot,
+            primary_xy: filtered.as_ref().clone(),
+            subtle_xy: self.subtle_xy.clone(),
         }
+    }
+
+    fn filter_primary_xy(&self, w: usize, h: usize) -> Vec<f32> {
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))
             .unwrap_or(4);
@@ -368,23 +372,7 @@ impl FaceFlowField {
             }
         });
 
-        if let Ok(mut guard) = cache.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == cache_key) {
-                guard.remove(pos);
-            } else if guard.len() >= 16 {
-                guard.remove(0);
-            }
-            guard.push((cache_key, smooth_xy.clone()));
-        }
-
-        Self {
-            width: self.width,
-            height: self.height,
-            flow_from_source: self.flow_from_source,
-            source_from_flow_rot: self.source_from_flow_rot,
-            primary_xy: smooth_xy,
-            subtle_xy: self.subtle_xy.clone(),
-        }
+        smooth_xy
     }
 }
 

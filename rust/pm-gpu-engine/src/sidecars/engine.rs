@@ -76,6 +76,21 @@ impl WgpuRenderEngine {
         let Inner { sidecars, pool, .. } = &mut *inner;
         sidecars.replace_custom_rasters(&self.context, pool, packed_planes)
     }
+    /// Publish new raster inputs and a matching document without exposing an intermediate bank.
+    pub fn publish_custom_masks(
+        &self,
+        expected_source: (u64, u64),
+        document: pm_render_contract::CustomMaskDocument,
+        packed_planes: Option<&[u8]>,
+        verify: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.context.check()?;
+        let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { sidecars, pool, source, .. } = &mut *inner;
+        let source = source.as_ref().ok_or_else(|| anyhow!("custom mask requires a source"))?;
+        anyhow::ensure!(source.identity == expected_source, "custom mask source changed");
+        sidecars.publish_custom_masks(&self.context, pool, source, document, packed_planes, verify)
+    }
     /// Rasterize a persistent source-owned document to a compact 4..=32 channel GPU bank.
     /// Only an explicitly requested diagnostic overlay crosses the GPU boundary.
     pub fn set_custom_mask_document(

@@ -1,19 +1,10 @@
 use crate::{
     person_detector::{DetectionSource, PersonBox},
     pose::{PoseInstance, MAX_PERSONS},
-    subject_ranking::{area, covers, rank, AnalysisRankingPolicy, Candidate, FaceLink},
+    subject_ranking::{area, covers, intersection_area, rank, AnalysisRankingPolicy, Candidate, FaceLink},
     Face,
 };
 use image::RgbImage;
-
-fn intersection_area(a: [f32; 4], b: [f32; 4]) -> f32 {
-    area([
-        a[0].max(b[0]),
-        a[1].max(b[1]),
-        a[2].min(b[2]),
-        a[3].min(b[3]),
-    ])
-}
 
 /// Remove redundant multi-face composite detector boxes when every covered face already
 /// has a strictly cleaner, tighter box covering fewer faces (or when a smaller higher-score

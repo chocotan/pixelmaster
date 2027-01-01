@@ -4,8 +4,9 @@ use super::{execute, face_field_dims, source_pixel_center, DenseWarpField};
 use crate::analyzer::PhotoAnalysis;
 use crate::warp::body_shaping_program::{BodySupportReport, PreparedBodyProgram};
 use crate::warp::LiquifyParams;
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use pm_cache::SmallLru;
+use pm_render_contract::geometry::{SubjectRegions, SubjectSampling};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -25,6 +26,7 @@ struct GridKey<Controls> {
 pub(super) struct CachedBodyGrid {
     pub(super) backmap: Option<BodyBackmap>,
     pub(super) report: BodySupportReport,
+    regions: SubjectRegions,
 }
 
 /// Source-pixel centers of the output lattice and their inverse lookups.
@@ -70,6 +72,26 @@ pub(super) fn build_face_only_dense_cached(
     })
 }
 
+/// Reconstruction permissions for a body edit, including the post-surgery
+/// layer. The grid key and resolution are identical to the inverse lookup.
+pub fn body_subject_regions(
+    analysis: &PhotoAnalysis,
+    liquify: &LiquifyParams,
+    active_face: Option<usize>,
+) -> Result<SubjectRegions> {
+    if !liquify.body_active() || liquify.body_bg_protect <= 0.5 {
+        return Ok(SubjectRegions::default());
+    }
+    let grid = build_body_grid_cached(
+        analysis,
+        super::warp_analysis_identity(analysis),
+        liquify,
+        active_face,
+        super::MAX_FIELD_EDGE,
+    )?;
+    Ok(grid.regions.clone())
+}
+
 pub(super) fn build_body_grid_cached(
     analysis: &PhotoAnalysis,
     analysis_id: [u64; 2],
@@ -89,20 +111,26 @@ pub(super) fn build_body_grid_cached(
     let source = key.source;
     SmallLru::try_get_or_insert_with(cache, key, || {
         let body = PreparedBodyProgram::prepare(analysis, liquify, active_face)?;
-        let backmap = if body.is_identity() {
-            None
+        let (backmap, regions) = if body.is_identity() {
+            (None, SubjectRegions::default())
         } else {
-            Some(BodyBackmap::build(&body, source, max_edge)?)
+            let (grid, regions) = BodyBackmap::build(&body, source, max_edge)?;
+            (Some(grid), regions)
         };
         Ok(Arc::new(CachedBodyGrid {
             backmap,
             report: body.report,
+            regions,
         }))
     })
 }
 
 impl BodyBackmap {
-    fn build(body: &PreparedBodyProgram<'_>, [sw, sh]: [u32; 2], max_edge: u32) -> Result<Self> {
+    fn build(
+        body: &PreparedBodyProgram<'_>,
+        [sw, sh]: [u32; 2],
+        max_edge: u32,
+    ) -> Result<(Self, SubjectRegions)> {
         let (width, height) = face_field_dims(sw, sh, max_edge);
         let x_centers: Vec<_> = (0..width)
             .map(|x| source_pixel_center(x as usize, sw, width))
@@ -113,27 +141,37 @@ impl BodyBackmap {
         let (w, h) = (x_centers.len(), y_centers.len());
         let mut sources = vec![[0.0; 2]; w * h];
         let local = body.has_local_boundary();
-        sources
+        // Capture actual motion while composing the inverse, including any prior
+        // height/leg projection. No extra plane for ordinary geometry requests.
+        let project_row = |row: &mut [[f32; 2]],
+                           py: f32,
+                           mut regions: Option<&mut [SubjectSampling]>|
+         -> Result<()> {
+            for (x, (dst, &px)) in row.iter_mut().zip(&x_centers).enumerate() {
+                let (source, sampling) = body.inverse_with_sampling([px, py])?;
+                if let Some(cells) = regions.as_deref_mut() {
+                    cells[x] = sampling;
+                }
+                *dst = if local {
+                    [source[0] - px, source[1] - py]
+                } else {
+                    source
+                };
+            }
+            Ok(())
+        };
+        let rows = sources
             .par_chunks_exact_mut(w)
             .zip(&y_centers)
-            .with_min_len(16)
-            .try_for_each(|(row, &py)| -> Result<()> {
-                for (dst, &px) in row.iter_mut().zip(&x_centers) {
-                    let source = body.inverse_pixel_center([px, py])?;
-                    ensure!(
-                        source[0].is_finite() && source[1].is_finite(),
-                        "non-finite composed dense backmap"
-                    );
-                    // Only local boundaries need displacement-space constraints.
-                    // Other programs keep the exact absolute coordinates.
-                    *dst = if local {
-                        [source[0] - px, source[1] - py]
-                    } else {
-                        source
-                    };
-                }
-                Ok(())
-            })?;
+            .with_min_len(16);
+        let mut regions = Vec::new();
+        if body.needs_subject_regions() {
+            regions.resize(w * h, SubjectSampling::Mapped);
+            rows.zip(regions.par_chunks_exact_mut(w))
+                .try_for_each(|((row, &py), cells)| project_row(row, py, Some(cells)))?;
+        } else {
+            rows.try_for_each(|(row, &py)| project_row(row, py, None))?;
+        }
         if local {
             // Reuse the same XY allocation throughout the solve. Publish only
             // absolute source coordinates after both constraints have run.
@@ -141,17 +179,27 @@ impl BodyBackmap {
             let xy = sources.as_flattened_mut();
             constrain_compression(xy, w, h, step_x, step_y);
             super::body_field::enforce_fold_free(xy, w, h, step_x, step_y);
+            for (policy, delta) in regions.iter_mut().zip(sources.iter()) {
+                if *delta == [0.0; 2] {
+                    *policy = SubjectSampling::Mapped;
+                }
+            }
             for (row, &py) in sources.chunks_exact_mut(w).zip(&y_centers) {
                 for (point, &px) in row.iter_mut().zip(&x_centers) {
                     *point = [px + point[0], py + point[1]];
                 }
             }
         }
-        Ok(Self {
+        let regions = if regions.is_empty() {
+            SubjectRegions::default()
+        } else {
+            SubjectRegions::new([width, height], regions).map_err(anyhow::Error::msg)?
+        };
+        Ok((Self {
             x_centers,
             y_centers,
             sources,
-        })
+        }, regions))
     }
 }
 

@@ -25,8 +25,10 @@ pub struct PmBytes {
     pub len: usize,
 }
 
+/// Versioned native banks. Both layouts have the same scalar fields but the
+/// tail starts at a different offset. Never cast a pointer between layouts.
 #[repr(C)]
-pub struct PmAdjustments {
+pub struct AdjustmentLayout<const ADJUSTMENTS: usize, const HSL: usize, const FLAGS: usize> {
     pub exposure: f32,
     pub contrast: f32,
     pub highlights: f32,
@@ -59,9 +61,9 @@ pub struct PmAdjustments {
     pub lt_dehaze: f32,
     pub lt_vibrance: f32,
     pub lt_saturation: f32,
-    pub lt_adjustment_bank: [f32; LOCAL_ADJUSTMENT_BANK_LEN],
-    pub lt_hsl_bank: [f32; LOCAL_HSL_BANK_LEN],
-    pub lt_curve_active: [u8; LOCAL_CURVE_ACTIVE_LEN],
+    pub lt_adjustment_bank: [f32; ADJUSTMENTS],
+    pub lt_hsl_bank: [f32; HSL],
+    pub lt_curve_active: [u8; FLAGS],
     pub skin_smooth: f32,
     pub blemish: f32,
     pub keep_texture: f32,
@@ -95,7 +97,7 @@ pub struct PmAdjustments {
     pub teeth_desaturation: f32,
     pub skin_temperature: f32,
     pub skin_tint: f32,
-    /// Non-zero (1) when initialized via `pm_adjustments_default()`, authorizing overlay of extended fields.
+    /// Bit 0 authorizes overlay of extended fields. It is not a version tag.
     pub extended_flags: u32,
     pub sharpen_masking: f32,
     pub noise_reduction: f32,
@@ -149,6 +151,17 @@ pub struct PmAdjustments {
     pub eye_sym_ref: f32,
 }
 
+/// Current Rust layout, 134 records × 14 adjustment values, 24 HSL values, one curve flag.
+pub type PmAdjustments = AdjustmentLayout<1876, 3216, 134>;
+/// Original C layout, 110 records × 12 adjustment values, 24 HSL values, one curve flag.
+pub type PmAdjustmentsV1 = AdjustmentLayout<1320, 2640, 110>;
+
+pub const PM_ADJUSTMENTS_V1_SIZE: usize = 16572;
+pub const PM_ADJUSTMENTS_V1_LT_ADJUSTMENT_BANK_OFFSET: usize = 220;
+pub const PM_ADJUSTMENTS_V1_LT_HSL_BANK_OFFSET: usize = 5500;
+pub const PM_ADJUSTMENTS_V1_LT_CURVE_ACTIVE_OFFSET: usize = 16060;
+pub const PM_ADJUSTMENTS_V1_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET: usize = 16256;
+
 /// Independent extension; PmAdjustments retains its original layout.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -160,53 +173,98 @@ pub struct PmSkinTextureV1 {
     pub clarity: f32,
 }
 
-// Compile-time ABI layout guard: any field added/resized on PmAdjustments must
-// update the exported PM_* constants in lib.rs, or the crate stops compiling.
+// Keep a fixed independent expectation for each layout. A change in the
+// internal bank capacity must never silently resize either C ABI.
+macro_rules! assert_tail {
+    ($ty:ty, $shift:expr) => {{
+        use std::mem::offset_of;
+        assert!(offset_of!($ty, neutral_gray_stereoscopic) == 16256 + $shift);
+        assert!(offset_of!($ty, eye_red) == 16276 + $shift);
+        assert!(offset_of!($ty, teeth_brightness) == 16280 + $shift);
+        assert!(offset_of!($ty, teeth_desaturation) == 16284 + $shift);
+        assert!(offset_of!($ty, skin_temperature) == 16288 + $shift);
+        assert!(offset_of!($ty, skin_tint) == 16292 + $shift);
+        assert!(offset_of!($ty, extended_flags) == 16296 + $shift);
+        assert!(offset_of!($ty, radial_blur) == 16544 + $shift);
+        assert!(offset_of!($ty, face_slim_left) == 16548 + $shift);
+        assert!(offset_of!($ty, face_slim_right) == 16552 + $shift);
+        assert!(offset_of!($ty, eye_sym) == 16556 + $shift);
+        assert!(offset_of!($ty, eye_sym_hori) == 16560 + $shift);
+        assert!(offset_of!($ty, eye_sym_size) == 16564 + $shift);
+        assert!(offset_of!($ty, eye_sym_ref) == 16568 + $shift);
+    }};
+}
+
 const _: () = {
-    assert!(std::mem::size_of::<PmAdjustments>() == crate::PM_ADJUSTMENTS_SIZE);
-    assert!(std::mem::offset_of!(PmAdjustments, lt_adjustment_bank) == crate::PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET);
-    assert!(std::mem::offset_of!(PmAdjustments, lt_hsl_bank) == crate::PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET);
-    assert!(std::mem::offset_of!(PmAdjustments, lt_curve_active) == crate::PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET);
-    assert!(std::mem::offset_of!(PmAdjustments, neutral_gray_stereoscopic) == crate::PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET);
-    assert!(std::mem::offset_of!(PmAdjustments, eye_red) == 16276);
-    assert!(std::mem::offset_of!(PmAdjustments, teeth_brightness) == 16280);
-    assert!(std::mem::offset_of!(PmAdjustments, teeth_desaturation) == 16284);
-    assert!(std::mem::offset_of!(PmAdjustments, skin_temperature) == 16288);
-    assert!(std::mem::offset_of!(PmAdjustments, skin_tint) == 16292);
-    assert!(std::mem::offset_of!(PmAdjustments, extended_flags) == 16296);
-    assert!(std::mem::offset_of!(PmAdjustments, radial_blur) == 16544);
-    assert!(std::mem::offset_of!(PmAdjustments, face_slim_left) == 16548);
-    assert!(std::mem::offset_of!(PmAdjustments, face_slim_right) == 16552);
-    assert!(std::mem::offset_of!(PmAdjustments, eye_sym) == 16556);
-    assert!(std::mem::offset_of!(PmAdjustments, eye_sym_hori) == 16560);
-    assert!(std::mem::offset_of!(PmAdjustments, eye_sym_size) == 16564);
-    assert!(std::mem::offset_of!(PmAdjustments, eye_sym_ref) == 16568);
-    assert!(std::mem::size_of::<PmFrame>() == crate::PM_FRAME_SIZE);
-    assert!(std::mem::size_of::<PmBytes>() == crate::PM_BYTES_SIZE);
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<PmFrame>() == crate::PM_FRAME_SIZE);
+    assert!(size_of::<PmBytes>() == crate::PM_BYTES_SIZE);
+    assert!(size_of::<PmAdjustmentsV1>() == PM_ADJUSTMENTS_V1_SIZE);
+    assert!(
+        offset_of!(PmAdjustmentsV1, lt_adjustment_bank)
+            == PM_ADJUSTMENTS_V1_LT_ADJUSTMENT_BANK_OFFSET
+    );
+    assert!(offset_of!(PmAdjustmentsV1, lt_hsl_bank) == PM_ADJUSTMENTS_V1_LT_HSL_BANK_OFFSET);
+    assert!(
+        offset_of!(PmAdjustmentsV1, lt_curve_active) == PM_ADJUSTMENTS_V1_LT_CURVE_ACTIVE_OFFSET
+    );
+    assert!(
+        offset_of!(PmAdjustmentsV1, neutral_gray_stereoscopic)
+            == PM_ADJUSTMENTS_V1_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET
+    );
+    assert_tail!(PmAdjustmentsV1, 0);
+
+    assert!(
+        LOCAL_ADJUSTMENT_BANK_LEN == 1876
+            && LOCAL_HSL_BANK_LEN == 3216
+            && LOCAL_CURVE_ACTIVE_LEN == 134
+    );
+    assert!(size_of::<PmAdjustments>() == crate::PM_ADJUSTMENTS_SIZE);
+    assert!(
+        offset_of!(PmAdjustments, lt_adjustment_bank)
+            == crate::PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET
+    );
+    assert!(offset_of!(PmAdjustments, lt_hsl_bank) == crate::PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET);
+    assert!(
+        offset_of!(PmAdjustments, lt_curve_active) == crate::PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET
+    );
+    assert!(
+        offset_of!(PmAdjustments, neutral_gray_stereoscopic)
+            == crate::PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET
+    );
+    assert_tail!(PmAdjustments, 4552);
 };
 
-#[no_mangle]
+/// Defaults for the expanded Rust layout. Native clients use the matching
+/// versioned initializer rather than an untagged return buffer.
 pub extern "C" fn pm_adjustments_default() -> PmAdjustments {
-    let mut adj: PmAdjustments = unsafe { std::mem::zeroed() };
-    let d = AdjustParams::default();
-    adj.extended_flags = 1;
-    adj.apply_curve = d.apply_curve;
-    adj.sharpen_radius = d.sharpen_radius;
-    adj.sharpen_detail = d.sharpen_detail;
-    adj.keep_texture = d.keep_texture;
-    adj.teeth_brightness = d.teeth_brightness;
-    adj.teeth_desaturation = d.teeth_desaturation;
-    adj.noise_reduction_detail = d.noise_reduction_detail;
-    adj.color_noise_detail = d.color_noise_detail;
-    adj.color_noise_smoothness = d.color_noise_smoothness;
-    adj.vignette_mid = d.vignette_mid;
-    adj.vignette_feather = d.vignette_feather;
-    adj.grain_size = d.grain_size;
-    adj.grain_roughness = d.grain_roughness;
-    adj.grading_blending = d.grading_blending;
-    adj.eye_sym = d.eye_sym;
-    adj.eye_sym_hori = d.eye_sym_hori;
-    adj.eye_sym_size = d.eye_sym_size;
-    adj.eye_sym_ref = d.eye_sym_ref;
-    adj
+    AdjustmentLayout::defaults()
+}
+
+impl<const A: usize, const H: usize, const F: usize> AdjustmentLayout<A, H, F> {
+    pub(super) fn defaults() -> Self {
+        // All fields are numeric scalars or arrays with valid zero bit patterns.
+        let mut adj: Self = unsafe { std::mem::zeroed() };
+        let d = AdjustParams::default();
+        adj.extended_flags = 1;
+        adj.apply_curve = d.apply_curve;
+        adj.sharpen_radius = d.sharpen_radius;
+        adj.sharpen_detail = d.sharpen_detail;
+        adj.keep_texture = d.keep_texture;
+        adj.teeth_brightness = d.teeth_brightness;
+        adj.teeth_desaturation = d.teeth_desaturation;
+        adj.noise_reduction_detail = d.noise_reduction_detail;
+        adj.color_noise_detail = d.color_noise_detail;
+        adj.color_noise_smoothness = d.color_noise_smoothness;
+        adj.vignette_mid = d.vignette_mid;
+        adj.vignette_feather = d.vignette_feather;
+        adj.grain_size = d.grain_size;
+        adj.grain_roughness = d.grain_roughness;
+        adj.grading_blending = d.grading_blending;
+        adj.eye_sym = d.eye_sym;
+        adj.eye_sym_hori = d.eye_sym_hori;
+        adj.eye_sym_size = d.eye_sym_size;
+        adj.eye_sym_ref = d.eye_sym_ref;
+        adj
+    }
 }

@@ -2,6 +2,7 @@
 mod face3d;
 
 use super::{smoothstep, SemanticWarpGuard};
+use crate::geometry::orient2d;
 use crate::warp::{FaceFrame, LiquifyParams};
 use crate::Face;
 use crate::anatomy::lm194;
@@ -52,11 +53,6 @@ fn select_head_pose_class(pts194: &[[f32; 2]; 194]) -> usize {
         return 2;
     }
     0
-}
-
-#[inline]
-fn orient2d_f64(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
 #[inline]
@@ -134,7 +130,7 @@ fn delaunay_2d(pts: &[[f32; 2]]) -> Vec<[usize; 3]> {
                 }
             }
             if !shared {
-                let o = orient2d_f64(coords[e[0]], coords[e[1]], p);
+                let o = orient2d(coords[e[0]], coords[e[1]], p);
                 if o > 1e-10 {
                     tris.push([e[0], e[1], p_idx]);
                 } else if o < -1e-10 {

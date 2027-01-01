@@ -133,14 +133,7 @@ impl AvailabilityContext<'_> {
     }
 }
 
-fn is_valid_face_index(v: f32) -> bool {
-    v.is_finite() && v.fract() == 0.0 && (0.0..pm_render_contract::semantics::PERSON_SLOTS as f32).contains(&v)
-}
-
-/// Sanitize `active_face` before rendering or exporting so recipes loaded from history/disk
-/// (even while the beauty panel is closed) can never submit out-of-range (`< -1`, `> 3`, NaN,
-/// fractional) face selections to the GPU backend.
-///
+/// Repair malformed legacy selections before rendering or exporting.
 /// Valid non-negative integer indices (`0..=49`) are preserved even when absent from
 /// `summary.slot_faces`, so the SDK keeps `SlotSelection::Unmapped` isolation (no-op) instead
 /// of widening per-person edits onto all faces.
@@ -148,8 +141,7 @@ pub fn sanitize_active_face(
     params: &mut AdjustParams,
     _summary: Option<&pm_sdk::AnalysisSummary>,
 ) -> bool {
-    let v = params.active_face;
-    if v == -1.0 || is_valid_face_index(v) {
+    if pm_render_contract::semantics::ActiveFace::try_from(params.active_face).is_ok() {
         return false;
     }
     params.active_face = -1.0;

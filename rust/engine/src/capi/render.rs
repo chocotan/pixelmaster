@@ -49,7 +49,7 @@ pub unsafe extern "C" fn pm_engine_set_curve_points(
     }
 }
 
-/// Upload one local canonical record's curve (record 0..109, channel 0=master,
+/// Upload one local canonical record's curve (channel 0=master,
 /// 1..3=RGB). The LUT remains fixed-size in the renderer sidecar.
 #[no_mangle]
 pub unsafe extern "C" fn pm_engine_set_local_curve_points(
@@ -133,21 +133,31 @@ pub unsafe extern "C" fn pm_engine_set_custom_mask_bank(
 /// # Safety
 /// `handle` must be live; width/height must be writable u32 pointers. All calls
 /// using the same handle must be serialized. NULL adjustments uses JSON state.
-#[no_mangle]
 pub unsafe extern "C" fn pm_engine_output_size(
     handle: *mut PmEngine,
     adjustments: *const PmAdjustments,
     width: *mut u32,
     height: *mut u32,
 ) -> i32 {
+    output_size(handle, adjustments, width, height)
+}
+
+pub(super) unsafe fn output_size<const A: usize, const H: usize, const F: usize>(
+    handle: *mut PmEngine,
+    adjustments: *const AdjustmentLayout<A, H, F>,
+    width: *mut u32,
+    height: *mut u32,
+) -> i32 {
     if handle.is_null() || width.is_null() || height.is_null() { return -1; }
     let boxed = engine_mut!(handle);
-    let result = effective_params(&mut boxed.parameters, adjustments)
-        .and_then(|params| boxed.engine.output_size(&params));
-    match result {
-        Ok((w, h)) => { *width = w; *height = h; 0 }
-        Err(error) => { store_error(boxed, error); -1 }
-    }
+    let Some((w, h)) = boxed.with_adjustments(adjustments, |backend, params| {
+        backend.output_size(params)
+    }) else {
+        return -1;
+    };
+    *width = w;
+    *height = h;
+    0
 }
 
 /// Render the current source at the given size. Caller frees with
@@ -155,82 +165,75 @@ pub unsafe extern "C" fn pm_engine_output_size(
 ///
 /// # Safety
 /// `handle` must be a live engine; `adjustments` may be NULL to use the JSON state.
-#[no_mangle]
 pub unsafe extern "C" fn pm_engine_render(
     handle: *mut PmEngine,
     width: u32,
     height: u32,
     adjustments: *const PmAdjustments,
 ) -> *mut PmFrame {
+    render(handle, width, height, adjustments)
+}
+
+pub(super) unsafe fn render<const A: usize, const H: usize, const F: usize>(
+    handle: *mut PmEngine,
+    width: u32,
+    height: u32,
+    adjustments: *const AdjustmentLayout<A, H, F>,
+) -> *mut PmFrame {
     if handle.is_null() {
         return std::ptr::null_mut();
     }
     let boxed = engine_mut!(handle);
-    let params = match effective_params(&mut boxed.parameters, adjustments) {
-        Ok(params) => params,
-        Err(error) => {
-            store_error(boxed, error);
-            return std::ptr::null_mut();
-        }
+    let Some(frame) = boxed.with_adjustments(adjustments, |backend, params| {
+        backend.render_preview_rgba(width, height, params)
+    }) else {
+        return std::ptr::null_mut();
     };
-    match boxed.engine.render_preview_rgba(width, height, &params) {
-        Ok(frame) => {
-            let mut rgba = frame.rgba.into_boxed_slice();
-            let ptr = rgba.as_mut_ptr();
-            std::mem::forget(rgba);
-            Box::into_raw(Box::new(PmFrame {
-                rgba: ptr,
-                width: frame.width,
-                height: frame.height,
-                mip: frame.mip,
-                gpu_ms: frame.gpu_ms,
-            }))
-        }
-        Err(error) => {
-            store_error(boxed, error);
-            std::ptr::null_mut()
-        }
-    }
+    Box::into_raw(Box::new(PmFrame {
+        rgba: Box::into_raw(frame.rgba.into_boxed_slice()) as *mut u8,
+        width: frame.width,
+        height: frame.height,
+        mip: frame.mip,
+        gpu_ms: frame.gpu_ms,
+    }))
 }
 
 /// Export the current source as a full-resolution JPEG. Returns 0 on success.
 ///
 /// # Safety
 /// `handle` must be live, `path` must be valid UTF-8, and `adjustments` may be NULL.
-#[no_mangle]
 pub unsafe extern "C" fn pm_engine_export_jpeg(
     handle: *mut PmEngine,
     path: *const c_char,
     quality: u8,
     adjustments: *const PmAdjustments,
 ) -> i32 {
+    export_jpeg(handle, path, quality, adjustments)
+}
+
+pub(super) unsafe fn export_jpeg<const A: usize, const H: usize, const F: usize>(
+    handle: *mut PmEngine,
+    path: *const c_char,
+    quality: u8,
+    adjustments: *const AdjustmentLayout<A, H, F>,
+) -> i32 {
     if handle.is_null() || path.is_null() {
         return -1;
     }
     let boxed = engine_mut!(handle);
-    let params = match effective_params(&mut boxed.parameters, adjustments) {
-        Ok(params) => params,
-        Err(error) => {
-            store_error(boxed, error);
-            return -1;
-        }
-    };
-    let result = (|| -> anyhow::Result<()> {
+    let result = boxed.with_adjustments(adjustments, |backend, params| {
         let path = CStr::from_ptr(path).to_str()?;
         anyhow::ensure!((1..=100).contains(&quality), "JPEG quality must be 1..100");
-        let frame = boxed.engine.export_rgba(&params)?;
+        let frame = backend.export_rgba(params)?;
         anyhow::ensure!(frame.width <= u16::MAX as u32 && frame.height <= u16::MAX as u32,
             "JPEG dimensions exceed 65535");
         let (jpeg, _) = crate::encode_jpeg(&frame, quality)?;
         std::fs::write(path, jpeg)?;
         Ok(())
-    })();
+    });
     match result {
-        Ok(()) => 0,
-        Err(error) => {
-            store_error(boxed, error);
-            -1
-        }
+        Some(()) => 0,
+        None => -1,
     }
 }
 

@@ -18,6 +18,7 @@ mod masks;
 use std::sync::Arc;
 
 use anyhow::Result;
+use pm_render_contract::geometry::SubjectSampling;
 
 use builders::{
     build_body_fluency, build_chest_enlarge, build_chest_lift, build_hips, build_right_shoulder,
@@ -44,6 +45,7 @@ pub(crate) struct AnalyticFeatureOutcome {
 enum AnalyticStage {
     Head(StructuredHeadPass),
     Op(AnalyticOp),
+    Subject(AnalyticOp, SubjectSampling),
 }
 
 pub(crate) struct PreparedAnalyticBody {
@@ -170,7 +172,7 @@ impl PreparedAnalyticBody {
         let rs_applied = rs_op.is_some();
         if let Some(mut op) = rs_op {
             op.prepare_substeps(sw, sh, &masks);
-            stages.push(AnalyticStage::Op(op));
+            stages.push(AnalyticStage::Subject(op, SubjectSampling::Silhouette));
         }
         outcomes.push(AnalyticFeatureOutcome {
             feature_key: FeatureKey::RightShoulder,
@@ -185,7 +187,7 @@ impl PreparedAnalyticBody {
         let sw_applied = sw_op.is_some();
         if let Some(mut op) = sw_op {
             op.prepare_substeps(sw, sh, &masks);
-            stages.push(AnalyticStage::Op(op));
+            stages.push(AnalyticStage::Subject(op, SubjectSampling::Silhouette));
         }
         outcomes.push(AnalyticFeatureOutcome {
             feature_key: FeatureKey::ShoulderWidth,
@@ -225,7 +227,7 @@ impl PreparedAnalyticBody {
             let waist_applied = waist_op.is_some();
             if let Some(mut op) = waist_op {
                 op.prepare_substeps(sw, sh, &masks);
-                stages.push(AnalyticStage::Op(op));
+                stages.push(AnalyticStage::Subject(op, SubjectSampling::Receding));
             }
             outcomes.push(AnalyticFeatureOutcome {
                 feature_key: FeatureKey::SlimWaist,
@@ -343,7 +345,7 @@ impl PreparedAnalyticBody {
             let wl_applied = wl_op.is_some();
             if let Some(mut op) = wl_op {
                 op.prepare_substeps(sw, sh, &masks);
-                stages.push(AnalyticStage::Op(op));
+                stages.push(AnalyticStage::Subject(op, SubjectSampling::Silhouette));
             }
             outcomes.push(AnalyticFeatureOutcome {
                 feature_key: FeatureKey::WaistLen,
@@ -369,7 +371,7 @@ impl PreparedAnalyticBody {
             let ub_applied = ub_op.is_some();
             if let Some(mut op) = ub_op {
                 op.prepare_substeps(sw, sh, &masks);
-                stages.push(AnalyticStage::Op(op));
+                stages.push(AnalyticStage::Subject(op, SubjectSampling::Silhouette));
             }
             outcomes.push(AnalyticFeatureOutcome {
                 feature_key: FeatureKey::UpperBodyLen,
@@ -395,16 +397,38 @@ impl PreparedAnalyticBody {
         self.stages.is_empty()
     }
 
-    /// Evaluate all analytic stages in reverse order (`dst -> src`, 0-based pixel centers).
+    pub(super) fn needs_subject_regions(&self) -> bool {
+        self.masks.bg_protect_enabled()
+            && self.stages.iter().any(|s| matches!(s, AnalyticStage::Subject(..)))
+    }
+
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn inverse_pixel_center(&self, mut p: [f32; 2]) -> [f32; 2] {
+    pub(crate) fn inverse_pixel_center(&self, p: [f32; 2]) -> [f32; 2] {
+        self.inverse_with_sampling(p).0
+    }
+
+    /// Carry reconstruction permission through the same inverse lookup as the
+    /// geometry. Only a stage that moved this point can change its sampling.
+    #[inline]
+    pub(super) fn inverse_with_sampling(&self, mut p: [f32; 2]) -> ([f32; 2], SubjectSampling, bool) {
+        let mut sampling = SubjectSampling::Mapped;
+        let mut torso = false;
         for stage in self.stages.iter().rev() {
             p = match stage {
                 AnalyticStage::Head(hp) => hp.inverse(p, &self.masks),
                 AnalyticStage::Op(op) => op.inverse(p, self.sw, self.sh, &self.masks),
+                AnalyticStage::Subject(op, policy) => {
+                    let next = op.inverse(p, self.sw, self.sh, &self.masks);
+                    if next != p {
+                        torso |= matches!(op, AnalyticOp::VerticalTorso(_));
+                        sampling = sampling.max(*policy);
+                    }
+                    next
+                }
             };
         }
-        p
+        (p, sampling, torso)
     }
 
     /// Evaluate all analytic stages in forward order (`src -> dst`, 0-based pixel centers).
@@ -427,7 +451,7 @@ fn stage_forward(
 ) -> [f32; 2] {
     match stage {
         AnalyticStage::Head(hp) => hp.forward(p, masks),
-        AnalyticStage::Op(op) => op.forward(p, sw, sh, masks),
+        AnalyticStage::Op(op) | AnalyticStage::Subject(op, _) => op.forward(p, sw, sh, masks),
     }
 }
 

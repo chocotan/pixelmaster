@@ -28,6 +28,18 @@ pub(super) fn build_meshes(
     degree: f32,
     size: [u32; 2],
 ) -> Result<Vec<FaceSurgeryMesh>> {
+    build_selected_meshes(faces, active_face, degree, size, None)
+}
+
+/// Keep all landmarks for overlap and nearest-neighbour attenuation. Role
+/// filtering only controls which meshes write and their actual strength.
+pub(super) fn build_selected_meshes(
+    faces: &[crate::Face],
+    active_face: i32,
+    degree: f32,
+    size: [u32; 2],
+    scales: Option<&[(usize, f32)]>,
+) -> Result<Vec<FaceSurgeryMesh>> {
     ensure!(
         size.iter().all(|&n| n >= 4),
         "empty 222 quarter canvas: {size:?}"
@@ -86,6 +98,15 @@ pub(super) fn build_meshes(
         if active_face != -1 && active_face as usize != face.index {
             continue;
         }
+        let degree = match scales {
+            Some(scales) => {
+                let Some((_, scale)) = scales.iter().find(|(i, _)| *i == face.index) else {
+                    continue;
+                };
+                degree * *scale
+            }
+            None => degree,
+        };
         let factor = if active_face == -1 {
             nearest_factor(face, &all)?
         } else {

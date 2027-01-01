@@ -152,11 +152,6 @@ pub(super) fn spline_piecewise_seg_t_interior(
 }
 
 #[inline]
-pub(super) fn lerp2(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
-}
-
-#[inline]
 pub(super) fn add2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [a[0] + b[0], a[1] + b[1]]
 }

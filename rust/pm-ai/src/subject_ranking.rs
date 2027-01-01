@@ -70,7 +70,21 @@ pub(crate) fn area([l, t, r, b]: [f32; 4]) -> f32 {
     (r - l).max(0.0) * (b - t).max(0.0)
 }
 
-pub(crate) fn covers([l, t, r, b]: [f32; 4], [x, y, u, v]: [f32; 4]) -> bool {
+pub(crate) fn intersection_area(a: [f32; 4], b: [f32; 4]) -> f32 {
+    area([
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ])
+}
+
+/// Check whether a candidate contains the face center, including its edges.
+/// Both xyxy boxes must use the same coordinates. Ownership stays with the caller.
+#[inline]
+pub fn covers(candidate: [f32; 4], face: [f32; 4]) -> bool {
+    let [l, t, r, b] = candidate;
+    let [x, y, u, v] = face;
     (l..=r).contains(&((x + u) * 0.5)) && (t..=b).contains(&((y + v) * 0.5))
 }
 

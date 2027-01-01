@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
 
-use crate::anatomy::lm194;
+use crate::{anatomy::lm194, tensor_boundary::landmark_f32_output};
 
 const SIZE: u32 = 192;
 const EXT52_SIZE: u32 = 128;
@@ -111,21 +111,21 @@ impl Landmark194 {
             ort::inputs![val1],
             |e| anyhow::anyhow!("landmark142 run: {e:?}"),
             |out1| {
-                let coords142 = extract_f32_vec(out1, "landmarks_142", 0)?;
+                let coords142 = landmark_f32_output(out1, "landmarks_142", 0)?;
                 anyhow::ensure!(
                     coords142.len() == lm194::FLAT_142 && coords142.iter().all(|v| v.is_finite()),
                     "unexpected landmarks_142 len {}",
                     coords142.len()
                 );
 
-                let vis_raw = extract_f32_vec(out1, "visibility_142", 1)?;
+                let vis_raw = landmark_f32_output(out1, "visibility_142", 1)?;
                 anyhow::ensure!(
                     vis_raw.len() == lm194::BASE_142 && vis_raw.iter().all(|v| v.is_finite()),
                     "unexpected visibility_142 len {}",
                     vis_raw.len()
                 );
 
-                let pose_raw = extract_f32_vec(out1, "pose_euler", 2)?;
+                let pose_raw = landmark_f32_output(out1, "pose_euler", 2)?;
                 anyhow::ensure!(
                     pose_raw.len() == lm194::POSE_EULER_LEN && pose_raw.iter().all(|v| v.is_finite()),
                     "unexpected pose_euler len {}",
@@ -157,7 +157,7 @@ impl Landmark194 {
             ort::inputs![val2],
             |e| anyhow::anyhow!("landmark_ext52 run: {e:?}"),
             |out2| {
-                let ext_raw = extract_f32_vec(out2, "landmarks_ext52", 0)?;
+                let ext_raw = landmark_f32_output(out2, "landmarks_ext52", 0)?;
                 anyhow::ensure!(
                     ext_raw.len() == lm194::FLAT_52 && ext_raw.iter().all(|v| v.is_finite()),
                     "unexpected landmarks_ext52 len {}",
@@ -179,27 +179,6 @@ impl Landmark194 {
             pose_euler,
         })
     }
-}
-
-fn extract_f32_vec(
-    outputs: &ort::session::SessionOutputs<'_>,
-    name: &str,
-    fallback_idx: usize,
-) -> Result<Vec<f32>> {
-    if let Some(val) = outputs.get(name) {
-        let (_, data) = val
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        return Ok(data.to_vec());
-    }
-    let (_, val) = outputs
-        .iter()
-        .nth(fallback_idx)
-        .with_context(|| format!("missing output {name} (#{fallback_idx})"))?;
-    let (_, data) = val
-        .try_extract_tensor::<f32>()
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    Ok(data.to_vec())
 }
 
 #[derive(Debug, Clone, Copy)]

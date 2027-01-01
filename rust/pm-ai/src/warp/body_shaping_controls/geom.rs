@@ -1,5 +1,6 @@
 //! Pure 2D geometry helpers, COCO-17 pose/limb constants, validators, and mesh point constructors.
 
+pub(super) use crate::geometry::{lerp2 as mix, smoothstep as smoothstep_unit};
 use crate::warp::body_shaping_mesh::{MeshPoint, PointKind};
 use crate::{pose::PoseInstance, Face};
 
@@ -74,10 +75,6 @@ pub(super) fn len(a: P) -> f32 {
     a[0].hypot(a[1])
 }
 
-pub(super) fn mix(a: P, b: P, t: f32) -> P {
-    add(a, mul(sub(b, a), t))
-}
-
 pub(super) fn center(p: P) -> P {
     add(p, [0.5, 0.5])
 }
@@ -98,15 +95,6 @@ pub(super) fn distance_segment(p: P, a: P, b: P) -> f32 {
         return len(sub(p, a));
     }
     len(sub(p, mix(a, b, (dot(sub(p, a), d) / n).clamp(0.0, 1.0))))
-}
-
-pub(super) fn smoothstep_unit(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let denom = edge1 - edge0;
-    if denom.abs() < 1e-6 {
-        return if x < edge0 { 0.0 } else { 1.0 };
-    }
-    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 fn confidence(v: f32) -> bool {

@@ -28,6 +28,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use local_mesh::LocalMesh;
+use pm_render_contract::geometry::SubjectSampling;
 use std::sync::Arc;
 
 type Point = [f32; 2];
@@ -112,18 +113,11 @@ impl BodySupportReport {
     }
 }
 
-/// Local displacement is constrained after all local stages are inverted.
-/// The torso path has its own falloff and can follow the subject's arms.
-struct LocalBoundary {
-    masks: Arc<BodyProtectMasks>,
-    torso: bool,
-}
-
 pub struct PreparedBodyProgram<'a> {
     stage1: RawBodyScene<'a>,
     stage2: RawBodyScene<'a>,
     locals: Vec<LocalMesh>,
-    boundary: Option<LocalBoundary>,
+    boundary: Option<Arc<BodyProtectMasks>>,
     analytic: Option<PreparedAnalyticBody>,
     neck_warp: Option<PreparedNeckLocalWarp>,
     legs: Option<PreparedLegWarp>,
@@ -396,6 +390,14 @@ impl<'a> PreparedBodyProgram<'a> {
     /// Backmap a destination center into the source. Preserve each half-pixel
     /// transition at stage boundaries, including between consecutive kernels.
     pub fn inverse_pixel_center(&self, point: Point) -> Result<Point> {
+        Ok(self.inverse_with_sampling(point)?.0)
+    }
+
+    pub(super) fn needs_subject_regions(&self) -> bool {
+        self.analytic.as_ref().is_some_and(PreparedAnalyticBody::needs_subject_regions)
+    }
+
+    pub(super) fn inverse_with_sampling(&self, point: Point) -> Result<(Point, SubjectSampling)> {
         ensure!(
             point.iter().all(|v| v.is_finite()),
             "body query must be finite"
@@ -411,17 +413,23 @@ impl<'a> PreparedBodyProgram<'a> {
         if let Some(neck) = &self.neck_warp {
             p = center_to_boundary(neck.inverse_pixel_center(local_input));
         }
+        let mut sampling = SubjectSampling::Mapped;
+        let mut moves_torso = false;
         if let Some(analytic) = &self.analytic {
-            p = center_to_boundary(analytic.inverse_pixel_center(boundary_to_center(p)));
+            let (source, policy, torso) = analytic.inverse_with_sampling(boundary_to_center(p));
+            p = center_to_boundary(source);
+            sampling = policy;
+            moves_torso = torso;
         }
         for mesh in self.locals.iter().rev() {
             p = mesh.map(p, true);
         }
         p = boundary_to_center(p);
         if let Some(boundary) = &self.boundary {
-            p = boundary
-                .masks
-                .constrain_local(local_input, p, boundary.torso);
+            p = boundary.constrain_local(local_input, p, moves_torso);
+            if p == local_input || !boundary.bg_protect_enabled() {
+                sampling = SubjectSampling::Mapped;
+            }
         }
         for scene in [&self.stage2, &self.stage1] {
             let (dx, dy) = scene.sample_raw_sum(p[0], p[1])?;
@@ -431,7 +439,7 @@ impl<'a> PreparedBodyProgram<'a> {
             p.iter().all(|v| v.is_finite()),
             "body backmap is not finite"
         );
-        Ok(p)
+        Ok((p, sampling))
     }
 
     pub(super) fn has_local_boundary(&self) -> bool {

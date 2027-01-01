@@ -28,7 +28,6 @@ pub enum PendingManualExit {
 }
 
 struct ToolSpec {
-    icon: &'static str,
     label: &'static str,
     panel: fn(&mut Tools, &mut egui::Ui, Tool, bool, bool) -> Option<Action>,
     needs_sync: bool,
@@ -50,27 +49,20 @@ macro_rules! register_tools {
 impl Tool {
     register_tools! {
         Liquify => ToolSpec {
-            icon: "droplet",
             label: "液化",
             panel: Tools::liquify_panel,
             needs_sync: true,
         },
         Repair => ToolSpec {
-            icon: "eraser",
             label: "修复",
             panel: Tools::repair_panel,
             needs_sync: false,
         },
         Stamp => ToolSpec {
-            icon: "stamp",
             label: "图章",
             panel: Tools::repair_panel,
             needs_sync: false,
         },
-    }
-
-    pub const fn icon(self) -> &'static str {
-        self.spec().icon
     }
 
     pub const fn label(self) -> &'static str {

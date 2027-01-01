@@ -8,6 +8,7 @@ use super::spline::dist2;
 use super::topology_526::{
     resolve_194_points, LM194_COUNT, LM194_NOSE_ROOT, LM194_TEMPLE_L, LM194_TEMPLE_R,
 };
+use crate::geometry::lerp2;
 use crate::warp::FaceFrame;
 use crate::Face;
 
@@ -33,10 +34,6 @@ pub(crate) fn neighbor_face_points(faces: &[Face], skip: usize) -> Vec<Points194
         .collect()
 }
 
-fn lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
-}
-
 /// Jaw `109..=141` plus the extrapolated forehead-top point and its 1/3, 2/3 blends towards
 /// both temples.
 fn boundary_points(q: &Points194) -> [[f32; 2]; BOUNDARY_POINTS] {
@@ -49,10 +46,10 @@ fn boundary_points(q: &Points194) -> [[f32; 2]; BOUNDARY_POINTS] {
     out[..BOUNDARY_POINTS - 5].copy_from_slice(&q[LM194_TEMPLE_L..=LM194_TEMPLE_R]);
     let tail = BOUNDARY_POINTS - 5;
     out[tail] = top;
-    out[tail + 1] = lerp(top, q[LM194_TEMPLE_L], 1.0 / 3.0);
-    out[tail + 2] = lerp(top, q[LM194_TEMPLE_L], 2.0 / 3.0);
-    out[tail + 3] = lerp(top, q[LM194_TEMPLE_R], 1.0 / 3.0);
-    out[tail + 4] = lerp(top, q[LM194_TEMPLE_R], 2.0 / 3.0);
+    out[tail + 1] = lerp2(top, q[LM194_TEMPLE_L], 1.0 / 3.0);
+    out[tail + 2] = lerp2(top, q[LM194_TEMPLE_L], 2.0 / 3.0);
+    out[tail + 3] = lerp2(top, q[LM194_TEMPLE_R], 1.0 / 3.0);
+    out[tail + 4] = lerp2(top, q[LM194_TEMPLE_R], 2.0 / 3.0);
     out
 }
 

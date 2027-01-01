@@ -393,7 +393,7 @@ pub(crate) fn pack_relight(p: &AdjustParams, source_width: u32, source_height: u
     let d_anchor = 0.85_f32;
     let z_anchor = 1.0 / ((1.0 - d_anchor) / far_z + d_anchor / near_z);
 
-    let anchor = p.relight_anchor.unwrap_or([0.5, 0.42, 0.35, 0.0]);
+    let anchor = p.relight_anchor.unwrap_or(crate::DEFAULT_RELIGHT_ANCHOR);
     let cx = anchor[0].clamp(0.0, 1.0);
     let cy = anchor[1].clamp(0.0, 1.0);
     let face_h = anchor[2].clamp(0.08, 0.90);

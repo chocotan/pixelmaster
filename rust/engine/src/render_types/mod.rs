@@ -4,8 +4,10 @@ mod adjust;
 mod defaults;
 mod relight;
 mod serde_banks;
+#[cfg(feature = "native-capi")]
+pub(crate) use serde_banks::overlay_local_values;
 pub use adjust::AdjustParams;
-pub use relight::{apply_relight_preset, relight_light_linear_rgb, RelightSlot};
+pub use relight::{apply_relight_preset, relight_light_linear_rgb, RelightSlot, DEFAULT_RELIGHT_ANCHOR};
 pub use pm_render_contract::{RendererState, SourceRgbStatistics, SourceRgbStatisticsRegion};
 use pm_render_contract::{AiTransaction, ReadOnlyTensorBundle, ReadOnlyMapping, AiArtifactDescriptor, ErrorCode};
 

@@ -1,5 +1,36 @@
 use crate::AdjustParams;
 
+// Row-major color transforms. Retain each path's native precision and the
+// left-to-right sum of three products, including in per-pixel evaluation.
+#[inline]
+pub(crate) fn mat3_mul_vec_f32(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+pub(crate) fn mat3_mul_vec_f64(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+pub(crate) fn mat3_mul_f32(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    std::array::from_fn(|r| {
+        std::array::from_fn(|c| a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c])
+    })
+}
+
+pub(crate) fn mat3_mul_f64(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    std::array::from_fn(|r| {
+        std::array::from_fn(|c| a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c])
+    })
+}
+
 /// LR Calibration：三原色色度调整 → 线性 sRGB 3×3 变换矩阵。
 /// 原色 xy 绕 D65 白点旋转（色相）/ 沿径向缩放（饱和），重解列缩放保持白点不动。
 /// 返回 (行主序矩阵, 启用标志)。
@@ -64,23 +95,10 @@ pub(crate) fn calibration_matrix(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
             ],
         ])
     };
-    let mul = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| -> [[f32; 3]; 3] {
-        let mut r = [[0.0f32; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-            }
-        }
-        r
-    };
     let Some(pinv) = inv(pmat) else {
         return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0);
     };
-    let s = [
-        pinv[0][0] * wxyz[0] + pinv[0][1] * wxyz[1] + pinv[0][2] * wxyz[2],
-        pinv[1][0] * wxyz[0] + pinv[1][1] * wxyz[1] + pinv[1][2] * wxyz[2],
-        pinv[2][0] * wxyz[0] + pinv[2][1] * wxyz[1] + pinv[2][2] * wxyz[2],
-    ];
+    let s = mat3_mul_vec_f32(&pinv, wxyz);
     let scaled = [
         [pmat[0][0] * s[0], pmat[0][1] * s[1], pmat[0][2] * s[2]],
         [pmat[1][0] * s[0], pmat[1][1] * s[1], pmat[1][2] * s[2]],
@@ -89,13 +107,14 @@ pub(crate) fn calibration_matrix(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
     // `scaled` already maps RGB coefficients through the adjusted primaries into XYZ.
     // Mapping it back to sRGB is sufficient; multiplying SRGB2XYZ again would apply the
     // source color-space transform twice and move the neutral axis.
-    (mul(XYZ2SRGB, scaled), 1.0)
+    (mat3_mul_f32(XYZ2SRGB, scaled), 1.0)
 }
 
 /// Wave 2 Linear Primaries Calibration (`calibration_matrix_v2`, AltRaw/CalibRaw Ohno-Hardis).
 /// Rotates sRGB/Rec.709 primaries about D65 (`[27°, 36°, 27°]`) with `limited_rotations`
 /// singularity guard and scales saturation distance (`[0.3, 0.5, 0.5]`), returning a single
 /// 3×3 linear-sRGB transform `M_orig^-1 * M_adj` preserving neutral white `(1,1,1) -> (1,1,1)`.
+#[cfg(any(feature = "wgpu-backend", test))]
 pub(crate) fn calibration_matrix_v2(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
     const PRIM: [[f32; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]];
     const W: [f32; 2] = [0.31271, 0.32902];
@@ -160,11 +179,6 @@ pub(crate) fn calibration_matrix_v2(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
             ],
         ])
     }
-    fn mul3(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-        std::array::from_fn(|r| {
-            std::array::from_fn(|c| a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c])
-        })
-    }
     fn rgb_to_xyz(prims: [[f64; 2]; 3]) -> Option<[[f64; 3]; 3]> {
         let cols = prims.map(|[x, y]| [x, y, 1.0 - x - y]);
         let chrom = [
@@ -174,11 +188,7 @@ pub(crate) fn calibration_matrix_v2(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
         ];
         let inv = inv3(chrom)?;
         let w = [f64::from(W[0]), f64::from(W[1]), 1.0 - f64::from(W[0]) - f64::from(W[1])];
-        let weights = [
-            inv[0][0] * w[0] + inv[0][1] * w[1] + inv[0][2] * w[2],
-            inv[1][0] * w[0] + inv[1][1] * w[1] + inv[1][2] * w[2],
-            inv[2][0] * w[0] + inv[2][1] * w[1] + inv[2][2] * w[2],
-        ];
+        let weights = mat3_mul_vec_f64(inv, w);
         Some(std::array::from_fn(|r| {
             std::array::from_fn(|c| chrom[r][c] * weights[c])
         }))
@@ -191,7 +201,7 @@ pub(crate) fn calibration_matrix_v2(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
     let Some(m_orig_inv) = inv3(m_orig) else {
         return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0);
     };
-    let combined = mul3(m_orig_inv, m_adj);
+    let combined = mat3_mul_f64(m_orig_inv, m_adj);
     let out = combined.map(|row| row.map(|v| v as f32));
     (out, 1.0)
 }

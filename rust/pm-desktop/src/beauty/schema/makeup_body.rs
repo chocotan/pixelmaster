@@ -464,20 +464,9 @@ fn write_clothes_pair(p: &mut AdjustParams, band: usize, values: Option<[f32; 2]
     for (region, value) in bands.iter_mut().zip(values.unwrap_or_default()) {
         region[band] = value / 100.0;
     }
-    // Canonicalize old additive controls without changing the other band's strength.
-    let [top, bottom] = bands.map(|[c, d]| if c > 0.0 || d > 0.0 {
-        [100.0, 100.0 * c, 100.0 * d]
-    } else {
-        [0.0, 100.0, 100.0]
-    });
-    p.retouch_clothes_coarse = 0.0;
-    p.retouch_clothes_detail = 0.0;
-    p.retouch_clothes_top_coarse = 0.0;
-    p.retouch_clothes_top_detail = 0.0;
-    p.retouch_clothes_bottom_coarse = 0.0;
-    p.retouch_clothes_bottom_detail = 0.0;
-    p.retouch_clothes_v2 = (top[0] > 0.0 || bottom[0] > 0.0)
-        .then_some([top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]]);
+    if let Err(error) = p.set_clothes_bands(bands) {
+        eprintln!("Cannot update clothing controls: {error}");
+    }
 }
 
 pub(super) const CLOTHES_SECTION: Section = Section {

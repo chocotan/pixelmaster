@@ -138,25 +138,16 @@ fn feather_body_channel_3x3(rgba: &mut [u8], width: usize, height: usize) {
     }
 }
 
+/// Eye and skin masks use normalized display values and a canonical NaN.
+/// Range picking instead reads unbounded scene-linear components.
 #[inline]
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let (exponent, fraction) = ((bits >> 10) & 0x1f, f32::from(bits & 0x03ff));
-    match exponent {
-        0 => sign * fraction * 2f32.powi(-24),
-        0x1f if fraction == 0.0 => sign * f32::INFINITY,
-        0x1f => f32::NAN,
-        e => sign * (1.0 + fraction / 1024.0) * 2f32.powi(i32::from(e) - 15),
-    }
-}
-
-#[inline]
-fn linear_to_srgb_f32(v: f32) -> f32 {
-    let v = v.clamp(0.0, 1.0);
-    if v <= 0.003_130_8 {
-        12.92 * v
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
+fn display_mask_channel(bytes: [u8; 2], encoding: pm_render_contract::SourceEncoding) -> f32 {
+    use pm_render_contract::SourceEncoding;
+    let raw = crate::decoded_pixels::read_f16_le(bytes);
+    let value = if raw.is_nan() { f32::NAN } else { raw };
+    match encoding {
+        SourceEncoding::LinearSrgb => pm_engine::decode::linear_to_srgb_clamped(value),
+        SourceEncoding::GammaSrgb => value.clamp(0.0, 1.0),
     }
 }
 
@@ -184,7 +175,6 @@ pub(crate) fn sample_decoded_srgb_f32_crop(
     {
         return None;
     }
-    let is_linear = matches!(decoded.encoding, pm_render_contract::SourceEncoding::LinearSrgb);
     let sx = sw as f32 / proxy_w as f32;
     let sy = sh as f32 / proxy_h as f32;
     let mut out = vec![0.0f32; cw * ch * 3];
@@ -200,16 +190,11 @@ pub(crate) fn sample_decoded_srgb_f32_crop(
             let off = (row_base + src_x) * 8;
             let dst = (ly * cw + lx) * 3;
             for c in 0..3 {
-                let bits = u16::from_le_bytes([
-                    decoded.pixels_f16[off + c * 2],
-                    decoded.pixels_f16[off + c * 2 + 1],
-                ]);
-                let raw = f16_bits_to_f32(bits);
-                out[dst + c] = if is_linear {
-                    linear_to_srgb_f32(raw)
-                } else {
-                    raw.clamp(0.0, 1.0)
-                };
+                let i = off + c * 2;
+                out[dst + c] = display_mask_channel(
+                    [decoded.pixels_f16[i], decoded.pixels_f16[i + 1]],
+                    decoded.encoding,
+                );
             }
         }
     }

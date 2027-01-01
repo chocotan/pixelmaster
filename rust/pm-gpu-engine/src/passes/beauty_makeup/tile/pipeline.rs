@@ -1,7 +1,7 @@
 use super::super::pipeline::{STAGE_AFTER_RED, STAGE_BEFORE_RED};
 use super::super::MakeupBoundary;
 use super::{tile_shader_source, MakeupTileNode};
-use crate::{aux::local_controls::PackedMask, GpuContext};
+use crate::GpuContext;
 use anyhow::Result;
 pub(super) struct Pipelines {
     stages: [wgpu::ComputePipeline; 3],
@@ -86,10 +86,10 @@ impl Pipelines {
         entries.extend([
             wgpu::BindGroupEntry { binding: 22, resource: uniforms[1].as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: uniforms[0].as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: binding(node.inputs.masks.face) },
+            wgpu::BindGroupEntry { binding: 4, resource: node.inputs.masks.face.binding() },
             wgpu::BindGroupEntry {
                 binding: 5,
-                resource: binding(node.inputs.masks.semantics.unwrap_or(node.inputs.masks.face)),
+                resource: node.inputs.masks.semantics.unwrap_or(node.inputs.masks.face).binding(),
             },
             wgpu::BindGroupEntry { binding: 9, resource: highlights.as_entire_binding() },
             wgpu::BindGroupEntry {
@@ -115,11 +115,4 @@ impl Pipelines {
         pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
         Ok(())
     }
-}
-fn binding(mask: PackedMask<'_>) -> wgpu::BindingResource<'_> {
-    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-        buffer: mask.buffer,
-        offset: 0,
-        size: wgpu::BufferSize::new(mask.byte_len.div_ceil(4) * 4),
-    })
 }

@@ -54,8 +54,7 @@ impl BackendState {
         let inputs = ColorSourceInputs::resolve(params);
         let mut sidecars = self.sidecars.clone();
         let mut lut_size = 0u32;
-        let lut_id = params.global_lut_id.round().max(0.0) as u32;
-        if lut_id > 0 && params.global_lut_strength > 1e-4 {
+        if let Some(lut_id) = crate::cube_lut::active_global_lut_id(params) {
             if let Some(lut) =
                 crate::cube_lut::resolve_global_lut(lut_id, self.global_lut_path.as_deref())?
             {

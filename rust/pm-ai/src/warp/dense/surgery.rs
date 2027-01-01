@@ -1,12 +1,17 @@
 //! HeadNarrow owns V2 slot 5. Existing effects provide inverse maps on either
 //! side of it; none of their protection or relaxation sees a native 222 delta.
 use super::{
-    execute, BodySupportReport, DenseWarpBuild, DenseWarpField, LiquifyParams, PhotoAnalysis,
-    SemanticWarpGuard, MAX_FIELD_EDGE,
+    execute, face_field_dims, BodySupportReport, DenseWarpBuild, DenseWarpField, LiftLimits,
+    LiquifyParams, PhotoAnalysis, SemanticWarpGuard, MAX_FIELD_EDGE,
 };
 use anyhow::{ensure, Result};
 use pm_render_contract::geometry::{FaceSurgeryMesh, FaceSurgeryPlan};
 use std::sync::atomic::{AtomicU64, Ordering};
+mod batches;
+mod limits;
+mod margin;
+use limits::{ExcludedFaces, LiftComparison};
+use margin::{accepts_after, field_passes_margin, MIN_CENTER};
 
 /// `None` means no native draw. Old sessions with only 106 landmarks retain
 /// their explicitly separate synthetic mesh and semantic protection.
@@ -14,6 +19,28 @@ pub fn prepare_face_surgery(
     analysis: &PhotoAnalysis,
     p: &LiquifyParams,
     active: Option<usize>,
+) -> Result<Option<(FaceSurgeryPlan, BodySupportReport)>> {
+    prepare_selected(analysis, p, active, None)
+}
+
+/// Composition can extend beyond the selected face even when no mesh for
+/// the excluded neighbour was generated. Apply before the body backmap.
+pub(super) fn protect_excluded_faces(
+    analysis: &PhotoAnalysis,
+    active: Option<usize>,
+    scales: &[(usize, f32)],
+    field: &mut DenseWarpField,
+) {
+    if let Some(excluded) = ExcludedFaces::new(analysis, active, Some(scales)) {
+        excluded.protect_source_pixels(field);
+    }
+}
+
+pub(super) fn prepare_selected(
+    analysis: &PhotoAnalysis,
+    p: &LiquifyParams,
+    active: Option<usize>,
+    scales: Option<&[(usize, f32)]>,
 ) -> Result<Option<(FaceSurgeryPlan, BodySupportReport)>> {
     if p.face_small == 0.0 {
         return Ok(None);
@@ -27,14 +54,16 @@ pub fn prepare_face_surgery(
     if let Some(i) = active {
         ensure!(i < faces.len(), "HeadNarrow: invalid face index {i}");
     }
-    if faces.is_empty() {
+    if faces.is_empty() || scales.is_some_and(|faces| faces.is_empty()) {
         return Ok(None);
     }
+    // Choose compatibility mode from the effective targets. A native mesh
+    // still validates all neighbours when it checks overlap below.
     let selected = || {
         faces
             .iter()
             .enumerate()
-            .filter(|(i, _)| active.is_none_or(|j| j == *i))
+            .filter(|(i, _)| crate::warp::dense::face_participates(*i, active, scales))
     };
     if selected().all(|(_, f)| f.landmarks_194.is_none()) {
         eprintln!("[pm-ai] HeadNarrow: legacy 106-point compatibility path");
@@ -50,12 +79,14 @@ pub fn prepare_face_surgery(
         w > 0 && h > 0 && u64::from(w) * u64::from(h) <= (1 << 26),
         "unsupported HeadNarrow field {w}x{h}"
     );
-    let meshes = crate::warp::head_narrow::build_meshes(
-        faces,
-        active.map_or(-1, |i| i as i32),
-        (p.face_small / 100.).clamp(-1., 1.),
-        size,
-    )?;
+    let selection = active.map_or(-1, |i| i as i32);
+    let degree = (p.face_small / 100.).clamp(-1., 1.);
+    let meshes = match scales {
+        Some(_) => {
+            crate::warp::head_narrow::build_selected_meshes(faces, selection, degree, size, scales)?
+        }
+        None => crate::warp::head_narrow::build_meshes(faces, selection, degree, size)?,
+    };
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut plan = FaceSurgeryPlan {
         source_size: size,
@@ -64,142 +95,103 @@ pub fn prepare_face_surgery(
         meshes,
         after: None,
     };
-    let mut refine = *p;
-    refine.face_small = 0.;
-    // Transfer ownership, including split controls, exactly once. Keep the
-    // body program in the last pass, after the 3D mapping.
-    macro_rules! take_batch {
-        ($($key:ident),+) => { LiquifyParams { $($key: std::mem::take(&mut refine.$key),)+ ..Default::default() } };
-    }
-    let earlier = take_batch!(
-        gum_reduce,
-        gum_reduce_left,
-        gum_reduce_right,
-        upper_lip,
-        face_fluency
-    );
-    let eyes = take_batch!(
-        eye_dist,
-        eye_dist_left,
-        eye_dist_right,
-        eye_size,
-        eye_size_left,
-        eye_size_right,
-        pupil_size,
-        pupil_size_left,
-        pupil_size_right,
-        eye_height,
-        eye_height_left,
-        eye_height_right,
-        eye_width,
-        eye_width_left,
-        eye_width_right,
-        eye_pos,
-        eye_pos_left,
-        eye_pos_right,
-        eye_corner_in,
-        eye_corner_in_left,
-        eye_corner_in_right,
-        eye_corner_out,
-        eye_corner_out_left,
-        eye_corner_out_right,
-        eye_lid_down,
-        eye_lid_down_left,
-        eye_lid_down_right,
-        eye_tilt,
-        eye_tilt_left,
-        eye_tilt_right
-    );
-    let mut v2 = take_batch!(
-        v_face,
-        v_face_left,
-        v_face_right,
-        philtrum,
-        mid_face,
-        lower_face,
-        chin_tuck,
-        short_face,
-        face_slim,
-        face_slim_left,
-        face_slim_right
-    );
-    if refine.mouth_m > 0. {
-        v2.mouth_m = std::mem::take(&mut refine.mouth_m);
-    }
-    let later = take_batch!(
-        face3d_pitch,
-        face3d_yaw,
-        face3d_roll,
-        smile,
-        smile_3d,
-        body_slim,
-        body_slim_inc,
-        body_height,
-        long_legs,
-        little_head,
-        neck_len,
-        slim_neck,
-        swan_neck,
-        right_shoulder,
-        slim_arm,
-        slim_waist,
-        hips,
-        thigh,
-        calf,
-        pregnant_protect,
-        body_bg_protect,
-        body_fluency,
-        chest_enlarge,
-        chest_lift,
-        shoulder_width,
-        waist_len,
-        upper_body_len,
-        long_legs_thigh,
-        long_legs_calf
-    );
-    for batch in [earlier, refine, eyes, v2] {
+    let batches = batches::partition(p);
+    let append = |before: &mut Option<Vec<f32>>, batch: &LiquifyParams| -> Result<()> {
         if !batch.any_active() {
-            continue;
+            return Ok(());
         }
-        let (field, _) =
-            execute::build_face_only_dense_with_bounds(analysis, &batch, active, MAX_FIELD_EDGE);
-        if field.is_identity() {
-            continue;
+        let field = match scales {
+            Some(_) => {
+                super::build_selected_warp(analysis, batch, active, scales, MAX_FIELD_EDGE)?.field
+            }
+            None => {
+                execute::build_face_only_dense_with_bounds(analysis, batch, active, MAX_FIELD_EDGE)
+                    .0
+            }
+        };
+        if !field.is_identity() {
+            let mut layer = normalized_layer(&field, w, h);
+            if let Some(old) = before.take() {
+                compose_layer(&old, &mut layer, w, h);
+            }
+            *before = Some(layer);
         }
-        let mut layer = normalized_layer(&field, w, h);
-        if let Some(old) = plan.before.take() {
-            compose_layer(&old, &mut layer, w, h);
-        }
-        plan.before = Some(layer);
+        Ok(())
+    };
+    for batch in batches.prefix {
+        append(&mut plan.before, &batch)?;
     }
+
+    // Build the reference with only the three FaceLift inputs removed.
+    // Both branches share the existing prefix and the same accepted 222 meshes.
+    let guard = SemanticWarpGuard::from_analysis_cached(analysis, w as usize, h as usize, active);
+    let mut contour = batches.contour;
+    let has_lift = crate::warp::uv_mesh::face_slim_strengths(&contour) != (0., 0.);
+    let shared_guard;
+    let selected_limits;
+    let lift = if has_lift && guard.is_some() {
+        let mut requested = plan.before.clone();
+        append(&mut requested, &contour)?;
+        contour.face_slim = 0.;
+        contour.face_slim_left = 0.;
+        contour.face_slim_right = 0.;
+        let (fw, fh) = face_field_dims(size[0], size[1], MAX_FIELD_EDGE);
+        let limits = if scales.is_some() {
+            // A role subset is absent from the guard cache key. Project its
+            // jaw ribbons together, without changing the full scene's limits.
+            selected_limits =
+                LiftLimits::build_selected(analysis, fw as usize, fh as usize, active, scales);
+            selected_limits.as_ref()
+        } else {
+            shared_guard =
+                SemanticWarpGuard::from_analysis_cached(analysis, fw as usize, fh as usize, active);
+            shared_guard
+                .as_deref()
+                .and_then(|g| LiftLimits::for_guard(g, analysis, active))
+        };
+        Some(LiftComparison::new(limits, [w, h], requested))
+    } else {
+        None
+    };
+    append(&mut plan.before, &contour)?;
     let mut report = BodySupportReport::default();
-    if later.any_active() {
-        let built = super::build_dense_warp_with_report(analysis, &later, active, MAX_FIELD_EDGE)?;
+    if batches.post.any_active() {
+        let built =
+            super::build_selected_warp(analysis, &batches.post, active, scales, MAX_FIELD_EDGE)?;
         report = built.body_support;
         if !built.field.is_identity() {
             plan.after = Some(normalized_layer(&built.field, w, h));
         }
     }
     plan.validate().map_err(anyhow::Error::msg)?;
-    // Apply pixel-accurate semantic protection (pure BG, hands/fingers, clothes) to HeadNarrow
-    // meshes when a semantic bank is available, and guarantee fold-free `det J` on multi-person
-    // group photos via monotonic per-face amplitude backoff so GPU `validate_field` never crashes.
-    let guard = SemanticWarpGuard::from_analysis_cached(analysis, w as usize, h as usize, active);
-    if !plan.meshes.is_empty() {
-        if let Some(g) = guard.as_deref() {
-            compose_guarded_meshes_into_before(&mut plan, g);
-        } else {
-            let mixed_slim = plan.before.is_some()
-                && (p.face_slim != 0. || p.face_slim_left != 0. || p.face_slim_right != 0.);
-            let mixed_head = plan.after.is_some()
-                && (p.little_head != 0.
-                    || p.face3d_yaw != 0.
-                    || p.face3d_pitch != 0.
-                    || p.face3d_roll != 0.);
-            if mixed_slim || mixed_head {
-                reserve_mixed_area(&mut plan, mixed_slim, mixed_head);
+    let excluded = ExcludedFaces::new(analysis, active, scales);
+    if let Some(g) = guard.as_deref() {
+        if !plan.meshes.is_empty() || lift.is_some() {
+            compose_guarded_meshes_into_before(&mut plan, g, excluded.as_ref(), lift)?;
+        }
+    } else if !plan.meshes.is_empty() {
+        let mixed_slim = plan.before.is_some() && has_lift;
+        let mixed_head = plan.after.is_some()
+            && (p.little_head != 0.
+                || p.face3d_yaw != 0.
+                || p.face3d_pitch != 0.
+                || p.face3d_roll != 0.);
+        if mixed_slim || mixed_head {
+            reserve_mixed_area(&mut plan, mixed_slim, mixed_head);
+        }
+        backoff_plan_meshes(&mut plan);
+        if let Some(excluded) = excluded.as_ref() {
+            // A landmarks-only replay has no owner-specific GPU mask. Seal
+            // the checked field with a conservative bystander boundary.
+            let mut base = plan
+                .before
+                .take()
+                .unwrap_or_else(|| vec![0.; w as usize * h as usize * 2]);
+            for mesh in std::mem::take(&mut plan.meshes) {
+                base = draw(&base, &mesh, w, h);
             }
-            backoff_plan_meshes(&mut plan);
+            excluded.protect(&mut base, [w, h]);
+            plan.before = Some(base);
         }
     }
     Ok(Some((plan, report)))
@@ -316,51 +308,6 @@ fn draw_with_guard(
     next
 }
 
-fn field_passes_margin(xy: &[f32], w: usize, h: usize, min_corner: f32, min_center: f32) -> bool {
-    let diff = |a: usize, b: usize, k: f32| {
-        [(xy[b * 2] - xy[a * 2]) * k, (xy[b * 2 + 1] - xy[a * 2 + 1]) * k]
-    };
-    let det = |dx: [f32; 2], dy: [f32; 2]| (1.0 + dx[0]) * (1.0 + dy[1]) - dx[1] * dy[0];
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
-                let d = det(
-                    diff(i - 1, i + 1, w as f32 * 0.5),
-                    diff(i - w, i + w, h as f32 * 0.5),
-                );
-                if !d.is_finite() || d < min_center {
-                    return false;
-                }
-            }
-            if x + 1 < w && (y == 0 || y + 1 == h) {
-                let d = 1.0 + diff(i, i + 1, w as f32)[0];
-                if !d.is_finite() || d < min_corner {
-                    return false;
-                }
-            }
-            if y + 1 < h && (x == 0 || x + 1 == w) {
-                let d = 1.0 + diff(i, i + w, h as f32)[1];
-                if !d.is_finite() || d < min_corner {
-                    return false;
-                }
-            }
-            if x + 1 < w && y + 1 < h {
-                let dx = diff(i, i + 1, w as f32);
-                let dy = diff(i, i + w, h as f32);
-                let ex = diff(i + w, i + w + 1, w as f32);
-                let ey = diff(i + 1, i + w + 1, h as f32);
-                for d in [det(dx, dy), det(dx, ey), det(ex, dy), det(ex, ey)] {
-                    if !d.is_finite() || d < min_corner {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
-}
-
 fn scaled_mesh(mesh: &FaceSurgeryMesh, scale: f32) -> FaceSurgeryMesh {
     let destination = mesh
         .source
@@ -398,7 +345,7 @@ fn taper_contact_motion(old: &[f32], next: &mut [f32], w: usize, h: usize, mesh:
     let xs = bounds(0, w);
     let ys = bounds(1, h);
     let stride = xs.len();
-    let step = (1.0_f32 - 0.31) * std::f32::consts::FRAC_1_SQRT_2;
+    let step = (1.0_f32 - MIN_CENTER) * std::f32::consts::FRAC_1_SQRT_2;
     let length = |a: &[f32], b: &[f32]| {
         let x = (a[0] - b[0]) * w as f32;
         let y = (a[1] - b[1]) * h as f32;
@@ -442,62 +389,78 @@ fn taper_contact_motion(old: &[f32], next: &mut [f32], w: usize, h: usize, mesh:
     }
 }
 
-fn compose_guarded_meshes_into_before(plan: &mut FaceSurgeryPlan, guard: &SemanticWarpGuard) {
+fn compose_guarded_meshes_into_before(
+    plan: &mut FaceSurgeryPlan,
+    guard: &SemanticWarpGuard,
+    excluded: Option<&ExcludedFaces>,
+    mut lift: Option<LiftComparison<'_>>,
+) -> Result<()> {
     let [w, h] = plan.field_size();
     let (wu, hu) = (w as usize, h as usize);
-    let mut xy = plan
-        .before
-        .take()
-        .unwrap_or_else(|| vec![0.0; wu * hu * 2]);
-    let meshes = std::mem::take(&mut plan.meshes);
-    for mesh in meshes {
-        let mut accepted = None;
+    let mut xy = plan.before.take().unwrap_or_else(|| vec![0.0; wu * hu * 2]);
+    if let Some(excluded) = excluded {
+        excluded.protect(&mut xy, [w, h]);
+    }
+    for mesh in std::mem::take(&mut plan.meshes) {
+        let mut accepted = false;
         for scale in [1.0_f32, 0.75, 0.50, 0.25] {
-            let candidate_mesh = if scale == 1.0 {
+            let candidate = if scale == 1.0 {
                 mesh.clone()
             } else {
                 scaled_mesh(&mesh, scale)
             };
-            let mut next = draw_with_guard(&xy, &candidate_mesh, w, h, Some(guard));
-            taper_contact_motion(&xy, &mut next, wu, hu, &candidate_mesh);
-            if field_passes_margin(&next, wu, hu, 0.21, 0.31) {
-                accepted = Some(next);
-                break;
+            let mut next = draw_with_guard(&xy, &candidate, w, h, Some(guard));
+            taper_contact_motion(&xy, &mut next, wu, hu, &candidate);
+            // Only retain the uncorrected draw when it may need to be
+            // compared with the accepted reference below.
+            let mut raw = (lift.is_some() && excluded.is_some()).then(|| next.clone());
+            if let Some(excluded) = excluded {
+                excluded.protect(&mut next, [w, h]);
             }
-            let base = next.clone();
-            project_layer(&mut next, &base, plan.source_size, None, 0.99);
-            if field_passes_margin(&next, wu, hu, 0.21, 0.31) {
-                accepted = Some(next);
-                break;
-            }
-        }
-        if let Some(next) = accepted {
-            xy = next;
-        }
-    }
-    if let Some(after_base) = plan.after.as_mut() {
-        let mut composed = after_base.clone();
-        compose_layer(&xy, &mut composed, w, h);
-        if !field_passes_margin(&composed, wu, hu, 0.21, 0.31) {
-            let orig = after_base.clone();
-            project_layer(after_base, &orig, plan.source_size, Some(&xy), 1.5);
-            let mut recheck = after_base.clone();
-            compose_layer(&xy, &mut recheck, w, h);
-            if !field_passes_margin(&recheck, wu, hu, 0.21, 0.31) {
-                for scale in [0.75_f32, 0.50, 0.25, 0.0] {
-                    for (dst, &src) in after_base.iter_mut().zip(&orig) {
-                        *dst = src * scale;
-                    }
-                    let mut test = after_base.clone();
-                    compose_layer(&xy, &mut test, w, h);
-                    if field_passes_margin(&test, wu, hu, 0.21, 0.31) {
-                        break;
-                    }
+            if !field_passes_margin(&next, wu, hu) {
+                let base = next.clone();
+                project_layer(&mut next, &base, plan.source_size, None, 0.99);
+                if lift.is_some() && raw.is_none() {
+                    raw = Some(base);
+                }
+                if !field_passes_margin(&next, wu, hu) {
+                    continue;
                 }
             }
+            // Reject this candidate when it would force attenuation of an
+            // independent smile/body layer. Never scale the whole post map.
+            if !accepts_after(&next, plan.after.as_deref(), [w, h]) {
+                continue;
+            }
+            if let Some(lift) = &mut lift {
+                lift.advance(raw.as_deref(), &next, &candidate, guard);
+            }
+            xy = next;
+            accepted = true;
+            break;
+        }
+        if !accepted {
+            eprintln!(
+                "[pm-ai] HeadNarrow: no safe mesh for face {}",
+                mesh.face_index
+            );
         }
     }
+    if let Some(after) = plan.after.as_mut() {
+        if !accepts_after(&xy, Some(after), [w, h]) {
+            let original = after.clone();
+            project_layer(after, &original, plan.source_size, Some(&xy), 1.5);
+            ensure!(
+                accepts_after(&xy, Some(after), [w, h]),
+                "HeadNarrow: unable to preserve post-layer geometry within the fold margin"
+            );
+        }
+    }
+    if let Some(lift) = lift {
+        xy = lift.finish(xy, plan.after.as_deref(), excluded)?;
+    }
     plan.before = Some(xy);
+    Ok(())
 }
 
 fn backoff_plan_meshes(plan: &mut FaceSurgeryPlan) {
@@ -517,7 +480,7 @@ fn backoff_plan_meshes(plan: &mut FaceSurgeryPlan) {
                 scaled_mesh(&mesh, scale)
             };
             let next = draw(&xy, &candidate, w, h);
-            if field_passes_margin(&next, wu, hu, 0.21, 0.31) {
+            if field_passes_margin(&next, wu, hu) {
                 xy = next;
                 kept.push(candidate);
                 break;
@@ -722,13 +685,15 @@ fn project_layer(
     }
 }
 
-pub(super) fn replay(
-    plan: FaceSurgeryPlan,
+/// Evaluate the immutable plan without a device, retaining it for publication.
+pub fn replay_face_surgery(
+    plan: &FaceSurgeryPlan,
     body_support: BodySupportReport,
 ) -> Result<DenseWarpBuild> {
+    plan.validate().map_err(anyhow::Error::msg)?;
     let [width, height] = plan.field_size();
     let [source_width, source_height] = plan.source_size;
-    let mut xy = composed_field(&plan)?;
+    let mut xy = composed_field(plan)?;
     for d in xy.chunks_exact_mut(2) {
         d[0] *= source_width as f32;
         d[1] *= source_height as f32;

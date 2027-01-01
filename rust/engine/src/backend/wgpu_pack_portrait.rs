@@ -7,21 +7,15 @@ use pm_gpu_engine::uniforms::{
     portrait::PortraitParams,
     skin::{ActiveFace, SkinPreset, SkinToneParams},
 };
-pub(crate) fn active_face(value: f32) -> Result<ActiveFace> {
-    crate::backend::validate_face_selection(value)?;
-    Ok(if value < 0. {
-        ActiveFace::All
-    } else {
-        ActiveFace::Index(value as u32)
-    })
-}
+pub(crate) use crate::backend::validate_face_selection as active_face;
+
 pub(crate) fn pack(p: &AdjustParams) -> Result<PortraitParams> {
     crate::render_params::validate_finite_params(p)?;
     ensure!(
         p.skin_tone_preset.fract() == 0. && (0.0..=8.0).contains(&p.skin_tone_preset),
         "skinTonePreset must be an integer 0..8"
     );
-    let active_face = active_face(p.active_face)?;
+    let active_face: ActiveFace = active_face(p.active_face)?;
     let params = PortraitParams {
         skin_texture_overrides: p.skin_texture_overrides,
         beauty: BeautyParams {

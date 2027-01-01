@@ -1,8 +1,10 @@
-//! C ABI bridge for the Qt desktop UI (and other native embedders).
+//! C ABI bridge for native embedders.
 //!
-//! The Qt shell links `pm_engine` directly and drives the in-process wgpu
-//! renderer; no WebKit or node involved. All handles
-//! are opaque pointers owned by the caller. Calls using the same engine must
+//! The unversioned C symbols in `native_adjustments` retain the historical
+//! 110-record ABI. Rust callers keep using the expanded `PmAdjustments`.
+//! Output size, preview and JPEG export only persist overlays after success.
+//! The separate V2 setter commits its validated document immediately.
+//! All handles are opaque pointers owned by the caller. Calls using the same engine must
 //! be serialized, including JSON get/set and last_error; a serialized handle
 //! may be moved between threads. Source handles retain immutable decoded data.
 //!
@@ -63,5 +65,7 @@ mod lifecycle;
 pub use lifecycle::*;
 mod render;
 pub use render::*;
+mod native_adjustments;
+pub use native_adjustments::{pm_adjustments_init_v2, pm_engine_set_adjustments_v2};
 #[cfg(test)]
 mod tests;

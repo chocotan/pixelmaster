@@ -2,6 +2,7 @@ use pm_ai::anatomy::{lm106, lm194};
 use pm_ai::body_parser::LocalToneSemantic;
 
 use crate::retouch::dsp::{bilinear, smoothstep};
+use crate::retouch::features::bounds::{BoundsClass, SourceRect, BOUNDS_FLOOR_U8};
 use crate::retouch::features::{Context, MaskMode, Roi};
 
 /// Face width and projected shoulder span are measured in source pixels.
@@ -27,23 +28,11 @@ impl Context {
     pub(super) fn wrinkle_head_rois(&self) -> &[Roi] {
         self.wrinkle_heads.get_or_init(|| {
             let exp = if self.warp_active { 1.30 } else { 1.26 };
-            let mut rois = Vec::new();
-            for slot in 0..self.slot_count() {
-                let face_id = self.slot_faces[slot];
-                if !self.face_selected(face_id) {
-                    continue;
-                }
-                if let Some(rect) = self.project_raw_bound(slot, 1, exp) {
-                    rois.push(Roi {
-                        rect,
-                        slot,
-                        semantic: LocalToneSemantic::FaceSkin as usize,
-                        iris: false,
-                        mode: MaskMode::Standard,
-                    });
-                }
-            }
-            rois
+            self.selected_owners()
+                .filter_map(|(owner, _)| {
+                    owner.projected_roi(self, BoundsClass::FaceSkin, exp, LocalToneSemantic::FaceSkin)
+                })
+                .collect()
         })
     }
 
@@ -51,30 +40,13 @@ impl Context {
         self.sxb_heads.get_or_init(|| {
             let mut rois = Vec::new();
             let sxb_exp = if self.warp_active { 1.52 } else { 1.42 };
-            for slot in 0..self.slot_count() {
-                let face_id = self.slot_faces[slot];
-                if !self.face_selected(face_id) {
+            for (owner, _) in self.selected_owners() {
+                let Some(SourceRect([sl, st, sr, sb])) = owner.rect(BoundsClass::FaceSkin).in_source(self) else {
                     continue;
-                }
-                let [l, t, r, b] = self.raw_bounds[slot][1];
-                if r > l && b > t {
-                    let a = &self.analysis;
-                    let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
-                    let sl = l as f64 * a.source_width as f64 / pw;
-                    let st = t as f64 * a.source_height as f64 / ph;
-                    let sr = r as f64 * a.source_width as f64 / pw;
-                    let sb = b as f64 * a.source_height as f64 / ph;
-                    let shift_y = (sb - st) * 0.12;
-                    if let Some(rect) = self.project([sl, st + shift_y, sr, sb + shift_y], sxb_exp)
-                    {
-                        rois.push(Roi {
-                            rect,
-                            slot,
-                            semantic: LocalToneSemantic::AllSkin as usize,
-                            iris: false,
-                            mode: MaskMode::Standard,
-                        });
-                    }
+                };
+                let shift_y = (sb - st) * 0.12;
+                if let Some(rect) = self.project([sl, st + shift_y, sr, sb + shift_y], sxb_exp) {
+                    rois.push(owner.standard_roi(rect, LocalToneSemantic::AllSkin));
                 }
             }
             rois
@@ -95,11 +67,7 @@ impl Context {
             let h_i = self.canvas.1 as i64;
             let head_exp = if self.warp_active { 1.55 } else { 1.4 };
 
-            for slot in 0..self.slot_count() {
-                let face_id = self.slot_faces[slot];
-                if !self.face_selected(face_id) {
-                    continue;
-                }
+            for (owner, face_id) in self.selected_owners() {
                 let mut added = false;
                 if let Some(face) = usize::try_from(face_id)
                     .ok()
@@ -174,13 +142,8 @@ impl Context {
                                 .clamp(min_side, w_i.min(h_i).max(min_side));
                             let mut push_rect = |l: i64, t: i64, r: i64, b: i64| {
                                 if r > l && b > t && l >= 0 && t >= 0 && r <= w_i && b <= h_i {
-                                    rois.push(Roi {
-                                        rect: [l as u32, t as u32, r as u32, b as u32],
-                                        slot,
-                                        semantic: LocalToneSemantic::FaceSkin as usize,
-                                        iris: false,
-                                        mode: MaskMode::Standard,
-                                    });
+                                    let rect = [l as u32, t as u32, r as u32, b as u32];
+                                    rois.push(owner.standard_roi(rect, LocalToneSemantic::FaceSkin));
                                     added = true;
                                 }
                             };
@@ -254,14 +217,10 @@ impl Context {
                     }
                 }
                 if !added {
-                    if let Some(rect) = self.project_raw_bound(slot, 1, head_exp) {
-                        rois.push(Roi {
-                            rect,
-                            slot,
-                            semantic: LocalToneSemantic::FaceSkin as usize,
-                            iris: false,
-                            mode: MaskMode::Standard,
-                        });
+                    if let Some(roi) = owner.projected_roi(
+                        self, BoundsClass::FaceSkin, head_exp, LocalToneSemantic::FaceSkin,
+                    ) {
+                        rois.push(roi);
                     }
                 }
             }
@@ -274,11 +233,8 @@ impl Context {
             self.eyes
                 .iter()
                 .map(|r| Roi {
-                    rect: r.rect,
-                    slot: r.slot,
-                    semantic: LocalToneSemantic::FaceSkin as usize,
-                    iris: false,
                     mode: MaskMode::EyelidCrease,
+                    ..self.owner_bounds[r.slot].standard_roi(r.rect, LocalToneSemantic::FaceSkin)
                 })
                 .collect()
         })
@@ -408,11 +364,7 @@ impl Context {
     pub(super) fn eye_hxs_rois(&self) -> &[Roi] {
         self.eye_hxs_rois.get_or_init(|| {
             let mut rois = Vec::new();
-            for slot in 0..self.slot_count() {
-                let face_id = self.slot_faces[slot];
-                if !self.face_selected(face_id) {
-                    continue;
-                }
+            for (owner, face_id) in self.selected_owners() {
                 if let Some(regions) = usize::try_from(face_id)
                     .ok()
                     .and_then(|id| self.analysis.context.faces.get(id))
@@ -433,11 +385,9 @@ impl Context {
                             1.0,
                         ) {
                             rois.push(Roi {
-                                rect,
-                                slot,
-                                semantic: LocalToneSemantic::EyeWhite as usize,
                                 iris: true,
                                 mode: MaskMode::EyeSclera,
+                                ..owner.standard_roi(rect, LocalToneSemantic::EyeWhite)
                             });
                         }
                     }
@@ -465,12 +415,9 @@ impl Context {
             let warp_scale = if self.warp_active { 1.08 } else { 1.0 };
             let teeth_ch = LocalToneSemantic::Teeth as usize;
 
-            for slot in 0..self.slot_count() {
-                let face_id = self.slot_faces[slot];
-                if !self.face_selected(face_id) {
-                    continue;
-                }
-                let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
+            for (owner, _) in self.selected_owners() {
+                let slot = owner.slot();
+                let [fl, ft, fr, fb] = owner.rect(BoundsClass::FaceSkin).edges();
                 if fr <= fl || fb <= ft {
                     continue;
                 }
@@ -501,11 +448,8 @@ impl Context {
                 let sq = super::projection::clamp_square_to_source(cx, cy, side, sw, sh);
                 if let Some(rect) = self.project(sq, 1.0) {
                     rois.push(Roi {
-                        rect,
-                        slot,
-                        semantic: LocalToneSemantic::Teeth as usize,
-                        iris: false,
                         mode: MaskMode::TeethDilated(5),
+                        ..owner.standard_roi(rect, LocalToneSemantic::Teeth)
                     });
                 }
             }
@@ -516,7 +460,7 @@ impl Context {
     fn face_source_bounds(&self, slot: usize, face_id: i32) -> Option<[f64; 4]> {
         let a = &self.analysis;
         let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
-        let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
+        let [fl, ft, fr, fb] = self.owner_bounds[slot].rect(BoundsClass::FaceSkin).edges();
         if fr > fl && fb > ft && pw > 0.0 && ph > 0.0 {
             let sx = a.source_width as f64 / pw;
             let sy = a.source_height as f64 / ph;
@@ -540,7 +484,7 @@ impl Context {
     /// Tight square mouth/lips ROI for `StageId::LipWrinkles`, matching
     /// `ml/scripts/gen_qhq_cw_hd10k.py::build_cw_sample` 1:1:
     /// locates the lips bbox from `LocalToneSemantic::Lips` (channel 8, `> 115`) inside
-    /// `raw_bounds[slot][1]` (falling back to native `lm194::MOUTH` `73..107`, legacy 106-landmark
+    /// the owner's face-skin bounds (falling back to native `lm194::MOUTH` `73..107`, legacy 106-landmark
     /// `lm106::MOUTH`, or `regions.mouth`), sizes `side = (2.15 * mw).max(160.0)` (`* 1.08` when
     /// `warp_active`), clamps via `clamp_square_to_source`, and emits `MaskMode::IncludeLips`.
     /// When neither lips mask nor landmarks/regions exist, falls back to the slot's `&self.heads`.
@@ -555,11 +499,8 @@ impl Context {
             let warp_scale = if self.warp_active { 1.08 } else { 1.0 };
             let lips_ch = LocalToneSemantic::Lips as usize;
 
-            for slot in 0..self.slot_count() {
-                let face_id = self.slot_faces[slot];
-                if !self.face_selected(face_id) {
-                    continue;
-                }
+            for (owner, face_id) in self.selected_owners() {
+                let slot = owner.slot();
                 if let Some(face) = usize::try_from(face_id).ok().and_then(|id| a.context.faces.get(id)) {
                     let mouth_pts: Option<&[[f32; 2]]> = if let Some(lm) = face
                         .landmarks_194
@@ -584,7 +525,7 @@ impl Context {
                 // Tier 1: scan `LocalToneSemantic::Lips` (> 115, matching `>= 0.45`) inside face bbox.
                 let mut mouth_center_w: Option<(f64, f64, f64)> = None;
                 {
-                    let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
+                    let [fl, ft, fr, fb] = owner.rect(BoundsClass::FaceSkin).edges();
                     if fr > fl && fb > ft && pw > 0 && ph > 0 {
                         let (x_lo, y_lo) = (fl.min(pw), ft.min(ph));
                         let (x_hi, y_hi) = (fr.min(pw), fb.min(ph));
@@ -668,17 +609,13 @@ impl Context {
                         let sq = super::projection::clamp_square_to_source(cx, cy, side, sw, sh);
                         if let Some(rect) = self.project(sq, 1.0) {
                             rois.push(Roi {
-                                rect,
-                                slot,
-                                semantic: LocalToneSemantic::FaceSkin as usize,
-                                iris: false,
                                 mode: MaskMode::IncludeLips,
+                                ..owner.standard_roi(rect, LocalToneSemantic::FaceSkin)
                             });
                         }
                     }
                 } else if let Some(head) = self.heads.iter().find(|r| r.slot == slot) {
                     rois.push(Roi {
-                        semantic: LocalToneSemantic::FaceSkin as usize,
                         mode: MaskMode::IncludeLips,
                         ..*head
                     });
@@ -699,11 +636,8 @@ impl Context {
             if sw <= 0.0 || sh <= 0.0 {
                 return rois;
             }
-            for slot in 0..self.slot_count() {
-                let face_id = self.slot_faces[slot];
-                if !self.face_selected(face_id) {
-                    continue;
-                }
+            for (owner, face_id) in self.selected_owners() {
+                let slot = owner.slot();
                 let Some(face) = a.context.faces.get(face_id as usize) else { continue };
                 let Some(pose) = self.pose_for_slot(slot, face_id) else { continue };
                 let [fl, ft, fr, fb] = face.bbox;
@@ -742,11 +676,8 @@ impl Context {
                 }
                 if let Some(rect) = self.project(sq, 1.0) {
                     rois.push(Roi {
-                        rect,
-                        slot,
-                        semantic: LocalToneSemantic::BodySkin as usize,
-                        iris: false,
                         mode: MaskMode::ClavicleChest,
+                        ..owner.standard_roi(rect, LocalToneSemantic::BodySkin)
                     });
                 }
             }
@@ -771,11 +702,8 @@ impl Context {
             let sy = if ph > 0 { sh / ph as f64 } else { 0.0 };
             let neck_ch = LocalToneSemantic::NeckSkin as usize;
 
-            for slot in 0..self.slot_count() {
-                let face_id = self.slot_faces[slot];
-                if !self.face_selected(face_id) {
-                    continue;
-                }
+            for (owner, face_id) in self.selected_owners() {
+                let slot = owner.slot();
                 let face_src = self.face_source_bounds(slot, face_id);
                 let face_span = face_src
                     .map_or(0.0, |[fx0, fy0, fx1, fy1]| (fx1 - fx0).max(fy1 - fy0).max(1.0));
@@ -787,7 +715,7 @@ impl Context {
                         let (mut nl, mut nt, mut nr, mut nb) = (pw, ph, 0usize, 0usize);
                         for y in t..b {
                             for x in l..r {
-                                if self.slot_pixel(y * pw + x, slot)[neck_ch] > 12 {
+                                if self.slot_pixel(y * pw + x, slot)[neck_ch] > BOUNDS_FLOOR_U8 {
                                     if x < nl { nl = x; }
                                     if y < nt { nt = y; }
                                     if x + 1 > nr { nr = x + 1; }
@@ -829,18 +757,14 @@ impl Context {
                 if let Some(sq) = sq_opt {
                     if let Some(rect) = self.project(sq, 1.0) {
                         rois.push(Roi {
-                            rect,
-                            slot,
-                            semantic: LocalToneSemantic::NeckSkin as usize,
-                            iris: false,
                             mode: MaskMode::NeckSkinClean,
+                            ..owner.standard_roi(rect, LocalToneSemantic::NeckSkin)
                         });
                     }
                 } else if let Some(fh_roi) = self.full_heads.iter().find(|r| r.slot == slot) {
                     rois.push(Roi {
-                        semantic: LocalToneSemantic::NeckSkin as usize,
                         mode: MaskMode::NeckSkinClean,
-                        ..*fh_roi
+                        ..owner.standard_roi(fh_roi.rect, LocalToneSemantic::NeckSkin)
                     });
                 }
             }

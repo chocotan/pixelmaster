@@ -15,6 +15,7 @@
 use crate::anatomy::lm194;
 use crate::analyzer::PhotoAnalysis;
 use crate::body_parser::LocalToneSemantic;
+use crate::geometry::lerp2 as mix;
 use pm_render_contract::semantics::Bank;
 use crate::pose::PoseInstance;
 use crate::warp::uv_mesh::resolve_194_points;
@@ -91,11 +92,6 @@ fn sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
 #[inline]
 fn mul(a: [f32; 2], s: f32) -> [f32; 2] {
     [a[0] * s, a[1] * s]
-}
-
-#[inline]
-fn mix(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
 #[inline]

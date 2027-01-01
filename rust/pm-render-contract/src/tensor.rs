@@ -111,6 +111,18 @@ pub struct AiTransaction {
 }
 
 impl AiTransaction {
+    /// Independent tiles share the source/model epoch, but have distinct requests and
+    /// transforms. Validate each tile's identity and coordinates at the call site.
+    pub fn same_epoch(&self, other: &Self) -> bool {
+        self.model == other.model
+            && self.source_id == other.source_id
+            && self.source_revision == other.source_revision
+            && self.source_analysis_revision == other.source_analysis_revision
+            && self.tensor_revision == other.tensor_revision
+            && self.ai_revision == other.ai_revision
+            && self.auxiliary_revision == other.auxiliary_revision
+    }
+
     pub fn validate(&self) -> ProtocolResult<()> {
         if self.request_id == 0
             || self.source_id == 0

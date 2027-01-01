@@ -17,14 +17,19 @@ impl Session {
         let custom_mask_digest = *self.doc.custom_masks_digest.lock().unwrap_or_else(|p| p.into_inner());
         let has_auxiliary_state = self.doc.has_unkeyed_auxiliary_state || self.doc.hair.enabled()
             || self.tools.is_active() || self.doc.remove_ops_digest != [0; 32];
-        EffectPyramidIdentity::resolve(
+        let identity = EffectPyramidIdentity::resolve(
             &self.cache_hub, &self.config, recipe, target_epoch, custom_mask_digest, has_auxiliary_state,
             || {
                 let analysis = self.doc.analysis.as_ref()
                     .map(|a| self.cache_hub.analysis_component_digest_cached(a));
                 Ok((source_sha256, analysis))
             },
-        )
+        )?;
+        // Never publish the previous frame under a newly replaced LUT.
+        if identity.is_some() && !self.sync.active_luts.matches(recipe) {
+            return Ok(None);
+        }
+        Ok(identity)
     }
 
     pub(super) fn publish_effect_pyramid_async(

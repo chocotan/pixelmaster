@@ -10,6 +10,10 @@ mod canonical_region;
 mod compose;
 mod coverage;
 mod display;
+mod identity;
+mod interactive;
+use identity::MaterialScope;
+use interactive::RelativePreview;
 mod native;
 use native::{NativeProjection, Surface};
 mod plan;
@@ -229,35 +233,6 @@ impl Session {
         crate::structured_hash::structured_hash(&identity).ok()
     }
 
-    /// Fast pre-check used by `PreviewCommand::Prepare` to avoid uploading an unused 3MB GPU warp
-    /// texture when `render_retouch_target_inner` will satisfy an interactive liquify drag via
-    /// `interactive_warp_base` without invoking the GPU L1/L3 renderer.
-    pub(crate) fn can_use_interactive_warp_base(&self, recipe: &Recipe) -> bool {
-        if crate::masks::skin_texture::requested(&recipe.params) { return false; }
-        let Some(base) = self.retouch.interactive_warp_base.as_ref() else {
-            return false;
-        };
-        if self.doc.analysis.is_none() || base.model_generation != self.retouch.model_generation {
-            return false;
-        }
-        let dir = self.config.retouch_models_dir.as_deref();
-        let params = &recipe.params;
-        let strengths = self.retouch_degrees(params);
-        if !strengths.iter().any(|&v| v > 0.0) {
-            return false;
-        }
-        let sub_key = compose_sub_key(SparseSubParams::from_params(params));
-        let keep_tex_q = ((params.keep_texture / 100.0).clamp(0.0, 1.0) * 1000.0).round() as u32;
-        base.strengths == strengths
-            && base.sub_key == sub_key
-            && base.keep_tex_q == keep_tex_q
-            && [params, base.base_params.as_ref()].iter().all(|p| p.gum_reduce == 0.0 && p.gum_reduce_left == 0.0 && p.gum_reduce_right == 0.0)
-            && crate::pipeline::geometry_sig(&base.base_params)
-                != crate::pipeline::geometry_sig(params)
-            && same_non_liquify_frame_transform(&base.base_params, params)
-            && self.fast_retouch_models_sig(params, dir) == Some(base.model_stamps_sig)
-    }
-
     fn render_retouch_target_inner(
         &mut self,
         recipe: &Recipe,
@@ -325,99 +300,19 @@ impl Session {
             View::Preview | View::Comparison => preview_extent(full_w, full_h),
             _ => (full_w, full_h),
         };
-        // Real-time interactive warp drag over an already-rendered retouched preview:
-        // when ONLY face/body/hair liquify sliders change while dragging (`caller_interactive`),
-        // warp the cached exact retouched preview by the relative warp field `W_live o W_base^-1`
-        // so dragging stays <= 20ms without re-running all ONNX models per tick. Settled renders
-        // (`caller_interactive == false`) always bypass this and compute exact warped retouch endpoints.
+        // A compact grid is only an interactive approximation. If it cannot
+        // reproduce the requested source coordinates, render exact materials
+        // while retaining the caller's interactive cancellation semantics.
+        let mut exact_warp_fallback = false;
         if caller_interactive && matches!(view, View::Preview) && any_enabled {
-            if let (Some(base), Some(analysis)) = (
-                self.retouch.interactive_warp_base.as_ref(),
-                self.doc.analysis.as_ref(),
-            ) {
-                let want_extent = target_extent.unwrap_or(canvas);
-                let sub_key = compose_sub_key(SparseSubParams::from_params(params));
-                let keep_tex_q = ((params.keep_texture / 100.0).clamp(0.0, 1.0) * 1000.0).round() as u32;
-                if base.model_generation == self.retouch.model_generation
-                    && base.width > 0
-                    && base.height > 0
-                    && want_extent.0 > 0
-                    && want_extent.1 > 0
-                    && base.strengths == strengths
-                    && base.sub_key == sub_key
-                    && base.keep_tex_q == keep_tex_q
-                    && [params, base.base_params.as_ref()].iter().all(|p| p.gum_reduce == 0.0 && p.gum_reduce_left == 0.0 && p.gum_reduce_right == 0.0)
-                    && crate::pipeline::geometry_sig(&base.base_params)
-                        != crate::pipeline::geometry_sig(params)
-                    && same_non_liquify_frame_transform(&base.base_params, params)
-                    && self.fast_retouch_models_sig(params, dir.as_deref())
-                        == Some(base.model_stamps_sig)
-                {
-                    let provenance = self.render_l1_material_identity(true)?;
-                    let material_scope: String = provenance.0.iter().map(|v| format!("{v:02x}")).collect();
-                    let mp_flag = u8::from(params.makeup_protect > 0.5);
-                    let role_key = crate::retouch::role_routing::role_policy_key(params);
-                    let cur_mask_key = format!(
-                        "{material_scope}:{mp_flag}:{role_key:x}:{}:0:0:{}:{}:{:?}",
-                        params.active_face.to_bits(),
-                        canvas.0,
-                        canvas.1,
-                        params.crop
-                    );
-                    let cur_non_warp_sig = crate::structured_hash::structured_hash(&(
-                        strip_liquify_params(params),
-                        recipe.dcp_profile_path.as_deref(),
-                        recipe.lens_profile_override.as_deref(),
-                        &self.sync.last_curves_sig,
-                    ))
-                    .unwrap_or(0);
-                    if base.mask_key == cur_mask_key && base.non_warp_l3_sig == cur_non_warp_sig {
-                        let grid_res = if base.base_params.face_small != 0.0 || params.face_small != 0.0 {
-                            crate::masks::compute_relative_warp_grid_with_support_and_optical(
-                                analysis,
-                                &base.base_params,
-                                params,
-                                self.sync.active_optical_lut.clone(),
-                                self.sync.active_optical_lut.clone(),
-                                64,
-                                64,
-                            )
-                            .map(|(g, _)| g)
-                        } else {
-                            crate::masks::compute_relative_warp_grid_cached_768_with_optical(
-                                analysis,
-                                &base.base_params,
-                                params,
-                                self.sync.active_optical_lut.clone(),
-                                64,
-                                64,
-                            )
-                        };
-                        if let Ok(rel_grid) = grid_res {
-                            let rgba = crate::masks::warp_rgba8_by_relative_grid(
-                                &base.rgba,
-                                base.width,
-                                base.height,
-                                &rel_grid,
-                                64,
-                                64,
-                            );
-                            let frame = fit_frame_to(
-                                Frame {
-                                    width: base.width,
-                                    height: base.height,
-                                    rgba,
-                                    gpu_ms: self.diagnostics.timings.backend_wall_ms,
-                                    mip: 0,
-                                },
-                                want_extent.0,
-                                want_extent.1,
-                            );
-                            self.diagnostics.timings.cache_status = "interactive_warp_hit".into();
-                            return Ok(frame);
-                        }
-                    }
+            let target = target_extent.unwrap_or(canvas);
+            match self.relative_preview(recipe, params, &strengths, canvas, target)? {
+                RelativePreview::Ready(frame) => {
+                    self.diagnostics.timings.cache_status = "interactive_warp_hit".into();
+                    return Ok(frame);
                 }
+                RelativePreview::ExactRequired => exact_warp_fallback = true,
+                RelativePreview::Miss => {}
             }
         }
         // Any non-relative-grid path (View::Full, View::Comparison, View::Preview miss, or
@@ -430,7 +325,7 @@ impl Session {
             canvas,
             full: (full_w, full_h),
             view,
-            interactive,
+            interactive: interactive && !exact_warp_fallback,
             caller_interactive,
             any_features,
             dir: dir.as_deref(),
@@ -474,8 +369,7 @@ impl Session {
             let cache = self.retouch.cache_mut(view).context("missing native stage cache")?;
             projection.project(cache, plan.sub, &mut output, extent, [0, 0], &self.cancel)?;
             let sub_key = compose_sub_key(plan.sub);
-            let keep_tex_q =
-                ((plan.request.params.keep_texture / 100.0).clamp(0.0, 1.0) * 1000.0).round() as u32;
+            let keep_tex_q = keys::keep_texture_key(plan.request.params.keep_texture / 100.0);
             self.cache_interactive_warp_base(plan, &output, sub_key, keep_tex_q);
             return Ok(output);
         }

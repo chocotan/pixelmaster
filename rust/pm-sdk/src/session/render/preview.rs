@@ -9,7 +9,7 @@ impl Session {
         let uses_analysis = dir.is_some() || self.recipe_uses_analysis(recipe)
             || self.doc.analysis.as_ref().is_some_and(|a| !a.retouch_patches.is_empty());
         let provenance = self.render_preview_material_identity(&recipe.params, dir, uses_analysis)?;
-        let recipe_hash = crate::structured_hash::recipe_hash(recipe)?;
+        let recipe_hash = self.sync.active_luts.recipe_hash(recipe)?;
         let has_real_depth = self.doc.source_sha256.is_some_and(|sha| {
             crate::overlays::lens_blur::cached_depth_for_sha(&self.doc.depth_map, sha).is_some()
         });

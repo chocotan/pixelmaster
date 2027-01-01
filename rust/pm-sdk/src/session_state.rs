@@ -323,6 +323,7 @@ pub(crate) struct RendererSyncState {
     pub relight_revision: u64,
     pub active_relight_anchor: Option<[f32; 4]>,
     pub last_curves_sig: String,
+    pub active_luts: crate::lut_inputs::LutInputs,
     pub last_local_pro_grading_sig: Option<u64>,
     pub last_global_lut_path: Option<Option<PathBuf>>,
     pub last_ai_color_match_key: Option<(Option<[u8; 32]>, Option<[u8; 32]>)>,
@@ -362,6 +363,7 @@ impl Default for RendererSyncState {
             relight_revision: 0,
             active_relight_anchor: None,
             last_curves_sig: String::new(),
+            active_luts: Default::default(),
             last_local_pro_grading_sig: None,
             last_global_lut_path: None,
             last_ai_color_match_key: None,
@@ -400,6 +402,7 @@ impl RendererSyncState {
         self.relight_revision = self.relight_revision.wrapping_add(1);
         self.active_relight_anchor = None;
         self.last_curves_sig.clear();
+        self.active_luts = Default::default();
         self.last_local_pro_grading_sig = None;
         self.last_global_lut_path = None;
         self.last_ai_color_match_key = None;

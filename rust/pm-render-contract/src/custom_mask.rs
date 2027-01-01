@@ -9,6 +9,28 @@ pub const CUSTOM_MASK_CONTROL_FLOATS:usize=16;
 pub const MAX_CUSTOM_MASK_PRIMITIVES:usize=MAX_CUSTOM_MASK_COMPONENTS+MAX_CUSTOM_MASK_POINTS;
 pub const MAX_CUSTOM_RASTER_PLANES:usize=64;
 
+/// Size of a source-aligned mask proxy. Callers validate source dimensions first.
+/// Do not enlarge small images or truncate the short edge of an odd-sized source.
+pub fn custom_mask_proxy_extent(width: u32, height: u32) -> RenderExtent {
+    let long = width.max(height);
+    if long <= CUSTOM_MASK_PROXY_EDGE {
+        return RenderExtent::unchecked(width, height);
+    }
+    let long = u64::from(long);
+    let scale = |side: u32| {
+        ((u64::from(side) * u64::from(CUSTOM_MASK_PROXY_EDGE) + long / 2) / long).max(1) as u32
+    };
+    RenderExtent::unchecked(scale(width), scale(height))
+}
+
+/// Select the same original texel for range picking and GPU mask rasterization.
+/// The lengths are positive. Keep the f32 multiply before division at pixel edges.
+#[inline]
+pub fn mask_source_texel(texel: u32, source_len: u32, proxy_len: u32) -> u32 {
+    (((texel as f32 + 0.5) * source_len as f32 / proxy_len as f32).floor() as u32)
+        .min(source_len - 1)
+}
+
 /// Pack `(plane_id, width, height, alpha_u8)` planes into the self-describing u32 storage
 /// buffer consumed by `aux_custom_mask.wgsl`:
 /// `[count, 0, (plane_id, w, h, byte_offset) * count, u8_alpha_payload...]` (4-byte aligned).
@@ -404,9 +426,7 @@ impl CustomMaskRequest {
         self.document.validate_source(self.source_width,self.source_height)
     }
     pub fn proxy_extent(&self)->RenderExtent {
-        let long=self.source_width.max(self.source_height).max(1);
-        let scale=|v:u32| ((u64::from(v)*u64::from(CUSTOM_MASK_PROXY_EDGE)+u64::from(long)/2)/u64::from(long)).max(1) as u32;
-        if long<=CUSTOM_MASK_PROXY_EDGE {RenderExtent::unchecked(self.source_width,self.source_height)} else {RenderExtent::unchecked(scale(self.source_width),scale(self.source_height))}
+        custom_mask_proxy_extent(self.source_width, self.source_height)
     }
     pub fn bank_descriptor(&self)->ProtocolResult<MappingDescriptor> {
         self.validate()?;let e=self.proxy_extent();

@@ -1,7 +1,5 @@
-//! PixelMaster AI analysis layer — CPU ONNX inference at import/select time.
-//!
-//! M2 models: SCRFD (face detect + 5 kps). All inference runs off the render
-//! path on downscaled mips; editing itself does zero inference (AIContext).
+//! PixelMaster image analysis, retouch inference and geometry.
+//! Editing may request additional analysis or reuse prepared photo materials.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +28,7 @@ pub mod cw_v6;
 pub mod depth;
 pub mod eyelid_v2;
 pub mod face_flow;
+mod geometry;
 pub mod guided_filter;
 pub mod hair_smooth;
 pub mod jawline;

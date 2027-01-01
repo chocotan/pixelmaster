@@ -8,11 +8,6 @@ use pm_engine::{
 use pm_sdk::{ExportDeliveryOptions, ExportOptions, Recipe, SdkConfig, Session, WatermarkPosition};
 use std::path::{Path, PathBuf};
 
-const PHOTO_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "tif", "tiff", "webp", "arw", "cr2", "cr3", "nef", "nrw", "dng", "orf",
-    "raf", "rw2", "pef", "srw", "x3f", "erf", "kdc", "mrw", "raw", "rwl", "iiq",
-];
-
 #[derive(Debug, PartialEq)]
 enum CliCommand {
     Info {
@@ -257,12 +252,7 @@ fn main() -> Result<()> {
             std::fs::create_dir_all(&output_dir)?;
             let mut inputs: Vec<PathBuf> = std::fs::read_dir(&input_dir)?
                 .filter_map(|e| e.ok().map(|v| v.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| PHOTO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
-                })
+                .filter(|p| p.is_file() && pm_engine::decode::is_supported_photo_path(p))
                 .collect();
             inputs.sort();
             for input in &inputs {

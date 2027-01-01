@@ -4,6 +4,7 @@
 #![allow(clippy::too_many_arguments)]
 mod ai_remove;
 mod custom_mask_overlay;
+mod decoded_pixels;
 #[cfg(test)]
 mod backend_tests;
 #[cfg(test)]
@@ -17,6 +18,7 @@ mod export_file;
 mod export_hdr;
 pub mod execution;
 pub mod liquify;
+mod lut_inputs;
 mod masks;
 mod operation;
 #[cfg(test)]
@@ -79,6 +81,7 @@ use std::{
     time::Instant,
 };
 pub use types::*;
+pub use overlays::relight::RelightFaceAnchor;
 pub use overlays::{align_bg_to_hp, BgModify, ModifyPlane};
 pub use masks::ai_local::LocalAiMaskResult;
 pub use pm_engine::project::{sync_local_masks, LocalMaskSyncReport, MaskSyncMode};

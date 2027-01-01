@@ -7,6 +7,7 @@ use pm_engine::crop::SourceSize;
 use pm_render_contract::semantics::{BANK_STRIDE, DENSE_SLOTS, PERSON_SLOTS, SEMANTICS_PER_SLOT};
 
 mod affine;
+mod bounds;
 mod clothes;
 pub(super) use clothes::{ClothesWrinkleStage, GarmentGuard};
 mod cw_v6;
@@ -262,7 +263,7 @@ pub(crate) struct Context {
     hair_color: std::sync::OnceLock<hair_color_unify::HairColor>,
     hair_parts: std::sync::OnceLock<Vec<Roi>>,
     hair_halos: std::sync::OnceLock<(Vec<Roi>, Vec<Roi>)>,
-    raw_bounds: [[[usize; 4]; 4]; PERSON_SLOTS],
+    owner_bounds: Vec<bounds::OwnerBounds>,
     active_face: Option<i32>,
     pub(in crate::retouch) role_policy: pm_ai::person_role::RoleBeautyPolicy,
     pub(in crate::retouch) face_roles: Vec<pm_ai::person_role::PersonRolePrediction>,
@@ -385,7 +386,7 @@ impl Context {
         } else {
             Vec::new()
         };
-        let raw_bounds = Self::scan_semantic_bounds(bank, w, analysis.proxy_height as usize);
+        let owner_bounds = bounds::OwnerBounds::scan(bank, w, analysis.proxy_height as usize);
         let crop = p
             .crop
             .frame(SourceSize {
@@ -463,7 +464,7 @@ impl Context {
             hair_color: std::sync::OnceLock::new(),
             hair_parts: std::sync::OnceLock::new(),
             hair_halos: std::sync::OnceLock::new(),
-            raw_bounds,
+            owner_bounds,
             active_face: (p.active_face >= 0.0).then_some(p.active_face as i32),
             role_policy,
             face_roles,
@@ -474,46 +475,24 @@ impl Context {
         let full_head_exp = if warp_active { 1.95 } else { 1.8 };
         let hair_exp = if warp_active { 1.45 } else { 1.35 };
         let body_exp = if warp_active { 1.2 } else { 1.1 };
-        for slot in 0..context.slot_count() {
-            let face_id = context.slot_faces[slot];
+        use bounds::BoundsClass;
+        use pm_render_contract::semantics::LocalToneSemantic as Sem;
+        for owner in &context.owner_bounds {
+            let face_id = context.slot_faces[owner.slot()];
             if !context.face_selected(face_id) {
                 continue;
             }
-            if let Some(rect) = context.project_raw_bound(slot, 1, head_exp) {
-                context.heads.push(Roi {
-                    rect,
-                    slot,
-                    semantic: 3,
-                    iris: false,
-                    mode: MaskMode::Standard,
-                });
+            if let Some(roi) = owner.projected_roi(&context, BoundsClass::FaceSkin, head_exp, Sem::FaceSkin) {
+                context.heads.push(roi);
             }
-            if let Some(rect) = context.project_raw_bound(slot, 1, full_head_exp) {
-                context.full_heads.push(Roi {
-                    rect,
-                    slot,
-                    semantic: 2,
-                    iris: false,
-                    mode: MaskMode::Standard,
-                });
+            if let Some(roi) = owner.projected_roi(&context, BoundsClass::FaceSkin, full_head_exp, Sem::AllSkin) {
+                context.full_heads.push(roi);
             }
-            if let Some(rect) = context.project_raw_bound(slot, 3, hair_exp) {
-                context.hairs.push(Roi {
-                    rect,
-                    slot,
-                    semantic: 5,
-                    iris: false,
-                    mode: MaskMode::Standard,
-                });
+            if let Some(roi) = owner.projected_roi(&context, BoundsClass::Hair, hair_exp, Sem::Hair) {
+                context.hairs.push(roi);
             }
-            if let Some(rect) = context.project_raw_bound(slot, 2, body_exp) {
-                context.bodies.push(Roi {
-                    rect,
-                    slot,
-                    semantic: 4,
-                    iris: false,
-                    mode: MaskMode::Standard,
-                });
+            if let Some(roi) = owner.projected_roi(&context, BoundsClass::BodySkin, body_exp, Sem::BodySkin) {
+                context.bodies.push(roi);
             }
             if let Some(regions) = usize::try_from(face_id)
                 .ok()
@@ -535,13 +514,7 @@ impl Context {
                         ],
                         1.0,
                     ) {
-                        context.eyes.push(Roi {
-                            rect,
-                            slot,
-                            semantic: 15,
-                            iris: true,
-                            mode: MaskMode::Standard,
-                        });
+                        context.eyes.push(Roi { iris: true, ..owner.standard_roi(rect, Sem::EyeWhite) });
                     }
                 }
             }

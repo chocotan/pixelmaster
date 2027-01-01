@@ -31,7 +31,7 @@ impl Tools {
             })
             .inner;
         // Escape can clear egui focus before the next pass reaches the slider.
-        self.editing_text = editing_text(ui);
+        self.editing_text = crate::widgets::editing_text(ui.ctx());
         action
     }
 
@@ -45,7 +45,7 @@ impl Tools {
         }
         if !ui.is_enabled()
             || self.editing_text
-            || editing_text(ui)
+            || crate::widgets::editing_text(ui.ctx())
             || ui.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
         {
             return None;
@@ -105,9 +105,4 @@ impl Tools {
     pub fn can_reset_liquify(&self) -> bool {
         self.liquify.is_active() || self.mask.is_some() || self.pin_edges
     }
-}
-
-fn editing_text(ui: &Ui) -> bool {
-    ui.memory(|m| m.focused())
-        .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some())
 }

@@ -1,112 +1,31 @@
-//! The shared prepare filter: dependencies -> cache -> semantic builder -> cache -> context.
-//! Background preparation calls the same entry as foreground ROI requests, without source RGB.
+//! One semantic preparation cache per Session hub.
+//! Scope determines reuse. Admission owns waits and budget transfer. The worker
+//! publishes prepared materials and the foreground takes the matching context.
+mod admission;
+mod foreground;
+mod scope;
+mod worker;
+
 use super::*;
-use crate::cache_hub::SessionCacheHub;
-use crate::retouch::registry::{registered_prepare_stages, PreparePolicy};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::{Condvar, Mutex};
 
-const MAX_OWNED_BYTES: u64 = 64 * 1024 * 1024;
-// Conservative live morphology arrays plus separable-filter scratch for a 512px mask.
-const MASK_WORKSPACE_BYTES: u64 = 32 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct PrepareScope {
-    source: [u8; 32],
-    analysis: [u8; 32],
-    geometry: [u8; 32],
-    canvas: (u32, u32),
-}
-
-impl PrepareScope {
-    #[cfg(test)]
-    fn new(
-        hub: &SessionCacheHub,
-        source: [u8; 32],
-        analysis: &Arc<PhotoAnalysis>,
-        params: &AdjustParams,
-        canvas: (u32, u32),
-    ) -> Result<Self> {
-        Self::new_with_optical(hub, source, analysis, params, None, canvas)
-    }
-
-    fn new_with_optical(
-        hub: &SessionCacheHub,
-        source: [u8; 32],
-        analysis: &Arc<PhotoAnalysis>,
-        params: &AdjustParams,
-        optical: Option<&pm_render_contract::OpticalCorrectionLut>,
-        canvas: (u32, u32),
-    ) -> Result<Self> {
-        anyhow::ensure!(
-            canvas.0 > 0 && canvas.1 > 0 && canvas.0 <= PREVIEW_EDGE && canvas.1 <= PREVIEW_EDGE,
-            "preparation requires the internal <=2048px preview canvas"
-        );
-        let geometry = geometry_digest_with_optical(analysis, params, optical)?;
-        Ok(Self {
-            source,
-            analysis: hub.analysis_component_digest_cached(analysis),
-            geometry,
-            canvas,
-        })
-    }
-}
-
-fn internal_preview_canvas(analysis: &PhotoAnalysis, params: &AdjustParams) -> Result<(u32, u32)> {
-    let (width, height) = params
-        .crop
-        .frame(SourceSize {
-            width: analysis.source_width,
-            height: analysis.source_height,
-        })
-        .map_err(anyhow::Error::msg)?
-        .native_size();
-    Ok(preview_extent(width, height))
-}
+pub(super) use scope::geometry_digest_with_optical;
+use scope::PrepareScope;
+use worker::ScheduleIdentity;
 
 #[cfg(test)]
-pub(super) fn geometry_digest(analysis: &PhotoAnalysis, params: &AdjustParams) -> Result<[u8; 32]> {
-    geometry_digest_with_optical(analysis, params, None)
-}
+use crate::cache_hub::SessionCacheHub;
+#[cfg(test)]
+use crate::retouch::registry::{registered_prepare_stages, PreparePolicy};
+#[cfg(test)]
+use admission::PrepareFlight;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
-pub(super) fn geometry_digest_with_optical(
-    analysis: &PhotoAnalysis,
-    params: &AdjustParams,
-    optical: Option<&pm_render_contract::OpticalCorrectionLut>,
-) -> Result<[u8; 32]> {
-    let crop = params
-        .crop
-        .frame(SourceSize {
-            width: analysis.source_width,
-            height: analysis.source_height,
-        })
-        .map_err(anyhow::Error::msg)?;
-    let warp = crate::masks::liquify_params_from_adjust(params).as_sig_vec();
-    let lens = [params.distortion, params.keystone_v, params.keystone_h];
-    anyhow::ensure!(
-        warp.iter().chain(&lens).all(|v| v.is_finite()),
-        "non-finite semantic warp parameter"
-    );
-    let active_face = (params.active_face >= 0.0).then_some(params.active_face as i32);
-    let optical_hash = optical
-        .filter(|lut| lut.has_geometry_warp())
-        .map(pm_render_contract::OpticalCorrectionLut::content_hash);
-    Ok(crate::structured_hash::fast_digest_32(
-        "semantic-roi-prepare-v3-s1-geometry",
-        3,
-        &(
-            crop.affine.map(f64::to_bits),
-            lens.map(f32::to_bits),
-            warp.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
-            shape_warp_active(params) || optical_hash.is_some(),
-            crate::masks::effective_leg_k_for_analysis(analysis, params).to_bits(),
-            active_face,
-            params.makeup_protect > 0.5,
-            optical_hash,
-        ),
-    )?)
-}
+const MAX_OWNED_BYTES: u64 = 64 * 1024 * 1024;
+const CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
@@ -162,147 +81,6 @@ impl PrepareAccess {
         }
         Ok(())
     }
-
-    /// Cache short-circuit and miss computation are identical for foreground and background.
-    /// A denied speculative allocation returns None; foreground uses its normal uncached builder.
-    pub(super) fn get_or_prepare(
-        &self,
-        context: &Context,
-        roi: Roi,
-        rect: [u32; 4],
-        edge: usize,
-        need_gate: bool,
-    ) -> Result<Option<Arc<CachedRoiMask>>> {
-        self.checkpoint()?;
-        let key = RoiMaskKey {
-            rect,
-            edge,
-            slot: roi.slot,
-            semantic: roi.semantic,
-            iris: roi.iris,
-            mode: roi.mode,
-        };
-        let flight_key = (self.scope.clone(), key);
-        let roi_bytes =
-            rect[2].saturating_sub(rect[0]) as u64 * rect[3].saturating_sub(rect[1]) as u64;
-        let candidate_bytes = edge as u64 * edge as u64 * 4 * if roi.iris { 2 } else { 1 }
-            + if need_gate { roi_bytes } else { 0 }
-            + 256;
-        let reserved = MASK_WORKSPACE_BYTES + candidate_bytes;
-        let mut waited = false;
-        let mut flight = loop {
-            self.checkpoint()?;
-            let mut state = self.cache.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.scope.as_ref() != Some(&self.scope) {
-                return Ok(None);
-            }
-            if let Some(mask) = state
-                .masks
-                .get(&key)
-                .filter(|m| !need_gate || !m.any_nonzero || m.gate_roi.len() as u64 == roi_bytes)
-                .cloned()
-            {
-                state.stats.cache_hits += 1;
-                if self.background_generation.is_none() {
-                    state.stats.imported_masks += 1;
-                    mask.record_preprocess_consumption();
-                }
-                return Ok(Some(mask));
-            }
-            if state.inflight.contains(&flight_key) {
-                if !waited {
-                    state.stats.deduplicated_waits += 1;
-                    waited = true;
-                }
-                let (guard, _) = self
-                    .cache
-                    .changed
-                    .wait_timeout(state, std::time::Duration::from_millis(20))
-                    .unwrap_or_else(|p| p.into_inner());
-                drop(guard);
-                continue;
-            }
-            if !self.cache.reserve_locked(&mut state, reserved) {
-                return Ok(None);
-            }
-            state.inflight.insert(flight_key.clone());
-            state.stats.cache_misses += 1;
-            break PrepareFlight {
-                cache: &self.cache,
-                key: flight_key,
-                reserved,
-            };
-        };
-        let mut mask = super::mask_cache::build_roi_mask_with_gate(
-            context,
-            roi,
-            rect,
-            edge,
-            need_gate,
-            &|| self.checkpoint(),
-        )?;
-        Arc::get_mut(&mut mask)
-            .expect("fresh prepare mask")
-            .preprocess_hits = Some(Arc::clone(&self.cache.consumed));
-        self.cancel.with_current_operation_commit(&self.stamp, || {
-            let epoch = self.epoch.lock().unwrap_or_else(|p| p.into_inner());
-            let mut state = self.cache.state.lock().unwrap_or_else(|p| p.into_inner());
-            anyhow::ensure!(
-                *epoch == self.expected_epoch,
-                "document changed before preparation publication"
-            );
-            if let Some(generation) = self.background_generation {
-                anyhow::ensure!(
-                    state.generation == generation,
-                    "stale preparation cannot publish"
-                );
-            }
-            // Builder scratch has been freed; transfer its reservation to resident mask ownership.
-            state.reserved_bytes -= flight.reserved;
-            flight.reserved = 0;
-            if state.scope.as_ref() == Some(&self.scope) {
-                let previous = state.masks.get(&key).map_or(0, |m| m.owned_bytes());
-                let total = state.stats.resident_bytes - previous + mask.owned_bytes();
-                anyhow::ensure!(
-                    total + state.reserved_bytes <= self.cache.budget_bytes,
-                    "prepared masks exceed RAM budget"
-                );
-                state.stats.resident_bytes = total;
-                state.stats.published_masks += 1;
-                state.masks.insert(key, Arc::clone(&mask));
-            }
-            Ok(())
-        })?;
-        Ok(Some(mask))
-    }
-}
-
-struct PrepareFlight<'a> {
-    cache: &'a RetouchPreprocessCache,
-    key: (PrepareScope, RoiMaskKey),
-    reserved: u64,
-}
-impl Drop for PrepareFlight<'_> {
-    fn drop(&mut self) {
-        let mut state = self.cache.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.reserved_bytes -= self.reserved;
-        state.inflight.remove(&self.key);
-        self.cache.changed.notify_all();
-    }
-}
-
-struct ContextReservation<'a> {
-    cache: &'a RetouchPreprocessCache,
-    bytes: u64,
-}
-impl Drop for ContextReservation<'_> {
-    fn drop(&mut self) {
-        self.cache
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .reserved_bytes -= self.bytes;
-    }
 }
 
 struct PrepareJob {
@@ -317,7 +95,7 @@ struct PrepareJob {
 struct PrepareState {
     generation: u64,
     worker_active: bool,
-    scheduled_identity: Option<(u64, u64, u64)>,
+    scheduled_identity: Option<ScheduleIdentity>,
     pending: Option<PrepareJob>,
     scope: Option<PrepareScope>,
     prepared: bool,
@@ -326,6 +104,21 @@ struct PrepareState {
     inflight: HashSet<(PrepareScope, RoiMaskKey)>,
     reserved_bytes: u64,
     stats: RetouchPreprocessStats,
+}
+
+impl PrepareState {
+    /// Old builders keep their reservations and flight keys until their guards
+    /// drop. Reset only published owners and the next queued request.
+    fn reset_scope(&mut self, scope: Option<PrepareScope>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.scheduled_identity = None;
+        self.pending = None;
+        self.scope = scope;
+        self.prepared = false;
+        self.context = None;
+        self.masks.clear();
+        self.stats.resident_bytes = 0;
+    }
 }
 
 /// One latest-pending queue per Session hub and one admitted background CPU job process-wide.
@@ -361,503 +154,18 @@ impl RetouchPreprocessCache {
 
     pub(crate) fn invalidate(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.generation = state.generation.wrapping_add(1);
-        state.scheduled_identity = None;
-        state.pending = None;
-        state.scope = None;
-        state.prepared = false;
-        state.context = None;
-        state.masks.clear();
-        state.stats.resident_bytes = 0;
+        state.reset_scope(None);
         self.changed.notify_all();
     }
 
     fn activate_locked(state: &mut PrepareState, scope: &PrepareScope) {
         if state.scope.as_ref() != Some(scope) {
-            state.generation = state.generation.wrapping_add(1);
-            state.scheduled_identity = None;
-            state.pending = None;
-            state.scope = Some(scope.clone());
-            state.prepared = false;
-            state.context = None;
-            state.masks.clear();
-            state.stats.resident_bytes = 0;
-        }
-    }
-
-    fn schedule(self: &Arc<Self>, mut job: PrepareJob) -> Result<()> {
-        job.access.checkpoint()?;
-        let start_worker = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let identity = (
-                state.generation,
-                job.access.stamp.cancellation_generation(),
-                job.access.expected_epoch,
-            );
-            if state.scope.as_ref() == Some(&job.access.scope)
-                && (state.prepared
-                    || (state.worker_active && state.scheduled_identity == Some(identity)))
-            {
-                state.stats.coalesced_jobs += 1;
-                return Ok(());
-            }
-            let replaces_pending = state.pending.is_some();
-            Self::activate_locked(&mut state, &job.access.scope);
-            state.generation = state.generation.wrapping_add(1);
-            state.scheduled_identity = Some((state.generation, identity.1, identity.2));
-            job.access.background_generation = Some(state.generation);
-            state.stats.scheduled_jobs += 1;
-            state.pending = Some(job);
-            if replaces_pending {
-                state.stats.replaced_pending_jobs += 1;
-            }
-            let start = !state.worker_active;
-            state.worker_active = true;
-            start
-        };
-        if start_worker {
-            let cache = Arc::clone(self);
-            if let Err(error) = std::thread::Builder::new()
-                .name("pm-retouch-prepare".into())
-                .spawn(move || cache.worker())
-            {
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                state.worker_active = false;
-                state.pending = None;
-                state.stats.failed_jobs += 1;
-                return Err(error.into());
-            }
-        }
-        Ok(())
-    }
-
-    fn reserve_locked(&self, state: &mut PrepareState, bytes: u64) -> bool {
-        let total = state
-            .stats
-            .resident_bytes
-            .saturating_add(state.reserved_bytes)
-            .saturating_add(bytes);
-        if total > self.budget_bytes {
-            state.stats.budget_skips += 1;
-            return false;
-        }
-        state.reserved_bytes += bytes;
-        state.stats.peak_reserved_bytes = state.stats.peak_reserved_bytes.max(total);
-        true
-    }
-
-    fn wait_for_idle(job: &PrepareJob) -> Result<()> {
-        job.access.checkpoint()?;
-        while job.foreground.load(Ordering::Acquire) > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            job.access.checkpoint()?;
-        }
-        Ok(())
-    }
-
-    fn prepare(&self, job: &PrepareJob) -> Result<()> {
-        Self::wait_for_idle(job)?;
-        let context_bytes = 64 * 1024
-            + if job.params.makeup_protect > 0.5 {
-                job.analysis.proxy_width as u64 * job.analysis.proxy_height as u64 * 8
-            } else {
-                0
-            }
-            + if shape_warp_active(&job.params) {
-                16 * 1024 * 1024
-            } else {
-                0
-            }
-            + job.access.scope.canvas.0 as u64 * job.access.scope.canvas.1 as u64 * 4 * 2;
-        let mut reservation = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.stats.resident_bytes
-                + state.reserved_bytes
-                + context_bytes
-                + MASK_WORKSPACE_BYTES
-                > self.budget_bytes
-            {
-                state.stats.budget_skips += 1;
-                return Ok(());
-            }
-            if !self.reserve_locked(&mut state, context_bytes) {
-                return Ok(());
-            }
-            ContextReservation {
-                cache: self,
-                bytes: context_bytes,
-            }
-        };
-        let context_started = std::time::Instant::now();
-        let context = Context::new_with_optical(
-            Arc::clone(&job.analysis),
-            &job.params,
-            job.access.scope.canvas,
-            job.optical.clone(),
-            None,
-        )?;
-        if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
-            eprintln!("[retouch_prepare] phase=context background=true wall_ms={:.6}",
-                context_started.elapsed().as_secs_f64() * 1000.0);
-        }
-        job.access.checkpoint()?;
-        let (canvas_w, canvas_h) = job.access.scope.canvas;
-        let skin_started = std::time::Instant::now();
-        context.prebuild_skin_masks(canvas_w, canvas_h, job.params.active_face)?;
-        if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
-            eprintln!("[retouch_prepare] phase=skin_masks background=true wall_ms={:.6}",
-                skin_started.elapsed().as_secs_f64() * 1000.0);
-        }
-        job.access.checkpoint()?;
-        let guard_started = std::time::Instant::now();
-        // Preview warp lattice edge is fixed at 768 (see masks::upload_geometry_anchors).
-        pm_ai::warp::prewarm_semantic_guard(&job.analysis, (job.params.active_face >= 0.0).then_some(job.params.active_face as usize), 768);
-        if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
-            eprintln!("[retouch_prepare] phase=warp_semantic_guard background=true wall_ms={:.6}",
-                guard_started.elapsed().as_secs_f64() * 1000.0);
-        }
-        job.access.checkpoint()?;
-        let mut completed = true;
-        'stages: for spec in registered_prepare_stages() {
-            let PreparePolicy::RoiMask { edge } = spec.prepare() else {
-                continue;
-            };
-            for &roi in context.rois(spec.id.index()) {
-                Self::wait_for_idle(job)?;
-                if job
-                    .access
-                    .get_or_prepare(&context, roi, roi.rect, edge, true)?
-                    .is_none()
-                {
-                    completed = false;
-                    break 'stages;
-                }
-            }
-        }
-        job.access
-            .cancel
-            .with_current_operation_commit(&job.access.stamp, || {
-                let epoch = job.access.epoch.lock().unwrap_or_else(|p| p.into_inner());
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                anyhow::ensure!(
-                    *epoch == job.access.expected_epoch
-                        && Some(state.generation) == job.access.background_generation
-                        && state.scope.as_ref() == Some(&job.access.scope),
-                    "stale preparation cannot complete its plan"
-                );
-                // Transfer the existing CPU owner; the foreground must not scan the bank again.
-                let previous = state.context.as_ref().map_or(0, |(_, bytes)| *bytes);
-                state.stats.resident_bytes = state.stats.resident_bytes - previous + context_bytes;
-                state.reserved_bytes -= reservation.bytes;
-                reservation.bytes = 0;
-                state.context = Some((context, context_bytes));
-                state.prepared = completed;
-                Ok(())
-            })
-    }
-
-    fn worker(self: Arc<Self>) {
-        // Nested joins/par_iters stay on one CPU thread, separate from foreground's Rayon pool.
-        static CPU_POOL: OnceLock<std::result::Result<rayon::ThreadPool, String>> = OnceLock::new();
-        static CPU_ADMISSION: Mutex<()> = Mutex::new(());
-        let pool = CPU_POOL.get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .stack_size(8 << 20)
-                .thread_name(|_| "pm-semantic-prepare-cpu".into())
-                .build()
-                .map_err(|e| e.to_string())
-        });
-        loop {
-            let job = {
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(job) = state.pending.take() else {
-                    state.worker_active = false;
-                    state.scheduled_identity = None;
-                    return;
-                };
-                job
-            };
-            let result = (|| -> Result<()> {
-                let pool = pool
-                    .as_ref()
-                    .map_err(|e| anyhow!("prepare CPU pool: {e}"))?;
-                let _cpu = loop {
-                    Self::wait_for_idle(&job)?;
-                    match CPU_ADMISSION.try_lock() {
-                        Ok(lease) => break lease,
-                        Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-                        Err(std::sync::TryLockError::WouldBlock) => {
-                            std::thread::sleep(std::time::Duration::from_millis(20));
-                        }
-                    }
-                };
-                pool.install(|| self.prepare(&job))
-            })();
-            let cancelled = job.access.checkpoint().is_err();
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if cancelled {
-                state.stats.cancelled_jobs += 1;
-            } else if let Err(error) = result {
-                state.stats.failed_jobs += 1;
-                eprintln!("[retouch_prepare] failed: {error:#}");
-            } else {
-                state.stats.completed_jobs += 1;
-            }
-            self.changed.notify_all();
-        }
-    }
-}
-
-impl CachedRoiMask {
-    fn owned_bytes(&self) -> u64 {
-        (self.mask_512.pixels().len() + self.preserved_512.as_ref().map_or(0, |m| m.pixels().len()))
-            as u64
-            * 4
-            + self.gate_roi.capacity() as u64
-            + 256
-    }
-
-    pub(super) fn record_preprocess_consumption(&self) {
-        if let Some(hits) = &self.preprocess_hits {
-            hits.fetch_add(1, Ordering::Relaxed);
+            state.reset_scope(Some(scope.clone()));
         }
     }
 }
 
 impl Session {
-    fn retouch_prepare_access(
-        &self,
-        params: &AdjustParams,
-        optical: Option<&pm_render_contract::OpticalCorrectionLut>,
-        canvas: (u32, u32),
-    ) -> Result<Option<PrepareAccess>> {
-        let Some(analysis) = self.doc.analysis.as_ref() else {
-            return Ok(None);
-        };
-        let Some(path) = self.doc.path.as_ref() else {
-            return Ok(None);
-        };
-        if canvas.0 == 0
-            || canvas.1 == 0
-            || canvas.0 > PREVIEW_EDGE
-            || canvas.1 > PREVIEW_EDGE
-            || canvas != internal_preview_canvas(analysis, params)?
-        {
-            return Ok(None);
-        }
-        let cancel = self.cancel.clone();
-        let stamp = cancel.operation_stamp();
-        cancel.check_stamp(&stamp)?;
-        let source = match self.doc.source_sha256 {
-            Some(source) => source,
-            None => self.cache_hub.source_sha256(path)?,
-        };
-        let scope = PrepareScope::new_with_optical(
-            &self.cache_hub,
-            source,
-            analysis,
-            params,
-            optical,
-            canvas,
-        )?;
-        let (epoch, expected_epoch) = self.warmup.preprocess_epoch();
-        Ok(Some(PrepareAccess {
-            cache: Arc::clone(self.cache_hub.retouch_preprocess()),
-            scope,
-            cancel,
-            stamp,
-            epoch,
-            expected_epoch,
-            background_generation: None,
-        }))
-    }
-
-    /// Accept the authoritative recipe explicitly; Session does not own a complete recipe.
-    /// Crop metadata and the existing preview_extent rule determine the same internal canvas,
-    /// without creating a renderer, decoding pixels or executing a model.
-    pub fn schedule_retouch_preprocess_for_current_recipe(&self, recipe: &Recipe) -> Result<bool> {
-        recipe.validate()?;
-        let Some(analysis) = self.doc.analysis.as_ref() else {
-            return Ok(false);
-        };
-        let optical = self.resolve_optical_lut_for_recipe_params(
-            &recipe.params,
-            recipe.lens_profile_override.as_deref(),
-        );
-        self.schedule_retouch_preprocess_with_optical(
-            &recipe.params,
-            internal_preview_canvas(analysis, &recipe.params)?,
-            optical,
-        )
-    }
-
-    /// Schedule after analysis/first paint with the actual internal preview canvas (<=2048).
-    /// Captures immutable dependencies; background work never takes the foreground Session lock.
-    pub fn schedule_retouch_preprocess(
-        &self,
-        params: &AdjustParams,
-        canvas: (u32, u32),
-    ) -> Result<bool> {
-        let optical = self.resolve_optical_lut_for_params(params);
-        self.schedule_retouch_preprocess_with_optical(params, canvas, optical)
-    }
-
-    fn schedule_retouch_preprocess_with_optical(
-        &self,
-        params: &AdjustParams,
-        canvas: (u32, u32),
-        optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
-    ) -> Result<bool> {
-        let Some(access) = self.retouch_prepare_access(params, optical.as_deref(), canvas)? else {
-            return Ok(false);
-        };
-        let analysis = Arc::clone(
-            self.doc
-                .analysis
-                .as_ref()
-                .expect("prepare access has analysis"),
-        );
-        self.cache_hub.retouch_preprocess().schedule(PrepareJob {
-            access,
-            analysis,
-            params: *params,
-            optical,
-            foreground: Arc::clone(&self.warmup.foreground),
-        })?;
-        Ok(true)
-    }
-
-    /// Consume the exact background Context, including its lazily prepared ROI families.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::retouch) fn retouch_feature_context(
-        &self,
-        params: &AdjustParams,
-        canvas: (u32, u32),
-    ) -> Result<Context> {
-        let optical = self.resolve_optical_lut_for_params(params);
-        self.retouch_feature_context_with_optical(params, canvas, optical)
-    }
-
-    pub(in crate::retouch) fn retouch_feature_context_with_optical(
-        &self,
-        params: &AdjustParams,
-        canvas: (u32, u32),
-        optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
-    ) -> Result<Context> {
-        let started = std::time::Instant::now();
-        let analysis = self.doc.analysis.as_ref().context("局部精修模型需要人像蒙版分析")?;
-        if let Some(access) = self.retouch_prepare_access(params, optical.as_deref(), canvas)? {
-            access.checkpoint()?;
-            let context = access.cancel.with_current_operation_commit(&access.stamp, || {
-                let epoch = access.epoch.lock().unwrap_or_else(|p| p.into_inner());
-                anyhow::ensure!(*epoch == access.expected_epoch, "stale prepared Context");
-                let mut state = access.cache.state.lock().unwrap_or_else(|p| p.into_inner());
-                if state.scope.as_ref() != Some(&access.scope) { return Ok(None); }
-                Ok(state.context.take().map(|(mut context, bytes)| {
-                    state.stats.resident_bytes -= bytes;
-                    context.analysis = Arc::clone(analysis);
-                    context
-                }))
-            })?;
-            if let Some(mut context) = context {
-                // Background preparation has no decoded image. Bind the same
-                // source-dependent protection field as a cold foreground render.
-                if context.makeup_protect && self.doc.decoded.is_some() {
-                    context.makeup_proxy = makeup_field(analysis, params.active_face, self.doc.decoded.as_deref());
-                }
-                if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
-                    eprintln!("[retouch_prepare] phase=context foreground_hit=true wall_ms={:.6}",
-                        started.elapsed().as_secs_f64() * 1000.0);
-                }
-                return Ok(context);
-            }
-        }
-        let context = Context::new_with_optical(
-            Arc::clone(analysis), params, canvas, optical, self.doc.decoded.as_deref(),
-        )?;
-        if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
-            eprintln!("[retouch_prepare] phase=context foreground_hit=false wall_ms={:.6}",
-                started.elapsed().as_secs_f64() * 1000.0);
-        }
-        Ok(context)
-    }
-
-    /// Refresh once per render after lazy Context creation, before feature execution. Region and
-    /// different canvas sizes retain their existing path, including regions at origin (0, 0).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::retouch) fn bind_retouch_preprocess(
-        &mut self,
-        view: View,
-        params: &AdjustParams,
-        canvas: (u32, u32),
-    ) -> Result<()> {
-        let optical = self.resolve_optical_lut_for_params(params);
-        self.bind_retouch_preprocess_with_optical(view, params, canvas, optical)
-    }
-
-    pub(in crate::retouch) fn bind_retouch_preprocess_with_optical(
-        &mut self,
-        view: View,
-        params: &AdjustParams,
-        canvas: (u32, u32),
-        optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
-    ) -> Result<()> {
-        let access = if matches!(view, View::Preview | View::Comparison) {
-            self.retouch_prepare_access(params, optical.as_deref(), canvas)?
-        } else {
-            None
-        };
-        let Some(cache) = self.retouch.cache_mut(view) else {
-            return Ok(());
-        };
-        let Some(context) = cache.features.as_mut() else {
-            return Ok(());
-        };
-        if cache.origin != [0, 0]
-            || context.origin != [0, 0]
-            || (cache.base.width, cache.base.height) != canvas
-            || context.canvas != canvas
-        {
-            context.prepare_access = None;
-            return Ok(());
-        }
-        if let Some(access) = &access {
-            let same_analysis = access.scope.analysis
-                == self
-                    .cache_hub
-                    .analysis_component_digest_cached(&context.analysis);
-            if context.prepare_geometry != access.scope.geometry || !same_analysis {
-                *context = Context::new_with_optical(
-                    Arc::clone(
-                        self.doc
-                            .analysis
-                            .as_ref()
-                            .context("missing preparation analysis")?,
-                    ),
-                    params,
-                    canvas,
-                    optical,
-                    self.doc.decoded.as_deref(),
-                )?;
-                cache.roi_masks.clear();
-                cache.skin_masks = [None, None];
-            }
-            context.analysis = Arc::clone(
-                self.doc
-                    .analysis
-                    .as_ref()
-                    .context("missing preparation analysis")?,
-            );
-            RetouchPreprocessCache::activate_locked(
-                &mut access.cache.state.lock().unwrap_or_else(|p| p.into_inner()),
-                &access.scope,
-            );
-        }
-        context.prepare_access = access;
-        Ok(())
-    }
-
     pub fn cancel_retouch_preprocess(&self) {
         self.cache_hub.retouch_preprocess().invalidate();
     }
@@ -866,6 +174,23 @@ impl Session {
     pub(crate) fn retouch_preprocess_stats(&self) -> RetouchPreprocessStats {
         self.cache_hub.retouch_preprocess().stats()
     }
+}
+
+#[cfg(test)]
+impl PrepareScope {
+    fn new(
+        hub: &SessionCacheHub,
+        source: [u8; 32],
+        analysis: &Arc<PhotoAnalysis>,
+        params: &AdjustParams,
+        canvas: (u32, u32),
+    ) -> Result<Self> {
+        Self::new_with_optical(hub, source, analysis, params, None, canvas)
+    }
+}
+#[cfg(test)]
+pub(super) fn geometry_digest(analysis: &PhotoAnalysis, params: &AdjustParams) -> Result<[u8; 32]> {
+    geometry_digest_with_optical(analysis, params, None)
 }
 
 #[cfg(test)]

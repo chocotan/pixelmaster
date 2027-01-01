@@ -1,5 +1,6 @@
-use pm_ai::body_parser::{FineSemantic, LocalToneSemantic as Sem, LOCAL_TONE_PERSON_SLOTS};
+use pm_ai::body_parser::{FineSemantic, LocalToneSemantic as Sem};
 
+use crate::retouch::features::bounds::{BoundsClass, OwnerBounds, BOUNDS_FLOOR_U8};
 use crate::retouch::features::{Context, FootSide, MaskMode, Roi};
 
 const CORE_NEIGHBOR_DIRS: [(isize, isize); 8] = [
@@ -15,17 +16,13 @@ fn kp_midpoint(a: [f32; 3], a_ok: bool, b: [f32; 3], b_ok: bool) -> Option<(f64,
     }
 }
 
-#[inline]
-fn standard_roi(rect: [u32; 4], slot: usize, semantic: Sem) -> Roi {
-    Roi { rect, slot, semantic: semantic as usize, iris: false, mode: MaskMode::Standard }
-}
-
 impl Context {
-    fn active_slot_face(&self, slot: usize) -> Option<i32> {
-        let [l, t, r, b] = self.slots.get(slot)?.rect;
-        if l == r || t == b { return None; }
-        let face_id = self.slot_faces[slot];
-        self.face_selected(face_id).then_some(face_id)
+    /// Body slots require a nonempty proxy rectangle but may be headless.
+    fn active_owners(&self) -> impl Iterator<Item = (&OwnerBounds, i32)> {
+        self.selected_owners().filter(move |(owner, _)| {
+            let [l, t, r, b] = self.slots[owner.slot()].rect;
+            l < r && t < b
+        })
     }
 
     fn collect_body_slot_rois(
@@ -34,11 +31,11 @@ impl Context {
         mut fallback: impl FnMut(usize, &mut Vec<Roi>),
     ) -> Vec<Roi> {
         let mut rois = Vec::new();
-        for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-            let Some(face_id) = self.active_slot_face(slot) else { continue };
+        for (owner, face_id) in self.active_owners() {
+            let slot = owner.slot();
             let rects = rects_for(slot, face_id);
             if !rects.is_empty() {
-                rois.extend(rects.into_iter().map(|r| standard_roi(r, slot, Sem::BodySkin)));
+                rois.extend(rects.into_iter().map(|r| owner.standard_roi(r, Sem::BodySkin)));
             } else {
                 fallback(slot, &mut rois);
             }
@@ -49,11 +46,8 @@ impl Context {
     pub(super) fn clothes_rois(&self) -> &[Roi] {
         self.clothes.get_or_init(|| {
             let body_exp = if self.warp_active { 1.2 } else { 1.1 };
-            (0..LOCAL_TONE_PERSON_SLOTS)
-                .filter(|&slot| self.active_slot_face(slot).is_some())
-                .filter_map(|slot| {
-                    self.project_raw_bound(slot, 0, body_exp).map(|r| standard_roi(r, slot, Sem::Clothes))
-                })
+            self.active_owners()
+                .filter_map(|(owner, _)| owner.projected_roi(self, BoundsClass::Clothes, body_exp, Sem::Clothes))
                 .collect()
         })
     }
@@ -63,12 +57,11 @@ impl Context {
             // Without a matched shoulder the upper-person rectangle can contain
             // only the neck or a raised hand. Neither is a valid side crop.
             let mut rois = Vec::new();
-            for slot in 0..self.slot_count() {
-                let Some(face_id) = self.active_slot_face(slot) else { continue };
-                for rect in self.armpit_rois_for_slot(slot, face_id) {
+            for (owner, face_id) in self.active_owners() {
+                for rect in self.armpit_rois_for_slot(owner.slot(), face_id) {
                     rois.push(Roi {
                         mode: MaskMode::ArmpitFold,
-                        ..standard_roi(rect, slot, Sem::BodySkin)
+                        ..owner.standard_roi(rect, Sem::BodySkin)
                     });
                 }
             }
@@ -84,16 +77,16 @@ impl Context {
     pub(super) fn hand_rois(&self) -> &[Roi] {
         self.hands.get_or_init(|| {
             let mut rois = Vec::new();
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let Some(face_id) = self.active_slot_face(slot) else { continue };
+            for (owner, face_id) in self.active_owners() {
+                let slot = owner.slot();
                 let rects = self.hand_rois_for_slot(slot, face_id);
                 if !rects.is_empty() {
-                    rois.extend(rects.into_iter().map(|r| standard_roi(r, slot, Sem::BodySkin)));
+                    rois.extend(rects.into_iter().map(|r| owner.standard_roi(r, Sem::BodySkin)));
                 } else if self.analysis.context.poses.is_empty() {
                     // Preserve close-up hand-only photos (no skeleton detected), but never fall back
                     // to full body.rect when a valid person skeleton simply has hidden/cropped wrists.
                     if let Some(body) = self.bodies.iter().find(|r| r.slot == slot) {
-                        rois.push(standard_roi(body.rect, slot, Sem::BodySkin));
+                        rois.push(owner.standard_roi(body.rect, Sem::BodySkin));
                     }
                 }
             }
@@ -107,8 +100,8 @@ impl Context {
             let sx = a.source_width as f64 / a.proxy_width as f64;
             let sy = a.source_height as f64 / a.proxy_height as f64;
             let mut rois = Vec::new();
-            for slot in 0..self.slot_count() {
-                if self.active_slot_face(slot).is_none() { continue; }
+            for (owner, _) in self.active_owners() {
+                let slot = owner.slot();
                 // Fine parts work without a pose on close-ups. Never substitute a body rectangle.
                 let Some(fine) = a.fine_masks[slot].as_deref() else { continue };
                 let [l, t, r, b] = fine.rect;
@@ -131,7 +124,7 @@ impl Context {
                     if let Some(rect) = self.project(src, 1.35) {
                         rois.push(Roi {
                             mode: MaskMode::FootLowerLegClean(side),
-                            ..standard_roi(rect, slot, Sem::BodySkin)
+                            ..owner.standard_roi(rect, Sem::BodySkin)
                         });
                     }
                 }
@@ -165,14 +158,14 @@ impl Context {
         if pw <= 0.0 || ph <= 0.0 || sw <= 0.0 || sh <= 0.0 {
             return None;
         }
-        let [bl, bt, br, bb] = self.raw_bounds[slot][2];
+        let [bl, bt, br, bb] = self.owner_bounds[slot].rect(BoundsClass::BodySkin).edges();
         if br <= bl || bb <= bt {
             return None;
         }
         let (sx, sy) = (sw / pw, sh / ph);
         let body_src = [bl as f64 * sx, bt as f64 * sy, br as f64 * sx, bb as f64 * sy];
         let mut person = body_src;
-        for &[l, t, r, b] in &self.raw_bounds[slot] {
+        for [l, t, r, b] in self.owner_bounds[slot].iter() {
             if r > l && b > t {
                 person[0] = person[0].min(l as f64 * sx);
                 person[1] = person[1].min(t as f64 * sy);
@@ -222,7 +215,7 @@ impl Context {
         for y in y0.max(t)..y1.min(b) {
             for x in x0.max(l)..x1.min(r) {
                 let px = self.slot_pixel(y * pw + x, slot);
-                if px[body_ch] <= 12 {
+                if px[body_ch] <= BOUNDS_FLOOR_U8 {
                     continue;
                 }
                 let body = px[body_ch] as f32 / 255.0;
@@ -276,10 +269,8 @@ impl Context {
                 }
             };
             let warp_exp = if self.warp_active { 1.08 } else { 1.0 };
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let Some(face_id) = self.active_slot_face(slot) else {
-                    continue;
-                };
+            for (owner, face_id) in self.active_owners() {
+                let slot = owner.slot();
                 let Some((pbox, body_src)) = self.person_and_body_bounds_src(slot, face_id) else {
                     continue;
                 };
@@ -315,11 +306,8 @@ impl Context {
                         if !slot_rects.contains(&rect) {
                             slot_rects.push(rect);
                             rois.push(Roi {
-                                rect,
-                                slot,
-                                semantic: Sem::BodySkin as usize,
-                                iris: false,
                                 mode: MaskMode::BodySkinClean,
+                                ..owner.standard_roi(rect, Sem::BodySkin)
                             });
                         }
                     }
@@ -335,10 +323,8 @@ impl Context {
         self.body_unify_rois.get_or_init(|| {
             let exp = if self.warp_active { 1.2 } else { 1.125 };
             let mut rois = Vec::new();
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let Some(face_id) = self.active_slot_face(slot) else {
-                    continue;
-                };
+            for (owner, face_id) in self.active_owners() {
+                let slot = owner.slot();
                 let Some((pbox, body_src)) = self.person_and_body_bounds_src(slot, face_id) else {
                     continue;
                 };
@@ -350,11 +336,8 @@ impl Context {
                     .or_else(|| self.bodies.iter().find(|r| r.slot == slot).map(|r| r.rect));
                 if let Some(rect) = rect {
                     rois.push(Roi {
-                        rect,
-                        slot,
-                        semantic: Sem::BodySkin as usize,
-                        iris: false,
                         mode: MaskMode::BodySkinUnify,
+                        ..owner.standard_roi(rect, Sem::BodySkin)
                     });
                 }
             }
@@ -364,6 +347,7 @@ impl Context {
 
     /// Reference face ROI for `StageId::BodySkinUnify`, matching the `1.50x` face crop contract.
     pub(in crate::retouch::features) fn body_skin_unify_ref_roi(&self, slot: usize) -> Option<Roi> {
+        let owner = self.owner_bounds.get(slot)?;
         let face_id = *self.slot_faces.get(slot)?;
         let rect = usize::try_from(face_id)
             .ok()
@@ -376,27 +360,24 @@ impl Context {
             })
             .or_else(|| self.heads.iter().find(|r| r.slot == slot).map(|r| r.rect))?;
         Some(Roi {
-            rect,
-            slot,
-            semantic: Sem::AllFace as usize,
-            iris: false,
             mode: MaskMode::FaceRefClean,
+            ..owner.standard_roi(rect, Sem::AllFace)
         })
     }
 
     pub(super) fn hair_halo_rois(&self) -> &(Vec<Roi>, Vec<Roi>) {
         self.hair_halos.get_or_init(|| {
             let (mut strands, mut halos) = (Vec::new(), Vec::new());
-            let hair_sem = Sem::Hair as usize;
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let Some(face_id) = self.active_slot_face(slot) else { continue };
-                let mut rects = self.qsf_hair_halo_rois_for_slot(slot, face_id, &self.raw_bounds[slot]);
+            for (owner, face_id) in self.active_owners() {
+                let slot = owner.slot();
+                let mut rects = self.qsf_hair_halo_rois_for_slot(owner, face_id);
                 if rects.is_empty() {
                     rects.extend(self.hairs.iter().filter(|r| r.slot == slot).map(|r| r.rect));
                 }
                 for rect in rects {
-                    strands.push(Roi { rect, slot, semantic: hair_sem, iris: false, mode: MaskMode::HairPersonHalo });
-                    halos.push(Roi { rect, slot, semantic: hair_sem, iris: false, mode: MaskMode::HairHalo });
+                    let roi = owner.standard_roi(rect, Sem::Hair);
+                    strands.push(Roi { mode: MaskMode::HairPersonHalo, ..roi });
+                    halos.push(Roi { mode: MaskMode::HairHalo, ..roi });
                 }
             }
             (strands, halos)
@@ -410,11 +391,11 @@ impl Context {
     ///    flyaway strands stay resolvable on large/tall portraits.
     pub(in crate::retouch::features) fn qsf_hair_halo_rois_for_slot(
         &self,
-        slot: usize,
+        owner: &OwnerBounds,
         face_id: i32,
-        slot_bounds: &[[usize; 4]; 4],
     ) -> Vec<[u32; 4]> {
-        let [hl, ht, hr, hb] = slot_bounds[3];
+        let slot = owner.slot();
+        let [hl, ht, hr, hb] = owner.rect(BoundsClass::Hair).edges();
         let a = &self.analysis;
         let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
         if hr <= hl || hb <= ht || pw == 0 || ph == 0 { return Vec::new(); }
@@ -422,7 +403,7 @@ impl Context {
         let (sx, sy) = (src_w / pw as f64, src_h / ph as f64);
         let hair_src = [hl as f64 * sx, ht as f64 * sy, hr as f64 * sx, hb as f64 * sy];
 
-        let [fl, ft, fr, fb] = slot_bounds[1];
+        let [fl, ft, fr, fb] = owner.rect(BoundsClass::FaceSkin).edges();
         let face_src = if fr > fl && fb > ft {
             Some([fl as f64 * sx, ft as f64 * sy, fr as f64 * sx, fb as f64 * sy])
         } else {
@@ -498,7 +479,7 @@ impl Context {
             for px in hl..hr {
                 let pixel = self.slot_pixel(py * pw + px, slot);
                 let hair = pixel[hair_ch];
-                if hair <= 12 || pixel[face_ch] >= 180 || (hair > 200 && is_solid_core(px, py)) {
+                if hair <= BOUNDS_FLOOR_U8 || pixel[face_ch] >= 180 || (hair > 200 && is_solid_core(px, py)) {
                     continue;
                 }
                 let x_src = (px as f64 + 0.5) * sx;
@@ -564,7 +545,7 @@ impl Context {
         const MAX_SLOT_TILES: usize = 10;
         let a = &self.analysis;
         let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
-        let [left, top, right, bottom] = self.raw_bounds[slot][2];
+        let [left, top, right, bottom] = self.owner_bounds[slot].rect(BoundsClass::BodySkin).edges();
         if left >= right || top >= bottom {
             return Vec::new();
         }
@@ -1000,13 +981,9 @@ impl Context {
                 return rois;
             }
             let (sx, sy) = (src_w / pw, src_h / ph);
-            let hair_sem = Sem::Hair as usize;
-
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let Some(face_id) = self.active_slot_face(slot) else {
-                    continue;
-                };
-                let [hl, ht, hr, hb] = self.raw_bounds[slot][3];
+            for (owner, face_id) in self.active_owners() {
+                let slot = owner.slot();
+                let [hl, ht, hr, hb] = owner.rect(BoundsClass::Hair).edges();
                 if hr <= hl || hb <= ht {
                     continue;
                 }
@@ -1021,7 +998,7 @@ impl Context {
                 else {
                     continue;
                 };
-                let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
+                let [fl, ft, fr, fb] = owner.rect(BoundsClass::FaceSkin).edges();
                 let face_src = if fr > fl && fb > ft {
                     Some([fl as f64 * sx, ft as f64 * sy, fr as f64 * sx, fb as f64 * sy])
                 } else {
@@ -1047,16 +1024,12 @@ impl Context {
                     );
                     if let Some(rect) = self.project(sq, 1.0) {
                         rois.push(Roi {
-                            rect,
-                            slot,
-                            semantic: hair_sem,
-                            iris: false,
                             mode: MaskMode::HairDilated(5),
+                            ..owner.standard_roi(rect, Sem::Hair)
                         });
                     }
                 } else if let Some(hair) = self.hairs.iter().find(|r| r.slot == slot) {
                     rois.push(Roi {
-                        semantic: hair_sem,
                         mode: MaskMode::HairDilated(5),
                         ..*hair
                     });

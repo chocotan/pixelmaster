@@ -1,12 +1,7 @@
 //! S4's typed public controls. Percentages use the existing AdjustParams units.
 use anyhow::{ensure, Result};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ActiveFace {
-    #[default]
-    All,
-    Index(u32),
-}
+pub use pm_render_contract::semantics::ActiveFace;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]

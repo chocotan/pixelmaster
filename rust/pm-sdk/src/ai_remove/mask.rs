@@ -9,7 +9,8 @@ use pm_ai::{
     depth::DepthMap,
     inpaint::dilate_disk_mask,
     passerby::{
-        box_sharpness, combine_passerby_masks_with_bokeh, PersonDetection, ScoredPerson,
+        box_sharpness, combine_passerby_masks_with_bokeh, covers_face_center, PersonDetection,
+        ScoredPerson,
     },
 };
 
@@ -745,10 +746,6 @@ pub(super) fn fuse_subject_semantics(
     }
 }
 
-pub(super) fn covers_face([l, t, r, b]: [f32; 4], [x, y, u, v]: [f32; 4]) -> bool {
-    (l..=r).contains(&((x + u) * 0.5)) && (t..=b).contains(&((y + v) * 0.5))
-}
-
 fn box_area([l, t, r, b]: [f32; 4]) -> f32 {
     (r - l).max(0.0) * (b - t).max(0.0)
 }
@@ -767,8 +764,8 @@ fn consolidate_head_queries(
             .enumerate()
             .filter_map(|(i, p)| {
                 let b = p.bbox_norm;
-                (covers_face(b, face)
-                    && faces.iter().filter(|f| covers_face(b, f.0)).count() == 1
+                (covers_face_center(b, face)
+                    && faces.iter().filter(|f| covers_face_center(b, f.0)).count() == 1
                     && (b[1] - face[1]).abs() < height
                     && b[2] - b[0] < 4.0 * (face[2] - face[0]))
                     .then_some(i)
@@ -841,9 +838,9 @@ pub(super) fn remove_nested_detections(
             } else if ratio < 0.18 && box_iou(inner, outer) < 0.48 {
                 continue;
             }
-            let mut links = faces.iter().filter(|f| covers_face(inner, f.0));
-            let shared_face = links.next().is_some_and(|f| covers_face(outer, f.0))
-                && faces.iter().filter(|f| covers_face(outer, f.0)).count() == 1;
+            let mut links = faces.iter().filter(|f| covers_face_center(inner, f.0));
+            let shared_face = links.next().is_some_and(|f| covers_face_center(outer, f.0))
+                && faces.iter().filter(|f| covers_face_center(outer, f.0)).count() == 1;
             // Two confident, offset queries can describe different people behind one another.
             let offset = ((inner[0] + inner[2]) - (outer[0] + outer[2])).abs() * 0.5;
             if candidate.confidence >= 0.5
@@ -866,10 +863,10 @@ pub(super) fn remove_nested_detections(
                 continue;
             }
             if !shared_face {
-                if faces.iter().any(|f| covers_face(inner, f.0)) {
+                if faces.iter().any(|f| covers_face_center(inner, f.0)) {
                     continue;
                 }
-                if bbox == outer && (ratio < 0.35 || faces.iter().any(|f| covers_face(outer, f.0)))
+                if bbox == outer && (ratio < 0.35 || faces.iter().any(|f| covers_face_center(outer, f.0)))
                 {
                     continue;
                 }

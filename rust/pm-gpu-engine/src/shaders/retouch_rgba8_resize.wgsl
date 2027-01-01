@@ -13,9 +13,37 @@ struct Span {
 @group(0) @binding(3) var<storage, read> spans: array<Span>;
 @group(0) @binding(4) var<uniform> dims: vec4<u32>;
 @group(0) @binding(5) var intermediate: texture_2d<f32>;
+@group(0) @binding(6) var reference: texture_2d<f32>;
+@group(0) @binding(7) var display_source: texture_2d<f32>;
 
 fn bytes_at(x: u32, y: u32) -> vec4<f32> {
     return floor(textureLoad(src, vec2<i32>(i32(x), i32(y)), 0) * 255.0 + 0.5);
+}
+
+// Same byte-domain area integral as the settled SDK display. Express each
+// axis in units of 1/display_size so odd dimensions have exact cell edges.
+@compute @workgroup_size(8, 8)
+fn project_residual(@builtin(global_invocation_id) id: vec3u) {
+    let display_size = textureDimensions(dst);
+    if any(id.xy >= display_size) { return; }
+    let size = textureDimensions(src);
+    let start = id.xy * size;
+    let end = start + size;
+    let lo = start / display_size;
+    let hi = (end + display_size - vec2u(1u)) / display_size;
+    var sum = vec3f(0.0);
+    for (var y = lo.y; y < hi.y; y++) {
+        let wy = min(end.y, (y + 1u) * display_size.y) - max(start.y, y * display_size.y);
+        for (var x = lo.x; x < hi.x; x++) {
+            let wx = min(end.x, (x + 1u) * display_size.x) - max(start.x, x * display_size.x);
+            let base = floor(textureLoad(reference, vec2i(i32(x), i32(y)), 0).rgb * 255.0 + 0.5);
+            sum += (bytes_at(x, y).rgb - base) * f32(wx * wy);
+        }
+    }
+    let live = textureLoad(display_source, vec2i(id.xy), 0);
+    let rgb = floor(live.rgb * 255.0 + 0.5) + sum / f32(size.x * size.y);
+    let rounded = clamp(floor(rgb + 0.5), vec3f(0.0), vec3f(255.0));
+    textureStore(dst, vec2i(id.xy), vec4f(rounded / 255.0, live.a));
 }
 
 // Keep product rounding before addition: contraction into FMA changes CPU half-byte ties.

@@ -1,7 +1,7 @@
 use super::{
     adjustments, custom_record,
     edit::{limit_text, Edit},
-    name,
+    name, records::raster_slot,
     widgets::*,
     CustomMaskDocument, Geometry, Masks, Operation, PendingAiMaskKind, RasterMaskOrigin,
     SubjectSelection, Tool, AI_RECORDS, BACKGROUND, SEMANTICS,
@@ -145,26 +145,6 @@ impl Analysis {
     }
 }
 
-fn find_raster_slot(
-    photo: &PhotoEntry,
-    active: &[usize],
-    doc: &CustomMaskDocument,
-    origin: RasterMaskOrigin,
-    fallback_name: &str,
-) -> Option<usize> {
-    active.iter().copied().find(|&i| {
-        doc.slots[i].components.iter().any(|c| {
-            matches!(
-                c.geometry,
-                Geometry::Raster {
-                    semantic_origin: Some(o),
-                    ..
-                } if o == origin
-            )
-        }) || name(photo, i) == fallback_name
-    })
-}
-
 impl Masks {
     /// Install the current analysis's slot-ordered JPEGs once, never during painting.
     pub fn set_person_previews(&mut self, ctx: &egui::Context, previews: &[Option<Vec<u8>>; 4]) {
@@ -237,18 +217,26 @@ impl Masks {
                 } else if self.smart_select.plane_id.is_some() {
                     let pos_n = self.smart_select.points.iter().filter(|p| p.positive).count();
                     let neg_n = self.smart_select.points.len() - pos_n;
-                    let pct = (self.smart_select.coverage * 100.0).clamp(0.0, 100.0);
-                    let summary = if is_en() {
+                    let mut summary = if is_en() {
                         if self.smart_select.box_norm.is_some() {
-                            format!("Box + {pos_n}+ / {neg_n}− pts · {pct:.1}% area")
+                            format!("Box + {pos_n}+ / {neg_n}− pts")
                         } else {
-                            format!("{pos_n}+ / {neg_n}− pts · {pct:.1}% area")
+                            format!("{pos_n}+ / {neg_n}− pts")
                         }
                     } else if self.smart_select.box_norm.is_some() {
-                        format!("框选 + {pos_n} 正 / {neg_n} 负点 · 覆盖 {pct:.1}%")
+                        format!("框选 + {pos_n} 正 / {neg_n} 负点")
                     } else {
-                        format!("已选 {pos_n} 正 / {neg_n} 负点 · 覆盖 {pct:.1}%")
+                        format!("已选 {pos_n} 正 / {neg_n} 负点")
                     };
+                    // A restored prompt has no live coverage measurement until its next inference.
+                    if let Some(coverage) = self.smart_select.coverage {
+                        let pct = (coverage * 100.0).clamp(0.0, 100.0);
+                        if is_en() {
+                            summary.push_str(&format!(" · {pct:.1}% area"));
+                        } else {
+                            summary.push_str(&format!(" · 覆盖 {pct:.1}%"));
+                        }
+                    }
                     label(ui, status_row, &summary, 11., palette.text);
                 } else if !free && self.smart_select.slot.is_none() {
                     label(ui, status_row, &limit_text(), 11., palette.warning);
@@ -439,9 +427,9 @@ impl Masks {
         ui.add_space(6.);
 
         let busy_kind = self.ai_mask_busy();
-        let subject_slot = find_raster_slot(photo, active, doc, RasterMaskOrigin::Subject, "一键主体");
-        let bg_slot = find_raster_slot(photo, active, doc, RasterMaskOrigin::Background, "背景 (AI)");
-        let sky_slot = find_raster_slot(photo, active, doc, RasterMaskOrigin::Sky, "天空 (AI)");
+        let subject_slot = raster_slot(doc, RasterMaskOrigin::Subject);
+        let bg_slot = raster_slot(doc, RasterMaskOrigin::Background);
+        let sky_slot = raster_slot(doc, RasterMaskOrigin::Sky);
 
         // Row 1: Universal AI Subject / Smart Background / Guided-Filter AI Sky.
         let r1 = row(ui, 34.);
@@ -606,7 +594,7 @@ impl Masks {
         let mut sp_x = sp_row.left();
         for &(cls, short_zh) in &SCENE_PET_PILLS {
             let slot_name = format!("{short_zh} (AI)");
-            let existing = active.iter().copied().find(|&i| name(photo, i) == slot_name);
+            let existing = raster_slot(doc, RasterMaskOrigin::SceneClasses(1 << cls.as_usize()));
             let width = button_text(ui, short_zh).size().x + 18.;
             if sp_x + width > sp_row.right() {
                 ui.add_space(4.);

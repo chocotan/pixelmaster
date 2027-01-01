@@ -1,7 +1,7 @@
 use super::{PreparedRaw, RawOwnedInputs};
 use crate::aux::ai_region::AiTicket;
 use anyhow::{ensure, Context, Result};
-use pm_render_contract::{AiTransaction, ElementType, TensorModel};
+use pm_render_contract::{ElementType, TensorModel};
 use std::collections::HashSet;
 
 /// Explicit caller estimate/limit for its existing session and provider. Zero GPU
@@ -81,25 +81,6 @@ fn sum(values: &[u64]) -> Result<u64> {
     })
 }
 
-pub(super) fn same_epoch(a: &AiTransaction, b: &AiTransaction) -> bool {
-    (
-        a.model,
-        a.source_id,
-        a.source_revision,
-        a.source_analysis_revision,
-        a.tensor_revision,
-        a.ai_revision,
-        a.auxiliary_revision,
-    ) == (
-        b.model,
-        b.source_id,
-        b.source_revision,
-        b.source_analysis_revision,
-        b.tensor_revision,
-        b.ai_revision,
-        b.auxiliary_revision,
-    )
-}
 pub(super) fn validate_tickets(p: &PreparedRaw, tickets: &[AiTicket], amount: f32) -> Result<()> {
     ensure!(
         amount.is_finite() && (0.0..=1.0).contains(&amount),
@@ -124,7 +105,7 @@ pub(super) fn validate_tickets(p: &PreparedRaw, tickets: &[AiTicket], amount: f3
         let [x, y] = p.tile_origin(*index)?;
         ensure!(
             t.model == TensorModel::RawNindBayer
-                && same_epoch(first, t)
+                && first.same_epoch(t)
                 && t.source_id == d.source_id
                 && t.source_revision == d.revision,
             "RAW model/source/analysis/tensor/AI/auxiliary epoch mismatch"

@@ -1,6 +1,7 @@
 //! Prepare the per-person gray-hair crop and the separate dark-tail histogram.
 //! The installed model consumes a 512² RGBM crop and returns a composited RGB image.
 use super::{
+    bounds::BoundsClass,
     hair_bounds::{hair_bounds, union},
     resize::resize_u8,
     Context, MaskMode, Roi,
@@ -72,7 +73,7 @@ impl Context {
                     continue;
                 }
                 let [x0, y0, x1, y1] = self.slots[slot].rect;
-                if x0 >= x1 || y0 >= y1 || self.raw_bounds[slot][3][2] == 0 {
+                if x0 >= x1 || y0 >= y1 || self.owner_bounds[slot].rect(BoundsClass::Hair).is_empty() {
                     continue;
                 }
                 // A partial face behind another subject can inherit foreground
@@ -140,11 +141,8 @@ impl Context {
                 }
                 let support = resize_u8::<1>(&crop, mw, mh, HIST, HIST);
                 inputs.rois.push(Roi {
-                    rect,
-                    slot,
-                    semantic: Sem::Hair as usize,
-                    iris: false,
                     mode: MaskMode::HairGray,
+                    ..self.owner_bounds[slot].standard_roi(rect, Sem::Hair)
                 });
                 inputs.guides.push(Guide {
                     source,

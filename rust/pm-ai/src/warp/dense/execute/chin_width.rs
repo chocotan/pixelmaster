@@ -1,7 +1,7 @@
 //! The local chin-width control uses the signed canonical contour. Regularize
 //! only that contribution so a combined edit cannot flatten other features.
 use super::super::smoothstep;
-use super::{CanonicalContourField, Face, FaceFrame, LiquifyParams, SemanticWarpGuard};
+use super::{CanonicalContourField, Face, FaceFrame, LiquifyParams, SemanticWarpGuard, SlimRoute};
 use crate::anatomy::lm194;
 
 type Point = [f32; 2];
@@ -86,7 +86,7 @@ impl ChinWidth {
             ..Default::default()
         };
         let raw = CanonicalContourField::build(
-            face, frame, &isolated, false, false, guard, scale[0], scale[1],
+            face, frame, &isolated, SlimRoute::Contour, false, guard, scale[0], scale[1],
         )?;
         params.shouxiaba = 0.;
         let knots = std::array::from_fn(|i| {

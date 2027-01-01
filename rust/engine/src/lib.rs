@@ -8,14 +8,15 @@ pub mod edit_capi;
 #[cfg(feature = "native-capi")]
 pub mod crop_capi;
 
-// Fixed 64-bit native ABI; Qt headers assert these layouts independently.
+// Fixed 64-bit host layouts. The Rust PmAdjustments type carries the expanded
+// banks. Unversioned C symbols still use the smaller v0.2.1 wire layout.
 pub const PM_FRAME_SIZE: usize = 32;
 pub const PM_BYTES_SIZE: usize = 16;
 pub const PM_ADJUSTMENTS_SIZE: usize = 21124;
 pub const PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET: usize = 220;
 pub const PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET: usize = 7724;
 pub const PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET: usize = 20588;
-pub const PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET: usize = 16256;
+pub const PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET: usize = 20808;
 
 pub mod backend;
 pub mod color_match;
@@ -23,6 +24,7 @@ pub mod crop;
 pub mod cube_lut;
 pub mod focus_point;
 pub mod local_pro_grading;
+#[cfg(any(feature = "wgpu-backend", test))]
 mod curves;
 pub mod dcp;
 pub mod dng_stage2;
@@ -56,9 +58,12 @@ pub use render_types::*;
 pub use backend::RenderBackend;
 #[cfg(feature = "wgpu-backend")]
 pub use backend::WgpuBackend;
+#[cfg(feature = "wgpu-backend")]
 pub use pm_gpu_engine::{default_gpu_cache_dir, DisplayRoiNotResident, PipelineCacheSlot};
 mod color_math;
-pub(crate) use color_math::{calibration_matrix, calibration_matrix_v2};
+pub(crate) use color_math::calibration_matrix;
+#[cfg(feature = "wgpu-backend")]
+pub(crate) use color_math::calibration_matrix_v2;
 mod encode;
 mod exif_export;
 pub use encode::{

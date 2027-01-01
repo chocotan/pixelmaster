@@ -23,14 +23,18 @@ fn preset_request(request: Value) -> Result<Value> {
         "capture" => {
             let source = photo(&request, "photo")?;
             let name = request["name"].as_str().context("missing preset name")?;
-            Ok(json!({"preset":EditPreset::capture(name.into(), source.params, source.curves)?}))
+            let is_raw = crate::decode::is_raw_path(&source.path);
+            let preset = EditPreset::capture(name.into(), source.params, source.curves)?.for_source(is_raw);
+            Ok(json!({"preset": preset}))
         }
         "validate" => Ok(json!({"preset":preset(&request)?})),
         "apply" => {
             let mut target = photo(&request, "photo")?;
             let preset = preset(&request)?;
             let before = target.editor_snapshot();
-            let (params, curves) = preset.apply(target.params)?;
+            let (params, curves) = preset.apply_for_transfer(
+                target.params, crate::decode::is_raw_path(&target.path),
+            )?;
             target.set_editor_snapshot(params, curves, &target.local_curves.clone());
             let after = target.editor_snapshot();
             target.history.record(before, after, Some(&format!("预设：{}", preset.name)))?;

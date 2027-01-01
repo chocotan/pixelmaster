@@ -244,11 +244,7 @@ fn uses_gpu_fallback(
     if !allows_gpu_fallback(effect) || snapshot.has_retouch_release(effect.key) {
         return false;
     }
-    !dir.is_some_and(|d| {
-        d.join("retouch")
-            .join(format!("{}.onnx", effect.key))
-            .is_file()
-    })
+    dir.is_none_or(|dir| snapshot.retouch_graph_missing(dir, effect.key))
 }
 
 fn check_non_empty_file(path: &Path, rel: &str) -> Result<()> {
@@ -299,13 +295,7 @@ fn verify_contained_rel_file(dir: &Path, rel: &str) -> Result<()> {
     check_non_empty_file(&actual, rel)
 }
 
-fn verify_contained_retouch_file(dir: &Path, key: &str) -> Result<()> {
-    let rel = format!("retouch/{key}.onnx");
-    verify_contained_rel_file(dir, &rel)
-}
-
 fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> {
-    let rel = format!("retouch/{key}.onnx");
     if matches!(key, "clothes_wrinkle_guide" | "clothes_wrinkle_repair") {
         return snapshot.clothes_pair_paths(dir).map(|_| ());
     }
@@ -324,57 +314,7 @@ fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> 
     if matches!(key, "jawline_front" | "jawline_side" | "jawline_side_hd") {
         return snapshot.verify_jawline_head(dir, key);
     }
-    if key == "eyelid_enhance" {
-        for rel in [
-            "retouch/eyelid_remover.onnx",
-            "retouch/eyelid_generator.onnx",
-            "retouch/eyelid_gen.template.bin",
-        ] {
-            verify_contained_rel_file(dir, rel)?;
-        }
-        return Ok(());
-    }
-    if key == "double_chin" {
-        for rel in [
-            "retouch/double_chin_fold.onnx",
-            "retouch/double_chin_shadow.onnx",
-            "retouch/double_chin.template.bin",
-        ] {
-            verify_contained_rel_file(dir, rel)?;
-        }
-        return Ok(());
-    }
-    if key == "neck_wrinkles" {
-        for rel in [
-            "retouch/neck_wrinkles_coarse.onnx",
-            "retouch/neck_wrinkles_detail.onnx",
-        ] {
-            verify_contained_rel_file(dir, rel)?;
-        }
-        return Ok(());
-    }
-    if key == "face_neutral_gray" {
-        for rel in [
-            "retouch/face_neutral_gray_flat.onnx",
-            "retouch/face_neutral_gray_stereo.onnx",
-            "retouch/face_neutral_gray.template.bin",
-        ] {
-            verify_contained_rel_file(dir, rel)?;
-        }
-        return Ok(());
-    }
-    if key == "lip_wrinkles" {
-        if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
-            check_non_empty_file(&binding.path, &rel)?;
-        } else {
-            verify_contained_retouch_file(dir, key)?;
-        }
-        return verify_contained_rel_file(dir, "retouch/lip_wrinkles.template.bin");
-    }
-    if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
-        return check_non_empty_file(&binding.path, &rel);
-    }
-    verify_contained_retouch_file(dir, key)
+    snapshot.verify_retouch_inputs(dir, key)
 }
 
 /// Probing retouch model files belongs on a worker, never in the egui paint loop.
@@ -393,15 +333,7 @@ pub fn beauty_availability(dir: Option<&Path>) -> BeautyAvailability {
                 (Err(error), _) => Availability::Unreviewed(format!("{error:#}")),
                 (Ok(snapshot), Some(dir)) => match verify(snapshot, dir, key) {
                     Ok(()) => Availability::Available,
-                    Err(_)
-                        if dir
-                            .join("retouch")
-                            .join(format!("{key}.onnx"))
-                            .try_exists()
-                            .is_ok_and(|exists| !exists) =>
-                    {
-                        Availability::Missing
-                    }
+                    Err(_) if snapshot.retouch_graph_missing(dir, key) => Availability::Missing,
                     Err(error) => Availability::Unreviewed(format!("{error:#}")),
                 },
             };
@@ -411,7 +343,6 @@ pub fn beauty_availability(dir: Option<&Path>) -> BeautyAvailability {
 }
 
 fn verify_fast_presence(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> {
-    let rel = format!("retouch/{key}.onnx");
     if matches!(key, "clothes_wrinkle_guide" | "clothes_wrinkle_repair") {
         let [guide, repair] = snapshot.clothes_pair_paths(dir)?;
         check_non_empty_file(&guide, "clothes_wrinkle_guide")?;
@@ -454,60 +385,7 @@ fn verify_fast_presence(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) 
         }
         return Ok(());
     }
-    if key == "eyelid_enhance" {
-        for sub in [
-            "retouch/eyelid_remover.onnx",
-            "retouch/eyelid_generator.onnx",
-            "retouch/eyelid_gen.template.bin",
-        ] {
-            check_non_empty_file(&dir.join(sub), sub)?;
-        }
-        return Ok(());
-    }
-    if key == "double_chin" {
-        for sub in [
-            "retouch/double_chin_fold.onnx",
-            "retouch/double_chin_shadow.onnx",
-            "retouch/double_chin.template.bin",
-        ] {
-            check_non_empty_file(&dir.join(sub), sub)?;
-        }
-        return Ok(());
-    }
-    if key == "neck_wrinkles" {
-        for sub in [
-            "retouch/neck_wrinkles_coarse.onnx",
-            "retouch/neck_wrinkles_detail.onnx",
-        ] {
-            check_non_empty_file(&dir.join(sub), sub)?;
-        }
-        return Ok(());
-    }
-    if key == "face_neutral_gray" {
-        for sub in [
-            "retouch/face_neutral_gray_flat.onnx",
-            "retouch/face_neutral_gray_stereo.onnx",
-            "retouch/face_neutral_gray.template.bin",
-        ] {
-            check_non_empty_file(&dir.join(sub), sub)?;
-        }
-        return Ok(());
-    }
-    if key == "lip_wrinkles" {
-        if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
-            check_non_empty_file(&binding.path, &rel)?;
-        } else {
-            check_non_empty_file(&dir.join(&rel), &rel)?;
-        }
-        return check_non_empty_file(
-            &dir.join("retouch/lip_wrinkles.template.bin"),
-            "retouch/lip_wrinkles.template.bin",
-        );
-    }
-    if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
-        return check_non_empty_file(&binding.path, &rel);
-    }
-    check_non_empty_file(&dir.join(&rel), &rel)
+    snapshot.verify_retouch_inputs(dir, key)
 }
 
 /// Validate active retouch models with fast file-presence checks before SDK parameter routing.

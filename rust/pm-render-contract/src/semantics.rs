@@ -13,6 +13,29 @@ pub const PERSON_SLOTS: usize = 50;
 /// Width of the original interleaved page, independent of logical capacity.
 pub const DENSE_SLOTS: usize = 4;
 
+/// An index addresses a detection, not a page in the mask bank. Each consumer
+/// must still resolve that index against the current photo before editing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActiveFace {
+    #[default]
+    All,
+    Index(u32),
+}
+
+impl TryFrom<f32> for ActiveFace {
+    type Error = &'static str;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        if value == -1.0 {
+            Ok(Self::All)
+        } else if value.fract() == 0.0 && (0.0..PERSON_SLOTS as f32).contains(&value) {
+            Ok(Self::Index(value as u32))
+        } else {
+            Err("activeFace must be -1 or an integer index 0..49")
+        }
+    }
+}
+
 /// Number of semantic channels per person slot.
 pub const SEMANTICS_PER_SLOT: usize = LOCAL_ADJUSTMENT_SEMANTICS;
 

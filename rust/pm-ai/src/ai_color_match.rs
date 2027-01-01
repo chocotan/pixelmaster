@@ -19,7 +19,7 @@ use ort::{
     session::{builder::GraphOptimizationLevel, Session},
     value::{TensorElementType, ValueType},
 };
-use pm_engine::{color_match::AiColorMatchData, DecodedImage, SourceEncoding};
+use pm_engine::{color_match::AiColorMatchData, decode::linear_to_srgb_clamped, DecodedImage, SourceEncoding};
 
 pub const MODEL_FILENAME: &str = "ai_color_match.onnx";
 pub const INPUT_SIZE: usize = 256;
@@ -143,16 +143,6 @@ impl AiColorMatcher {
     }
 }
 
-#[inline]
-fn linear_to_srgb_ch(v: f32) -> f32 {
-    let x = v.clamp(0.0, 1.0);
-    if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    }
-}
-
 /// Convert decoded engine RGBA-f16 image to `[1, 3, 256, 256]` display sRGB `[0, 1]` matching S5 shoulder.
 pub fn decoded_to_srgb_256_nchw(decoded: &DecodedImage) -> Result<Array4<f32>> {
     let w = decoded.width as usize;
@@ -200,11 +190,7 @@ pub fn decoded_to_srgb_256_nchw(decoded: &DecodedImage) -> Result<Array4<f32>> {
                         } else {
                             [mapped_y, mapped_y, mapped_y]
                         };
-                        [
-                            linear_to_srgb_ch(lin[0]),
-                            linear_to_srgb_ch(lin[1]),
-                            linear_to_srgb_ch(lin[2]),
-                        ]
+                        lin.map(linear_to_srgb_clamped)
                     } else {
                         [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
                     };

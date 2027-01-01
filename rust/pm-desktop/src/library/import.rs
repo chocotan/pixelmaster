@@ -6,13 +6,8 @@ use std::{
 
 use crate::i18n::{is_en, tr};
 use anyhow::{bail, ensure, Context, Result};
+pub(crate) use pm_engine::decode::is_supported_photo_path as supported_photo;
 use rfd::FileDialog;
-
-// 与 pm_engine::decode 的光栅格式和 LibRaw 分支一致，选择器和目录扫描共用。
-const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "tif", "tiff", "webp", "arw", "cr2", "cr3", "nef", "nrw", "dng", "orf",
-    "raf", "rw2", "pef", "srw", "x3f", "erf", "kdc", "mrw", "raw", "rwl", "iiq",
-];
 
 const IGNORED_DIRS: &[&str] = &[
     "$RECYCLE.BIN",
@@ -79,8 +74,7 @@ impl ImportReport {
 
 fn photo_filter_extensions() -> Vec<String> {
     // Linux 文件选择器的通配符可能区分大小写，相机常用大写后缀。
-    EXTENSIONS
-        .iter()
+    pm_engine::decode::photo_extensions()
         .flat_map(|ext| [ext.to_string(), ext.to_ascii_uppercase()])
         .collect()
 }
@@ -117,16 +111,6 @@ pub(crate) fn pick_relink_folder(initial: Option<&Path>) -> Option<PathBuf> {
         dialog = dialog.set_directory(dir);
     }
     dialog.pick_folder()
-}
-
-pub(crate) fn supported_photo(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            EXTENSIONS
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(ext))
-        })
 }
 
 fn is_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
@@ -452,10 +436,4 @@ pub(crate) fn scan_import(paths: Vec<PathBuf>) -> Result<ImportReport> {
     }
     report.project_name = derive_project_name(&top_dirs, &paths, &report.photos);
     Ok(report)
-}
-
-/// 兼容既有公共入口，返回经过容错扫描与去重的照片路径列表。
-#[allow(dead_code)]
-pub fn files(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    scan_import(paths).map(|report| report.photos)
 }

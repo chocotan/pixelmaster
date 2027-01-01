@@ -10,24 +10,43 @@ use super::topology_526::{
     LM194_TEMPLE_R,
 };
 use crate::anatomy::lm194;
-use crate::warp::dense::SemanticWarpGuard;
+use crate::warp::dense::{FaceProtection, SemanticWarpGuard};
 use crate::warp::{split_strength_pair, FaceFrame, LiquifyParams};
 use crate::Face;
 use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 
 mod lift;
 
-type SlotList = Vec<(AtlasSlot, f32, PartMode)>;
+type Slot = (AtlasSlot, f32, PartMode);
+type SlotList = Vec<Slot>;
+
+// Displacement conversion used by the PMUV vertex scales, independent of
+// the 280 × 280 texture size. Preserve the rotation's FP32 product order.
+const UV_DISPLACEMENT_SCALE_XY: [f32; 2] = [1000., 1500.];
 
 #[derive(Clone, Copy)]
 enum GuardMode {
     /// Slots 0..=13 share one UV field with teeth, glasses and hand protection.
     FaceShape,
-    /// Face slimming: face and cheek-hugging hair deform together; only pure foreground-less
-    /// background, real hands and organs are damped (no hair gate).
-    FaceSlim,
     /// Mouth contour (`mouth_m`): keep within face + attenuate teeth distortion.
     Mouth,
+}
+
+/// FaceLift projects the accumulated jaw field before applying protection.
+/// Other slots protect the last covering triangle at rasterization time.
+#[derive(Clone, Copy)]
+enum RasterPass<'a> {
+    RawLift,
+    Projected(GuardMode, Option<&'a SemanticWarpGuard>),
+}
+
+#[derive(Clone, Copy)]
+struct UvRaster<'a> {
+    atlas: &'a FaceUvAtlas,
+    live_field: &'a [[f32; 2]; NUM_VERTS],
+    vertex_scales: &'a [[f32; 2]; NUM_VERTS],
+    rotation: (f32, f32),
+    grid_scale: (f32, f32),
 }
 
 struct UvTri {
@@ -68,7 +87,8 @@ impl UvTri {
             return None;
         }
         let (x, y) = (q[0] * interp(&self.s, 0), q[1] * interp(&self.s, 1));
-        Some([cos * 1000. * x - sin * 1500. * y, sin * 1000. * x + cos * 1500. * y])
+        let [sx, sy] = UV_DISPLACEMENT_SCALE_XY;
+        Some([cos * sx * x - sin * sy * y, sin * sx * x + cos * sy * y])
     }
 }
 
@@ -257,17 +277,18 @@ pub(crate) struct UvMeshField {
 impl UvMeshField {
     /// Build and rasterize active canonical UV-atlas displacements for one face.
     /// Returns `None` when none of the UV-atlas sliders are active.
-    pub(crate) fn build(
+    pub(in crate::warp) fn build(
         face: &Face,
         frame: &FaceFrame,
         p: &LiquifyParams,
-        guard: Option<&SemanticWarpGuard>,
+        protection: Option<FaceProtection<'_>>,
         neighbors: &[Points194],
         sw: f32,
         sh: f32,
         fw: usize,
         fh: usize,
     ) -> Option<Self> {
+        let guard = protection.map(|view| view.semantic);
         let pts194_raw = resolve_194_points(face, Some(frame))?;
         let mut slots = collect_active_slots(p);
         if slots.is_empty() {
@@ -359,54 +380,63 @@ impl UvMeshField {
             xy: vec![0.0f32; rw * rh * 2],
             has_face_lift,
         };
-        for (slots, mode, group_damp) in [
-            // Keep the smoothing local to FaceLift, before adding other UV controls.
-            (&slots.face_slim[..], GuardMode::FaceSlim, yaw_damp * slim_fg_gain),
-            (&slots.shape[..], GuardMode::FaceShape, yaw_damp),
-            (&slots.mouth[..], GuardMode::Mouth, yaw_damp),
+        let raster = UvRaster {
+            atlas,
+            live_field: &live_field,
+            vertex_scales: &v_scales,
+            rotation: (sin_t, cos_t),
+            grid_scale: (fscale_x, fscale_y),
+        };
+        // Project only the lift contribution. Other slots must not enter
+        // jaw fitting or gain estimation, even if they share the atlas.
+        if has_face_lift {
+            field.prepare_lift(raster, &slots.face_slim, protection, lift::LiftInput {
+                points: &pts194_raw,
+                attenuation: yaw_damp * slim_fg_gain,
+                requested_sweep,
+                cheek_fraction,
+            });
+        }
+        for (slots, mode) in [
+            (&slots.shape[..], GuardMode::FaceShape),
+            (&slots.mouth[..], GuardMode::Mouth),
         ] {
-            if group_damp <= 1e-4 || slots.is_empty() {
-                continue;
-            }
-            field.raster_group(
-                atlas, &live_field, &v_scales, slots, mode,
-                if matches!(mode, GuardMode::FaceSlim) { None } else { guard },
-                group_damp, (sin_t, cos_t), (fscale_x, fscale_y),
-            );
-            if let (GuardMode::FaceSlim, Some(g)) = (mode, guard) {
-                let demand = requested_sweep * group_damp;
-                field.fair_lift(&pts194_raw, g, (fscale_x, fscale_y), demand, cheek_fraction);
-            }
+            field.raster_group(raster, slots, RasterPass::Projected(mode, guard), yaw_damp);
         }
         Some(field)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn raster_group(
         &mut self,
-        atlas: &FaceUvAtlas,
-        live_field: &[[f32; 2]; NUM_VERTS],
-        v_scales: &[[f32; 2]; NUM_VERTS],
-        slots: &[(AtlasSlot, f32, PartMode)],
-        mode: GuardMode,
-        guard: Option<&SemanticWarpGuard>,
+        raster: UvRaster<'_>,
+        slots: &[Slot],
+        pass: RasterPass<'_>,
         yaw_damp: f32,
-        (sin_t, cos_t): (f32, f32),
-        (fscale_x, fscale_y): (f32, f32),
     ) {
-        if slots.is_empty() {
+        if yaw_damp <= 1e-4 || slots.is_empty() {
             return;
         }
+        let UvRaster {
+            atlas,
+            live_field,
+            vertex_scales: v_scales,
+            rotation: (sin_t, cos_t),
+            grid_scale: (fscale_x, fscale_y),
+        } = raster;
         let (canvas, uv_bounds) = atlas.composite_slots(slots, yaw_damp);
         let canvas_ref: &[[f32; 2]; CANVAS_N * CANVAS_N] = canvas.as_slice().try_into().unwrap();
         let mut active_tris = collect_active_tris(atlas, live_field, v_scales, uv_bounds, self.fw, self.fh);
         // Offsets add on the atlas, not on overlapping projected triangles. Visit
         // the last triangle first so each covered pixel gets one sample per group,
         // including zero samples. FaceLift keeps its own contour projection.
-        let single_sample = !matches!(mode, GuardMode::FaceSlim);
-        if single_sample {
-            active_tris.reverse();
-        }
+        let single_sample = matches!(pass, RasterPass::Projected(..));
+        let protection = match pass {
+            RasterPass::RawLift => None,
+            RasterPass::Projected(mode, guard) => {
+                active_tris.reverse();
+                guard.map(|g| (mode, g))
+            }
+        };
 
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))
@@ -418,8 +448,8 @@ impl UvMeshField {
         let tris_ref = &active_tris;
         let [cx, cy] = live_field[131];
         let width = dist2(live_field[115], live_field[147]).max(1.0);
-        let contacts = match (mode, guard) {
-            (GuardMode::FaceShape, Some(g)) => chin_contacts(g, [cx, cy], width, (sin_t, cos_t)),
+        let contacts = match protection {
+            Some((GuardMode::FaceShape, g)) => chin_contacts(g, [cx, cy], width, (sin_t, cos_t)),
             _ => Vec::new(),
         };
         // A resting fingertip should translate with the V contour. Sample the
@@ -427,7 +457,7 @@ impl UvMeshField {
         // per cheek. Vertical-only edits keep the existing hard hand pins and
         // taper to zero before reaching them.
         let mut fingers = Vec::new();
-        if let (GuardMode::FaceShape, Some(g)) = (mode, guard) {
+        if let Some((GuardMode::FaceShape, g)) = protection {
             let follows = slots.iter().any(|&(slot, ..)| matches!(slot,
                 AtlasSlot::VFaceLeftPos | AtlasSlot::VFaceLeftNeg |
                 AtlasSlot::VFaceRightPos | AtlasSlot::VFaceRightNeg
@@ -524,7 +554,7 @@ impl UvMeshField {
                             let keep = (2.49 - 4.98 * edge).clamp(0.0, 1.0);
                             dx *= keep;
                             dy *= keep;
-                            if let Some(g) = guard {
+                            if let Some((mode, g)) = protection {
                                 let (fx, fy) = (px_i as f32, py_i as f32);
                                 let dst_allow = match mode {
                                     // Preserve cheek-hugging hair & bilateral cheek-contact continuity while
@@ -546,7 +576,6 @@ impl UvMeshField {
                                         keep * (1.0 - 0.90 * g.teeth_lock_at(fx, fy))
                                             * (1.0 - 0.95 * g.glasses_lock_val_at(fx, fy))
                                     }
-                                    GuardMode::FaceSlim => unreachable!("FaceLift is protected after contour projection"),
                                     GuardMode::Mouth => {
                                         // Fade the atlas tail between the subnasale and philtrum
                                         // midpoint. A fully covered incisor retains no offset.
@@ -568,7 +597,6 @@ impl UvMeshField {
                                     let (mx, my) = (fx + 0.5 * dfx, fy + 0.5 * dfy);
                                     let (ex_s, ey_s) = (fx + dfx, fy + dfy);
                                     match mode {
-                                        GuardMode::FaceSlim => unreachable!(),
                                         GuardMode::FaceShape => {
                                             let mut src_k = 1.0 - 0.95 * g.glasses_lock_val_at(ex_s, ey_s);
                                             let hand_dst = g.hand_mask_at(fx, fy);

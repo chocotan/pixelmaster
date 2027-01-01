@@ -2,7 +2,7 @@
 use crate::{texture_pool::{PoolTexture, TextureKey, TexturePool}, GpuContext};
 use anyhow::{ensure, Result};
 use crate::passes::face_surgery::{encode_face_surgery, Field};
-use pm_render_contract::geometry::{WarpFieldView, WarpSampling};
+use pm_render_contract::geometry::{SubjectRegions, WarpFieldView, WarpSampling};
 use pm_render_contract::{geometry::FaceSurgeryPlan, semantics::PERSON_SLOTS};
 use std::{hash::{Hash, Hasher}, sync::Arc};
 
@@ -116,9 +116,22 @@ pub struct WarpSlot {
     revision: u64,
     content: Option<WarpContent>,
     texture: Option<ResidentWarp>,
+    // Published transactionally with the matching geometry, retained across trim.
+    regions: SubjectRegions,
+    region_revision: Option<u64>,
 }
 
 impl WarpSlot {
+    pub(crate) fn subject_regions(&self) -> &SubjectRegions { &self.regions }
+    pub(crate) fn region_revision(&self) -> Option<u64> { self.region_revision }
+    fn publish_regions(&mut self, regions: &SubjectRegions, revision: u64) {
+        // An intensity change can replace XY without changing the sampling
+        // footprint. In that case keep the already resident person texture.
+        if self.regions != *regions {
+            self.regions = regions.clone();
+            self.region_revision = (!regions.is_empty()).then_some(revision);
+        }
+    }
     pub fn source_id(&self) -> Option<u64> { self.source_id }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn content(&self) -> Option<&WarpContent> { self.content.as_ref() }
@@ -135,12 +148,13 @@ impl WarpSlot {
         pool: &mut TexturePool,
         source_id: u64,
         plan: Arc<FaceSurgeryPlan>,
+        regions: &SubjectRegions,
     ) -> Result<Arc<[f32]>> {
         ensure!(self.source_id == Some(source_id), "face surgery source identity mismatch");
         ctx.check_cancellation()?;
         // A revision alone cannot identify a different plan with a reused key.
         if let Some(WarpContent::FaceSurgery { plan: published, xy }) = &self.content {
-            if Arc::ptr_eq(published, &plan) {
+            if Arc::ptr_eq(published, &plan) && self.regions == *regions {
                 if self.texture.is_none() {
                     let (field, rebuilt) = encode_face_surgery(ctx, pool, &plan)?;
                     ensure!(rebuilt == *xy, "face surgery revision {} changed after trim", plan.revision);
@@ -155,6 +169,7 @@ impl WarpSlot {
         self.trim(pool);
         self.texture = Some(ResidentWarp::FaceSurgery(field));
         self.content = Some(WarpContent::FaceSurgery { plan, xy: xy.clone() });
+        self.publish_regions(regions, revision);
         self.revision = revision;
         Ok(xy)
     }
@@ -163,6 +178,7 @@ impl WarpSlot {
         let revision = self.revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("warp revision overflow"))?;
         self.trim(pool);
         self.content = None;
+        self.publish_regions(&SubjectRegions::default(), revision);
         self.source_id = Some(source_id);
         self.revision = revision;
         Ok(())
@@ -171,11 +187,22 @@ impl WarpSlot {
     pub fn set_dense(&mut self, ctx: &GpuContext, pool: &mut TexturePool, source_id: u64, width: u32, height: u32, xy: &[f32]) -> Result<()> {
         self.set_field(ctx, pool, source_id, WarpFieldView {
             size: [width, height], xy, sampling: WarpSampling::WholeImage,
-        })
+        }, &SubjectRegions::default())
     }
 
-    pub(crate) fn set_field(&mut self, ctx: &GpuContext, pool: &mut TexturePool, source_id: u64, field: WarpFieldView<'_>) -> Result<()> {
+    pub(crate) fn set_field(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        source_id: u64,
+        field: WarpFieldView<'_>,
+        regions: &SubjectRegions,
+    ) -> Result<()> {
         ensure!(self.source_id == Some(source_id), "warp source identity mismatch");
+        ensure!(
+            regions.is_empty() || (regions.size() == field.size && field.sampling == WarpSampling::Subject),
+            "regional sampling must match the subject warp lattice"
+        );
         let revision = self.revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("warp revision overflow"))?;
         let mut host = DenseWarp::new(field.size[0], field.size[1], field.xy)?;
         host.sampling = field.sampling;
@@ -184,6 +211,7 @@ impl WarpSlot {
         self.trim(pool);
         self.texture = Some(ResidentWarp::Pooled(candidate));
         self.content = Some(WarpContent::Dense(host));
+        self.publish_regions(regions, revision);
         self.revision = revision;
         Ok(())
     }
@@ -193,6 +221,7 @@ impl WarpSlot {
         let revision = self.revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("warp revision overflow"))?;
         self.trim(pool);
         self.content = Some(WarpContent::Anchors(anchors));
+        self.publish_regions(&SubjectRegions::default(), revision);
         self.revision = revision;
         Ok(())
     }

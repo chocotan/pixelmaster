@@ -1,4 +1,7 @@
 use super::*;
+pub(super) use crate::color_math::{
+    mat3_mul_f64 as mat3_mul, mat3_mul_vec_f32 as mul_mat3_f32, mat3_mul_vec_f64 as mat3_mul_vec,
+};
 
 pub(super) fn illuminant_kelvin(code: u16) -> f64 {
     match code {
@@ -56,24 +59,6 @@ pub(super) fn mat3_inv(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     ])
 }
 
-pub(super) fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut out = [[0.0; 3]; 3];
-    for r in 0..3 {
-        for c in 0..3 {
-            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
-        }
-    }
-    out
-}
-
-pub(super) fn mat3_mul_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
-}
-
 pub(super) fn mat3_lerp(a: [[f64; 3]; 3], b: [[f64; 3]; 3], g: f64) -> [[f64; 3]; 3] {
     let mut out = [[0.0; 3]; 3];
     for r in 0..3 {
@@ -116,15 +101,6 @@ pub(super) fn to_f32_mat(m: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
         [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32],
         [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32],
         [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32],
-    ]
-}
-
-#[inline]
-pub(super) fn mul_mat3_f32(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
     ]
 }
 

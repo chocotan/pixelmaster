@@ -1,4 +1,5 @@
 mod histogram;
+pub(crate) use histogram::HistogramBins;
 
 use crate::{
     library::widgets::Palette,
@@ -459,7 +460,7 @@ impl Canvas {
     pub fn present_preliminary(&mut self, ctx: &egui::Context, frame: Frame) {
         self.set_authoritative_size(frame.canvas);
         if let Some(bins) = frame.histogram {
-            self.histogram.update(bins);
+            self.histogram.publish(frame.target, bins);
         }
         self.direct = None;
         self.direct_tile = None;
@@ -490,7 +491,7 @@ impl Canvas {
             return;
         }
         if let Some(bins) = frame.histogram {
-            self.histogram.update(bins);
+            self.histogram.publish(target, bins);
         }
         if let Some(base) = frame.neutral {
             upload(ctx, &mut self.neutral, base);

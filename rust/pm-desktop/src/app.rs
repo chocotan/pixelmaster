@@ -1,4 +1,5 @@
 mod ai_remove;
+mod batch_edits;
 mod chrome;
 mod dialogs;
 mod feedback;

@@ -9,6 +9,7 @@ use std::{path::Path, sync::Arc};
 use anyhow::{ensure, Context, Result};
 use half::f16;
 
+use crate::decode::{linear_to_srgb_clamped, srgb_to_linear_clamped};
 use crate::{DecodedImage, SourceEncoding};
 
 /// Spatial AI Color Match sidecar data passed from `pm-ai` through `pm-engine` to `pm-gpu-engine`.
@@ -413,11 +414,7 @@ impl ColorMatchStats {
                         [mapped_y, mapped_y, mapped_y]
                     }
                 } else {
-                    [
-                        srgb_to_linear_ch(r.clamp(0.0, 1.0)),
-                        srgb_to_linear_ch(g.clamp(0.0, 1.0)),
-                        srgb_to_linear_ch(b.clamp(0.0, 1.0)),
-                    ]
+                    [r, g, b].map(srgb_to_linear_clamped)
                 };
                 let [l, a, bv] = linear_srgb_to_lab_d65(lin);
                 ls.push(l);
@@ -524,26 +521,6 @@ fn finalize_stats(
 }
 
 #[inline]
-fn srgb_to_linear_ch(v: f32) -> f32 {
-    let x = v.clamp(0.0, 1.0);
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-#[inline]
-fn linear_to_srgb_ch(v: f32) -> f32 {
-    let x = v.clamp(0.0, 1.0);
-    if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-#[inline]
 pub fn linear_srgb_to_lab_d65(lin: [f32; 3]) -> [f32; 3] {
     let x = (0.4124564 * lin[0] + 0.3575761 * lin[1] + 0.1804375 * lin[2]) / 0.95047;
     let y = 0.2126729 * lin[0] + 0.7151522 * lin[1] + 0.0721750 * lin[2];
@@ -564,11 +541,7 @@ pub fn linear_srgb_to_lab_d65(lin: [f32; 3]) -> [f32; 3] {
 
 #[inline]
 pub fn srgb_to_lab_d65(srgb: [f32; 3]) -> [f32; 3] {
-    linear_srgb_to_lab_d65([
-        srgb_to_linear_ch(srgb[0]),
-        srgb_to_linear_ch(srgb[1]),
-        srgb_to_linear_ch(srgb[2]),
-    ])
+    linear_srgb_to_lab_d65(srgb.map(srgb_to_linear_clamped))
 }
 
 #[inline]
@@ -589,11 +562,7 @@ pub fn lab_d65_to_srgb(lab: [f32; 3]) -> [f32; 3] {
     let r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
     let g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
     let b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
-    [
-        linear_to_srgb_ch(r),
-        linear_to_srgb_ch(g),
-        linear_to_srgb_ch(b),
-    ]
+    [r, g, b].map(linear_to_srgb_clamped)
 }
 
 #[inline]

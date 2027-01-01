@@ -11,6 +11,7 @@ pub struct HdrFrame {
     pub color: HdrColorMetadata,
 }
 impl HdrFrame {
+    #[cfg(any(feature = "wgpu-backend", test))]
     pub(crate) fn from_render_bytes(
         width: u32,
         height: u32,

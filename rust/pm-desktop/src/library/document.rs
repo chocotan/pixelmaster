@@ -1,51 +1,36 @@
+mod encoding;
+mod recovery;
+
+use self::recovery::decode_project_file;
 use super::{import::supported_photo, FileStamp};
-use crate::i18n::{is_en, tr};
+use crate::i18n::{is_en, pick, tr};
 use anyhow::{ensure, Context, Result};
-use pm_engine::project::{
-    history::{EditorSnapshot, PhotoHistory},
-    project_root, PhotoEntry, Project,
-};
+use pm_engine::project::{project_root, PhotoEntry, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, Read},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"PMNATIVE";
-const VERSION_V1: u32 = 1;
+// Project's logical version stays at 2. Only the outer PMNATIVE container
+// needs a version barrier for named snapshots.
 const VERSION: u32 = 2;
+// Older writers omit named snapshots. A file that contains them must be
+// refused by those writers before the project can be opened and overwritten.
+const VERSION_WITH_SNAPSHOTS: u32 = 3;
 const MAX_BODY: u64 = 4 << 30;
 const MAX_COMPRESSED_BODY: u64 = 1 << 30;
 const BLOB_REF_KEY: &str = "$pmBlob";
 const BLOB_DEDUP_MIN_BYTES: usize = 4096;
 const RELINK_SCAN_LIMIT: usize = 50_000;
 const RECENT_PROJECTS_FILE: &str = "recent_projects.json";
-
-struct LimitedWriter<W> {
-    inner: W,
-    remaining: u64,
-}
-impl<W: Write> Write for LimitedWriter<W> {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if data.len() as u64 > self.remaining {
-            return Err(std::io::Error::other(tr(
-                "项目内容超出 1 GiB 限制，未替换磁盘文件",
-            )));
-        }
-        let count = self.inner.write(data)?;
-        self.remaining -= count as u64;
-        Ok(count)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct AutosaveTracker {
@@ -67,6 +52,7 @@ pub struct Document {
     pub(crate) autosave: Arc<Mutex<AutosaveTracker>>,
     pub(crate) recovered_from_autosave: bool,
     pub(crate) recovered_warnings: Vec<String>,
+    incomplete_recovery: bool,
     pub(crate) initial_missing: (usize, Option<PathBuf>),
 }
 
@@ -74,24 +60,8 @@ pub struct Document {
 pub(super) struct Header {
     pub count: usize,
     pub cover: Option<PathBuf>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Entry {
-    path: PathBuf,
-    current: EditorSnapshot,
-    history: PhotoHistory,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Body {
-    current: i32,
-    meta: Map<String, Value>,
-    photos: Vec<Entry>,
-    #[serde(default)]
-    sxb_multiplicative: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    blobs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    named_snapshots: Option<usize>,
 }
 
 fn sync_parent_dir(dir: &Path) {
@@ -103,34 +73,49 @@ fn sync_parent_dir(dir: &Path) {
     let _ = dir;
 }
 
+// Legacy clients delete an unreadable .autosave before opening the main
+// project. Keep named snapshots out of that path, even for a v2 main file.
+fn autosave_paths(project_path: &Path) -> [PathBuf; 2] {
+    [".autosave", ".autosave.v3"].map(|suffix| {
+        let mut path = project_path.as_os_str().to_os_string();
+        path.push(suffix);
+        PathBuf::from(path)
+    })
+}
+
+fn ordered_autosaves(project_path: &Path) -> [(Option<SystemTime>, PathBuf); 2] {
+    let mut files = autosave_paths(project_path).map(|path| {
+        let modified = fs::symlink_metadata(&path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() > 0)
+            .and_then(|meta| meta.modified().ok());
+        (modified, path)
+    });
+    // Prefer the named backup for equal timestamps on coarse filesystems.
+    if files[1].0.is_some() && files[1].0 >= files[0].0 {
+        files.swap(0, 1);
+    }
+    files
+}
+
 pub(crate) fn autosave_path(project_path: &Path) -> PathBuf {
-    let mut os = project_path.as_os_str().to_os_string();
-    os.push(".autosave");
-    PathBuf::from(os)
+    let [(_, newest), _] = ordered_autosaves(project_path);
+    newest
 }
 
 pub(crate) fn has_valid_autosave(project_path: &Path, project_stamp: &FileStamp) -> bool {
-    let sidecar = autosave_path(project_path);
-    let Ok(meta) = fs::symlink_metadata(&sidecar) else {
+    let [(Some(modified), path), _] = ordered_autosaves(project_path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() == 0 {
-        return false;
-    }
-    if let Ok(modified) = meta.modified() {
-        if modified < project_stamp.modified {
-            return false;
-        }
-    }
-    fs::File::open(&sidecar)
-        .ok()
-        .and_then(|file| header(BufReader::new(file)).ok())
-        .is_some()
+    modified >= project_stamp.modified
+        && fs::File::open(path)
+            .ok()
+            .and_then(|file| header(BufReader::new(file)).ok())
+            .is_some()
 }
 
-pub(crate) fn remove_autosave_for(project_path: &Path) -> Result<()> {
-    let sidecar = autosave_path(project_path);
-    match fs::remove_file(&sidecar) {
+fn remove_autosave_file(sidecar: &Path) -> Result<()> {
+    match fs::remove_file(sidecar) {
         Ok(()) => {
             if let Some(dir) = sidecar.parent() {
                 sync_parent_dir(dir);
@@ -150,15 +135,19 @@ pub(crate) fn remove_autosave_for(project_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn rename_autosave_for(old_path: &Path, new_path: &Path) {
-    let old_sidecar = autosave_path(old_path);
-    if !old_sidecar.is_file() {
-        return;
+pub(crate) fn remove_autosave_for(project_path: &Path) -> Result<()> {
+    for sidecar in autosave_paths(project_path) {
+        remove_autosave_file(&sidecar)?;
     }
-    let new_sidecar = autosave_path(new_path);
-    if fs::rename(&old_sidecar, &new_sidecar).is_ok() {
-        if let Some(dir) = new_sidecar.parent() {
-            sync_parent_dir(dir);
+    Ok(())
+}
+
+pub(crate) fn rename_autosave_for(old_path: &Path, new_path: &Path) {
+    for (old, new) in autosave_paths(old_path).into_iter().zip(autosave_paths(new_path)) {
+        if old.is_file() && fs::rename(&old, &new).is_ok() {
+            if let Some(dir) = new.parent() {
+                sync_parent_dir(dir);
+            }
         }
     }
 }
@@ -171,7 +160,7 @@ pub(super) fn header(mut input: impl Read) -> Result<Header> {
     input.read_exact(&mut bytes)?;
     let version = u32::from_le_bytes(bytes);
     ensure!(
-        version == VERSION_V1 || version == VERSION,
+        matches!(version, 1 | VERSION | VERSION_WITH_SNAPSHOTS),
         "{}",
         tr("不支持的工程版本")
     );
@@ -195,6 +184,13 @@ fn body_stream(reader: impl Read) -> Result<std::io::Take<impl Read>> {
     Ok(stream.take(MAX_BODY + 1))
 }
 
+fn expanded_size_error() -> &'static str {
+    pick(
+        "工程内容超过 4 GiB 读取上限",
+        "Expanded project exceeds the 4 GiB limit",
+    )
+}
+
 // Library scans need source paths, not edit history, masks or hydrated tool data.
 pub(super) fn source_paths(path: &Path) -> Result<Arc<[PathBuf]>> {
     #[derive(Deserialize)]
@@ -216,7 +212,7 @@ pub(super) fn source_paths(path: &Path) -> Result<Arc<[PathBuf]>> {
     ensure!(
         stream.get_ref().limit() > 0,
         "{}",
-        tr("工程内容超过 1 GiB 读取上限")
+        expanded_size_error()
     );
     ensure!(
         sources.photos.len() == summary.count,
@@ -224,142 +220,6 @@ pub(super) fn source_paths(path: &Path) -> Result<Arc<[PathBuf]>> {
         tr("工程摘要不匹配")
     );
     Ok(sources.photos.into_iter().map(|photo| photo.path).collect())
-}
-
-fn decode_project_file(path: &Path) -> Result<(Project, Vec<String>)> {
-    let file = fs::File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let summary = header(&mut reader)?;
-    let mut body = Vec::new();
-    body_stream(reader)?.read_to_end(&mut body)?;
-    ensure!(
-        body.len() as u64 <= MAX_BODY,
-        "{}",
-        tr("工程内容超过 1 GiB 读取上限")
-    );
-    let data: Body = serde_json::from_slice(&body).with_context(|| tr("工程内容无效"))?;
-    ensure!(
-        summary.count == data.photos.len()
-            && summary.cover.as_ref() == data.photos.first().map(|p| &p.path),
-        "{}",
-        tr("工程摘要不匹配")
-    );
-
-    let mut seen = HashSet::with_capacity(data.photos.len());
-    let mut photos = Vec::with_capacity(data.photos.len());
-    let mut warnings = Vec::new();
-    let sxb_multiplicative = data.sxb_multiplicative;
-    let blobs = data.blobs;
-    let mut meta = data.meta;
-
-    for mut entry in data.photos {
-        let p = &entry.path;
-        if p.file_name().is_none() || p.as_os_str().as_encoded_bytes().contains(&0) {
-            warnings.push(if is_en() {
-                format!("Skipped damaged path entry {}", p.display())
-            } else {
-                format!("已跳过工程中路径损坏的条目 {}", p.display())
-            });
-            continue;
-        }
-        if !seen.insert(p.clone()) {
-            warnings.push(if is_en() {
-                format!("Deduplicated duplicate photo {}", p.display())
-            } else {
-                format!("已自动去重工程中的重复照片 {}", p.display())
-            });
-            continue;
-        }
-        if let Some(key) = p.to_str() {
-            if meta.get(key).is_some_and(|v| !v.is_object()) {
-                meta.remove(key);
-                warnings.push(if is_en() {
-                    format!("Repaired corrupted photo metadata {}", p.display())
-                } else {
-                    format!("已修复损坏的照片元数据 {}", p.display())
-                });
-            }
-        }
-
-        let name = p
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let current_ok = hydrate_tool_state(&mut entry.current.tool_state, &blobs).is_ok();
-        if current_ok && !sxb_multiplicative && entry.current.params.retouch_double_chin_fold == 0.0 {
-            entry.current.params.retouch_double_chin_fold = 100.0;
-        }
-        let mut history_ok = true;
-        for step in entry.history.steps_mut() {
-            let snap = Arc::make_mut(&mut step.snapshot);
-            if hydrate_tool_state(&mut snap.tool_state, &blobs).is_err() {
-                history_ok = false;
-                break;
-            }
-            if !sxb_multiplicative && snap.params.retouch_double_chin_fold == 0.0 {
-                snap.params.retouch_double_chin_fold = 100.0;
-            }
-        }
-
-        let mut photo = PhotoEntry::new(entry.path);
-        if current_ok {
-            photo.restore_snapshot(&entry.current);
-            if history_ok {
-                photo.history = entry.history;
-            }
-            if validate_photo(&mut photo, &entry.current).is_err() {
-                // Tier 1 隔离：若当前参数与蒙版有效，仅重置损坏的历史游标，完整保留当前修图效果。
-                photo.history = PhotoHistory::default();
-                let current_valid = crate::render::recipe(&photo).validate().is_ok()
-                    && crate::masks::document(&photo).is_ok();
-                if current_valid {
-                    warnings.push(if is_en() {
-                        format!("Repaired history cursor for {name} (current edits preserved)")
-                    } else {
-                        format!("已修复 {name} 的历史记录游标（当前修图参数完整保留）")
-                    });
-                } else {
-                    // Tier 2 隔离：仅重置这一张损坏照片，不让单张损坏锁死整套 2,000 张工程。
-                    photo = PhotoEntry::new(photo.path);
-                    warnings.push(if is_en() {
-                        format!("Isolated and reset damaged edits on {name}")
-                    } else {
-                        format!("已隔离并重置编辑记录损坏的照片 {name}")
-                    });
-                }
-            } else if !history_ok {
-                warnings.push(if is_en() {
-                    format!("Repaired partial history on {name} (current edits preserved)")
-                } else {
-                    format!("已修复 {name} 的部分历史块（当前修图参数完整保留）")
-                });
-            }
-        } else {
-            warnings.push(if is_en() {
-                format!("Isolated and reset photo missing tool data block: {name}")
-            } else {
-                format!("已隔离并重置工具数据块缺失的照片 {name}")
-            });
-        }
-        photos.push(photo);
-    }
-
-    let current = if photos.is_empty() {
-        -1
-    } else {
-        data.current.clamp(0, photos.len().saturating_sub(1) as i32)
-    };
-    Ok((
-        Project {
-            version: VERSION,
-            current,
-            photos,
-            meta,
-            path: Some(path.to_owned()),
-        },
-        warnings,
-    ))
 }
 
 impl Document {
@@ -395,6 +255,7 @@ impl Document {
                         autosave: Arc::new(Mutex::new(AutosaveTracker::default())),
                         recovered_from_autosave: false,
                         recovered_warnings: Vec::new(),
+                        incomplete_recovery: false,
                         initial_missing: (0, None),
                     });
                 }
@@ -407,43 +268,50 @@ impl Document {
 
     pub fn open(path: &Path) -> Result<Self> {
         let stamp = FileStamp::new(&check_file(path)?)?;
-        let sidecar = autosave_path(path);
-        let sidecar_eligible = fs::symlink_metadata(&sidecar)
-            .ok()
-            .filter(|m| m.is_file() && m.len() > 0)
-            .and_then(|m| m.modified().ok())
-            .is_some_and(|m| m >= stamp.modified);
-
-        let mut recovered_from_autosave = false;
-        let recovered_warnings;
-        let project = if sidecar_eligible {
+        let mut eligible = ordered_autosaves(path).into_iter()
+            .filter(|(modified, _)| modified.is_some_and(|t| t >= stamp.modified))
+            .map(|(_, path)| path)
+            .peekable();
+        let mut recovery_error = None;
+        let mut recovered = None;
+        while let Some(sidecar) = eligible.next() {
             match decode_project_file(&sidecar) {
-                Ok((mut proj, warnings)) => {
-                    proj.path = Some(path.to_owned());
-                    recovered_from_autosave = true;
-                    recovered_warnings = warnings;
-                    proj
+                Ok(data) => {
+                    recovered = Some(data);
+                    break;
                 }
                 Err(err) => {
-                    eprintln!("[autosave] ignoring invalid recovery sidecar {}: {err:#}", sidecar.display());
-                    if let Err(err) = remove_autosave_for(path) {
-                        eprintln!("[autosave] {err:#}");
-                    }
-                    let (mut proj, mut warnings) = decode_project_file(path)?;
-                    proj.path = Some(path.to_owned());
-                    warnings.push(
-                        tr("检测到不完整的自动恢复文件并已忽略，已加载上次正式保存的工程").into(),
-                    );
-                    recovered_warnings = warnings;
-                    proj
+                    // A backup may belong to a newer version. Never remove
+                    // the only copy of edits that this build could not read.
+                    recovery_error = Some(format!(
+                        "{} · {} · {err:#}",
+                        pick("无法完整读取自动备份", "Could not read the autosave"),
+                        sidecar.display(),
+                    ));
                 }
             }
-        } else {
-            let (mut proj, warnings) = decode_project_file(path)?;
-            proj.path = Some(path.to_owned());
-            recovered_warnings = warnings;
-            proj
+        }
+        let recovered_from_autosave = recovered.is_some();
+        let (mut project, mut recovery) = match recovered {
+            Some(data) => data,
+            None => decode_project_file(path)?,
         };
+        if let Some(message) = recovery_error {
+            recovery.isolate(message);
+        }
+        if eligible.peek().is_some() {
+            recovery.isolate(pick(
+                "发现两份独立的自动备份。已打开较新的一份并保留两份文件",
+                "Two autosaves were found. The newer one is open and both files are preserved.",
+            ).into());
+        }
+        project.path = Some(path.to_owned());
+        if recovery.incomplete {
+            // The editor only displays the first warning.
+            if let Some(first) = recovery.warnings.first_mut() {
+                *first = format!("{} · {first}", incomplete_recovery_message());
+            }
+        }
 
         let initial_missing = compute_missing_summary(&project);
         let _ = record_recent_project(path);
@@ -455,75 +323,15 @@ impl Document {
             })),
             autosave: Arc::new(Mutex::new(AutosaveTracker::default())),
             recovered_from_autosave,
-            recovered_warnings,
+            recovered_warnings: recovery.warnings,
+            incomplete_recovery: recovery.incomplete,
             initial_missing,
             project,
         })
     }
 
-    // Called on the file worker with an owned snapshot. Never duplicate the undo stack.
-    fn encode(project: &mut Project, dir: &Path) -> Result<NamedTempFile> {
-        let mut tmp = NamedTempFile::new_in(dir)?;
-        let header = serde_json::to_vec(&Header {
-            count: project.photos.len(),
-            cover: project.photos.first().map(|p| p.path.clone()),
-        })?;
-        ensure!(header.len() <= 65536, "{}", tr("工程摘要过长"));
-        let mut out = BufWriter::new(LimitedWriter {
-            inner: tmp.as_file_mut(),
-            remaining: MAX_COMPRESSED_BODY,
-        });
-        out.write_all(MAGIC)?;
-        out.write_all(&VERSION.to_le_bytes())?;
-        out.write_all(&(header.len() as u32).to_le_bytes())?;
-        out.write_all(&header)?;
-        let mut photos = Vec::with_capacity(project.photos.len());
-        let mut blobs = BTreeMap::new();
-        for p in &mut project.photos {
-            let mut current = p.editor_snapshot();
-            // 若单张历史游标与当前参数出现偏差但当前参数有效，自动自愈历史，避免整套工程无法保存。
-            if p.history.validate(&current).is_err()
-                && crate::render::recipe(p).validate().is_ok()
-                && crate::masks::document(p).is_ok()
-            {
-                p.history = PhotoHistory::default();
-            } else {
-                validate_photo_without_history(p)?;
-            }
-            let mut history = std::mem::take(&mut p.history);
-            dedup_tool_state(&mut current.tool_state, &mut blobs);
-            for step in history.steps_mut() {
-                let snap = Arc::make_mut(&mut step.snapshot);
-                dedup_tool_state(&mut snap.tool_state, &mut blobs);
-            }
-            photos.push(Entry {
-                path: p.path.clone(),
-                current,
-                history,
-            });
-        }
-        let body = CompactBody {
-            sxb_multiplicative: true,
-            current: project.current,
-            meta: &project.meta,
-            photos: &photos,
-            blobs: &blobs,
-        };
-        let mut compressor = zstd::Encoder::new(out, 3)?;
-        compressor.include_checksum(true)?;
-        let mut encoded = BufWriter::new(&mut compressor);
-        serde_json::to_writer(&mut encoded, &body)?;
-        encoded.flush()?;
-        drop(encoded);
-        {
-            let mut writer = compressor.finish()?;
-            writer.flush()?;
-        }
-        tmp.as_file().sync_all()?;
-        Ok(tmp)
-    }
-
     pub fn save(mut self) -> Result<()> {
+        ensure!(!self.incomplete_recovery, "{}", incomplete_recovery_message());
         let path = self
             .project
             .path
@@ -559,10 +367,17 @@ impl Document {
     pub(crate) fn discard_autosave(&self) -> Result<()> {
         let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         disk.generation += 1;
+        if self.incomplete_recovery {
+            return Ok(());
+        }
         if let Some(path) = self.project.path.as_deref() {
             remove_autosave_for(path)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn allows_autosave(&self) -> bool {
+        self.project.path.is_some() && !self.incomplete_recovery
     }
 
     // Reserve before dispatch so even a worker that has not started yet can be cancelled.
@@ -572,15 +387,21 @@ impl Document {
         disk.generation
     }
 
-    /// 原子写入崩溃恢复备份 `<project>.pmn.autosave`（不触碰主 `.pmn` 的 `FileStamp`）。
+    /// Write a recovery sidecar without modifying the main file or its stamp.
     pub(crate) fn save_autosave(mut self, generation: u64) -> Result<bool> {
+        ensure!(!self.incomplete_recovery, "{}", incomplete_recovery_message());
         let path = self
             .project
             .path
             .clone()
             .with_context(|| tr("项目缺少保存路径"))?;
         let dir = path.parent().with_context(|| tr("缺少项目目录"))?;
-        let sidecar = autosave_path(&path);
+        let [legacy, named] = autosave_paths(&path);
+        let (sidecar, previous) = if named_snapshot_count(&self.project) > 0 {
+            (named, legacy)
+        } else {
+            (legacy, named)
+        };
         let tmp = Self::encode(&mut self.project, dir)?;
         let disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         if generation != disk.generation {
@@ -595,12 +416,10 @@ impl Document {
             }
         })?;
         sync_parent_dir(dir);
+        // Promote before retiring the previous format so a crash cannot
+        // discard the only durable state when adding/deleting the last name.
+        remove_autosave_file(&previous)?;
         Ok(true)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn missing_photos_summary(&self) -> (usize, Option<PathBuf>) {
-        compute_missing_summary(&self.project)
     }
 
     /// 针对移动硬盘改盘符或素材目录迁移，批量重新关联缺失原片路径并同步迁移 `project.meta` 评分/标记键。
@@ -852,6 +671,17 @@ pub(super) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn named_snapshot_count(project: &Project) -> usize {
+    project.photos.iter().map(|p| p.history.named_snapshots().len()).sum()
+}
+
+fn incomplete_recovery_message() -> &'static str {
+    pick(
+        "部分编辑无法恢复。当前工程已禁用保存和自动备份，可导出其余有效照片",
+        "Some edits could not be restored. Saving and autosave are disabled for this project. You can export unaffected photos.",
+    )
+}
+
 fn validate_photo_without_history(photo: &PhotoEntry) -> Result<()> {
     let context = || {
         if is_en() {
@@ -867,18 +697,6 @@ fn validate_photo_without_history(photo: &PhotoEntry) -> Result<()> {
     Ok(())
 }
 
-fn validate_photo(photo: &mut PhotoEntry, current: &EditorSnapshot) -> Result<()> {
-    let context = || {
-        if is_en() {
-            format!("Invalid photo edit record: {}", photo.path.display())
-        } else {
-            format!("照片编辑记录无效 {}", photo.path.display())
-        }
-    };
-    photo.history.validate(current).with_context(context)?;
-    validate_photo_without_history(photo)
-}
-
 fn compute_missing_summary(project: &Project) -> (usize, Option<PathBuf>) {
     let mut count = 0usize;
     let mut first_dir = None;
@@ -891,103 +709,6 @@ fn compute_missing_summary(project: &Project) -> (usize, Option<PathBuf>) {
         }
     }
     (count, first_dir)
-}
-
-fn compact_snapshot_value(snapshot: &EditorSnapshot) -> Result<Value> {
-    let mut v = serde_json::to_value(snapshot)?;
-    if let Some(params) = v.get_mut("params").and_then(Value::as_object_mut) {
-        for key in ["ltAdjustmentBank", "ltHslBank", "ltCurveActive"] {
-            if let Some(Value::Array(arr)) = params.get(key) {
-                let all_zero = !arr.is_empty()
-                    && arr
-                        .iter()
-                        .all(|x| x.as_f64().is_some_and(|f| f == 0.0));
-                if all_zero {
-                    params.insert(key.into(), Value::Array(Vec::new()));
-                }
-            }
-        }
-    }
-    Ok(v)
-}
-
-struct CompactSnapshot<'a>(&'a EditorSnapshot);
-impl serde::Serialize for CompactSnapshot<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        compact_snapshot_value(self.0)
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
-    }
-}
-
-struct CompactHistory<'a>(&'a PhotoHistory);
-impl serde::Serialize for CompactHistory<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct StepRef<'a> {
-            snapshot: CompactSnapshot<'a>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            label: Option<&'a str>,
-        }
-        #[derive(Serialize)]
-        struct HistoryRef<'a> {
-            steps: Vec<StepRef<'a>>,
-            cursor: usize,
-        }
-        let steps = self
-            .0
-            .steps()
-            .iter()
-            .map(|s| StepRef {
-                snapshot: CompactSnapshot(&s.snapshot),
-                label: if s.label.is_empty() { None } else { Some(s.label.as_str()) },
-            })
-            .collect();
-        HistoryRef {
-            steps,
-            cursor: self.0.cursor(),
-        }
-        .serialize(serializer)
-    }
-}
-
-struct CompactEntry<'a>(&'a Entry);
-impl serde::Serialize for CompactEntry<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct EntryRef<'a> {
-            path: &'a PathBuf,
-            current: CompactSnapshot<'a>,
-            history: CompactHistory<'a>,
-        }
-        EntryRef {
-            path: &self.0.path,
-            current: CompactSnapshot(&self.0.current),
-            history: CompactHistory(&self.0.history),
-        }
-        .serialize(serializer)
-    }
-}
-
-#[derive(Serialize)]
-struct CompactBody<'a> {
-    current: i32,
-    meta: &'a Map<String, Value>,
-    #[serde(serialize_with = "compact_photos::serialize")]
-    photos: &'a [Entry],
-    sxb_multiplicative: bool,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    blobs: &'a BTreeMap<String, String>,
-}
-
-mod compact_photos {
-    use super::*;
-    pub fn serialize<S: serde::Serializer>(
-        photos: &&[Entry],
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_seq(photos.iter().map(CompactEntry))
-    }
 }
 
 pub(crate) fn record_recent_project(path: &Path) -> Result<()> {
@@ -1074,53 +795,6 @@ impl FileStamp {
         );
         Ok(permissions)
     }
-}
-
-fn dedup_tool_state(state: &mut Value, blobs: &mut BTreeMap<String, String>) {
-    let Some(map) = state.as_object_mut() else {
-        return;
-    };
-    for value in map.values_mut() {
-        let replace_key = match value {
-            Value::String(s) if s.len() >= BLOB_DEDUP_MIN_BYTES => {
-                let key = sha256_hex(s.as_bytes());
-                blobs.entry(key.clone()).or_insert_with(|| std::mem::take(s));
-                Some(key)
-            }
-            _ => None,
-        };
-        if let Some(key) = replace_key {
-            let mut reference = Map::with_capacity(1);
-            reference.insert(BLOB_REF_KEY.into(), Value::String(key));
-            *value = Value::Object(reference);
-        }
-    }
-}
-
-fn hydrate_tool_state(state: &mut Value, blobs: &BTreeMap<String, String>) -> Result<()> {
-    let Some(map) = state.as_object_mut() else {
-        return Ok(());
-    };
-    for value in map.values_mut() {
-        let key = value.as_object().and_then(|obj| {
-            if obj.len() == 1 {
-                obj.get(BLOB_REF_KEY).and_then(Value::as_str)
-            } else {
-                None
-            }
-        });
-        if let Some(key) = key {
-            let data = blobs.get(key).with_context(|| {
-                if is_en() {
-                    format!("Project missing shared tool data block {key}")
-                } else {
-                    format!("工程缺少共享工具数据块 {key}")
-                }
-            })?;
-            *value = Value::String(data.clone());
-        }
-    }
-    Ok(())
 }
 
 fn sha256_hex(data: &[u8]) -> String {

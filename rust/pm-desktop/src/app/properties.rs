@@ -68,13 +68,8 @@ impl Desktop {
                 Look::Flat,
             )
             .clicked();
-            let tools = [Tool::Liquify, Tool::Repair, Tool::Stamp];
-            let mut active_idx = tools.iter().position(|&t| t == tool).unwrap_or(0);
-            let labels = [
-                Tool::Liquify.label(),
-                Tool::Repair.label(),
-                Tool::Stamp.label(),
-            ];
+            let mut active_idx = Tool::ALL.iter().position(|&t| t == tool).unwrap_or(0);
+            let labels = Tool::ALL.map(Tool::label);
             let seg_rect = at(r, INSET, head_h + 2., INSPECTOR_CONTENT, 30.);
             if p.segmented(
                 ui,
@@ -83,7 +78,7 @@ impl Desktop {
                 &labels,
                 &mut active_idx,
             ) {
-                next_tool = Some(tools[active_idx]);
+                next_tool = Some(Tool::ALL[active_idx]);
             }
             let top_line_y = 80.;
             let footer = r.height() - footer_h;

@@ -1,7 +1,7 @@
 //! Constraints at a silhouette and at foreground gaps around a held object.
 //! All distances are in the compact protection lattice, never screen pixels.
 use super::BodyProtectMasks;
-use crate::{analyzer::PhotoAnalysis, inpaint::edt_sq_2d};
+use crate::{analyzer::PhotoAnalysis, geometry::edt_sq_2d};
 
 fn ramp(t: f32) -> f32 {
     let t = t.clamp(0., 1.);

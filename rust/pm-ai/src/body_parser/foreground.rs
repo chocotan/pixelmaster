@@ -1,6 +1,6 @@
 use crate::{
     person_detector::{DetectionSource, PersonBox},
-    subject_ranking::{area, covers},
+    subject_ranking::{area, covers, intersection_area},
 };
 use image::GrayImage;
 
@@ -63,22 +63,13 @@ pub fn regions(mask: &GrayImage, width: f32, height: f32) -> Vec<Region> {
     result
 }
 
-fn intersection(a: [f32; 4], b: [f32; 4]) -> f32 {
-    area([
-        a[0].max(b[0]),
-        a[1].max(b[1]),
-        a[2].min(b[2]),
-        a[3].min(b[3]),
-    ])
-}
-
 impl Region {
     pub fn owners(&self, people: &[PersonBox]) -> Vec<usize> {
         let [dx, dy] = self.step;
         let mut owners: Vec<_> = (0..people.len())
             .filter(|&i| {
                 let bbox = people[i].bbox;
-                if area(bbox) <= 0.0 || intersection(bbox, self.bbox) < 0.65 * area(bbox) {
+                if area(bbox) <= 0.0 || intersection_area(bbox, self.bbox) < 0.65 * area(bbox) {
                     return false;
                 }
                 let [l, t, r, b] = bbox;
@@ -135,8 +126,8 @@ impl Region {
             && people.iter().any(|p| {
                 p.source == DetectionSource::Detector
                     && !covers(p.bbox, linked[0])
-                    && intersection(p.bbox, body) > 0.0
-                    && intersection(p.bbox, self.bbox) > 0.8 * area(p.bbox)
+                    && intersection_area(p.bbox, body) > 0.0
+                    && intersection_area(p.bbox, self.bbox) > 0.8 * area(p.bbox)
                     && area(p.bbox) < 0.5 * area(body)
             });
         (dominant || sleeve).then_some([l.min(x), t.min(y), r.max(u), b.max(v)])

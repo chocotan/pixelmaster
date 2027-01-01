@@ -1,19 +1,16 @@
 //! Stage 0 3D Portrait Relighting sidecar generator:
 //! - Reuses `overlays::lens_blur`'s `SHARED_DEPTH_ESTIMATOR` & `"pm-depth-async"` cache (zero duplicate ONNX sessions)
 //! - Builds C² bilateral-smoothed `depth_r32f` (without person-mask cliffs or toggle sharpening)
-//! - Builds `lm194_normal` (nose-bridge ridge + cheek dome rotated by `pose_euler`)
+//! - Builds `lm194_normal` (nose-bridge ridge and cheek dome in projected face coordinates)
 //! - Builds `material_mask` (`R=Skin`, `G=Hair`, `B=Eyes/Lips/Teeth/Brows/Glasses`, `A=Person`)
-//!   with analytic face/torso fallback while async `PhotoAnalysis` / `DepthEstimator` warm up.
+//!   with a scene-wide analytic fallback only for the all-faces selection.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use pm_ai::{
-    analyzer::PhotoAnalysis,
-    anatomy::lm194,
-    depth::DepthMap,
-};
-use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic};
+use anyhow::{ensure, Context, Result};
+use pm_ai::{analyzer::PhotoAnalysis, anatomy::lm194, depth::DepthMap, Face};
+use pm_render_contract::semantics::{ActiveFace, Bank, FineSemantic, LocalToneSemantic};
 use rayon::prelude::*;
 
 use crate::masks::{semantic_bank, slot_pixels};
@@ -28,6 +25,16 @@ pub(crate) struct RelightSidecarOwned {
 }
 
 impl RelightSidecarOwned {
+    pub(crate) fn validate_target(&self, active_face: f32) -> Result<()> {
+        // The shader also lights the background. Uploading an empty selected
+        // mask would still change the image, even though the subject is absent.
+        ensure!(
+            active_face == -1.0 || self.material_mask.chunks_exact(4).any(|px| px[3] != 0),
+            "relighting face {active_face} requires a visible matching person mask"
+        );
+        Ok(())
+    }
+
     pub(crate) fn as_input(&self) -> pm_engine::backend::RelightSidecarInput<'_> {
         pm_engine::backend::RelightSidecarInput {
             width: self.width,
@@ -40,41 +47,86 @@ impl RelightSidecarOwned {
     }
 }
 
-/// Select the primary face anchor `[face_cx_norm, face_cy_norm, face_h_norm, yaw_deg]`
-/// for 3D portrait relighting, falling back to a studio portrait center if no face is detected.
+/// Source-space light placement shared by rendering and cross-photo parameter transfer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RelightFaceAnchor {
+    /// Normalized center x, center y, face height, and yaw in degrees.
+    pub anchor: [f32; 4],
+    /// A measured frontal pose has valid yaw even when its angle is zero.
+    pub has_valid_yaw: bool,
+}
+
+/// Only the explicit all-faces selection may inspect more than one face.
+fn selected_faces(analysis: &PhotoAnalysis, active_face: f32) -> &[Face] {
+    let faces = &analysis.context.faces;
+    match ActiveFace::try_from(active_face) {
+        Ok(ActiveFace::All) => faces,
+        Ok(ActiveFace::Index(id)) => faces
+            .get(id as usize)
+            .map(std::slice::from_ref)
+            .unwrap_or_default(),
+        Err(_) => &[],
+    }
+}
+
+impl RelightFaceAnchor {
+    pub const fn fallback() -> Self {
+        Self {
+            anchor: pm_engine::DEFAULT_RELIGHT_ANCHOR,
+            has_valid_yaw: false,
+        }
+    }
+
+    /// All faces use the primary anchor. An unknown individual has no measured pose.
+    pub fn from_analysis(analysis: &PhotoAnalysis, active_face: f32) -> Self {
+        Self::measured(analysis, active_face).unwrap_or_else(Self::fallback)
+    }
+
+    fn measured(analysis: &PhotoAnalysis, active_face: f32) -> Option<Self> {
+        let face = selected_faces(analysis, active_face).first()?;
+        let sw = analysis.source_width.max(1) as f32;
+        let sh = analysis.source_height.max(1) as f32;
+        let [left, top, right, bottom] = face.bbox;
+        if !face.bbox.iter().all(|v| v.is_finite())
+            || right.min(sw) <= left.max(0.0)
+            || bottom.min(sh) <= top.max(0.0)
+        {
+            return None;
+        }
+        let cx = ((left + right) * 0.5 / sw).clamp(0.05, 0.95);
+        let cy = ((top + bottom) * 0.5 / sh).clamp(0.05, 0.95);
+        let fh = ((bottom - top) / sh).clamp(0.08, 0.90);
+        let yaw = face.pose_euler.map(|e| e[1]).filter(|v| v.is_finite());
+        Some(Self {
+            anchor: [cx, cy, fh, yaw.map_or(0.0, |y| y.clamp(-85.0, 85.0))],
+            has_valid_yaw: yaw.is_some(),
+        })
+    }
+
+    /// A studio fallback is suitable for a scene, but cannot identify a selected person.
+    pub(crate) fn for_render(analysis: Option<&PhotoAnalysis>, active_face: f32) -> Result<Self> {
+        if active_face == -1.0 {
+            return Ok(
+                analysis.map_or_else(Self::fallback, |a| Self::from_analysis(a, active_face))
+            );
+        }
+        let analysis = analysis.context("selected-face relighting requires photo analysis")?;
+        Self::measured(analysis, active_face).with_context(|| {
+            format!("relighting face {active_face} is missing or has no visible bounds")
+        })
+    }
+}
+
+/// Analysis summaries carry the primary anchor before a recipe has been chosen.
 pub(crate) fn relight_anchor_for_analysis(
     analysis: Option<&PhotoAnalysis>,
     active_face: f32,
 ) -> [f32; 4] {
-    let Some(a) = analysis else {
-        return [0.5, 0.42, 0.35, 0.0];
-    };
-    if a.context.faces.is_empty() {
-        return [0.5, 0.42, 0.35, 0.0];
-    }
-    let idx = if active_face >= 0.0 {
-        let wanted = active_face.round() as usize;
-        if wanted < a.context.faces.len() {
-            wanted
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    let face = &a.context.faces[idx];
-    if !face.bbox.iter().all(|v| v.is_finite()) {
-        return [0.5, 0.42, 0.35, 0.0];
-    }
-    let sw = a.source_width.max(1) as f32;
-    let sh = a.source_height.max(1) as f32;
-    let cx = ((face.bbox[0] + face.bbox[2]) * 0.5 / sw).clamp(0.05, 0.95);
-    let cy = ((face.bbox[1] + face.bbox[3]) * 0.5 / sh).clamp(0.05, 0.95);
-    let fh = ((face.bbox[3] - face.bbox[1]) / sh).clamp(0.08, 0.90);
-    let yaw = face
-        .pose_euler
-        .map_or(0.0, |e| if e[1].is_finite() { e[1].clamp(-85.0, 85.0) } else { 0.0 });
-    [cx, cy, fh, yaw]
+    analysis
+        .map_or_else(RelightFaceAnchor::fallback, |a| {
+            RelightFaceAnchor::from_analysis(a, active_face)
+        })
+        .anchor
 }
 
 #[inline]
@@ -98,13 +150,16 @@ fn edge_preserved_depth(dm: &DepthMap, w: u32, h: u32) -> Vec<f32> {
     let wi = w as usize;
     let hi = h as usize;
     let mut resampled = vec![0.0_f32; wi * hi];
-    resampled.par_chunks_mut(wi).enumerate().for_each(|(y, row)| {
-        let v = (y as f32 + 0.5) / h as f32;
-        for (x, dst) in row.iter_mut().enumerate() {
-            let u = (x as f32 + 0.5) / w as f32;
-            *dst = sample_depth_bilinear(dm, u, v);
-        }
-    });
+    resampled
+        .par_chunks_mut(wi)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let v = (y as f32 + 0.5) / h as f32;
+            for (x, dst) in row.iter_mut().enumerate() {
+                let u = (x as f32 + 0.5) / w as f32;
+                *dst = sample_depth_bilinear(dm, u, v);
+            }
+        });
 
     // Smooth C² bilateral filtering to suppress flat-cheek quantization noise without polygonal facets.
     let mut smooth = vec![0.0_f32; wi * hi];
@@ -166,24 +221,20 @@ fn build_lm194_normal(
     let Some(a) = analysis else {
         return out;
     };
-    if a.context.faces.is_empty() {
-        return out;
-    }
     let sw = a.source_width.max(1) as f32;
     let sh = a.source_height.max(1) as f32;
 
-    let selected_idx = (active_face >= 0.0).then(|| active_face.round() as usize);
-
-    for (idx, face) in a.context.faces.iter().enumerate() {
-        if let Some(sel) = selected_idx {
-            if idx != sel {
-                continue;
-            }
+    for face in selected_faces(a, active_face) {
+        if !face.bbox.iter().all(|v| v.is_finite()) {
+            continue;
         }
         let fx0 = (face.bbox[0] / sw).clamp(0.0, 1.0);
         let fy0 = (face.bbox[1] / sh).clamp(0.0, 1.0);
         let fx1 = (face.bbox[2] / sw).clamp(0.0, 1.0);
         let fy1 = (face.bbox[3] / sh).clamp(0.0, 1.0);
+        if fx1 <= fx0 || fy1 <= fy0 {
+            continue;
+        }
         let fw = (fx1 - fx0).max(0.02);
         let fh = (fy1 - fy0).max(0.02);
         let cx = (fx0 + fx1) * 0.5;
@@ -218,7 +269,14 @@ fn build_lm194_normal(
         let (perp_x, perp_y) = (by / blen, -bx / blen);
         let nose_sigma = (fw * 0.14).max(0.01);
         let nose_mid_x = 0.5 * (bridge_top[0] + nose_tip[0]);
-        let dome_cx = (cx * 0.30 + nose_mid_x * 0.70).clamp(fx0 + fw * 0.15, fx1 - fw * 0.15);
+        let left = fx0 + fw * 0.15;
+        let right = fx1 - fw * 0.15;
+        let dome_cx = if left <= right {
+            (cx * 0.30 + nose_mid_x * 0.70).clamp(left, right)
+        } else {
+            // A face cropped to a sliver may be narrower than the minimum dome.
+            cx
+        };
 
         for y in py_min..=py_max {
             let v = (y as f32 + 0.5) / h as f32;
@@ -250,7 +308,8 @@ fn build_lm194_normal(
                 } else {
                     1.0
                 };
-                let ridge_env = (-(sd_perp * sd_perp) / (2.0 * nose_sigma * nose_sigma)).exp() * along_w;
+                let ridge_env =
+                    (-(sd_perp * sd_perp) / (2.0 * nose_sigma * nose_sigma)).exp() * along_w;
                 let ridge_mag = (sd_perp / nose_sigma).clamp(-1.6, 1.6) * 0.65 * ridge_env;
                 let tip_slope = if t_seg > 0.85 { 0.30 * ridge_env } else { 0.0 };
                 let ridge_nx = ridge_mag * perp_x + tip_slope * along_x;
@@ -273,8 +332,25 @@ fn build_lm194_normal(
             }
         }
     }
-    let _ = selected_idx;
     out
+}
+
+/// A missing bank or missing owner is distinct from a request for every slot.
+fn material_source(
+    analysis: &PhotoAnalysis,
+    active_face: f32,
+) -> Option<(Bank<'_>, Option<usize>)> {
+    let bank = semantic_bank(analysis)?;
+    if active_face == -1.0 {
+        return Some((bank, None));
+    }
+    selected_faces(analysis, active_face).first()?;
+    let slot = analysis
+        .slot_faces()
+        .iter()
+        .take(bank.slots())
+        .position(|&face| face == active_face as i32)?;
+    Some((bank, Some(slot)))
 }
 
 fn build_material_mask(
@@ -282,13 +358,14 @@ fn build_material_mask(
     active_face: f32,
     w: u32,
     h: u32,
+    lm194_normal: &[u8],
 ) -> Vec<u8> {
     let wi = w as usize;
     let hi = h as usize;
     let mut out = vec![0u8; wi * hi * 4];
 
     if let Some(a) = analysis {
-        if let Some(bank) = semantic_bank(a) {
+        if let Some((bank, selected_slot)) = material_source(a, active_face) {
             let pw = a.proxy_width as usize;
             let ph = a.proxy_height as usize;
             if pw > 0 && ph > 0 {
@@ -296,13 +373,6 @@ fn build_material_mask(
                 let mut hair = vec![0u8; pw * ph];
                 let mut protect = vec![0u8; pw * ph];
                 let mut person = vec![0u8; pw * ph];
-
-                let selected_slot = if active_face >= 0.0 {
-                    let face_id = active_face.round() as i32;
-                    a.slot_faces().iter().position(|&f| f == face_id)
-                } else {
-                    None
-                };
 
                 for slot in 0..bank.slots() {
                     if let Some(sel) = selected_slot {
@@ -343,16 +413,20 @@ fn build_material_mask(
                     let Some(fine) = fine_opt else {
                         continue;
                     };
-                    let Some(stride) = fine.pixel_stride() else { continue };
+                    let Some(stride) = fine.pixel_stride() else {
+                        continue;
+                    };
                     let [rx0, ry0, rw, rh] = fine.rect;
                     if rw == 0 || rh == 0 {
                         continue;
                     }
                     for fy in 0..rh as usize {
-                        let py = ((((ry0 as f32 + fy as f32 + 0.5) / sh) * ph as f32).floor() as usize)
+                        let py = ((((ry0 as f32 + fy as f32 + 0.5) / sh) * ph as f32).floor()
+                            as usize)
                             .min(ph - 1);
                         for fx in 0..rw as usize {
-                            let px = ((((rx0 as f32 + fx as f32 + 0.5) / sw) * pw as f32).floor() as usize)
+                            let px = ((((rx0 as f32 + fx as f32 + 0.5) / sw) * pw as f32).floor()
+                                as usize)
                                 .min(pw - 1);
                             let idx = (fy * rw as usize + fx) * stride
                                 + FineSemantic::EyeGlasses as usize;
@@ -384,7 +458,22 @@ fn build_material_mask(
         }
     }
 
-    // Analytic face/torso fallback while PhotoAnalysis is warming up or absent.
+    if active_face != -1.0 {
+        // With a single confirmed subject, the selected face dome supplies a
+        // bounded support. Do not infer a torso or borrow other owners' masks.
+        // For a group, an unassigned face cannot establish ownership.
+        if analysis.is_some_and(|a| {
+            a.context.faces.len() == 1 && a.context.poses.len() <= 1 && a.person_count <= 1
+        }) {
+            for (px, n) in out.chunks_exact_mut(4).zip(lm194_normal.chunks_exact(4)) {
+                px[0] = n[3];
+                px[3] = n[3];
+            }
+        }
+        return out;
+    }
+
+    // Scene-wide analytic fallback while PhotoAnalysis is warming up or absent.
     let anchors: Vec<[f32; 4]> = analysis
         .filter(|a| !a.context.faces.is_empty())
         .map(|a| {
@@ -393,7 +482,14 @@ fn build_material_mask(
             a.context
                 .faces
                 .iter()
-                .map(|f| [f.bbox[0] / sw, f.bbox[1] / sh, f.bbox[2] / sw, f.bbox[3] / sh])
+                .map(|f| {
+                    [
+                        f.bbox[0] / sw,
+                        f.bbox[1] / sh,
+                        f.bbox[2] / sw,
+                        f.bbox[3] / sh,
+                    ]
+                })
                 .collect()
         })
         .unwrap_or_else(|| vec![[0.36, 0.22, 0.64, 0.60]]);
@@ -450,10 +546,11 @@ pub(crate) fn build_relight_sidecar(
     let w = ((sw as f32 * scale).round() as u32).clamp(64, 512);
     let h = ((sh as f32 * scale).round() as u32).clamp(64, 512);
 
-    let dm = super::lens_blur::acquire_raw_depth_map(session, analysis, &[], sw, sh, allow_async_depth);
+    let dm =
+        super::lens_blur::acquire_raw_depth_map(session, analysis, &[], sw, sh, allow_async_depth);
     let depth_r32f = edge_preserved_depth(&dm, w, h);
     let lm194_normal = build_lm194_normal(analysis, active_face, w, h);
-    let material_mask = build_material_mask(analysis, active_face, w, h);
+    let material_mask = build_material_mask(analysis, active_face, w, h, &lm194_normal);
 
     let mut hasher = DefaultHasher::new();
     w.hash(&mut hasher);

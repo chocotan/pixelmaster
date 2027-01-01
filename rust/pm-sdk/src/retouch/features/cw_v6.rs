@@ -10,6 +10,7 @@
 //!    `3x3`-dilated `teeth >= 0.25` zeroing, applies `0.75` small-ROI attenuation when
 //!    `max(rw, rh) < 300`, and inverse-warps the residual cleanly to the native mouth ROI.
 
+use super::affine::Affine2x3;
 use super::*;
 use crate::masks::hlf::fill_polygon_u8;
 use anyhow::ensure;
@@ -45,96 +46,33 @@ fn load_template(dir: &Path) -> Result<Points194> {
     Ok(pts)
 }
 
-#[derive(Clone, Copy)]
-struct Affine2x3 {
-    m: [[f64; 3]; 2],
-}
-
-impl Affine2x3 {
-    #[inline]
-    fn apply(&self, x: f64, y: f64) -> [f64; 2] {
-        [
-            self.m[0][0] * x + self.m[0][1] * y + self.m[0][2],
-            self.m[1][0] * x + self.m[1][1] * y + self.m[1][2],
-        ]
+fn fit_similarity(src: &Points194, dst: &Points194, mirrored: bool) -> Result<Affine2x3> {
+    // LM194 indices retain their source-side identity. Undo the reflection
+    // for the fit and fold it into the affine used for both image warps.
+    let sign = if mirrored { -1.0 } else { 1.0 };
+    let mean = |p: &Points194, c: usize| {
+        p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.0
+    };
+    let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
+    let (mut xx, mut yy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0);
+    for (s, t) in src.iter().zip(dst) {
+        let (x, y) = (sign * (f64::from(s[0]) - sx), f64::from(s[1]) - sy);
+        let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
+        xx += x * x;
+        yy += y * y;
+        dot += x * u + y * v;
+        cross += x * v - y * u;
     }
-
-    fn coefficients(self) -> affine::Affine {
-        let [[a, b, tx], [c, d, ty]] = self.m;
-        [a, b, tx, c, d, ty]
-    }
-
-    fn compose(&self, rhs: &Self) -> Self {
-        let a = &self.m;
-        let b = &rhs.m;
-        Self {
-            m: [
-                [
-                    a[0][0] * b[0][0] + a[0][1] * b[1][0],
-                    a[0][0] * b[0][1] + a[0][1] * b[1][1],
-                    a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2],
-                ],
-                [
-                    a[1][0] * b[0][0] + a[1][1] * b[1][0],
-                    a[1][0] * b[0][1] + a[1][1] * b[1][1],
-                    a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2],
-                ],
-            ],
-        }
-    }
-
-    fn invert(&self) -> Option<Self> {
-        let a = self.m[0][0];
-        let b = self.m[0][1];
-        let tx = self.m[0][2];
-        let c = self.m[1][0];
-        let d = self.m[1][1];
-        let ty = self.m[1][2];
-        let det = a * d - b * c;
-        if !det.is_finite() || det.abs() < 1e-12 {
-            return None;
-        }
-        let inv = 1.0 / det;
-        let ia = d * inv;
-        let ib = -b * inv;
-        let ic = -c * inv;
-        let id = a * inv;
-        Some(Self {
-            m: [
-                [ia, ib, -(ia * tx + ib * ty)],
-                [ic, id, -(ic * tx + id * ty)],
-            ],
-        })
-    }
-
-    fn fit_similarity(src: &Points194, dst: &Points194, mirrored: bool) -> Result<Self> {
-        // LM194 indices retain their source-side identity. Undo the reflection
-        // for the fit and fold it into the affine used for both image warps.
-        let sign = if mirrored { -1.0 } else { 1.0 };
-        let mean = |p: &Points194, c: usize| {
-            p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.0
-        };
-        let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
-        let (mut xx, mut yy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0);
-        for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (sign * (f64::from(s[0]) - sx), f64::from(s[1]) - sy);
-            let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
-            xx += x * x;
-            yy += y * y;
-            dot += x * u + y * v;
-            cross += x * v - y * u;
-        }
-        let var = xx + yy;
-        ensure!(var > 1e-8, "CW v6 degenerate 194 landmarks");
-        let (a, b) = (dot / var, cross / var);
-        let det = a * a + b * b;
-        ensure!(det.is_finite() && det > 1e-12, "CW v6 singular similarity");
-        let tx = dx - sign * a * sx + b * sy;
-        let ty = dy - sign * b * sx - a * sy;
-        Ok(Self {
-            m: [[sign * a, -b, tx], [sign * b, a, ty]],
-        })
-    }
+    let var = xx + yy;
+    ensure!(var > 1e-8, "CW v6 degenerate 194 landmarks");
+    let (a, b) = (dot / var, cross / var);
+    let det = a * a + b * b;
+    ensure!(det.is_finite() && det > 1e-12, "CW v6 singular similarity");
+    let tx = dx - sign * a * sx + b * sy;
+    let ty = dy - sign * b * sx - a * sy;
+    Ok(Affine2x3 {
+        m: [[sign * a, -b, tx], [sign * b, a, ty]],
+    })
 }
 
 /// Grayscale `k x k` square dilation (`cv2.dilate(src, ones((k, k)))`).
@@ -416,10 +354,10 @@ impl CwV6 {
                 continue;
             }
 
-            let Ok(m_align) = Affine2x3::fit_similarity(&pts, &tpl, orientation.mirrored()) else {
+            let Ok(m_align) = fit_similarity(&pts, &tpl, orientation.mirrored()) else {
                 continue;
             };
-            let Some(m_inv) = m_align.invert() else {
+            let Some(m_inv) = m_align.try_inverse() else {
                 continue;
             };
 
@@ -485,7 +423,7 @@ impl CwV6 {
                 ],
             };
             let m_crop = t_pat.compose(&m_align.compose(&t_src));
-            let Some(m_crop_inv) = m_crop.invert() else {
+            let Some(m_crop_inv) = m_crop.try_inverse() else {
                 continue;
             };
 

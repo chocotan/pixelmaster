@@ -188,6 +188,7 @@ fn recover_headless_renderer_after_device_loss(
     guard.sync.last_optical_request = None;
     guard.sync.active_optical_lut = None;
     guard.sync.last_curves_sig.clear();
+    guard.sync.active_luts = Default::default();
     guard.sync.last_local_pro_grading_sig = None;
     guard.sync.last_global_lut_path = None;
     guard.sync.last_ai_color_match_key = None;
@@ -425,21 +426,44 @@ pub(crate) fn apply_curves_if_changed(
     Ok(())
 }
 
-pub(crate) fn apply_local_pro_grading_if_changed(
+// Changed grading material invalidates only pixels downstream of L2. In
+// particular, model deltas and geometric/semantic caches remain reusable.
+fn invalidate_graded_frames(state: &mut Session) {
+    state.sync.base_preview_cache = None;
+    state.sync.base_preview_artifact = None;
+    state.retouch.cached_live_l3 = None;
+    state.retouch.cached_display_source = None;
+    state.retouch.interactive_warp_base = None;
+    state.retouch.clear_zoom_material();
+}
+
+pub(crate) fn sync_grading_inputs(
     state: &mut Session,
     bank: &pm_engine::local_pro_grading::LocalProGradingBank,
+    luts: crate::lut_inputs::LutInputs,
 ) -> anyhow::Result<()> {
     let sig = crate::structured_hash::structured_hash(bank)?;
-    if state.sync.last_local_pro_grading_sig == Some(sig) {
+    let local_changed = state.sync.last_local_pro_grading_sig != Some(sig)
+        || state.sync.active_luts.local != luts.local;
+    if !local_changed && state.sync.active_luts == luts {
         return Ok(());
     }
-    state.sync.base_preview_cache = None;
-    let engine = state
-        .engine
-        .as_ref()
-        .ok_or_else(|| anyhow!("renderer missing"))?;
-    engine.set_local_pro_grading(bank)?;
-    state.sync.last_local_pro_grading_sig = Some(sig);
+    invalidate_graded_frames(state);
+    if state.sync.active_luts != luts {
+        state.invalidate_global_histogram();
+    }
+    if local_changed {
+        // A replacement racing the upload must not be recorded as resident.
+        state.sync.last_local_pro_grading_sig = None;
+        let engine = state.engine.as_ref().context("renderer missing")?;
+        engine.set_local_pro_grading(bank)?;
+        if luts.local.is_some() {
+            anyhow::ensure!(pm_engine::cube_lut::local_lut_digest(bank)? == luts.local,
+                "local LUT changed during upload");
+        }
+        state.sync.last_local_pro_grading_sig = Some(sig);
+    }
+    state.sync.active_luts = luts;
     Ok(())
 }
 
@@ -481,13 +505,7 @@ pub(crate) fn apply_ai_color_match_if_changed(
     if state.sync.last_ai_color_match_key.as_ref() == Some(&key) {
         return Ok(self_reference);
     }
-    state.sync.base_preview_cache = None;
-    // L3 grading keys include slider values and saved statistics, but a reference
-    // file can change behind the same recipe. Keep the ungraded L1/L2 material.
-    state.retouch.cached_live_l3 = None;
-    state.retouch.cached_display_source = None;
-    state.retouch.interactive_warp_base = None;
-    state.retouch.clear_zoom_material();
+    invalidate_graded_frames(state);
     let sidecar = match (
         state.doc.source_sha256,
         ref_sha,
@@ -942,6 +960,7 @@ pub(crate) fn apply_dcp_to_session_with_wb(
     // or unchanged user curves are skipped on the newly developed DCP source.
     guard.sync.last_global_curves = None;
     guard.sync.last_local_curves.clear();
+    guard.sync.active_luts = Default::default();
     guard.sync.last_local_pro_grading_sig = None;
     guard.sync.last_global_lut_path = None;
     guard.sync.last_ai_color_match_key = None;
@@ -958,29 +977,6 @@ pub(crate) fn apply_dcp_to_session_with_wb(
         reason: "dcp_profile_changed",
     });
     Ok(true)
-}
-
-#[inline]
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = (bits >> 10) & 0x1f;
-    let frac = (bits & 0x03ff) as u32;
-    let out_bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let shift = frac.leading_zeros() - 21;
-            let mant = (frac << shift) & 0x03ff;
-            let e = 127 - 14 - shift;
-            sign | (e << 23) | (mant << 13)
-        }
-    } else if exp == 0x1f {
-        sign | 0x7f80_0000 | (frac << 13)
-    } else {
-        let e = (exp as u32) + (127 - 15);
-        sign | (e << 23) | (frac << 13)
-    };
-    f32::from_bits(out_bits)
 }
 
 #[inline]
@@ -1041,8 +1037,8 @@ fn blend_linear_f16_decoded(
                 {
                     for c in 0..3 {
                         let i = c * 2;
-                        let a = f16_bits_to_f32(u16::from_le_bytes([pa[i], pa[i + 1]]));
-                        let b = f16_bits_to_f32(u16::from_le_bytes([pb[i], pb[i + 1]]));
+                        let a = crate::decoded_pixels::read_f16_le([pa[i], pa[i + 1]]);
+                        let b = crate::decoded_pixels::read_f16_le([pb[i], pb[i + 1]]);
                         let out = f32_to_f16_bits((a + (b - a) * k).max(0.0)).to_le_bytes();
                         pd[i] = out[0];
                         pd[i + 1] = out[1];

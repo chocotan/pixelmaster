@@ -1,6 +1,11 @@
 //! 3D Portrait Relighting parameter types, studio presets, and blackbody/gel linear RGB math.
 
 use super::AdjustParams;
+use crate::decode::srgb_to_linear_clamped;
+
+/// Studio framing when no face is available. The first three values are
+/// normalized source x, y and face height. The last is yaw in degrees.
+pub const DEFAULT_RELIGHT_ANCHOR: [f32; 4] = [0.5, 0.42, 0.35, 0.0];
 
 /// One virtual 3D portrait light slot (`1=Point, 2=Spot, 3=Softbox, 4=Rim`).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -129,16 +134,6 @@ pub(crate) fn default_relight_lights() -> [RelightSlot; 4] {
     ]
 }
 
-#[inline]
-fn srgb_to_linear_channel(v: f32) -> f32 {
-    let x = v.clamp(0.0, 1.0);
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// Convert Planckian color temperature (`kelvin`: `2000..=10000`) plus optional color gel
 /// (`hue_deg`: `0..=360`, `sat_pct`: `0..=100`) into normalized Scene-Linear Rec.709 RGB.
 pub fn relight_light_linear_rgb(kelvin: f32, hue_deg: f32, sat_pct: f32) -> [f32; 3] {
@@ -161,11 +156,7 @@ pub fn relight_light_linear_rgb(kelvin: f32, hue_deg: f32, sat_pct: f32) -> [f32
         ((138.5177312231 * (t - 10.0).ln() - 305.0447927307) / 255.0).clamp(0.0, 1.0)
     };
 
-    let kelvin_lin = [
-        srgb_to_linear_channel(r_srgb),
-        srgb_to_linear_channel(g_srgb),
-        srgb_to_linear_channel(b_srgb),
-    ];
+    let kelvin_lin = [r_srgb, g_srgb, b_srgb].map(srgb_to_linear_clamped);
 
     let sat = (sat_pct / 100.0).clamp(0.0, 1.0);
     let mixed = if sat <= 1e-4 {
@@ -182,11 +173,7 @@ pub fn relight_light_linear_rgb(kelvin: f32, hue_deg: f32, sat_pct: f32) -> [f32
             4 => (x, 0.0, c),
             _ => (c, 0.0, x),
         };
-        let gel_lin = [
-            srgb_to_linear_channel(gr),
-            srgb_to_linear_channel(gg),
-            srgb_to_linear_channel(gb),
-        ];
+        let gel_lin = [gr, gg, gb].map(srgb_to_linear_clamped);
         [
             kelvin_lin[0] * (1.0 - sat) + gel_lin[0] * sat,
             kelvin_lin[1] * (1.0 - sat) + gel_lin[1] * sat,

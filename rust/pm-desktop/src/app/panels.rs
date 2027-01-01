@@ -135,6 +135,7 @@ impl Desktop {
                                     .find(|s| s.id == id)
                                     .map(|s| format!("应用快照：{}", s.name));
                                 photo.restore_snapshot(&after);
+                                self.editor.masks.restore_edit_state(photo);
                                 let _ = photo.history.record(before, after.clone(), label.as_deref());
                                 self.editor.committed = Some(after);
                                 self.editor.edit += 1;
@@ -678,7 +679,7 @@ fn summary(
     if show_histogram {
         e.canvas
             .histogram
-            .show(ui, at(r, INSET, 46., INSPECTOR_CONTENT, 86.), p);
+            .show(ui, at(r, INSET, 46., INSPECTOR_CONTENT, 86.), p, e.source, e.edit);
     }
 }
 
@@ -717,6 +718,7 @@ fn adjustments(
     );
     if e.info.is_some() || show_beauty {
         let local = e.adjustment == Adjustment::Local;
+        let histogram = e.canvas.histogram.bins(e.source, e.edit);
         let change_start = Instant::now();
         let action = egui::ScrollArea::vertical()
             .id_salt(("adjust", show_beauty, local, local && e.masks.layers_open()))
@@ -730,9 +732,9 @@ fn adjustments(
                     }
                 } else if local {
                     ui.add_space(2.);
-                    return e.masks.panel(ui, photo, worker);
+                    return e.masks.panel(ui, photo, worker, histogram);
                 } else if let Some(info) = &e.info {
-                    if adjust::panel(ui, photo, info, &mut e.picking_color) {
+                    if adjust::panel_with_histogram(ui, photo, info, &mut e.picking_color, histogram) {
                         return PanelAction::Changed;
                     }
                 }

@@ -16,12 +16,13 @@ use serde_json::{Map, Value};
 
 #[path = "../history.rs"]
 pub mod history;
+pub mod transfer;
 use history::{EditorSnapshot, HistoryAction, PhotoHistory};
 
 pub type Curve = Vec<(f32, f32)>;
 pub type CurveBank = [Curve; 4];
 
-fn identity_curves() -> CurveBank {
+pub fn identity_curves() -> CurveBank {
     std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)])
 }
 
@@ -40,36 +41,29 @@ pub struct PhotoEntry {
     local_pro_grading_cache: Arc<crate::local_pro_grading::LocalProGradingBank>,
 }
 
-fn is_raw_photo_path(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "arw"
-                    | "cr2"
-                    | "cr3"
-                    | "nef"
-                    | "nrw"
-                    | "dng"
-                    | "orf"
-                    | "raf"
-                    | "rw2"
-                    | "pef"
-                    | "srw"
-                    | "x3f"
-                    | "rwl"
-                    | "iiq"
-            )
-        })
+pub(crate) const RAW_COLOR_NOISE: f32 = 25.0;
+
+/// Color-noise slider baseline, also used by the UI without building a full recipe.
+pub const fn default_color_noise(is_raw: bool) -> f32 {
+    if is_raw {
+        RAW_COLOR_NOISE
+    } else {
+        0.0
+    }
+}
+
+/// New project photos, edit comparisons and explicit resets share this baseline.
+/// Saved edits (including a zero on RAW) and source-independent SDK defaults stay intact.
+pub fn edit_baseline(is_raw: bool) -> AdjustParams {
+    AdjustParams {
+        color_noise: default_color_noise(is_raw),
+        ..AdjustParams::default()
+    }
 }
 
 impl PhotoEntry {
     pub fn new(path: PathBuf) -> Self {
-        let mut params = AdjustParams::default();
-        if is_raw_photo_path(&path) {
-            params.color_noise = 25.0;
-        }
+        let params = edit_baseline(crate::decode::is_raw_path(&path));
         Self {
             path,
             params,
@@ -87,8 +81,7 @@ impl PhotoEntry {
     // Parameter extras travel with both the current .pmn snapshot and each undo step.
     pub fn dcp_profile_path(&self) -> Option<&str> {
         let path = self.extras.get("dcpProfilePath")?.as_str()?;
-        (!path.trim().is_empty() && crate::source_decoder_route(&self.path) == "libraw")
-            .then_some(path)
+        (!path.trim().is_empty() && crate::decode::is_raw_path(&self.path)).then_some(path)
     }
 
     pub fn set_dcp_profile_path(&mut self, path: Option<&str>) -> bool {
@@ -97,7 +90,7 @@ impl PhotoEntry {
             return false;
         }
         if let Some(path) = path {
-            if crate::source_decoder_route(&self.path) != "libraw" {
+            if !crate::decode::is_raw_path(&self.path) {
                 return false;
             }
             self.extras.insert("dcpProfilePath".into(), path.into());
@@ -287,8 +280,11 @@ impl Serialize for PhotoEntry {
             "curves".into(),
             serde_json::to_value(&self.curves).map_err(S::Error::custom)?,
         );
-        if !self.local_masks.is_null()
-            && (!self.local_masks.is_object() || !self.local_masks.as_object().unwrap().is_empty())
+        // If a legacy photo-level copy exists, persist even an empty nested map.
+        // Otherwise reload could resurrect the old slots after explicit deletion.
+        if self.photo_extras.contains_key("localMasks")
+            || (!self.local_masks.is_null()
+                && !self.local_masks.as_object().is_some_and(Map::is_empty))
         {
             params.insert("localMasks".into(), self.local_masks.clone());
         }
@@ -815,22 +811,38 @@ fn parse_local_curves(value: &Value) -> HashMap<u8, CurveBank> {
     result
 }
 
-fn local_record(key: &str) -> Option<u8> {
-    if let Some(custom) = key.strip_prefix("custom:") {
-        return custom
-            .parse::<u8>()
-            .ok()
-            .filter(|slot| usize::from(*slot) < pm_render_contract::CUSTOM_MASK_SLOTS)
-            .map(|slot| 102 + slot);
+/// Only canonical, executable keys own a bank row. Old reserved background rows and
+/// extension keys remain in the document without aliasing the active row on save.
+pub fn local_record(key: &str) -> Option<u8> {
+    fn number(part: &str) -> Option<u8> {
+        // Reject aliases such as +1 and 01 as well as trailing separators.
+        if !part.as_bytes().first()?.is_ascii_digit() || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        part.parse().ok()
     }
-    let mut parts = key.split(':');
-    let mask = parts.next()?.parse::<usize>().ok()?;
-    let semantic = parts.next()?.parse::<usize>().ok()?;
-    if (1..=6).contains(&mask) && semantic < 17 {
-        Some(((mask - 1) * 17 + semantic) as u8)
+    let (kind, part) = key.split_once(':')?;
+    let channel = number(part)?;
+    let index = if kind == "custom" {
+        let slot = usize::from(channel);
+        if slot >= pm_render_contract::CUSTOM_MASK_SLOTS {
+            return None;
+        }
+        pm_render_contract::LOCAL_ADJUSTMENT_AI_RECORDS + slot
     } else {
-        None
-    }
+        let index = pm_render_contract::local_adjustment_record(number(kind)?, channel)?;
+        if index >= pm_render_contract::LOCAL_ADJUSTMENT_AI_RECORDS {
+            return None;
+        }
+        index
+    };
+    u8::try_from(index).ok()
+}
+
+fn active_address(record: usize) -> Option<(u8, u8)> {
+    let (mask, semantic) = pm_render_contract::local_adjustment_address(record)?;
+    (pm_render_contract::local_adjustment_record(mask, semantic) == Some(record))
+        .then_some((mask, semantic))
 }
 
 fn apply_local_masks(params: &mut AdjustParams, value: &Value) {
@@ -869,13 +881,16 @@ fn apply_local_masks(params: &mut AdjustParams, value: &Value) {
 }
 
 fn merge_local_snapshot(value: &mut Value, params: &AdjustParams, curves: &HashMap<u8, CurveBank>) {
-    if !value.is_object() {
+    if value.is_null() {
         *value = Value::Object(Map::new());
     }
     let Some(map) = value.as_object_mut() else {
         return;
     };
     for record in 0..LOCAL_ADJUSTMENT_RECORDS {
+        if active_address(record).is_none() {
+            continue;
+        }
         let hsl_offset = record * 24;
         let offset = record * LOCAL_ADJUSTMENT_VALUES;
         let bank = &params.lt_adjustment_bank[offset..offset + LOCAL_ADJUSTMENT_VALUES];
@@ -942,10 +957,13 @@ const LOCAL_KEYS: [&str; crate::LOCAL_ADJUSTMENT_VALUES] = [
 ];
 
 pub fn record_key(record: usize) -> String {
-    if record < 102 {
-        format!("{}:{}", record / 17 + 1, record % 17)
+    use pm_render_contract::{LOCAL_ADJUSTMENT_AI_RECORDS, LOCAL_ADJUSTMENT_SEMANTICS};
+    if record < LOCAL_ADJUSTMENT_AI_RECORDS {
+        let group = record / LOCAL_ADJUSTMENT_SEMANTICS + 1;
+        let channel = record % LOCAL_ADJUSTMENT_SEMANTICS;
+        format!("{group}:{channel}")
     } else {
-        format!("custom:{}", record - 102)
+        format!("custom:{}", record - LOCAL_ADJUSTMENT_AI_RECORDS)
     }
 }
 
@@ -973,6 +991,18 @@ pub struct LocalMaskSyncReport {
     /// Destination custom slots containing recomputable AI raster origins (`Subject`, `Background`, `Sky`, `SceneClasses`)
     /// that must be recomputed on the target photo before rendering.
     pub recompute_origins: Vec<(usize, pm_render_contract::RasterMaskOrigin)>,
+}
+
+impl LocalMaskSyncReport {
+    /// Local edits that were copied or will be recomputed on this target.
+    pub fn syncable_count(&self) -> usize {
+        self.synced_ai_records + self.synced_custom_slots
+    }
+
+    /// Photo-bound edits excluded by policy, independent of destination capacity.
+    pub fn skipped_photo_bound_count(&self) -> usize {
+        self.skipped_brushed_slots + self.skipped_person_specific
+    }
 }
 
 fn record_has_local_edits(photo: &PhotoEntry, record: usize) -> bool {
@@ -1040,30 +1070,31 @@ pub fn sync_local_masks(
 
     if mode == MaskSyncMode::Replace {
         for rec in 0..LOCAL_ADJUSTMENT_RECORDS {
-            clear_local_record(dst, rec);
+            if active_address(rec).is_some() {
+                clear_local_record(dst, rec);
+            }
         }
         dst.params.lt_mask = 0.0;
         dst.params.lt_semantic = 0.0;
-        dst.local_masks = Value::Object(Map::new());
-    } else if !dst.local_masks.is_object() {
+    }
+    if dst.local_masks.is_null() {
         dst.local_masks = Value::Object(Map::new());
     }
 
     // 1. Sync AI semantic records (AllPeople: mask=1 sem 0..17 -> records 0..17; Background: mask=2 sem 0 -> record 17).
     // Skip per-person records (mask=3..=6 -> records 34..102) so photo-specific person indices never cross-contaminate.
     for rec in 0..LOCAL_ADJUSTMENT_AI_RECORDS {
+        let Some((mask_id, _)) = active_address(rec) else {
+            continue;
+        };
         let key = record_key(rec);
         let present = record_has_local_edits(src, rec)
             || src.local_masks.get(&key).is_some();
         if !present {
             continue;
         }
-        let mask_id = rec / 17 + 1;
         if mask_id >= 3 {
             report.skipped_person_specific += 1;
-            continue;
-        }
-        if mask_id == 2 && rec % 17 != 0 {
             continue;
         }
         copy_local_record_params(src, rec, dst, rec);

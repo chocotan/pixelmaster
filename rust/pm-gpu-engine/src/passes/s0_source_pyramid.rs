@@ -16,6 +16,7 @@ mod gpu_mips;
 #[path = "raw_owned_source.rs"]
 mod raw_owned_source;
 pub(crate) use raw_owned_source::RetainedSource;
+pub(super) use reader::Rows;
 pub use reader::SharedSourceReader;
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 

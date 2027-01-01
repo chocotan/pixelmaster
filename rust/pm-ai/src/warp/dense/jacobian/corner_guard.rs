@@ -91,10 +91,25 @@ pub(in crate::warp::dense) fn enforce_corner_fold_and_convergence_guard_with_pin
     step_y: f32,
     pin_mask: Option<&[u8]>,
 ) {
+    enforce_corner_guard_for_lift(xy, w, h, step_x, step_y, pin_mask, None);
+}
+
+/// When the field already includes other edits, pinned samples can have
+/// nonzero displacement. Back off towards the validated no-lift field.
+pub(in crate::warp::dense) fn enforce_corner_guard_for_lift(
+    xy: &mut [f32],
+    w: usize,
+    h: usize,
+    step_x: f32,
+    step_y: f32,
+    pin_mask: Option<&[u8]>,
+    reference: Option<&[f32]>,
+) {
     if w < 2 || h < 2 || xy.len() < w * h * 2 {
         return;
     }
     let pin = pin_mask.filter(|m| m.len() == w * h);
+    debug_assert!(reference.is_none_or(|base| base.len() == xy.len()));
     let inv_sx = 1.0 / step_x.max(1e-3);
     let inv_sy = 1.0 / step_y.max(1e-3);
     let grid = CornerGrid {
@@ -204,12 +219,12 @@ pub(in crate::warp::dense) fn enforce_corner_fold_and_convergence_guard_with_pin
 
     // Final hard convergence guarantee: verify the full grid after local relaxation; if any
     // bilinear corner fold, interior central fold, or non-finite sample survives (e.g. a steep
-    // linear field invariant under 3×3 harmonic averaging), globally attenuate until strictly
-    // fold-free, falling back to zero-displacement identity if still invalid.
+    // linear field invariant under 3×3 harmonic averaging), attenuate the
+    // requested contribution until fold-free. The no-edit case uses zero.
     if !bad_cells.is_empty() || grid.grid_has_any_bad(xy) {
-        for v in xy.iter_mut() {
+        for (i, v) in xy.iter_mut().enumerate() {
             if !v.is_finite() {
-                *v = 0.0;
+                *v = reference.map_or(0.0, |base| base[i]);
             }
         }
         let mut converged = !grid.grid_has_any_bad(xy);
@@ -217,13 +232,24 @@ pub(in crate::warp::dense) fn enforce_corner_fold_and_convergence_guard_with_pin
             if converged {
                 break;
             }
-            for v in xy.iter_mut() {
-                *v *= GLOBAL_ATTEN_FACTOR;
+            if let Some(base) = reference {
+                for (v, &a) in xy.iter_mut().zip(base) {
+                    *v = a + (*v - a) * GLOBAL_ATTEN_FACTOR;
+                }
+            } else {
+                for v in xy.iter_mut() {
+                    *v *= GLOBAL_ATTEN_FACTOR;
+                }
             }
             converged = !grid.grid_has_any_bad(xy);
         }
         if !converged {
-            xy.fill(0.0);
+            if let Some(base) = reference {
+                eprintln!("[pm-ai] face_lift restricted: nonconvergent mixed field, preserved prior edits");
+                xy.copy_from_slice(base);
+            } else {
+                xy.fill(0.0);
+            }
         }
     }
 }

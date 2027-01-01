@@ -1,4 +1,5 @@
 use super::*;
+use pm_render_contract::gpu_abi::retouch_constants as blend;
 
 /// The deployed sub-heads may exceed the main mask, so retain the full-strength
 /// union. Calibrate confidence before applying either slider. With texture
@@ -8,7 +9,8 @@ use super::*;
 pub(in crate::retouch) fn blemish_coverage(masks: &[f32], acne: f32, spot: f32) -> f32 {
     let calibrated = |m: f32| {
         let m = m.clamp(0.0, 1.0);
-        let t = ((m - 0.12) / 0.14).clamp(0.0, 1.0);
+        let t = ((m - blend::BLEMISH_CONFIDENCE_START) / blend::BLEMISH_CONFIDENCE_WIDTH)
+            .clamp(0.0, 1.0);
         m * (t * t * (3.0 - 2.0 * t))
     };
     let total = calibrated(masks[0].max(masks[1]).max(masks[2]));
@@ -41,7 +43,7 @@ fn apply_sparse_patch_row(
             let smask = patch.body_mask.as_deref();
             for lx in lx_start..lx_end {
                 let mask_val = smask.map_or(1.0, |m| m[m_row + lx]);
-                let mask_gate = dsp::smoothstep(0.04, 0.45, mask_val);
+                let mask_gate = dsp::smoothstep(blend::BLEMISH_MASK_START, blend::BLEMISH_MASK_END, mask_val);
                 if mask_gate <= 0.0 {
                     continue;
                 }
@@ -98,12 +100,14 @@ fn apply_sparse_patch_row(
                 let sw = (yy * jm[m_row + lx] * gate).clamp(0.0, 1.0);
                 if sw > 1e-4 {
                     let lum = 0.299 * rr + 0.587 * gg + 0.114 * bb;
-                    let ht = ((lum - 0.04) / 0.18).clamp(0.0, 1.0);
+                    let ht = ((lum - blend::SXB_SHADOW_LUMA_START) / blend::SXB_SHADOW_LUMA_WIDTH)
+                        .clamp(0.0, 1.0);
                     let head = ht * ht * (3.0 - 2.0 * ht);
                     let eff = sw * head;
-                    rr = (rr * (1.0 - eff * 0.125)).clamp(0.0, 1.0);
-                    gg = (gg * (1.0 - eff * 0.148)).clamp(0.0, 1.0);
-                    bb = (bb * (1.0 - eff * 0.162)).clamp(0.0, 1.0);
+                    let [red, green, blue] = blend::SXB_SHADOW_ABSORPTION;
+                    rr = (rr * (1.0 - eff * red)).clamp(0.0, 1.0);
+                    gg = (gg * (1.0 - eff * green)).clamp(0.0, 1.0);
+                    bb = (bb * (1.0 - eff * blue)).clamp(0.0, 1.0);
                     touched = true;
                 }
             }
@@ -148,7 +152,7 @@ fn apply_sparse_patch_row(
         }
     } else if stage_idx == StageId::BeardShadow.index() || stage_idx == StageId::BeardStubble.index() {
         let hp = sub.huxu_protect.clamp(0.0, 1.0);
-        let bcore = if hp > 0.005 {
+        let bcore = if hp > blend::QHQ_PROTECT_MIN {
             patch.wocan_mask.as_deref()
         } else {
             None
@@ -160,7 +164,7 @@ fn apply_sparse_patch_row(
             let db = patch.delta[s + 2];
             if dr != 0.0 || dg != 0.0 || db != 0.0 {
                 let eff = if let Some(bc) = bcore {
-                    deg * (1.0 - 0.88 * hp * bc[m_row + lx]).clamp(0.0, 1.0)
+                    deg * (1.0 - blend::QHQ_PROTECT_STRENGTH * hp * bc[m_row + lx]).clamp(0.0, 1.0)
                 } else {
                     deg
                 };
@@ -178,7 +182,7 @@ fn apply_sparse_patch_row(
             let ratio = if stage_idx == StageId::BodyNeutralGray.index() {
                 crate::retouch::neutral_gray::degree_ratio(m, deg)
             } else {
-                (m / 0.80).clamp(0.0, 1.0) * deg
+                (m / blend::MASK_ALPHA_NORM).clamp(0.0, 1.0) * deg
             };
             if ratio > 1e-4 {
                 let d = (dst_x0 + (lx - lx_start)) * 3;

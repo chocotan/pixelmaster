@@ -2,6 +2,7 @@
 //! correction. The deployed endpoint returns the already masked RGB result.
 
 use super::{
+    bounds::BoundsClass,
     hair_bounds::{hair_bounds, protect_occlusion, union},
     resize::resize_u8,
     Context, MaskMode, Roi,
@@ -93,7 +94,7 @@ impl Context {
             for slot in 0..self.slot_count() {
                 let id = self.slot_faces[slot];
                 let [l, t, r, b] = self.slots[slot].rect;
-                if !self.face_selected(id) || r <= l || b <= t || self.raw_bounds[slot][3][2] == 0 {
+                if !self.face_selected(id) || r <= l || b <= t || self.owner_bounds[slot].rect(BoundsClass::Hair).is_empty() {
                     continue;
                 }
                 // Resize independently before the byte AND. The parser already
@@ -154,11 +155,8 @@ impl Context {
                     }
                 }
                 inputs.rois.push(Roi {
-                    rect,
-                    slot,
-                    semantic: Sem::Hair as usize,
-                    iris: false,
                     mode: MaskMode::HairGloss,
+                    ..self.owner_bounds[slot].standard_roi(rect, Sem::Hair)
                 });
                 inputs.masks.push(Guide {
                     source,

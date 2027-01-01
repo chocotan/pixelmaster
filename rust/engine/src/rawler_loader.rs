@@ -6,6 +6,7 @@
 //!   (Samsung Galaxy S24 DNGs restart LJPEG predictors every 16 rows).
 //! - Proprietary camera RAWs use LibRaw first and fall back to Rawler when LibRaw fails.
 
+use crate::color_math::mat3_mul_f32;
 use crate::dng_stage2::Stage2Corrections;
 use crate::optical::{DngEmbeddedCorrection, RawOpticalMeta, SensorCropTransform};
 use crate::raw::{CfaPattern, DevelopedRaw, RawMosaic};
@@ -143,12 +144,6 @@ fn invert_3x3(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
     r.iter().flatten().all(|v| v.is_finite()).then_some(r)
 }
 
-fn mul_3x3(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c])
-    })
-}
-
 /// XYZ (D65) -> linear sRGB matrix (IEC 61966-2-1).
 const XYZ_D65_TO_SRGB: [[f32; 3]; 3] = [
     [3.2404542, -1.5371385, -0.4985314],
@@ -173,7 +168,7 @@ fn rgb_cam_from_rawler_image(image: &RawImage) -> ([[f32; 3]; 3], [[f32; 3]; 4])
     ];
     let cam_xyz = [xyz_to_cam[0], xyz_to_cam[1], xyz_to_cam[2], [0.0; 3]];
     if let Some(cam_to_xyz) = invert_3x3(xyz_to_cam) {
-        let mut srgb = mul_3x3(XYZ_D65_TO_SRGB, cam_to_xyz);
+        let mut srgb = mat3_mul_f32(XYZ_D65_TO_SRGB, cam_to_xyz);
         for row in &mut srgb {
             let sum: f32 = row.iter().sum();
             if sum.is_finite() && sum.abs() > 1e-4 {

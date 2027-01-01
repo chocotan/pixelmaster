@@ -1,5 +1,6 @@
 //! Native SkinDB V2 (`flat_768` for 2.1 `skin_smooth` & `stereo_768` for 2.2 `neutral_gray_stereoscopic`).
 //! Opted in when `retouch/skin_db.template.bin` and the corresponding ONNX model are installed.
+use super::affine::Similarity;
 use super::*;
 use crate::masks::hlf::fill_polygon_u8;
 use crate::retouch::params::STEREO_SOLO;
@@ -34,137 +35,44 @@ fn load_template(dir: &Path) -> Result<Points194> {
     Ok(pts)
 }
 
-#[derive(Clone, Copy)]
-struct Fit194 {
-    a: f64,
-    b: f64,
-    y_sign: f64,
-    tx: f64,
-    ty: f64,
+fn fit_landmarks(src: &Points194, dst: &Points194, y_sign: f64) -> Result<Similarity> {
+    let fit = Similarity::fit_non_collinear(src, dst, y_sign)
+        .context("SkinDB V2 degenerate 194 landmarks")?;
+    let det = fit.scale_squared();
+    ensure!(det.is_finite() && det > 1e-12, "SkinDB V2 singular similarity");
+    Ok(fit)
 }
 
-impl Fit194 {
-    fn new(src: &Points194, dst: &Points194, y_sign: f64) -> Result<Self> {
-        let mean = |p: &Points194, c: usize| {
-            p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.0
-        };
-        let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
-        let (mut xx, mut yy, mut xy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (f64::from(s[0]) - sx, y_sign * (f64::from(s[1]) - sy));
-            let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
-            xx += x * x;
-            yy += y * y;
-            xy += x * y;
-            dot += x * u + y * v;
-            cross += x * v - y * u;
-        }
-        ensure!(xx * yy - xy * xy > 1e-8, "SkinDB V2 degenerate 194 landmarks");
-        let (a, b) = (dot / (xx + yy), cross / (xx + yy));
-        let det = a * a + b * b;
-        ensure!(det.is_finite() && det > 1e-12, "SkinDB V2 singular similarity");
-        Ok(Self {
-            a,
-            b,
-            y_sign,
-            tx: dx - a * sx + b * y_sign * sy,
-            ty: dy - b * sx - a * y_sign * sy,
-        })
-    }
+fn project_landmark(fit: Similarity, [x, y]: [f32; 2]) -> [f32; 2] {
+    [
+        (fit.a * f64::from(x) - fit.b * fit.y_sign * f64::from(y) + fit.tx) as f32,
+        (fit.b * f64::from(x) + fit.a * fit.y_sign * f64::from(y) + fit.ty) as f32,
+    ]
+}
 
-    fn inverse(self) -> Self {
-        let det = self.a * self.a + self.b * self.b;
-        let (a, b) = (self.a / det, -self.y_sign * self.b / det);
-        Self {
-            a,
-            b,
-            y_sign: self.y_sign,
-            tx: -a * self.tx + b * self.y_sign * self.ty,
-            ty: -b * self.tx - a * self.y_sign * self.ty,
-        }
+fn projected_roi(fit: Similarity, full: (u32, u32), reversed: [bool; 2]) -> Result<[u32; 4]> {
+    let inv = fit.inverse();
+    let s = SKIN_DB_SIDE as f64;
+    // Match the source-oriented half-open box under x' = width - 1 - x.
+    // floor on both axes shifts a reflected non-integer bound by one pixel,
+    // which also moves the resampling grid for the paint protection mask.
+    let integer = |v: f64, reverse| if reverse { v.ceil() as i64 } else { v.floor() as i64 };
+    let (mut x0, mut y0, mut x1, mut y1) = (full.0 as i64 - 1, full.1 as i64 - 1, 0_i64, 0_i64);
+    for (cx, cy) in [(0.0, 0.0), (s, 0.0), (0.0, s), (s, s)] {
+        let px = integer(inv.a * cx - inv.b * inv.y_sign * cy + inv.tx, reversed[0]);
+        let py = integer(inv.b * cx + inv.a * inv.y_sign * cy + inv.ty, reversed[1]);
+        x0 = x0.min(px);
+        y0 = y0.min(py);
+        x1 = x1.max(px + 1);
+        y1 = y1.max(py + 1);
     }
-
-    fn project(self, [x, y]: [f32; 2]) -> [f32; 2] {
-        [
-            (self.a * f64::from(x) - self.b * self.y_sign * f64::from(y) + self.tx) as f32,
-            (self.b * f64::from(x) + self.a * self.y_sign * f64::from(y) + self.ty) as f32,
-        ]
-    }
-
-    fn roi(self, full: (u32, u32), reversed: [bool; 2]) -> Result<[u32; 4]> {
-        let inv = self.inverse();
-        let s = SKIN_DB_SIDE as f64;
-        // Match the source-oriented half-open box under x' = width - 1 - x.
-        // floor on both axes shifts a reflected non-integer bound by one pixel,
-        // which also moves the resampling grid for the paint protection mask.
-        let integer = |v: f64, reverse| if reverse { v.ceil() as i64 } else { v.floor() as i64 };
-        let (mut x0, mut y0, mut x1, mut y1) = (full.0 as i64 - 1, full.1 as i64 - 1, 0_i64, 0_i64);
-        for (cx, cy) in [(0.0, 0.0), (s, 0.0), (0.0, s), (s, s)] {
-            let px = integer(inv.a * cx - inv.b * inv.y_sign * cy + inv.tx, reversed[0]);
-            let py = integer(inv.b * cx + inv.a * inv.y_sign * cy + inv.ty, reversed[1]);
-            x0 = x0.min(px);
-            y0 = y0.min(py);
-            x1 = x1.max(px + 1);
-            y1 = y1.max(py + 1);
-        }
-        let [dx, dy] = reversed.map(i64::from);
-        let l = x0.clamp(dx, full.0 as i64 - 1 + dx) as u32;
-        let t = y0.clamp(dy, full.1 as i64 - 1 + dy) as u32;
-        let r = x1.clamp(dx, full.0 as i64 - 1 + dx) as u32;
-        let b = y1.clamp(dy, full.1 as i64 - 1 + dy) as u32;
-        ensure!(r.saturating_sub(l) >= 10 && b.saturating_sub(t) >= 10, "SkinDB V2 tiny ROI");
-        Ok([l, t, r, b])
-    }
-
-    fn warp_u8(
-        self,
-        src: &[u8],
-        sw: usize,
-        sh: usize,
-        dw: usize,
-        dh: usize,
-        ch: usize,
-        border: u8,
-    ) -> Vec<u8> {
-        let inv = self.inverse();
-        let fixed = |v: f64| (v * 1024.0).round_ties_even() as i64;
-        let mut out = vec![border; dw * dh * ch];
-        out.par_chunks_exact_mut(dw * ch)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let ox = fixed(inv.tx - inv.b * inv.y_sign * y as f64) + 16;
-                let oy = fixed(inv.ty + inv.a * inv.y_sign * y as f64) + 16;
-                for x in 0..dw {
-                    let fx = (ox + fixed(inv.a * x as f64)) >> 5;
-                    let fy = (oy + fixed(inv.b * x as f64)) >> 5;
-                    let (i, j) = (fx >> 5, fy >> 5);
-                    let (u, v) = ((fx & 31) as u32, (fy & 31) as u32);
-                    let dst = &mut row[x * ch..(x + 1) * ch];
-                    let mut acc = [512u32; 3];
-                    for (px, py, w) in [
-                        (i, j, (32 - u) * (32 - v)),
-                        (i + 1, j, u * (32 - v)),
-                        (i, j + 1, (32 - u) * v),
-                        (i + 1, j + 1, u * v),
-                    ] {
-                        if px >= 0 && (px as usize) < sw && py >= 0 && (py as usize) < sh {
-                            let s = (py as usize * sw + px as usize) * ch;
-                            for c in 0..ch {
-                                acc[c] += u32::from(src[s + c]) * w;
-                            }
-                        } else {
-                            for c in 0..ch {
-                                acc[c] += u32::from(border) * w;
-                            }
-                        }
-                    }
-                    for c in 0..ch {
-                        dst[c] = (acc[c] >> 10).min(255) as u8;
-                    }
-                }
-            });
-        out
-    }
+    let [dx, dy] = reversed.map(i64::from);
+    let l = x0.clamp(dx, full.0 as i64 - 1 + dx) as u32;
+    let t = y0.clamp(dy, full.1 as i64 - 1 + dy) as u32;
+    let r = x1.clamp(dx, full.0 as i64 - 1 + dx) as u32;
+    let b = y1.clamp(dy, full.1 as i64 - 1 + dy) as u32;
+    ensure!(r.saturating_sub(l) >= 10 && b.saturating_sub(t) >= 10, "SkinDB V2 tiny ROI");
+    Ok([l, t, r, b])
 }
 
 fn erode_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
@@ -497,14 +405,14 @@ struct FaceControl {
     mask: Vec<u8>,
     /// Flat stays on the aligned grid until the slider curve is applied.
     /// Stereo keeps both already-projected control images on the ROI grid.
-    flat_to_roi: Option<Fit194>,
+    flat_to_roi: Option<Similarity>,
     control: Vec<u8>,
     control_b: Option<Vec<u8>>,
     delta: Vec<i16>,
 }
 
 impl FaceControl {
-    fn apply_flat(&mut self, to_roi: Fit194, strength: f32) {
+    fn apply_flat(&mut self, to_roi: Similarity, strength: f32) {
         // The individual flat control only enters the ordinary face path above 1%.
         // Truncating tiny negative corrections below that gate would emit -1.
         if strength <= 0.01 {
@@ -539,13 +447,10 @@ impl FaceControl {
             }
         });
         let [l, t, r, b] = self.rect;
-        let control = to_roi.warp_u8(
+        let control = to_roi.warp_u8::<3>(
             &aligned,
-            SKIN_DB_SIDE,
-            SKIN_DB_SIDE,
-            (r - l) as usize,
-            (b - t) as usize,
-            3,
+            [SKIN_DB_SIDE; 2],
+            [(r - l) as usize, (b - t) as usize],
             127,
         );
         // Keep PM's semantic vetoes and chroma guard in the source pixel grid.
@@ -701,10 +606,10 @@ impl SkinDbStage {
                     [x * sx, y * sy]
                 };
             }
-            let Ok(fit_full) = Fit194::new(&pts, &tpl, y_sign) else {
+            let Ok(fit_full) = fit_landmarks(&pts, &tpl, y_sign) else {
                 continue;
             };
-            let Ok(rect) = fit_full.roi(full, reversed) else {
+            let Ok(rect) = projected_roi(fit_full, full, reversed) else {
                 continue;
             };
             let (rw, rh) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
@@ -716,8 +621,8 @@ impl SkinDbStage {
             }
             let local_pts: Points194 =
                 std::array::from_fn(|i| [pts[i][0] - rect[0] as f32, pts[i][1] - rect[1] as f32]);
-            let fit_local = Fit194::new(&local_pts, &tpl, y_sign)?;
-            let face_768 = fit_local.warp_u8(&src, rw, rh, SKIN_DB_SIDE, SKIN_DB_SIDE, 3, 0);
+            let fit_local = fit_landmarks(&local_pts, &tpl, y_sign)?;
+            let face_768 = fit_local.warp_u8::<3>(&src, [rw, rh], [SKIN_DB_SIDE; 2], 0);
             let out = skin_db::infer_in(dir, role, &face_768)?;
 
             let (control_768, control_b_768) = match role {
@@ -748,13 +653,13 @@ impl SkinDbStage {
                         !(0.1..=10.0).contains(&yaw)
                     };
                     let mut nose_raw = vec![0u8; SKIN_DB_PIXELS];
-                    let aligned = local_pts.map(|p| fit_local.project(p));
+                    let aligned = local_pts.map(|p| project_landmark(fit_local, p));
                     let nose_poly = [59, 60, 61, 62, 63, 64, 71, 70, 69, 68, 67, 66]
                         .map(|idx| aligned[idx].map(f32::trunc));
                     fill_polygon_u8(&mut nose_raw, SKIN_DB_SIDE, SKIN_DB_SIDE, &nose_poly, 255);
                     let nose_blur = box_blur_u8(&nose_raw, SKIN_DB_SIDE, SKIN_DB_SIDE, 7);
                     let g_768 =
-                        fit_local.warp_u8(&mask, rw, rh, SKIN_DB_SIDE, SKIN_DB_SIDE, 1, 0);
+                        fit_local.warp_u8::<1>(&mask, [rw, rh], [SKIN_DB_SIDE; 2], 0);
                     let weight_b = out
                         .weight_b
                         .as_deref()
@@ -849,10 +754,10 @@ impl SkinDbStage {
             let control = if flat_to_roi.is_some() {
                 control_768
             } else {
-                inv_fit.warp_u8(&control_768, SKIN_DB_SIDE, SKIN_DB_SIDE, rw, rh, 3, 127)
+                inv_fit.warp_u8::<3>(&control_768, [SKIN_DB_SIDE; 2], [rw, rh], 127)
             };
             let control_b = control_b_768.map(|cb| {
-                inv_fit.warp_u8(&cb, SKIN_DB_SIDE, SKIN_DB_SIDE, rw, rh, 3, 127)
+                inv_fit.warp_u8::<3>(&cb, [SKIN_DB_SIDE; 2], [rw, rh], 127)
             });
             faces.push(FaceControl {
                 rect,

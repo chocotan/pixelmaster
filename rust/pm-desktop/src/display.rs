@@ -3,7 +3,10 @@ mod warp;
 pub use live_liquify::LiquifyBaseKey;
 pub(crate) use warp::Warp;
 
-use crate::render::{Target, Worker};
+use crate::{
+    canvas::HistogramBins,
+    render::{Target, Worker},
+};
 use anyhow::Result;
 use egui_wgpu::RenderState;
 use pm_engine::project::PhotoEntry;
@@ -238,7 +241,7 @@ impl Display {
         ctx: &egui::Context,
         shown: Option<Target>,
         defer_interactive_dispatch: bool,
-    ) -> Option<Box<[[u32; 256]; 4]>> {
+    ) -> Option<(Target, Box<HistogramBins>)> {
         let (texture, _) = self.overview.as_ref()?;
         self.histogram
             .as_mut()?
@@ -327,7 +330,7 @@ impl Histogram {
         texture: &wgpu::Texture,
         shown: Option<Target>,
         defer_interactive_dispatch: bool,
-    ) -> Option<Box<[[u32; 256]; 4]>> {
+    ) -> Option<(Target, Box<HistogramBins>)> {
         use std::time::Duration;
         // egui subtracts predicted_dt. Do not turn deferred histogram work into a busy loop.
         let repaint_after = |delay: Duration| {
@@ -347,7 +350,7 @@ impl Histogram {
                         for (n, bytes) in bins.iter_mut().flatten().zip(data.chunks_exact(4)) {
                             *n = u32::from_le_bytes(bytes.try_into().unwrap());
                         }
-                        result = Some(bins);
+                        result = Some((target, bins));
                     }
                     self.staging.unmap();
                 }

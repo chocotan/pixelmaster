@@ -66,7 +66,19 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
         let ch = (cb - ct) as usize;
         let off_x = (cl - rl) as usize;
         let off_y = (ct - rt) as usize;
-
+        let clip_rect = [cl - reg_x0, ct - reg_y0, cr - reg_x0, cb - reg_y0];
+        let area = PatchOverlapMeta {
+            rect: clip_rect,
+            off_x,
+            off_y,
+            full_rw,
+            full_rh,
+        };
+        if stage_id == StageId::FaceBlemish && entry.multihead_masks_512.is_some() {
+            patches.push(blemish::project(entry, area, None, role_scale)?);
+            patch_meta.push(area);
+            continue;
+        }
         let mut x0s = Vec::with_capacity(cw);
         let mut x1s = Vec::with_capacity(cw);
         let mut xts = Vec::with_capacity(cw);
@@ -78,15 +90,13 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
             x1s.push((ix0 + 1).min(max_e));
             xts.push((fx - ix0 as f64) as f32);
         }
-        let bw_f = (full_rw as f32 * 0.12).max(2.0);
-        let bh_f = (full_rh as f32 * 0.12).max(2.0);
+        let bw_f = feather_width_px(full_rw);
+        let bh_f = feather_width_px(full_rh);
         let delta_512 = &entry.delta_512;
         let mask_px = &entry.mask_512;
 
         let mut delta_clip = vec![0.0f32; cw * ch * 3];
-        let mut body_mask_clip = if stage_id == StageId::BodyNeutralGray
-            || (stage_id == StageId::FaceBlemish && entry.multihead_masks_512.is_some())
-        {
+        let mut body_mask_clip = if stage_id == StageId::BodyNeutralGray {
             Some(vec![0.0f32; cw * ch])
         } else {
             None
@@ -96,105 +106,7 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
         } else {
             None
         };
-        let mut multihead_masks_clip = if entry.multihead_masks_512.is_some() {
-            Some(vec![0.0f32; cw * ch * 3])
-        } else {
-            None
-        };
-        let mut high_freq_clip = if entry.high_freq_512.is_some() {
-            Some(vec![0.0f32; cw * ch * 3])
-        } else {
-            None
-        };
-        if let (Some(mm_clip), Some(hf_clip), Some(mm_512), Some(hf_512)) = (
-            &mut multihead_masks_clip,
-            &mut high_freq_clip,
-            entry.multihead_masks_512.as_deref(),
-            entry.high_freq_512.as_deref(),
-        ) {
-            let mut bm_fallback = Vec::new();
-            let bm_slice = body_mask_clip.as_deref_mut().unwrap_or(&mut bm_fallback);
-            let has_bm = bm_slice.len() == cw * ch;
-            delta_clip
-                .par_chunks_exact_mut(cw * 3)
-                .zip(mm_clip.par_chunks_exact_mut(cw * 3))
-                .zip(hf_clip.par_chunks_exact_mut(cw * 3))
-                .enumerate()
-                .for_each(|(dy, ((d_row, m_row), h_row))| {
-                    let full_ly = off_y + dy;
-                    let fy = ((full_ly as f64 + 0.5) * edge_f / full_rh_f - 0.5)
-                        .clamp(0.0, max_e as f64);
-                    let iy0 = fy.floor() as usize;
-                    let iy1 = (iy0 + 1).min(max_e);
-                    let ty = (fy - iy0 as f64) as f32;
-                    let ity = 1.0 - ty;
-                    let row0 = iy0 * edge;
-                    let row1 = iy1 * edge;
-                    for dx in 0..cw {
-                        let ix0 = x0s[dx];
-                        let ix1 = x1s[dx];
-                        let m00 = mask_px[row0 + ix0];
-                        let m10 = mask_px[row0 + ix1];
-                        let m01 = mask_px[row1 + ix0];
-                        let m11 = mask_px[row1 + ix1];
-                        if m00 <= 0.0 && m10 <= 0.0 && m01 <= 0.0 && m11 <= 0.0 {
-                            continue;
-                        }
-                        let tx = xts[dx];
-                        let itx = 1.0 - tx;
-                        let i00 = (row0 + ix0) * 3;
-                        let i10 = (row0 + ix1) * 3;
-                        let i01 = (row1 + ix0) * 3;
-                        let i11 = (row1 + ix1) * 3;
-                        let dst = dx * 3;
-                        for c in 0..3 {
-                            let d_top = delta_512[i00 + c] * itx + delta_512[i10 + c] * tx;
-                            let d_bot = delta_512[i01 + c] * itx + delta_512[i11 + c] * tx;
-                            d_row[dst + c] = d_top * ity + d_bot * ty;
-
-                            let m_top = mm_512[i00 + c] * itx + mm_512[i10 + c] * tx;
-                            let m_bot = mm_512[i01 + c] * itx + mm_512[i11 + c] * tx;
-                            m_row[dst + c] = (m_top * ity + m_bot * ty).clamp(0.0, 1.0);
-
-                            let h_top = hf_512[i00 + c] * itx + hf_512[i10 + c] * tx;
-                            let h_bot = hf_512[i01 + c] * itx + hf_512[i11 + c] * tx;
-                            h_row[dst + c] = h_top * ity + h_bot * ty;
-                        }
-                    }
-                });
-            if has_bm {
-                bm_slice
-                    .par_chunks_exact_mut(cw)
-                    .enumerate()
-                    .for_each(|(dy, bm_row)| {
-                        let full_ly = off_y + dy;
-                        let fy = ((full_ly as f64 + 0.5) * edge_f / full_rh_f - 0.5)
-                            .clamp(0.0, max_e as f64);
-                        let iy0 = fy.floor() as usize;
-                        let iy1 = (iy0 + 1).min(max_e);
-                        let ty = (fy - iy0 as f64) as f32;
-                        let ity = 1.0 - ty;
-                        let row0 = iy0 * edge;
-                        let row1 = iy1 * edge;
-                        for dx in 0..cw {
-                            let ix0 = x0s[dx];
-                            let ix1 = x1s[dx];
-                            let m00 = mask_px[row0 + ix0];
-                            let m10 = mask_px[row0 + ix1];
-                            let m01 = mask_px[row1 + ix0];
-                            let m11 = mask_px[row1 + ix1];
-                            if m00 <= 0.0 && m10 <= 0.0 && m01 <= 0.0 && m11 <= 0.0 {
-                                continue;
-                            }
-                            let tx = xts[dx];
-                            let itx = 1.0 - tx;
-                            bm_row[dx] = ((m00 * itx + m10 * tx) * ity
-                                + (m01 * itx + m11 * tx) * ty)
-                                .clamp(0.0, 1.0);
-                        }
-                    });
-            }
-        } else if let Some(bm) = &mut body_mask_clip {
+        if let Some(bm) = &mut body_mask_clip {
             delta_clip
                 .par_chunks_exact_mut(cw * 3)
                 .zip(bm.par_chunks_exact_mut(cw))
@@ -328,15 +240,14 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                     }
                 });
         } else {
-            let clip_rect_pre = [cl - reg_x0, ct - reg_y0, cr - reg_x0, cb - reg_y0];
             let target_gate_clip: Option<Vec<u8>> = if matches!(
                 roi.mode,
                 MaskMode::EyelidCrease | MaskMode::BodySkinFillInkHoles | MaskMode::FootLowerLegClean(_)
                     | MaskMode::StretchMarks | MaskMode::ArmpitFold | MaskMode::ClavicleChest
             ) {
                 let mut g = vec![1u8; cw * ch];
-                let ox = (clip_rect_pre[0] + origin[0]) as f64;
-                let oy = (clip_rect_pre[1] + origin[1]) as f64;
+                let ox = (clip_rect[0] + origin[0]) as f64;
+                let oy = (clip_rect[1] + origin[1]) as f64;
                 g.par_chunks_exact_mut(cw).enumerate().for_each(|(dy, row)| {
                     let gy = oy + dy as f64;
                     for (dx, dst) in row.iter_mut().enumerate() {
@@ -348,10 +259,11 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                             MaskMode::ArmpitFold => pt.armpit_allowed(roi.slot),
                             MaskMode::ClavicleChest => pt.clavicle_parts(roi.slot).0,
                             MaskMode::EyelidCrease => {
-                                !(pt.mask(roi.slot, 15) > 0.18
-                                    || pt.mask(roi.slot, 16) > 0.12
-                                    || pt.mask(roi.slot, 6) > 0.45
-                                    || pt.mask(roi.slot, 3) < 0.15)
+                                use pm_render_contract::semantics::LocalToneSemantic as Sem;
+                                !(pt.mask(roi.slot, Sem::EyeWhite.as_usize()) > 0.18
+                                    || pt.mask(roi.slot, Sem::Iris.as_usize()) > 0.12
+                                    || pt.mask(roi.slot, Sem::Brows.as_usize()) > 0.45
+                                    || pt.mask(roi.slot, Sem::FaceSkin.as_usize()) < 0.15)
                             }
                             MaskMode::BodySkinFillInkHoles => pt.tattoo_allowed(roi.slot),
                             _ => true,
@@ -403,7 +315,7 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                     qyg_hd_glint::apply_qyg_hd_glint_to_patch(
                         &mut delta_clip,
                         src,
-                        clip_rect_pre,
+                        clip_rect,
                         off_x,
                         off_y,
                         full_rw,
@@ -417,7 +329,7 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                     qyg_hd_glint::apply_quzhi_hd_dark_core_to_patch(
                         &mut delta_clip,
                         src,
-                        clip_rect_pre,
+                        clip_rect,
                         off_x,
                         off_y,
                         full_rw,
@@ -430,7 +342,6 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                 }
             }
         }
-        let clip_rect = [cl - reg_x0, ct - reg_y0, cr - reg_x0, cb - reg_y0];
         if stage_id == StageId::DoubleChin {
             let mut safety = vec![0.0f32; cw * ch];
             crate::retouch::refiners::face_double_chin::apply_sxb_target_safety_gate(
@@ -456,33 +367,20 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
             for v in &mut delta_clip {
                 *v *= role_scale;
             }
-            if stage_id != StageId::FaceBlemish {
-                if let Some(bm) = &mut body_mask_clip {
-                    for v in bm {
-                        *v *= role_scale;
-                    }
-                }
-            }
-            if let Some(mm) = &mut multihead_masks_clip {
-                for v in mm {
+            if let Some(bm) = &mut body_mask_clip {
+                for v in bm {
                     *v *= role_scale;
                 }
             }
         }
-        patch_meta.push(PatchOverlapMeta {
-            rect: clip_rect,
-            off_x,
-            off_y,
-            full_rw,
-            full_rh,
-        });
+        patch_meta.push(area);
         patches.push(SparseDeltaPatch {
             rect: clip_rect,
             delta: delta_clip,
             body_mask: body_mask_clip,
             wocan_mask: wocan_mask_clip,
-            multihead_masks: multihead_masks_clip,
-            high_freq_rgb: high_freq_clip,
+            multihead_masks: None,
+            high_freq_rgb: None,
         });
     }
     trace_cpu_phase(stage_id, "delta_projection_cached", projection_started, 0.0);

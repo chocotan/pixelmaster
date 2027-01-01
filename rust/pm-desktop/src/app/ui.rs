@@ -619,13 +619,10 @@ impl Desktop {
             self.history(HistoryAction::Redo);
         } else if consume(cmd, Key::Z) {
             self.workspace.deferred_commit_at = None;
-            let batch_undo_matches = self.workspace.last_batch_undo.as_ref().is_some_and(|undo| {
-                self.photo().is_some_and(|p| {
-                    undo.entries
-                        .iter()
-                        .any(|&(idx, cur)| idx == self.editor.index && p.history.cursor() == cur)
-                })
-            });
+            let batch_undo_matches = !self.editor.gesture
+                && self.workspace.last_batch_undo.as_ref().is_some_and(|undo| {
+                    self.photo().is_some_and(|photo| undo.applies_to(&self.editor, photo))
+                });
             if batch_undo_matches {
                 self.undo_last_batch_sync();
             } else {

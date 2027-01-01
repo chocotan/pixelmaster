@@ -177,20 +177,6 @@ impl Desktop {
                 self.submit_ai_remove(ctx, spec);
                 ctx.request_repaint();
             }
-            PanelEvent::UndoMask => {
-                self.dismiss_tool_exit();
-                if let Some(spec) = self.editor.ai_remove.undo_mask_edit() {
-                    self.submit_ai_remove(ctx, spec);
-                }
-                ctx.request_repaint();
-            }
-            PanelEvent::RedoMask => {
-                self.dismiss_tool_exit();
-                if let Some(spec) = self.editor.ai_remove.redo_mask_edit() {
-                    self.submit_ai_remove(ctx, spec);
-                }
-                ctx.request_repaint();
-            }
         }
     }
 

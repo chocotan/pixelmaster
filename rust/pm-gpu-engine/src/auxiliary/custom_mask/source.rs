@@ -1,7 +1,7 @@
 use super::PreparedMask;
 use anyhow::{ensure, Result};
 use half::f16;
-use pm_render_contract::SourceEncoding;
+use pm_render_contract::{mask_source_texel, SourceEncoding};
 
 /// Exact native sample *locations*: floor((proxy_pixel+.5)*original/proxy).
 /// No averaging, mip lookup or rasterization is performed on the host.
@@ -21,11 +21,9 @@ pub fn gather_source(
     let (w, h) = prepared.source_extent();
     let mut gathered = Vec::with_capacity(w as usize * h as usize);
     for y in 0..h {
-        let iy = (((y as f32 + 0.5) * r.source_height as f32 / h as f32).floor() as u32)
-            .min(r.source_height - 1);
+        let iy = mask_source_texel(y, r.source_height, h);
         for x in 0..w {
-            let ix = (((x as f32 + 0.5) * r.source_width as f32 / w as f32).floor() as u32)
-                .min(r.source_width - 1);
+            let ix = mask_source_texel(x, r.source_width, w);
             let offset = (u64::from(iy) * u64::from(r.source_width) + u64::from(ix)) as usize * 8;
             gathered.push(std::array::from_fn(|c| {
                 let i = offset + c * 2;

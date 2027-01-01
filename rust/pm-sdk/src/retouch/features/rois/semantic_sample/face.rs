@@ -3,6 +3,7 @@ use super::{
     Context, MaskMode, Roi, Sem, SemanticPoint, FACIAL_FEATURE_PROTECTION, HANDS_AND_FOREARMS,
 };
 use crate::retouch::dsp::smoothstep;
+use crate::retouch::features::bounds::BoundsClass;
 use crate::retouch::features::rois::eye_sclera_and_iris_core;
 
 const EYE_SCLERA_EXCLUSION: [Sem; 4] = [Sem::FaceSkin, Sem::Hair, Sem::Brows, Sem::Background];
@@ -43,7 +44,8 @@ impl Context {
         };
         (0..self.slot_count())
             .filter(|&s| {
-                let [clothes, _, _, hair] = self.raw_bounds[s];
+                let clothes = self.owner_bounds[s].rect(BoundsClass::Clothes).edges();
+                let hair = self.owner_bounds[s].rect(BoundsClass::Hair).edges();
                 overlaps(hair)
                     || overlaps(clothes)
                     || self.analysis.fine_masks[s]

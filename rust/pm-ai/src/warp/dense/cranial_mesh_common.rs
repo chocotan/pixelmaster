@@ -2,6 +2,7 @@
 //! 194-landmark cranial warp meshes (`CrownMeshField` and `HairVolumeMeshField`).
 
 use super::SemanticWarpGuard;
+use crate::geometry::orient2d;
 
 /// Keep the original connectivity and displacement away from collapsing
 /// triangles. A blend towards the source varies signed area quadratically.
@@ -295,11 +296,6 @@ impl TriangleGridIndex {
         }
         best.map(|(_, s)| s)
     }
-}
-
-#[inline]
-fn orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
 #[inline]

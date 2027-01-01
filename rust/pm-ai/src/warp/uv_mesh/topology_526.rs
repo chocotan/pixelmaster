@@ -2,11 +2,12 @@
 
 use super::atlas::NUM_VERTS;
 use super::spline::{
-    add2, dist2, lerp2, mul2, point_to_line_dist, resample_polyline,
+    add2, dist2, mul2, point_to_line_dist, resample_polyline,
     spline_piecewise_seg_t_interior, spline_sample_custom_t_interior,
     spline_sample_uniform_interior, spline_subdivide_uniform, sub2,
 };
 use crate::anatomy::lm194;
+use crate::geometry::lerp2;
 use crate::warp::FaceFrame;
 use crate::Face;
 use std::ops::Range;

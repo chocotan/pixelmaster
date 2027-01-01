@@ -1,6 +1,7 @@
 //! Both color endpoints already apply soft hair support to the affine field.
 //! Exclude competing materials from the result, leaving the RGBM input intact.
 use super::{
+    bounds::BoundsClass,
     hair_bounds::{hair_bounds, union},
     resize::resize_u8,
     Context, MaskMode, Roi,
@@ -43,7 +44,7 @@ impl Context {
                 .count()
                 == faces.len();
             for (slot, &id) in ids.iter().enumerate() {
-                if !self.face_selected(id) || self.raw_bounds[slot][3][2] == 0 {
+                if !self.face_selected(id) || self.owner_bounds[slot].rect(BoundsClass::Hair).is_empty() {
                     continue;
                 }
                 let [x0, y0, x1, y1] = self.slots[slot].rect;
@@ -106,11 +107,8 @@ impl Context {
                     crop.extend_from_slice(&raw[row * w + x..row * w + x + cw]);
                 }
                 inputs.rois.push(Roi {
-                    rect: frame.rect,
-                    slot,
-                    semantic: Sem::Hair as usize,
-                    iris: false,
                     mode: MaskMode::HairColorUnify,
+                    ..self.owner_bounds[slot].standard_roi(frame.rect, Sem::Hair)
                 });
                 inputs.guides.push(Guide {
                     source: frame.source,

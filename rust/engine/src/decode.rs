@@ -14,9 +14,20 @@ use std::path::Path;
 
 pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v6";
 
-/// IEC 61966-2-1 sRGB encoding for a linear-light component.
+/// IEC 61966-2-1 sRGB encoding that keeps scene highlights above 1.
 pub fn linear_to_srgb(value: f32) -> f32 {
-    let value = value.max(0.0);
+    encode_srgb(value.max(0.0))
+}
+
+/// Display transfer for a normalized component. Clamp before the curve to
+/// preserve signed zero and propagate NaN, unlike the scene-light entry point.
+#[inline]
+pub fn linear_to_srgb_clamped(value: f32) -> f32 {
+    encode_srgb(value.clamp(0.0, 1.0))
+}
+
+#[inline]
+fn encode_srgb(value: f32) -> f32 {
     if value <= 0.003_130_8 {
         12.92 * value
     } else {
@@ -24,9 +35,20 @@ pub fn linear_to_srgb(value: f32) -> f32 {
     }
 }
 
-/// IEC 61966-2-1 sRGB decoding for a display-encoded component.
+/// IEC 61966-2-1 sRGB decoding that keeps extended-range highlights.
 pub fn srgb_to_linear(value: f32) -> f32 {
-    let value = value.max(0.0);
+    decode_srgb(value.max(0.0))
+}
+
+/// Decode a normalized sRGB component with the same input policy as
+/// [`linear_to_srgb_clamped`].
+#[inline]
+pub(crate) fn srgb_to_linear_clamped(value: f32) -> f32 {
+    decode_srgb(value.clamp(0.0, 1.0))
+}
+
+#[inline]
+fn decode_srgb(value: f32) -> f32 {
     if value <= 0.040_45 {
         value / 12.92
     } else {
@@ -73,14 +95,29 @@ const RAW_EXTS: &[&str] = &[
     "kdc", "mrw", "raw", "rwl", "iiq",
 ];
 
+/// Import filters are deliberately narrower than the decoder's raster fallback.
+pub fn photo_extensions() -> impl Iterator<Item = &'static str> {
+    const RASTER_EXTS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "webp"];
+    RASTER_EXTS.iter().chain(RAW_EXTS).copied()
+}
+
+/// Used by directory scans. A matching suffix does not guarantee a valid file.
+pub fn is_supported_photo_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| photo_extensions().any(|known| known.eq_ignore_ascii_case(ext)))
+}
+
+/// Route hint for an unopened photo. Prefer decoded metadata once available.
+pub fn is_raw_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| RAW_EXTS.iter().any(|known| known.eq_ignore_ascii_case(ext)))
+}
+
 /// Stable decoder branch used for source fingerprinting.
 pub fn source_decoder_route(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if RAW_EXTS.contains(&ext.as_str()) {
+    if is_raw_path(path) {
         "libraw"
     } else {
         "raster"
@@ -198,7 +235,7 @@ fn fit_embedded_jpeg_thumbnail(jpg: Vec<u8>, max_dim: u32) -> Result<Vec<u8>> {
 /// RAW: embedded preview first (resized to `max_dim`), full background decode as fallback.
 pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
     let max_dim = max_dim.max(1);
-    if source_decoder_route(path) == "libraw" {
+    if is_raw_path(path) {
         // Isolate fast camera-embedded JPEG extraction from the heavy full-RAW decode gate.
         let slot = acquire_thumb_slot();
         if let Some(jpg) = crate::raw::extract_thumb_jpeg(path) {
@@ -248,7 +285,7 @@ pub fn decode_file_with_meta_unlocked(
     route_hint: &Path,
 ) -> Result<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
     let (exif, exif_focus_distance_m) = read_exif_with_distance(path);
-    if source_decoder_route(route_hint) == "libraw" {
+    if is_raw_path(route_hint) {
         decode_raw_with_meta(path, exif, exif_focus_distance_m)
             .context("RAW decode failed for pinned input")
     } else {

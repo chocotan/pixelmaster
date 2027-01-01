@@ -126,6 +126,24 @@ impl Backing {
         }
         Ok(())
     }
+    /// An incomplete writer may still finish. Once sealed, a failed metadata
+    /// check permanently invalidates the backing even if the length is restored.
+    pub(crate) fn verify_sealed(
+        &self,
+        expected_len: u64,
+        sealed_at: Option<std::time::SystemTime>,
+    ) -> anyhow::Result<()> {
+        self.check()?;
+        anyhow::ensure!(sealed_at.is_some(), "private spool unsealed");
+        let valid = self.file.metadata().is_ok_and(|metadata| {
+            metadata.len() == expected_len && metadata.modified().ok() == sealed_at
+        });
+        if !valid {
+            self.discard();
+            anyhow::bail!("private spool unsealed/changed/short");
+        }
+        Ok(())
+    }
     fn identity_valid(&self) -> bool {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if self.name.check(&self.requested).is_err() { return false; }

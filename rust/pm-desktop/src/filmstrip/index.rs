@@ -103,17 +103,25 @@ impl Sort {
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-fn split_dir_stem_kind(path: &Path) -> Option<(PathBuf, String, u8)> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let kind = match ext.as_str() {
-        "jpg" | "jpeg" => 2u8,
-        "arw" | "cr2" | "cr3" | "nef" | "nrw" | "dng" | "orf" | "raf" | "rw2" | "pef"
-        | "srw" | "x3f" | "erf" | "kdc" | "mrw" | "raw" | "rwl" | "iiq" => 1u8,
-        _ => return None,
+enum CompanionKind {
+    Raw,
+    Jpeg,
+}
+
+fn companion_key(path: &Path, kind: CompanionKind) -> Option<(PathBuf, String)> {
+    let matches = match kind {
+        CompanionKind::Raw => pm_engine::decode::is_raw_path(path),
+        CompanionKind::Jpeg => {
+            let ext = path.extension()?.to_str()?;
+            ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
+        }
     };
+    if !matches {
+        return None;
+    }
     let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
     let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    Some((dir, stem, kind))
+    Some((dir, stem))
 }
 
 /// Map companion `.jpg/.jpeg` paths that share directory + stem with a RAW file in `paths`.
@@ -121,8 +129,8 @@ fn split_dir_stem_kind(path: &Path) -> Option<(PathBuf, String, u8)> {
 pub(super) fn raw_jpeg_companion_map(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<PathBuf>> {
     let mut raws: HashMap<(PathBuf, String), PathBuf> = HashMap::new();
     for p in paths {
-        if let Some((dir, stem, 1)) = split_dir_stem_kind(p) {
-            raws.entry((dir, stem)).or_insert_with(|| p.clone());
+        if let Some(key) = companion_key(p, CompanionKind::Raw) {
+            raws.entry(key).or_insert_with(|| p.clone());
         }
     }
     let mut map: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
@@ -130,8 +138,8 @@ pub(super) fn raw_jpeg_companion_map(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<
         return map;
     }
     for p in paths {
-        if let Some((dir, stem, 2)) = split_dir_stem_kind(p) {
-            if let Some(raw_path) = raws.get(&(dir, stem)) {
+        if let Some(key) = companion_key(p, CompanionKind::Jpeg) {
+            if let Some(raw_path) = raws.get(&key) {
                 map.entry(raw_path.clone()).or_default().push(p.clone());
             }
         }
@@ -213,14 +221,14 @@ impl View {
 
         let mut raw_by_key: HashMap<(PathBuf, String), usize> = HashMap::new();
         for (i, photo) in photos.iter().enumerate() {
-            if let Some((dir, stem, 1)) = split_dir_stem_kind(&photo.path) {
-                raw_by_key.entry((dir, stem)).or_insert(i);
+            if let Some(key) = companion_key(&photo.path, CompanionKind::Raw) {
+                raw_by_key.entry(key).or_insert(i);
             }
         }
         if !raw_by_key.is_empty() {
             for (i, photo) in photos.iter().enumerate() {
-                if let Some((dir, stem, 2)) = split_dir_stem_kind(&photo.path) {
-                    if let Some(&raw_idx) = raw_by_key.get(&(dir, stem)) {
+                if let Some(key) = companion_key(&photo.path, CompanionKind::Jpeg) {
+                    if let Some(&raw_idx) = raw_by_key.get(&key) {
                         self.has_raw_companion[raw_idx] = true;
                         self.hidden_companion[i] = true;
                         self.companion_pair_count += 1;

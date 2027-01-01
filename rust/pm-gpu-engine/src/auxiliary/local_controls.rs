@@ -54,6 +54,17 @@ pub struct PackedMask<'a> {
     /// Unpadded u8 payload length, not the buffer's rounded capacity.
     pub byte_len: u64,
 }
+impl<'a> PackedMask<'a> {
+    /// Bind whole u32 words covering the payload, excluding any spare buffer capacity.
+    pub(crate) fn binding(self) -> wgpu::BindingResource<'a> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: self.buffer,
+            offset: 0,
+            size: wgpu::BufferSize::new(self.byte_len.div_ceil(4) * 4),
+        })
+    }
+}
+
 pub struct UploadedMask {
     pub buffer: wgpu::Buffer,
     pub metadata: MaskMetadata,
@@ -292,11 +303,11 @@ impl LocalControlsPass {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: binding(ai),
+                    resource: ai.binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: binding(custom.unwrap_or(ai)),
+                    resource: custom.unwrap_or(ai).binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -326,14 +337,6 @@ impl LocalControlsPass {
         Ok(())
     }
 }
-fn binding(mask: PackedMask<'_>) -> wgpu::BindingResource<'_> {
-    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-        buffer: mask.buffer,
-        offset: 0,
-        size: wgpu::BufferSize::new(mask.byte_len.div_ceil(4)*4),
-    })
-}
-
 fn validate_mask(device: &wgpu::Device, mask: PackedMask<'_>) -> Result<()> {
     let packed = mask.byte_len.div_ceil(4)*4;
     ensure!(

@@ -37,6 +37,8 @@ impl EditorSnapshot {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryStep {
+    // Earlier compact project writers omitted empty labels.
+    #[serde(default)]
     pub label: String,
     #[serde(with = "serde_snapshot_arc")]
     pub snapshot: Arc<EditorSnapshot>,
@@ -105,6 +107,47 @@ impl PhotoHistory {
     pub fn named_snapshots(&self) -> &[NamedSnapshot] {
         &self.snapshots
     }
+    /// Restore independently decoded records. A damaged cursor must never discard
+    /// valid snapshots or select a different edit as the current photo.
+    pub fn from_persisted(
+        mut steps: Vec<HistoryStep>,
+        cursor: Option<usize>,
+        snapshots: Vec<NamedSnapshot>,
+        current: &EditorSnapshot,
+    ) -> Result<(Self, bool)> {
+        let mut resolved = cursor.unwrap_or(steps.len());
+        let repaired = if steps.is_empty() {
+            resolved = 0;
+            cursor != Some(0)
+        } else if steps.get(resolved).is_some_and(|step| step.snapshot.semantic_eq(current)) {
+            false
+        } else {
+            // The matching step may itself have been isolated. Keep the
+            // surrounding undo/redo records and insert the current edit at
+            // its original position when that position is known.
+            if let Some((index, _)) = steps.iter().enumerate()
+                .filter(|(_, step)| step.snapshot.semantic_eq(current))
+                .min_by_key(|(index, _)| index.abs_diff(resolved))
+            {
+                resolved = index;
+            } else {
+                resolved = resolved.min(steps.len());
+                steps.insert(resolved, HistoryStep {
+                    label: "恢复当前状态".into(),
+                    snapshot: Arc::new(current.clone()),
+                });
+            }
+            true
+        };
+        let mut history = Self {
+            steps: Arc::new(steps),
+            cursor: resolved,
+            snapshots,
+            ..Self::default()
+        };
+        history.validate(current)?;
+        Ok((history, repaired))
+    }
     pub fn save_named_snapshot(&mut self, name: String, snapshot: EditorSnapshot) -> u64 {
         let trimmed = name.trim();
         let label = if trimmed.is_empty() {
@@ -112,7 +155,14 @@ impl PhotoHistory {
         } else {
             trimmed.to_string()
         };
-        let next_id = self.snapshots.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        // A restored ID may already be u64::MAX. Keep zero reserved.
+        let mut next_id = self.snapshots.iter().map(|s| s.id).max().unwrap_or(0);
+        loop {
+            next_id = next_id.wrapping_add(1).max(1);
+            if self.snapshots.iter().all(|s| s.id != next_id) {
+                break;
+            }
+        }
         self.snapshots.push(NamedSnapshot {
             id: next_id,
             name: label,

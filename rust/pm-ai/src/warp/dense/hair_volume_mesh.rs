@@ -398,7 +398,7 @@ impl ContractionEdge {
             let confidence = g.hair_at(u, v).max(g.face_fg_at(u, v));
             Luma([if confidence >= 0.5 { 255 } else { 0 }])
         });
-        let mut distance = crate::inpaint::edt_sq_2d(&mask);
+        let mut distance = crate::geometry::edt_sq_2d(&mask);
         for d in &mut distance {
             *d = d.sqrt();
         }

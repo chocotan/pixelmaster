@@ -44,16 +44,59 @@ pub(super) unsafe fn effective_params(
     document: &mut serde_json::Value,
     adjustments: *const PmAdjustments,
 ) -> anyhow::Result<AdjustParams> {
-    let params = params_from_adjustments(adjustments, typed_params(document)?);
-    crate::render_params::validate_finite_params(&params)?;
-    if !adjustments.is_null() {
-        merge_json(document, serde_json::to_value(params)?);
-    }
-    Ok(params)
+    // The explicit V2 setter commits as soon as the parameters are valid.
+    with_overlay(document, adjustments, |params| Ok(*params))
 }
 
-// Caller guarantees a live, aligned PmAdjustments or NULL.
-pub(super) unsafe fn params_from_adjustments(adjustments: *const PmAdjustments, mut params: AdjustParams) -> AdjustParams {
+unsafe fn with_overlay<T, const A: usize, const H: usize, const F: usize>(
+    document: &mut serde_json::Value,
+    adjustments: *const AdjustmentLayout<A, H, F>,
+    run: impl FnOnce(&AdjustParams) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let params = params_from_adjustments(adjustments, typed_params(document)?);
+    crate::render_params::validate_finite_params(&params)?;
+    // Stage the fallible serialization before rendering or writing a file.
+    // Only merge known fields once the entire operation has succeeded.
+    let overlay = (!adjustments.is_null())
+        .then(|| serde_json::to_value(&params))
+        .transpose()?;
+    let result = run(&params)?;
+    if let Some(overlay) = overlay {
+        merge_json(document, overlay);
+    }
+    Ok(result)
+}
+
+impl EngineBox {
+    /// The caller supplies NULL or a live value of the selected ABI layout.
+    pub(super) unsafe fn with_adjustments<T, const A: usize, const H: usize, const F: usize>(
+        &mut self,
+        adjustments: *const AdjustmentLayout<A, H, F>,
+        run: impl FnOnce(&WgpuBackend, &AdjustParams) -> anyhow::Result<T>,
+    ) -> Option<T> {
+        let backend = &self.engine;
+        match with_overlay(&mut self.parameters, adjustments, |params| run(backend, params)) {
+            Ok(result) => {
+                self.last_error = None;
+                Some(result)
+            }
+            Err(error) => {
+                store_error(self, error);
+                None
+            }
+        }
+    }
+}
+
+// Caller guarantees a live, aligned value of the exact selected layout or NULL.
+pub(super) unsafe fn params_from_adjustments<const A: usize, const H: usize, const F: usize>(
+    adjustments: *const AdjustmentLayout<A, H, F>,
+    mut params: AdjustParams,
+) -> AdjustParams {
+    const {
+        assert!(A == 1320 && H == 2640 && F == 110
+            || A == LOCAL_ADJUSTMENT_BANK_LEN && H == LOCAL_HSL_BANK_LEN && F == LOCAL_CURVE_ACTIVE_LEN);
+    }
     if adjustments.is_null() {
         return params;
     }
@@ -94,9 +137,13 @@ pub(super) unsafe fn params_from_adjustments(adjustments: *const PmAdjustments, 
     params.lt_dehaze = adj.lt_dehaze;
     params.lt_vibrance = adj.lt_vibrance;
     params.lt_saturation = adj.lt_saturation;
-    params.lt_adjustment_bank = adj.lt_adjustment_bank;
-    params.lt_hsl_bank = adj.lt_hsl_bank;
-    params.lt_curve_active = adj.lt_curve_active;
+    crate::render_types::overlay_local_values(
+        &mut params.lt_adjustment_bank,
+        &adj.lt_adjustment_bank,
+        A / F,
+    );
+    params.lt_hsl_bank[..H].copy_from_slice(&adj.lt_hsl_bank);
+    params.lt_curve_active[..F].copy_from_slice(&adj.lt_curve_active);
     params.skin_smooth = adj.skin_smooth;
     params.blemish = adj.blemish;
     params.keep_texture = adj.keep_texture;

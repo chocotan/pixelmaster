@@ -525,6 +525,9 @@ pub struct GpuBudgetSnapshot {
 }
 
 impl GpuBudgetSnapshot {
+    /// Sum the six ledger charges. Active workspace already includes pm-ai
+    /// buffers and staging. Pending physical commitments are tracked separately.
+    #[inline]
     pub const fn total_ledger_bytes(&self) -> u64 {
         self.wgpu_working_set_bytes
             .saturating_add(self.wgpu_idle_pool_bytes)

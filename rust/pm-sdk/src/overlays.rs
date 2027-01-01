@@ -175,14 +175,13 @@ pub(crate) fn apply_frame_overlays_with_optical_mode(
     if fw == 0 || fh == 0 || rgba.len() < fw * fh * 4 {
         return Ok(());
     }
-    let selection = if params.active_face >= 0.0 {
-        let face_id = params.active_face.round() as i32;
-        match analysis.slot_faces().iter().position(|&face| face == face_id) {
-            Some(slot) => SlotSelection::Selected(slot),
-            None => SlotSelection::Unmapped,
-        }
-    } else {
-        SlotSelection::All
+    use pm_render_contract::semantics::ActiveFace;
+    let selection = match ActiveFace::try_from(params.active_face).map_err(anyhow::Error::msg)? {
+        ActiveFace::All => SlotSelection::All,
+        ActiveFace::Index(id) => analysis.slot_faces().iter()
+            .take(bank.slots())
+            .position(|&face| face == id as i32)
+            .map_or(SlotSelection::Unmapped, SlotSelection::Selected),
     };
     if selection == SlotSelection::Unmapped {
         return Ok(());

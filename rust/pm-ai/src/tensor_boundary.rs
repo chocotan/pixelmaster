@@ -8,6 +8,24 @@ use pm_render_contract::{
     TensorBundleDescriptor, TensorDirection, TensorModel, TensorSlotDescriptor, TENSOR_ALIGNMENT,
 };
 
+/// Only landmark consumers support legacy positional outputs. A named
+/// output with an incompatible type is an error, never a reason to retry.
+pub(crate) fn landmark_f32_output(
+    outputs: &ort::session::SessionOutputs<'_>,
+    name: &str,
+    fallback_idx: usize,
+) -> Result<Vec<f32>> {
+    let value = outputs
+        .get(name)
+        .map(|value| value.view())
+        .or_else(|| outputs.values().nth(fallback_idx))
+        .with_context(|| format!("missing output {name} (#{fallback_idx})"))?;
+    let (_, data) = value
+        .try_extract_tensor::<f32>()
+        .map_err(|error| anyhow::anyhow!("landmark output {name} expected f32: {error:?}"))?;
+    Ok(data.to_vec())
+}
+
 pub trait PreparedModelExecutor {
     fn model(&self) -> TensorModel;
 

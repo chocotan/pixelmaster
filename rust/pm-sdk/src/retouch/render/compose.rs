@@ -115,7 +115,7 @@ impl Session {
                 && out.rgba.len() <= L2_COMPOSED_CACHE_MAX_BYTES
             {
                 let sub_key = compose_sub_key(sub);
-                let keep_tex_q = (keep_texture.clamp(0.0, 1.0) * 1000.0).round() as u32;
+                let keep_tex_q = crate::retouch::keys::keep_texture_key(keep_texture);
                 let rt = &mut self.retouch;
                 let cache = match contain_region_idx {
                     Some(idx) => &mut rt.region_caches[idx],

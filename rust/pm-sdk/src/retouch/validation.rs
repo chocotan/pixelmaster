@@ -2,14 +2,7 @@
 use super::*;
 
 pub(crate) fn validate_strengths(p: &AdjustParams) -> Result<()> {
-    if let Some(v) = p.retouch_clothes_v2 {
-        anyhow::ensure!(v.iter().all(|x| x.is_finite() && (0.0..=100.0).contains(x)),
-            "retouchClothesV2 percentages must be finite in [0,100]");
-        anyhow::ensure!([p.retouch_clothes_coarse, p.retouch_clothes_detail,
-            p.retouch_clothes_top_coarse, p.retouch_clothes_top_detail,
-            p.retouch_clothes_bottom_coarse, p.retouch_clothes_bottom_detail] == [0.0; 6],
-            "retouchClothesV2 cannot be mixed with legacy clothing controls");
-    }
+    p.validate_clothes()?;
     for value in [
         p.dark_circle,
         p.retouch_textured_smooth,
@@ -55,8 +48,6 @@ pub(crate) fn validate_strengths(p: &AdjustParams) -> Result<()> {
         p.retouch_hair_part,
         p.retouch_hair_strand,
         p.retouch_hair_color_unify.abs(),
-        p.retouch_clothes_detail,
-        p.retouch_clothes_coarse,
         p.retouch_hand_veins,
         p.retouch_hand_neutral,
         p.retouch_nasal_wrinkles,
@@ -69,10 +60,6 @@ pub(crate) fn validate_strengths(p: &AdjustParams) -> Result<()> {
         p.retouch_eyelid_tape_left,
         p.retouch_eyelid_tape_right,
         p.retouch_beard_protect,
-        p.retouch_clothes_top_coarse,
-        p.retouch_clothes_top_detail,
-        p.retouch_clothes_bottom_coarse,
-        p.retouch_clothes_bottom_detail,
         p.retouch_foot_veins,
         p.retouch_stretch_marks,
         p.retouch_teeth_repair,

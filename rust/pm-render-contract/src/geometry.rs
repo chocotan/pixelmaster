@@ -2,6 +2,8 @@
 
 mod face_surgery;
 pub use face_surgery::{FaceSurgeryMesh, FaceSurgeryPlan};
+mod subject_regions;
+pub use subject_regions::{SubjectRegions, SubjectSampling};
 mod gingiva;
 pub use gingiva::{GingivaFace, GingivaPlan, OralMask, UpperLipField};
 

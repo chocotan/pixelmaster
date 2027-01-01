@@ -10,6 +10,9 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 
+use crate::color_math::mat3_mul_vec_f32;
+use crate::decode::{linear_to_srgb_clamped, srgb_to_linear_clamped};
+
 /// Minimum and maximum supported 3D cube edge lengths (`2^3..=65^3`).
 pub const MIN_LUT_SIZE: u32 = 2;
 pub const MAX_LUT_SIZE: u32 = 65;
@@ -128,35 +131,6 @@ const SRGB_TO_AWG3: [[f32; 3]; 3] = [
     [0.0368199, 0.7930370, 0.1701431],
     [0.0173697, 0.1487892, 0.8338411],
 ];
-
-#[inline]
-fn mul3(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
-}
-
-#[inline]
-fn srgb_decode_ch(v: f32) -> f32 {
-    let x = v.clamp(0.0, 1.0);
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-#[inline]
-fn srgb_encode_ch(v: f32) -> f32 {
-    let x = v.clamp(0.0, 1.0);
-    if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    }
-}
 
 /// ISO 22028-2 ROMM RGB / ProPhoto RGB gamma-1.8 transfer encoding.
 #[inline]
@@ -804,33 +778,15 @@ impl CubeLut3D {
     /// Evaluate this 3D LUT on display-encoded sRGB `[0, 1]^3` in the requested `LutInputColorSpace`,
     /// returning display-encoded sRGB `[0, 1]^3` matching `s7_color_finish.wgsl::apply_global_lut` 1:1.
     pub fn apply_srgb(&self, srgb_in: [f32; 3], space: LutInputColorSpace) -> [f32; 3] {
-        let srgb = [
-            srgb_in[0].clamp(0.0, 1.0),
-            srgb_in[1].clamp(0.0, 1.0),
-            srgb_in[2].clamp(0.0, 1.0),
-        ];
         match space {
-            LutInputColorSpace::Srgb => self.sample_tetrahedral(srgb),
+            LutInputColorSpace::Srgb => self.sample_tetrahedral(srgb_in.map(|v| v.clamp(0.0, 1.0))),
             LutInputColorSpace::Linear => {
-                let lin = [
-                    srgb_decode_ch(srgb[0]),
-                    srgb_decode_ch(srgb[1]),
-                    srgb_decode_ch(srgb[2]),
-                ];
-                let out_lin = self.sample_tetrahedral(lin);
-                [
-                    srgb_encode_ch(out_lin[0]),
-                    srgb_encode_ch(out_lin[1]),
-                    srgb_encode_ch(out_lin[2]),
-                ]
+                let lin = srgb_in.map(srgb_to_linear_clamped);
+                self.sample_tetrahedral(lin).map(linear_to_srgb_clamped)
             }
             LutInputColorSpace::ProPhotoRgb => {
-                let lin = [
-                    srgb_decode_ch(srgb[0]),
-                    srgb_decode_ch(srgb[1]),
-                    srgb_decode_ch(srgb[2]),
-                ];
-                let pp_lin = mul3(&SRGB_TO_PROPHOTO, lin);
+                let lin = srgb_in.map(srgb_to_linear_clamped);
+                let pp_lin = mat3_mul_vec_f32(&SRGB_TO_PROPHOTO, lin);
                 let pp_enc = [
                     prophoto_encode_ch(pp_lin[0].max(0.0)),
                     prophoto_encode_ch(pp_lin[1].max(0.0)),
@@ -842,20 +798,13 @@ impl CubeLut3D {
                     prophoto_decode_ch(lut_out[1]),
                     prophoto_decode_ch(lut_out[2]),
                 ];
-                let srgb_lin_out = fit_linear_srgb_gamut_cpu(mul3(&PROPHOTO_TO_SRGB, pp_lin_out));
-                [
-                    srgb_encode_ch(srgb_lin_out[0]),
-                    srgb_encode_ch(srgb_lin_out[1]),
-                    srgb_encode_ch(srgb_lin_out[2]),
-                ]
+                let srgb_lin_out =
+                    fit_linear_srgb_gamut_cpu(mat3_mul_vec_f32(&PROPHOTO_TO_SRGB, pp_lin_out));
+                srgb_lin_out.map(linear_to_srgb_clamped)
             }
             LutInputColorSpace::SLog3 => {
-                let lin = [
-                    srgb_decode_ch(srgb[0]),
-                    srgb_decode_ch(srgb[1]),
-                    srgb_decode_ch(srgb[2]),
-                ];
-                let sg_lin = mul3(&SRGB_TO_SGAMUT3CINE, lin);
+                let lin = srgb_in.map(srgb_to_linear_clamped);
+                let sg_lin = mat3_mul_vec_f32(&SRGB_TO_SGAMUT3CINE, lin);
                 let log_in = [
                     slog3_encode_ch(sg_lin[0].max(0.0)),
                     slog3_encode_ch(sg_lin[1].max(0.0)),
@@ -864,12 +813,8 @@ impl CubeLut3D {
                 self.sample_tetrahedral(log_in)
             }
             LutInputColorSpace::ArriLogC3 => {
-                let lin = [
-                    srgb_decode_ch(srgb[0]),
-                    srgb_decode_ch(srgb[1]),
-                    srgb_decode_ch(srgb[2]),
-                ];
-                let awg_lin = mul3(&SRGB_TO_AWG3, lin);
+                let lin = srgb_in.map(srgb_to_linear_clamped);
+                let awg_lin = mat3_mul_vec_f32(&SRGB_TO_AWG3, lin);
                 let log_in = [
                     logc3_encode_ch(awg_lin[0].max(0.0)),
                     logc3_encode_ch(awg_lin[1].max(0.0)),
@@ -1094,7 +1039,12 @@ fn parse_triple<'a>(
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+
+mod cache;
+use cache::LoadedLut;
+pub use cache::{active_global_lut_id, global_lut_digest, local_lut_digest};
+#[cfg(feature = "wgpu-backend")]
+pub(crate) use cache::resolve_local_lut;
 
 /// Sentinel `global_lut_id` indicating a user-imported custom `.cube` file path.
 pub const CUSTOM_GLOBAL_LUT_ID: u32 = 1000;
@@ -1139,7 +1089,7 @@ pub struct FilmLutCatalog {
     edge: u32,
     bundle_path: PathBuf,
     decoded_uncompressed: OnceLock<Vec<u8>>,
-    lut_cache: Mutex<HashMap<u32, Arc<CubeLut3D>>>,
+    lut_cache: Mutex<HashMap<u32, LoadedLut>>,
 }
 
 impl FilmLutCatalog {
@@ -1236,9 +1186,13 @@ impl FilmLutCatalog {
 
     /// Decode and cache a single `33^3` physical film 3D LUT by its catalog ID (`1..=31`).
     pub fn load_by_id(&self, id: u32) -> Result<Arc<CubeLut3D>> {
+        Ok(self.loaded(id)?.table)
+    }
+
+    fn loaded(&self, id: u32) -> Result<LoadedLut> {
         if let Ok(guard) = self.lut_cache.lock() {
             if let Some(hit) = guard.get(&id) {
-                return Ok(Arc::clone(hit));
+                return Ok(hit.clone());
             }
         }
         let meta = self
@@ -1274,7 +1228,7 @@ impl FilmLutCatalog {
             data.push([rgb[0], rgb[1], rgb[2], 1.0]);
         }
 
-        let lut = Arc::new(CubeLut3D {
+        let lut = LoadedLut::new(CubeLut3D {
             title: meta.name_en.clone(),
             size: self.edge,
             domain_min: [0.0; 3],
@@ -1282,7 +1236,7 @@ impl FilmLutCatalog {
             data,
         });
         if let Ok(mut guard) = self.lut_cache.lock() {
-            guard.insert(id, Arc::clone(&lut));
+            guard.insert(id, lut.clone());
         }
         Ok(lut)
     }
@@ -1290,17 +1244,7 @@ impl FilmLutCatalog {
 
 /// Process-wide lazily loaded physical film LUT catalog (`assets/luts/`).
 pub fn global_film_catalog() -> Result<Arc<FilmLutCatalog>> {
-    static CATALOG: OnceLock<Result<Arc<FilmLutCatalog>, String>> = OnceLock::new();
-    match CATALOG.get_or_init(|| {
-        let dir = FilmLutCatalog::discover_dir()
-            .ok_or_else(|| "assets/luts/film_luts_v1.pmlut not found".to_owned())?;
-        FilmLutCatalog::load_from_dir(&dir)
-            .map(Arc::new)
-            .map_err(|e| format!("{e:#}"))
-    }) {
-        Ok(cat) => Ok(Arc::clone(cat)),
-        Err(msg) => bail!("{msg}"),
-    }
+    cache::film_catalog()
 }
 
 /// Load a built-in physical spectral film LUT (`1..=31`).
@@ -1308,37 +1252,9 @@ pub fn load_film_lut_by_id(id: u32) -> Result<Arc<CubeLut3D>> {
     global_film_catalog()?.load_by_id(id)
 }
 
-#[derive(Hash, PartialEq, Eq)]
-struct CustomCubeKey {
-    path: PathBuf,
-    len: u64,
-    mtime: Option<SystemTime>,
-}
-
 /// Load and cache a user-imported `.cube` or HaldCLUT `.png` file from disk, invalidating automatically if modified.
 pub fn load_custom_cube_cached(path: &Path) -> Result<Arc<CubeLut3D>> {
-    static CACHE: OnceLock<Mutex<HashMap<CustomCubeKey, Arc<CubeLut3D>>>> = OnceLock::new();
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("stat custom 3D LUT {}", path.display()))?;
-    let key = CustomCubeKey {
-        path: path.to_path_buf(),
-        len: meta.len(),
-        mtime: meta.modified().ok(),
-    };
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
-            return Ok(Arc::clone(hit));
-        }
-    }
-    let parsed = Arc::new(CubeLut3D::from_file(path)?);
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 16 {
-            guard.clear();
-        }
-        guard.insert(key, Arc::clone(&parsed));
-    }
-    Ok(parsed)
+    Ok(cache::custom_lut(path)?.table)
 }
 
 /// Resolve the active global 3D LUT from `(global_lut_id, optional custom path)`.
@@ -1346,14 +1262,5 @@ pub fn resolve_global_lut(
     global_lut_id: u32,
     custom_path: Option<&Path>,
 ) -> Result<Option<Arc<CubeLut3D>>> {
-    if global_lut_id == 0 {
-        return Ok(None);
-    }
-    if global_lut_id == CUSTOM_GLOBAL_LUT_ID {
-        let Some(path) = custom_path else {
-            return Ok(None);
-        };
-        return load_custom_cube_cached(path).map(Some);
-    }
-    load_film_lut_by_id(global_lut_id).map(Some)
+    Ok(cache::global_lut(global_lut_id, custom_path)?.map(|lut| lut.table))
 }

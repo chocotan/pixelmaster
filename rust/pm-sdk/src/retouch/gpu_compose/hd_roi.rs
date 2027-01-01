@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use pm_render_contract::gpu_abi::retouch_constants as blend;
 use rayon::prelude::*;
 
 use crate::retouch::dsp;
@@ -104,9 +105,7 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
         && batch.deltas.len() > 1;
     has_relevant.then_some(HighResRoiDetail {
         stage_id,
-        source: HighResRoiSource::Gpu512(batch, cache.features.as_ref().filter(|c| {
-            c.is_makeup_protect_enabled() && crate::retouch::registry::is_makeup_protected_stage(idx)
-        })),
+        source: HighResRoiSource::Gpu512(batch, cache.features.as_ref()),
         degree: deg,
         mask_div_080: !matches!(
             stage_id,
@@ -275,7 +274,7 @@ pub(super) fn sample_hd_roi_masked(
         return [0.0; 3];
     }
     let alpha = if mask_div_080 {
-        (m / 0.80).clamp(0.0, 1.0)
+        (m / blend::MASK_ALPHA_NORM).clamp(0.0, 1.0)
     } else {
         m.clamp(0.0, 1.0)
     };
@@ -291,8 +290,8 @@ pub(super) fn sample_hd_roi_masked(
 fn feather_uv(u: f32, v: f32) -> f32 {
     let du = u.min(1.0 - u);
     let dv = v.min(1.0 - v);
-    let tx = (du / 0.12).clamp(0.0, 1.0);
-    let ty = (dv / 0.12).clamp(0.0, 1.0);
+    let tx = (du / blend::ROI_FEATHER_FRACTION).clamp(0.0, 1.0);
+    let ty = (dv / blend::ROI_FEATHER_FRACTION).clamp(0.0, 1.0);
     (tx * tx * (3.0 - 2.0 * tx)) * (ty * ty * (3.0 - 2.0 * ty))
 }
 
@@ -317,7 +316,7 @@ fn bake_multihead_hd_delta(
     let f_val = sub.blemish_spot.clamp(0.0, 1.0);
     let mut baked = vec![0.0f32; n * 3];
     for p in 0..n {
-        let mask_gate = dsp::smoothstep(0.04, 0.45, mask[p]);
+        let mask_gate = dsp::smoothstep(blend::BLEMISH_MASK_START, blend::BLEMISH_MASK_END, mask[p]);
         if mask_gate <= 0.0 {
             continue;
         }
@@ -366,7 +365,7 @@ fn build_feathered_overlap_mask(
                 let alpha = if support_only {
                     1.0
                 } else if mask_div_080 {
-                    (m / 0.80).clamp(0.0, 1.0)
+                    (m / blend::MASK_ALPHA_NORM).clamp(0.0, 1.0)
                 } else {
                     m.clamp(0.0, 1.0)
                 };
@@ -414,8 +413,8 @@ pub(in crate::retouch) fn prepare_hd_rois(
     }
     let mut out = Vec::new();
     for hd in details {
-        let (batch, makeup) = match hd.source {
-            HighResRoiSource::Gpu512(batch, makeup) => (batch, makeup),
+        let (batch, context) = match hd.source {
+            HighResRoiSource::Gpu512(batch, context) => (batch, context),
             HighResRoiSource::CwV6 { data, canonical } => {
                 let full = data.full_extent();
                 let sx = full[0] as f64 / canonical[0].max(1) as f64;
@@ -487,6 +486,10 @@ pub(in crate::retouch) fn prepare_hd_rois(
                 continue;
             }
         };
+        let makeup = context.filter(|ctx| {
+            ctx.is_makeup_protect_enabled()
+                && crate::retouch::registry::is_makeup_protected_stage(hd.stage_id.index())
+        });
         for (roi_idx, (entry, &rect)) in batch
             .deltas
             .iter()
@@ -512,6 +515,9 @@ pub(in crate::retouch) fn prepare_hd_rois(
             let edge = entry.edge;
             let (delta, mask, degree, div080): (Arc<[f32]>, Arc<[f32]>, f32, bool) =
                 if hd.stage_id == StageId::FaceBlemish {
+                    // Both sides of the HD residual use the same effective strength
+                    // as the canonical GPU patch, regardless of makeup protection.
+                    let degree = hd.degree * entry.role_scale(context, hd.stage_id);
                     if let Some(mm) = entry.multihead_masks_512.as_deref() {
                         let baked = bake_multihead_hd_delta(
                             entry.delta_512.as_ref(),
@@ -519,7 +525,7 @@ pub(in crate::retouch) fn prepare_hd_rois(
                             entry.mask_512.as_ref(),
                             entry.high_freq_512.as_deref(),
                             edge,
-                            hd.degree,
+                            degree,
                             hd.sub,
                         );
                         (
@@ -532,7 +538,7 @@ pub(in crate::retouch) fn prepare_hd_rois(
                         (
                             Arc::clone(&entry.delta_512),
                             Arc::clone(&entry.mask_512),
-                            hd.degree,
+                            degree,
                             hd.mask_div_080,
                         )
                     }
@@ -617,7 +623,7 @@ pub(in crate::retouch) fn prepare_hd_rois(
                         if *m <= 0. { continue; }
                         let cx = rl as f64 + (x as f64 + 0.5) * rw as f64 / edge as f64 - 0.5;
                         let protection = (ctx.makeup_protection(cx, cy) * 255.).round();
-                        let alpha = if div080 { (*m / 0.8).clamp(0., 1.) } else { *m };
+                        let alpha = if div080 { (*m / blend::MASK_ALPHA_NORM).clamp(0., 1.) } else { *m };
                         *m = if protection >= 255. { 0. } else { alpha * (1. - protection / 256.) };
                     }
                 });

@@ -30,7 +30,7 @@ impl Context {
             Some(S::FaceBlemish) => Self::derive_from_slice(
                 &self.blemish_visible_heads,
                 &self.heads,
-                Sem::FaceSkin as usize,
+                Sem::FaceSkin,
                 MaskMode::BlemishVisibleEyeSafe,
             ),
             Some(S::EyeDarkCircles | S::EyeBag) => self.undereye_rois(),
@@ -45,13 +45,13 @@ impl Context {
             Some(S::FaceSkinUnify | S::Plump) => Self::derive_from_slice(
                 &self.plump_heads,
                 &self.heads,
-                Sem::FaceSkin as usize,
+                Sem::FaceSkin,
                 MaskMode::FaceSkinNoMakeupProtect,
             ),
             Some(S::MakeupRemoval) => Self::derive_from_slice(
                 &self.makeup_removal_heads,
                 &self.heads,
-                Sem::AllFace as usize,
+                Sem::AllFace,
                 MaskMode::MakeupRemoval,
             ),
             Some(
@@ -67,19 +67,19 @@ impl Context {
             Some(S::GlassesGlare) => Self::derive_from_slice(
                 &self.eye_face_heads,
                 &self.heads,
-                Sem::AllFace as usize,
+                Sem::AllFace,
                 MaskMode::Standard,
             ),
             Some(S::EyelidTape) => Self::derive_from_slice(
                 &self.sypt_heads,
                 &self.heads,
-                Sem::FaceSkin as usize,
+                Sem::FaceSkin,
                 MaskMode::UpperEyelidOnly,
             ),
             Some(S::FaceMole) => Self::derive_from_slice(
                 &self.quzhi_heads,
                 &self.heads,
-                Sem::FaceSkin as usize,
+                Sem::FaceSkin,
                 MaskMode::StrictMole,
             ),
             Some(S::LipWrinkles) => self.mouth_rois(),
@@ -87,7 +87,7 @@ impl Context {
             Some(S::TeethEdge) => Self::derive_from_slice(
                 &self.teeth_heads,
                 self.mouth_teeth_rois(),
-                Sem::Teeth as usize,
+                Sem::Teeth,
                 MaskMode::TeethDilated(10),
             ),
             Some(S::NeckWrinkles) => self.neck_rois(),
@@ -99,7 +99,7 @@ impl Context {
             Some(S::BodyBlemish) => Self::derive_from_slice(
                 &self.body_blemish_skin,
                 self.body_blemish_rois(),
-                Sem::BodySkin as usize,
+                Sem::BodySkin,
                 MaskMode::BodyBlemish,
             ),
             Some(S::BodyBlemishDeep) => self.body_blemish_rois(),
@@ -108,7 +108,7 @@ impl Context {
             Some(S::TattooRemove) => Self::derive_from_slice(
                 &self.tattoo_bodies,
                 self.body_medium_tile_rois(),
-                Sem::BodySkin as usize,
+                Sem::BodySkin,
                 MaskMode::BodySkinFillInkHoles,
             ),
             Some(S::ArmpitFold) => self.upper_body_rois(),
@@ -130,13 +130,13 @@ impl Context {
     fn derive_from_slice<'a>(
         cell: &'a OnceLock<Vec<Roi>>,
         base: &[Roi],
-        semantic: usize,
+        semantic: LocalToneSemantic,
         mode: MaskMode,
     ) -> &'a [Roi] {
         cell.get_or_init(|| {
             base.iter()
                 .map(|r| Roi {
-                    semantic,
+                    semantic: semantic.as_usize(),
                     mode,
                     ..*r
                 })

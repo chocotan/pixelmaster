@@ -1,16 +1,7 @@
 use anyhow::Result;
-use pm_ai::body_parser::LocalToneSemantic;
-use pm_render_contract::semantics::{Bank, PERSON_SLOTS};
 use pm_ai::pose::PoseInstance;
 
 use crate::retouch::features::Context;
-
-const BOUND_SCAN_CLASSES: [LocalToneSemantic; 4] = [
-    LocalToneSemantic::Clothes,
-    LocalToneSemantic::FaceSkin,
-    LocalToneSemantic::BodySkin,
-    LocalToneSemantic::Hair,
-];
 
 /// Clamp a desired square `(cx, cy, side)` strictly inside `[0, w] x [0, h]` without aspect distortion.
 #[inline]
@@ -28,61 +19,6 @@ pub(in crate::retouch::features) fn clamp_square_to_source(
 }
 
 impl Context {
-    pub(in crate::retouch::features) fn project_raw_bound(
-        &self,
-        slot: usize,
-        cls_idx: usize,
-        exp: f64,
-    ) -> Option<[u32; 4]> {
-        let [l, t, r, b] = self.raw_bounds[slot][cls_idx];
-        if r <= l || b <= t {
-            return None;
-        }
-        let a = &self.analysis;
-        let (w, h) = (a.proxy_width as f64, a.proxy_height as f64);
-        self.project(
-            [
-                l as f64 * a.source_width as f64 / w,
-                t as f64 * a.source_height as f64 / h,
-                r as f64 * a.source_width as f64 / w,
-                b as f64 * a.source_height as f64 / h,
-            ],
-            exp,
-        )
-    }
-
-    pub(in crate::retouch::features) fn scan_semantic_bounds(
-        bank: Bank<'_>, w: usize, h: usize,
-    ) -> [[[usize; 4]; 4]; PERSON_SLOTS] {
-        let mut bounds = [[[w, h, 0, 0]; 4]; PERSON_SLOTS];
-        for slot in 0..bank.slots() {
-            let [l, t, r, b] = bank.rect(slot);
-            for y in t..b {
-                for x in l..r {
-                    let pixel = bank.slot(y * w + x, slot);
-                    for (ci, &sem) in BOUND_SCAN_CLASSES.iter().enumerate() {
-                        if pixel[sem as usize] > 12 {
-                            let b = &mut bounds[slot][ci];
-                            if x < b[0] {
-                                b[0] = x;
-                            }
-                            if y < b[1] {
-                                b[1] = y;
-                            }
-                            if x + 1 > b[2] {
-                                b[2] = x + 1;
-                            }
-                            if y + 1 > b[3] {
-                                b[3] = y + 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        bounds
-    }
-
     pub(in crate::retouch::features) fn project(
         &self,
         source: [f64; 4],
