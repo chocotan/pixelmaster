@@ -20,6 +20,9 @@ impl SessionDiagnostics {
             lock_wait_ms: self.lock_wait_ms,
             ..Default::default()
         };
+        // A complete frame hit bypasses the stage executor. Its provider list
+        // and fallback count must not describe an earlier render or failure.
+        self.contract = ExecutionContract::default();
         self.stages.clear();
     }
 }

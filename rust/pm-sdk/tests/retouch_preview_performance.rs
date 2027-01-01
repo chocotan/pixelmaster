@@ -58,6 +58,12 @@ fn large_source_previews_reuse_small_endpoints_across_sliders_and_comparison() -
             "Retouch/FaceNeutralGrayFlat"
         ]
     );
+    let repeat = session.render_preview(&recipe, options)?;
+    assert_eq!(repeat.rgba, first.rgba);
+    assert!(
+        executions(&session).is_empty(),
+        "a cached preview must not report the previous frame's model executions"
+    );
     let start = Instant::now();
     let mut timings = Vec::new();
     for i in 0..8 {
