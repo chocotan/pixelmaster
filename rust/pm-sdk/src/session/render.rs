@@ -9,7 +9,8 @@ mod request;
 mod timings;
 mod viewport;
 
-pub(crate) use preview::portrait_uses_analysis;
+#[cfg(feature = "wgpu-backend")]
+use super::RecipeAnalysis;
 
 impl Session {
     // Raster fragments inherit their request's intent, including NativeExport and SDR tiles.
@@ -64,7 +65,6 @@ impl Session {
         if manual || recipe.params.hdr_enabled || recipe.params.ai_denoise_amount>0.
             || recipe.params.portrait_blur.abs() > 0.001
             || recipe.params.long_legs.abs() > 0.001
-            || !recipe.makeup_face_overrides.is_empty() || overlays::has_active_overlays(&recipe.params)
         {
             return Ok(false);
         }
@@ -72,12 +72,12 @@ impl Session {
             &recipe.params,
             self.config.retouch_models_dir.as_deref(),
         );
+        let analysis = RecipeAnalysis::inspect(recipe);
+        if analysis.overlays || !self.display_analysis_ready(&analysis, &recipe.params, retouch_on) {
+            return Ok(false);
+        }
         if retouch_on {
-            if region.is_some()
-                || !self.analysis_satisfies(
-                    super::analysis::BodyShapingDemand::from_params(&recipe.params).required_scope(),
-                )
-            {
+            if region.is_some() {
                 return Ok(false);
             }
             let native = retouch::native_params(
@@ -95,20 +95,8 @@ impl Session {
             }
             return self.try_render_beauty_l3_display(recipe, target, interactive);
         }
-        // A cold Color Match session has to let the worker prepare the skin
-        // bank first. Never bind the analytic fallback for just one UI frame.
-        if recipe.color_match_uses_skin_masks() && self.config.models_dir.is_some()
-            && self.doc.analysis.is_none()
-        {
-            return Ok(false);
-        }
-        let use_portrait_target = portrait_uses_analysis(&recipe.params);
-        if use_portrait_target
-            && (self.doc.decoded.is_none()
-                || !self.analysis_satisfies(
-                    super::analysis::BodyShapingDemand::from_params(&recipe.params).required_scope(),
-                ))
-        {
+        let use_portrait_target = analysis.portrait_target();
+        if use_portrait_target && self.doc.decoded.is_none() {
             return Ok(false);
         }
         let _trace = pm_ai::portrait_trace::enter(pm_ai::portrait_trace::start(self.doc.source_sha256));
@@ -176,9 +164,13 @@ impl Session {
         let p = &recipe.params;
         retouch::validate_feature_geometry(p)?;
         if self.owns_renderer || self.tools.is_active() || p.hdr_enabled || p.ai_denoise_amount > 0.
-            || !recipe.makeup_face_overrides.is_empty() || overlays::has_active_overlays(p) || self.sync.raw_owned.has_source()
-            || (self.doc.analysis.is_none() && (p.eyelight_params()?.active() || portrait_uses_analysis(p)))
+            || self.sync.raw_owned.has_source()
         { return Ok(false); }
+        let analysis = RecipeAnalysis::inspect(recipe);
+        let retouch_on = retouch::enabled_with_dir(p, self.config.retouch_models_dir.as_deref());
+        if analysis.overlays || !self.display_analysis_ready(&analysis, p, retouch_on) {
+            return Ok(false);
+        }
         let (w, h) = (target.width(), target.height());
         pm_render_contract::RenderExtent::preview(w, h)?;
         if region.width < w || region.height < h || target.format() != wgpu::TextureFormat::Rgba8Unorm
@@ -191,7 +183,7 @@ impl Session {
         let _lease = self.cancel.enter(None)?;
         // A pure view transform consumes an existing exact material, never starts
         // portrait analysis or rebuilds the recipe graph on the window thread.
-        let params = if retouch::enabled_with_dir(p, self.config.retouch_models_dir.as_deref()) {
+        let params = if retouch_on {
             let Some(params) = self.sync.last_params else { return Ok(false) };
             let Some(path) = self.doc.path.as_deref() else { return Ok(false) };
             if Some(source_stamp(path)?) != self.doc.source_stamp
@@ -291,6 +283,27 @@ impl Session {
         interactive: bool,
         skip_histogram: bool,
     ) -> Result<RenderedFrame> {
+        self.render_preview_request(recipe, options, interactive, skip_histogram, None)
+    }
+
+    pub(in crate::session) fn render_delivery_preview(
+        &mut self,
+        recipe: &Recipe,
+        target: pm_render_contract::RenderExtent,
+    ) -> Result<RenderedFrame> {
+        let edge = target.width.max(target.height);
+        let options = PreviewOptions { max_width: edge, max_height: edge, neutral_compare: false };
+        self.render_preview_request(recipe, options, false, false, Some(target))
+    }
+
+    fn render_preview_request(
+        &mut self,
+        recipe: &Recipe,
+        options: PreviewOptions,
+        interactive: bool,
+        skip_histogram: bool,
+        target: Option<pm_render_contract::RenderExtent>,
+    ) -> Result<RenderedFrame> {
         let _perf_scope = pm_ai::perf_trace::enter(self.trace_id());
         let _foreground = self.warmup.enter_with_gpu(self.cache_hub.gpu_coordinator());
         let _lease = self.cancel.enter(None)?;
@@ -299,8 +312,8 @@ impl Session {
         self.diagnostics.begin_render();
         let context = RenderContext {
             kind: RenderKind::Preview,
-            requested_width: options.max_width,
-            requested_height: options.max_height,
+            requested_width: target.map_or(options.max_width, |t| t.width),
+            requested_height: target.map_or(options.max_height, |t| t.height),
             interactive,
             neutral: options.neutral_compare,
             retouch_active: !options.neutral_compare
@@ -310,11 +323,9 @@ impl Session {
                 ),
         };
         let retouch_active = context.retouch_active;
-        let out = self.execute_render_request(
-            recipe,
-            context,
-            preview::PreviewCommand::new(options, interactive, skip_histogram, started),
-        );
+        let mut command = preview::PreviewCommand::new(options, interactive, skip_histogram, started);
+        command.output_extent = target;
+        let out = self.execute_render_request(recipe, context, command);
         if pm_ai::perf_trace::enabled() {
             let total_ms = started.elapsed().as_secs_f64() * 1000.0;
             let gpu_ms = out.as_ref().map_or(0.0, |r| r.gpu_ms);

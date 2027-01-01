@@ -21,7 +21,7 @@ pub use analysis::{
     compute_warp_grid_for_analysis, compute_warp_grid_for_analysis_with_support,
     PreparedAnalysisJob, PreparedAnalysisOutcome,
 };
-pub(crate) use render::portrait_uses_analysis;
+pub(crate) use analysis::RecipeAnalysis;
 pub(crate) use source::source_stamp;
 
 pub struct Session {

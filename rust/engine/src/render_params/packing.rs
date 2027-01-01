@@ -332,13 +332,31 @@ fn local_scalar_slot(params: &AdjustParams) -> Option<usize> {
 
 fn record_active(params: &AdjustParams, slot: usize) -> bool {
     let base = slot * crate::LOCAL_ADJUSTMENT_VALUES;
+    let hsl = slot * crate::PM_LOCAL_ADJUSTMENT_HSL_VALUES;
     params.lt_adjustment_bank[base..base + crate::LOCAL_ADJUSTMENT_VALUES]
         .iter()
         .any(|value| value.abs() > f32::EPSILON)
-        || params.lt_hsl_bank[slot * 24..(slot + 1) * 24]
+        || params.lt_hsl_bank[hsl..hsl + crate::PM_LOCAL_ADJUSTMENT_HSL_VALUES]
             .iter()
             .any(|value| value.abs() > f32::EPSILON)
         || params.lt_curve_active[slot] != 0
+}
+
+impl AdjustParams {
+    /// Whether local edits read the semantic mask bank. Custom slots carry their
+    /// own geometry and declare any semantic dependencies through their document.
+    pub fn uses_ai_local_adjustments(
+        &self,
+        curves: &std::collections::HashMap<u8, crate::project::CurveBank>,
+        grading: &crate::local_pro_grading::LocalProGradingBank,
+    ) -> bool {
+        use pm_render_contract::LOCAL_ADJUSTMENT_AI_RECORDS as AI;
+        (0..AI).any(|slot| record_active(self, slot))
+            || (local_scalar_slot(self).is_some()
+                && local_scalar_values(self).iter().any(|v| v.abs() > f32::EPSILON))
+            || curves.keys().any(|&id| usize::from(id) < AI)
+            || grading.iter().any(|(&id, entry)| usize::from(id) < AI && !entry.is_neutral())
+    }
 }
 
 pub(super) fn local_record_count(params: &AdjustParams) -> usize {

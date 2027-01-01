@@ -4,11 +4,8 @@ use crate::{
     i18n::{is_en, tr},
 };
 use anyhow::{ensure, Context, Result};
-use pm_engine::{project::PhotoEntry, PM_LOCAL_ADJUSTMENT_HSL_VALUES as HSL};
-use pm_render_contract::{
-    CustomMaskDocument, LOCAL_ADJUSTMENT_AI_RECORDS as RECORDS,
-    LOCAL_ADJUSTMENT_VALUE_COUNT as CONTROLS,
-};
+use pm_engine::project::PhotoEntry;
+use pm_render_contract::CustomMaskDocument;
 use pm_sdk::{
     all_stage_capabilities, AnalysisSummary, Backend, ModelCatalogSnapshot, PipelineCacheSlotKind,
     RetouchStageCapability, SdkConfig, Session,
@@ -558,12 +555,7 @@ pub fn required(photo: &PhotoEntry, doc: &CustomMaskDocument) -> bool {
             && config(PipelineCacheSlotKind::Ui).has_base_analysis_models())
         || doc.requires_semantics()
         || doc.requires_recomputable_ai()
-        || p.lt_adjustment_bank[..RECORDS * CONTROLS]
-            .iter()
-            .any(|v| *v != 0.)
-        || p.lt_hsl_bank[..RECORDS * HSL].iter().any(|v| *v != 0.)
-        || p.lt_curve_active[..RECORDS].iter().any(|v| *v != 0)
-        || photo.local_curves.keys().any(|&i| (i as usize) < RECORDS)
+        || p.uses_ai_local_adjustments(&photo.local_curves, photo.local_pro_grading_arc())
 }
 
 /// Reopened documents and exports can render without the user visiting the local panel.

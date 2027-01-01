@@ -7,7 +7,10 @@ use pm_ai::portrait_trace as trace;
 use pm_render_contract::gpu_budget::GpuPriority;
 use crate::*;
 
+mod requirements;
 mod shared;
+
+pub(crate) use requirements::RecipeAnalysis;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct BodyShapingDemand {
@@ -283,21 +286,15 @@ impl Session {
         neutral: bool,
     ) -> Result<Option<PreparedAnalysisJob>> {
         recipe.validate()?;
-        if neutral {
+        let Some(demand) = self.render_analysis_demand(recipe, neutral)? else {
+            return Ok(None);
+        };
+        // A scheduled prefetch cannot supply missing analysis models. The
+        // actual render still validates mandatory inputs and shader fallbacks.
+        if !demand.features && self.config.models_dir.is_none() {
             return Ok(None);
         }
-        let needs_features = retouch::features_enabled_with_dir(
-            &recipe.params,
-            self.config.retouch_models_dir.as_deref(),
-        );
-        let needs_analysis = needs_features
-            || (self.config.models_dir.is_some()
-                && (pipeline::geometry_sidecar_required(&recipe.params)
-                    || self.plan_sync_prebake(recipe, false, false).needs_analysis));
-        if !needs_analysis {
-            return Ok(None);
-        }
-        let body_demand = BodyShapingDemand::from_params(&recipe.params);
+        let body_demand = demand.body;
         let required_scope = body_demand.required_scope();
         if self.analysis_satisfies(required_scope) {
             if body_demand.requires_explicit_models() {
@@ -311,7 +308,7 @@ impl Session {
         let _trace = trace::enter(job.trace);
         trace::event("render_analysis", || {
             serde_json::json!({
-                "needs_features": needs_features,
+                "needs_features": demand.features,
                 "scope": format!("{:?}", required_scope),
                 "upgrade_from_base": job.base_analysis.is_some(),
             })

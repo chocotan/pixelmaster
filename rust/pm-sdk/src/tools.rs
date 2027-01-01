@@ -180,13 +180,11 @@ impl Session {
         recipe: &Recipe,
         params: &AdjustParams,
         options: PreviewOptions,
-        out_w: u32,
-        out_h: u32,
+        (target_w, target_h): (u32, u32),
         full: bool,
         interactive: bool,
     ) -> Result<pm_engine::Frame> {
         let (max_width, max_height) = (options.max_width, options.max_height);
-        let (target_w, target_h) = retouch::preview_dimensions(out_w, out_h, options);
         if !options.neutral_compare && self.retouch_enabled(params) {
             let view = if max_width == 0 && max_height == 0 {
                 retouch::View::Full
@@ -204,15 +202,8 @@ impl Session {
                 &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
             );
             run_with_renderer_retry(self, &hp, |engine| {
-                if full {
-                    if out_w > pm_render_contract::MAX_PREVIEW_WIDTH
-                        || out_h > pm_render_contract::MAX_PREVIEW_HEIGHT
-                        || u64::from(out_w) * u64::from(out_h) > pm_render_contract::MAX_PREVIEW_PIXELS
-                    {
-                        engine.export_rgba(&hp)
-                    } else {
-                        engine.render_preview_rgba(out_w, out_h, &hp)
-                    }
+                if full && pm_render_contract::RenderExtent::preview(target_w, target_h).is_err() {
+                    engine.export_rgba(&hp)
                 } else {
                     engine.render_preview_rgba(target_w, target_h, &hp)
                 }
@@ -335,8 +326,8 @@ impl Session {
             max_height: target_h,
             neutral_compare: false,
         };
-        let mut frame =
-            self.render_base_preview_frame(recipe, &params, opts, out_w, out_h, false, false)?;
+        let extent = retouch::preview_dimensions(out_w, out_h, opts);
+        let mut frame = self.render_base_preview_frame(recipe, &params, opts, extent, false, false)?;
         if frame.width != target_w || frame.height != target_h {
             frame = retouch::fit_frame_to(frame, target_w, target_h);
         }

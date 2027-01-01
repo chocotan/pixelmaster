@@ -6,7 +6,7 @@ impl Session {
     pub(crate) fn base_cache_key(&self, recipe: &Recipe, out_w: u32, out_h: u32, options: PreviewOptions) -> Result<String> {
         self.doc.source_sha256.context("base source identity unavailable")?;
         let dir = self.config.retouch_models_dir.as_deref().filter(|_| self.retouch_enabled(&recipe.params));
-        let uses_analysis = dir.is_some() || base_uses_analysis(recipe)
+        let uses_analysis = dir.is_some() || self.recipe_uses_analysis(recipe)
             || self.doc.analysis.as_ref().is_some_and(|a| !a.retouch_patches.is_empty());
         let provenance = self.render_preview_material_identity(&recipe.params, dir, uses_analysis)?;
         let recipe_hash = crate::structured_hash::recipe_hash(recipe)?;
@@ -36,52 +36,6 @@ impl Session {
         )?;
         Ok(format!("{:032x}", u128::from_le_bytes(key[..16].try_into().unwrap())))
     }
-}
-
-fn base_uses_analysis(recipe: &Recipe) -> bool {
-    let p = &recipe.params;
-    !recipe.makeup_face_overrides.is_empty() || portrait_uses_analysis(p)
-        || p.is_relight_active()
-        || p.portrait_blur > 0.1
-        || recipe.color_match_uses_skin_masks()
-        || !recipe.local_curves.is_empty() || p.lt_mask > 0.0
-        || p.lt_adjustment_bank.iter().chain(p.lt_hsl_bank.iter()).any(|&v| v != 0.0)
-        || p.lt_curve_active.iter().any(|&v| v != 0)
-}
-
-impl Session {
-    pub(crate) fn export_uses_analysis(&self, recipe: &Recipe) -> bool {
-        use pm_render_contract::{LOCAL_ADJUSTMENT_AI_RECORDS as AI, LOCAL_ADJUSTMENT_VALUE_COUNT as CONTROLS};
-        let p = &recipe.params;
-        self.doc.export_generation.is_some()
-            || self.doc.custom_masks_need_analysis.load(Ordering::Acquire)
-            || !recipe.makeup_face_overrides.is_empty()
-            || portrait_uses_analysis(p)
-            || p.is_relight_active()
-            || p.portrait_blur > 0.1
-            || recipe.color_match_uses_skin_masks()
-            || retouch::enabled_with_dir(p, self.config.retouch_models_dir.as_deref())
-            || p.lt_adjustment_bank[..AI * CONTROLS].iter().any(|&v| v != 0.)
-            || p.lt_hsl_bank[..AI * pm_engine::PM_LOCAL_ADJUSTMENT_HSL_VALUES].iter().any(|&v| v != 0.)
-            || p.lt_curve_active[..AI].iter().any(|&v| v != 0)
-            || recipe.local_curves.keys().any(|&id| (id as usize) < AI)
-    }
-}
-
-// S3/S4/S6 primary controls consume portrait sidecars; passive defaults do not enable them.
-pub(crate) fn portrait_uses_analysis(p: &AdjustParams) -> bool {
-    p.eyelight_params().is_ok_and(|params| params.active())
-        || masks::skin_texture::requested(p) || pipeline::geometry_sidecar_required(p) || overlays::has_active_overlays(p)
-        || (p.skin_tone_preset != 0.0 && p.skin_tone_preset_amount != 0.0)
-        || (p.teeth_white > 0.0 && (p.teeth_desaturation > 0.0 || p.teeth_brightness > 0.0))
-        || [p.skin_smooth, p.neutral_gray_stereoscopic, p.blemish,
-            p.dark_circle, p.deoil, p.face_skin_uniform, p.body_skin_uniform,
-            p.face_hl_smooth, p.retouch_body_hlsmooth, p.face_moisturize,
-            p.body_moisturize, p.skin_whiten, p.skin_ruddy, p.skin_temperature, p.skin_tint,
-            p.face_bright, p.skin_translucency, p.eye_bright, p.eye_red, p.silkworm,
-            p.stereo_highlight, p.stereo_shadow, p.brow_enhance, p.eye_makeup_enhance,
-            p.eye_makeup_sat, p.eye_makeup_luma, p.eye_makeup_stereo, p.lip_enhance,
-            p.lip_sat, p.lip_luma, p.lip_stereo].iter().any(|&v| v != 0.0)
 }
 
 pub(super) fn cached_base(session: &Session, key: Option<&str>, expected: (u32, u32)) -> Option<(pm_engine::Frame, execution::ArtifactId)> {
@@ -132,6 +86,9 @@ pub(super) struct PreviewCommand {
     started: Instant,
     params: Option<AdjustParams>,
     full_extent: (u32, u32),
+    /// A scaled delivery supplies an exact extent. A regular preview resolves
+    /// its bounds once during Prepare. Both use the same downstream raster path.
+    pub(super) output_extent: Option<pm_render_contract::RenderExtent>,
     full: bool,
     cache_key: Option<String>,
     base_hit: bool,
@@ -142,7 +99,7 @@ pub(super) struct PreviewCommand {
 }
 impl PreviewCommand {
     pub(super) fn new(options: PreviewOptions, interactive: bool, skip_histogram: bool, started: Instant) -> Self {
-        Self { options, interactive, skip_histogram, started, params: None, full_extent: (0, 0),
+        Self { options, interactive, skip_histogram, started, params: None, full_extent: (0, 0), output_extent: None,
             full: false, cache_key: None, base_hit: false, frame_id: None, pending_cache: None, frame: None,
             histogram: (Vec::new(), Vec::new(), Vec::new(), Vec::new()) }
     }
@@ -168,9 +125,12 @@ impl TypedRenderCommand for PreviewCommand {
                     session, &session.retouch_native_params(&params)))?;
                 self.full_extent = (w, h);
                 self.full = retouch::full_preview(w, h, self.options);
-                let (tw, th) = retouch::preview_dimensions(w, h, self.options);
+                let output = *self.output_extent.get_or_insert_with(|| {
+                    let (tw, th) = retouch::preview_dimensions(w, h, self.options);
+                    pm_render_contract::RenderExtent::unchecked(tw, th)
+                });
                 ViewportJob::for_full_canvas(pm_render_contract::RenderExtent::unchecked(w, h),
-                    pm_render_contract::RenderExtent::unchecked(tw, th), if self.interactive {
+                    output, if self.interactive {
                         RenderFidelity::InteractiveApprox
                     } else { RenderFidelity::ExactSettled }).validate_and_plan()?;
                 session.diagnostics.timings.prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -181,12 +141,14 @@ impl TypedRenderCommand for PreviewCommand {
                 #[cfg(feature = "local-retouch")]
                 let can_cache = can_cache && session.sxb_candidate.is_none();
                 if can_cache && !self.options.neutral_compare && !self.interactive {
-                    self.cache_key = Some(session.base_cache_key(recipe, w, h, self.options)?);
+                    let key = session.base_cache_key(recipe, w, h, self.options)?;
+                    self.cache_key = Some(format!("{}x{}:{key}", output.width, output.height));
                 }
                 self.params = Some(params);
             }
             CommandStage::Render => {
-                let expected = retouch::preview_dimensions(self.full_extent.0, self.full_extent.1, self.options);
+                let output = self.output_extent.context("preview dimensions unavailable")?;
+                let expected = (output.width, output.height);
                 let hit = cached_base(session, self.cache_key.as_deref(), expected);
                 let lookup = base_lookup(session, self.cache_key.as_deref(), expected, hit.is_some());
                 let (frame, id) = if let Some((frame, id)) = hit {
@@ -197,7 +159,7 @@ impl TypedRenderCommand for PreviewCommand {
                     let _work = session.admit_raster("preview", [0, 0, expected.0, expected.1], self.interactive)?;
                     let render_base = |session: &mut Session| session.render_base_preview_frame(
                         recipe, self.params.as_ref().unwrap(), self.options,
-                        self.full_extent.0, self.full_extent.1, self.full, self.interactive);
+                        expected, self.full, self.interactive);
                     #[cfg(feature = "local-retouch")]
                     let frame = if session.sxb_candidate.is_some() && !self.options.neutral_compare {
                         let frame = session.render_sxb_candidate(recipe, self.params.as_ref().unwrap())?;

@@ -32,24 +32,10 @@ impl ExportHandler {
                 check_export_path(source, &options.path)?;
             }
         }
-        recipe.validate()?;
         let started = Instant::now();
-        let (full_w, full_h) = {
-            let params = session.prepare_materialized_recipe_for_export(recipe, false)?;
-            let native = retouch::native_params(&params, session.config.retouch_models_dir.as_deref());
-            let hp = backend_params(
-                session,
-                &masks::strip_halide_vertical_stretch_if_pose(
-                    session.doc.analysis.as_deref(),
-                    &native,
-                ),
-            );
-            session
-                .engine
-                .as_deref()
-                .context("renderer unavailable")?
-                .output_size(&hp)?
-        };
+        // Only the crop determines delivery size. Preparing effects here would
+        // read masks before the first render request has installed analysis.
+        let (full_w, full_h) = session.output_size_for_recipe(recipe, false)?;
         let (tw, th) = if let Some(target_long) = delivery.max_long_edge.filter(|&v| v > 0 && full_w.max(full_h) > v) {
             if full_w >= full_h {
                 let h = ((u64::from(full_h) * u64::from(target_long) + u64::from(full_w) / 2)
@@ -66,25 +52,21 @@ impl ExportHandler {
             (full_w, full_h)
         };
 
-        let mut frame = if (tw, th) != (full_w, full_h)
-            && pm_render_contract::RenderExtent::preview(tw, th).is_ok()
-        {
+        let scaled = pm_render_contract::RenderExtent::preview(tw, th)
+            .ok()
+            .filter(|_| (tw, th) != (full_w, full_h));
+        let mut frame = if let Some(target) = scaled {
             // Unlike the desktop's first preview, delivery cannot be repainted
             // when depth becomes ready. Populate the source cache synchronously.
-            if recipe.params.lens_blur_amount > 0.1 {
+            if recipe.params.lens_blur_amount > 0.1 || recipe.params.is_relight_active() {
                 overlays::lens_blur::acquire_raw_depth_map(
                     Some(session), session.doc.analysis.as_deref(), &[], full_w, full_h, false,
                 );
                 session.cancel.check()?;
             }
-            let rendered = session.render_preview(
-                recipe,
-                PreviewOptions {
-                    max_width: tw,
-                    max_height: th,
-                    neutral_compare: false,
-                },
-            )?;
+            // Delivery already rounded the short edge. Fitting the source into
+            // that box again can shrink the long edge and force a second resize.
+            let rendered = session.render_delivery_preview(recipe, target)?;
             pm_engine::Frame {
                 width: rendered.width,
                 height: rendered.height,

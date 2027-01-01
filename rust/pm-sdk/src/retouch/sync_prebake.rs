@@ -46,17 +46,14 @@ pub fn derive_sync_execution_plan(
     let has_shape_warp = crate::masks::liquify_params_from_adjust(p).any_active()
         || p.long_legs != 0.0
         || p.body_height != 0.0;
-    let has_person_or_local_mask = has_custom_masks
-        || p.lt_mask > 0.0
-        || !recipe.local_curves.is_empty()
-        || recipe.local_pro_grading.values().any(|r| !r.is_neutral());
+    let inputs = crate::session::RecipeAnalysis::inspect(recipe);
+    let has_person_or_local_mask = has_custom_masks || inputs.local_masks;
     let has_ai_denoise = p.ai_denoise_amount > 0.0;
-    let has_native_portrait = crate::session::portrait_uses_analysis(p);
     let needs_analysis = active_stage_count > 0
         || has_shape_warp
         || has_person_or_local_mask
         || has_manual_tools
-        || has_native_portrait;
+        || inputs.portrait_or_scene();
 
     let kind = if needs_analysis || has_ai_denoise {
         SyncPlanKind::FullPortraitRetouch

@@ -124,7 +124,7 @@ impl TypedRenderCommand for FullCanvasCommand<'_> {
                     (frame, id)
                 } else {
                     let _work = session.admit_raster("viewport", [0, 0, w, h], self.job.fidelity.is_interactive())?;
-                    let frame = session.render_base_preview_frame(recipe, self.params, opts, w, h,
+                    let frame = session.render_base_preview_frame(recipe, self.params, opts, (w, h),
                         w >= self.full[0] && h >= self.full[1], self.job.fidelity.is_interactive())?;
                     (frame, execution::next_artifact_id()?)
                 };
