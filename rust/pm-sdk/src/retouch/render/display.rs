@@ -7,7 +7,7 @@ impl Session {
         contain_region_idx: Option<usize>,
         target_extent: Option<(u32, u32)>,
     ) -> Result<Frame> {
-        let PersistentStageCtx {
+        let StageRequest {
             params,
             strengths,
             view,
@@ -432,7 +432,7 @@ impl Session {
         sub_key: [u32; 24],
         keep_tex_q: u32,
     ) {
-        let PersistentStageCtx {
+        let StageRequest {
             params,
             strengths,
             view,

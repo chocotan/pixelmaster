@@ -11,10 +11,10 @@ mod tiled;
 mod writer;
 
 use super::features::CachedFeatureDelta512;
-use super::registry::{StageId, COUNT};
-use super::View;
+use super::registry::StageId;
+use super::request::StageRequest;
 use crate::cache_hub::{RequestCachePhase, SessionCacheHub};
-use crate::{AdjustParams, Session};
+use crate::Session;
 use anyhow::Result;
 use codec::sparse_payload_bytes;
 use identity::{compute_sparse_roi_manifest_identity, PayloadKind};
@@ -64,81 +64,19 @@ fn recover_cache_error<T>(
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct PersistentStageCtx<'a> {
-    pub params: &'a AdjustParams,
-    pub strengths: &'a [f32; COUNT],
-    pub canvas: (u32, u32),
-    pub full: (u32, u32),
-    pub view: View,
-    pub interactive: bool,
-    pub caller_interactive: bool,
-    pub any_features: bool,
-    pub dir: Option<&'a std::path::Path>,
-}
-
-impl PersistentStageCtx<'_> {
-    pub(super) fn native_qyd(&self) -> bool {
-        self.strengths[StageId::EyeBag.index()] > 0.0
-    }
-
-    pub(super) fn native_hyq(&self) -> bool {
-        self.strengths[StageId::EyeDarkCircles.index()] > 0.0 && super::features::Hyq::enabled(self.dir)
-    }
-
-    pub(super) fn native_qyg(&self) -> bool {
-        self.strengths[StageId::FaceDeoil.index()] > 0.0 && super::features::QygV21::enabled(self.dir)
-    }
-
-    pub(super) fn native_eyelid(&self) -> bool {
-        self.strengths[StageId::EyelidEnhance.index()] > 0.0 && super::features::EyelidV2::enabled(self.dir)
-    }
-
-    pub(super) fn native_sxb(&self) -> bool {
-        self.strengths[StageId::DoubleChin.index()] > 0.0 && super::features::SxbV2::enabled(self.dir)
-    }
-
-    pub(super) fn native_jw(&self) -> bool {
-        self.strengths[StageId::NeckWrinkles.index()] > 0.0 && super::features::JwV6::enabled(self.dir)
-    }
-
-    pub(super) fn native_wrinkle323(&self, id: StageId) -> bool {
-        super::features::Wrinkle323Zone::from_stage_id(id).is_some()
-            && self.strengths[id.index()] > 0.0
-            && super::features::Wrinkles323Stage::enabled(self.dir)
-    }
-
-    pub(super) fn native_cw(&self) -> bool {
-        self.strengths[StageId::LipWrinkles.index()] > 0.0 && super::features::CwV6::enabled(self.dir)
-    }
-}
-
 impl Session {
     fn sparse_key(
         &self,
-        ctx: &PersistentStageCtx<'_>,
+        ctx: &StageRequest<'_>,
         stage: usize,
         expected_up: &[f32],
     ) -> Option<identity::PersistentRetouchKey> {
-        if stage == StageId::EyeBag.index()
-            || stage == StageId::ClothesWrinkle.index()
-            || stage == StageId::FaceNeutralGrayFlat.index()
-            || stage == StageId::FaceNeutralGrayStereo.index()
-            || stage == StageId::DoubleChinShadow.index()
-            || (stage == StageId::FaceDeoil.index() && ctx.native_qyg())
-            || (stage == StageId::EyelidEnhance.index() && ctx.native_eyelid())
-            || (stage == StageId::DoubleChin.index() && ctx.native_sxb())
-            || (stage == StageId::NeckWrinkles.index() && ctx.native_jw())
-            || (StageId::from_index(stage).is_some_and(|id| ctx.native_wrinkle323(id)))
-            || (stage == StageId::LipWrinkles.index() && ctx.native_cw())
-        {
+        let id = StageId::from_index(stage)?;
+        if !ctx.routes.get(id).allows_sparse_key() {
             return None;
         }
-        let edge = StageId::from_index(stage)?.spec().square_edge()?;
-        let cache = match ctx.view {
-            View::Region { .. } => self.retouch.region_caches.last(),
-            view => self.retouch.caches[view.slot()].as_ref(),
-        }?;
+        let edge = id.spec().square_edge()?;
+        let cache = self.retouch.cache(ctx.view)?;
         let feat = cache.features.as_ref()?;
         self.build_persistent_key(
             ctx,
@@ -152,7 +90,7 @@ impl Session {
 
     pub(super) fn try_load_persistent_feature_delta(
         &mut self,
-        ctx: &PersistentStageCtx<'_>,
+        ctx: &StageRequest<'_>,
         stage: usize,
         expected_up: &[f32],
     ) -> Result<Option<Vec<CachedFeatureDelta512>>> {
@@ -185,7 +123,7 @@ impl Session {
 
     pub(super) fn persist_feature_deltas_if_settled(
         &mut self,
-        ctx: &PersistentStageCtx<'_>,
+        ctx: &StageRequest<'_>,
         stage: usize,
         expected_up: &[f32],
         entries: &[CachedFeatureDelta512],

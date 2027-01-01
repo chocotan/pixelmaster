@@ -15,7 +15,9 @@ fn digest(data: &[u8]) -> String {
 }
 
 fn template(path: &Path) -> Result<Points> {
-    let raw = fs::read(path.with_extension("template.bin"))?;
+    let template = pm_ai::model_paths::eye_dark_circles_template(path)
+        .context("missing HYQ alignment template")?;
+    let raw = fs::read(template)?;
     ensure!(
         raw.len() == 194 * 8 && digest(&raw) == TEMPLATE_SHA,
         "HYQ requires the pinned 1536 LM194 template"
@@ -133,7 +135,10 @@ pub(in crate::retouch) struct Hyq {
 
 impl Hyq {
     pub(in crate::retouch) fn enabled(dir: Option<&Path>) -> bool {
-        dir.is_some_and(|d| d.join("retouch/eye_dark_circles.template.bin").is_file())
+        dir.is_some_and(|dir| {
+            let paths = pm_ai::model_paths::resolve_retouch_paths(dir, "eye_dark_circles");
+            pm_ai::model_paths::eye_dark_circles_template(&paths.model).is_some()
+        })
     }
 
     pub(in crate::retouch) fn bytes(&self) -> u64 {

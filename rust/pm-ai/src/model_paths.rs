@@ -159,6 +159,13 @@ pub fn target_model_file(models_dir: &Path, key_or_filename: &str) -> PathBuf {
     models_dir.join(key_or_filename)
 }
 
+/// The alignment template next to the selected graph opts in to the native
+/// dark-circle contract. A legacy masked graph has no companion template.
+pub fn eye_dark_circles_template(model: &Path) -> Option<PathBuf> {
+    let template = model.with_extension("template.bin");
+    (template.is_file() && model.is_file()).then_some(template)
+}
+
 /// Resolve a retouch model preset (`textured`, `blemish`, `flw`, ...) under `retouch_models_dir`.
 pub fn resolve_retouch_paths(
     retouch_models_dir: &Path,

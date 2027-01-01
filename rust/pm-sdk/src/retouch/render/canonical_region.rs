@@ -200,81 +200,18 @@ impl Session {
         let sampled = Instant::now();
         let strengths = self.retouch_degrees(params);
         let sub = SparseSubParams::from_params(params);
-        let native_hyq = strengths[StageId::EyeDarkCircles.index()] > 0.0
-            && features::Hyq::enabled(self.config.retouch_models_dir.as_deref());
-        let native_qyd = strengths[StageId::EyeBag.index()] > 0.0;
-        let native_qyg = strengths[StageId::FaceDeoil.index()] > 0.0
-            && features::QygV21::enabled(self.config.retouch_models_dir.as_deref());
-        let native_eyelid = strengths[StageId::EyelidEnhance.index()] > 0.0
-            && features::EyelidV2::enabled(self.config.retouch_models_dir.as_deref());
-        let native_skin_db_flat = strengths[StageId::FaceNeutralGrayFlat.index()] > 0.0;
-        let native_skin_db_stereo = strengths[StageId::FaceNeutralGrayStereo.index()] > 0.0;
-        let native_sxb_fold = strengths[StageId::DoubleChin.index()] > 0.0
-            && features::SxbV2::enabled(self.config.retouch_models_dir.as_deref());
-        let native_sxb_shadow = strengths[StageId::DoubleChinShadow.index()] > 0.0;
-        let native_jw = strengths[StageId::NeckWrinkles.index()] > 0.0
-            && features::JwV6::enabled(self.config.retouch_models_dir.as_deref());
-        let wrinkles323_on =
-            features::Wrinkles323Stage::enabled(self.config.retouch_models_dir.as_deref());
-        let native_wrinkles323 = wrinkles323_on
-            && [
-                StageId::CrowFeet, StageId::ForeheadWrinkles, StageId::FrownWrinkles, StageId::NasalWrinkles,
-                StageId::CheekWrinkles, StageId::PerioralWrinkles, StageId::NasolabialFolds, StageId::MarionetteLines,
-            ]
-            .iter()
-            .any(|id| strengths[id.index()] > 0.0);
-        let native_cw = strengths[StageId::LipWrinkles.index()] > 0.0
-            && features::CwV6::enabled(self.config.retouch_models_dir.as_deref());
-        let native_textured = strengths[StageId::FaceTexturedSmooth.index()] != 0.0;
-        let native_hair = strengths[StageId::HairSmooth.index()] > 0.0;
-        let native_jawline = strengths[StageId::JawlineEnhance.index()] > 0.0;
-        let native_teeth = features::Teeth::active(self.retouch.caches[View::Preview.slot()].as_ref(), &strengths);
-        let glasses_degree = strengths[StageId::GlassesGlare.index()];
-        let native_glasses = features::Glasses::active(self.retouch.caches[View::Preview.slot()].as_ref(), glasses_degree);
-        let any_native = !native_teeth.is_empty()
-            || native_glasses
-            || native_hyq
-            || native_qyd
-            || native_qyg
-            || native_eyelid
-            || native_skin_db_flat
-            || native_skin_db_stereo
-            || native_sxb_fold
-            || native_sxb_shadow
-            || native_jw
-            || native_wrinkles323
-            || native_cw
-            || native_textured
-            || native_hair
-            || native_jawline;
-        let only_native = any_native
-            && strengths.iter().enumerate().all(|(i, &s)| {
-                s == 0.0
-                    || (native_hyq && i == StageId::EyeDarkCircles.index())
-                    || (native_qyd && i == StageId::EyeBag.index())
-                    || (native_qyg && i == StageId::FaceDeoil.index())
-                    || (native_eyelid && i == StageId::EyelidEnhance.index())
-                    || (native_skin_db_flat && i == StageId::FaceNeutralGrayFlat.index())
-                    || (native_skin_db_stereo && i == StageId::FaceNeutralGrayStereo.index())
-                    || (native_sxb_fold && i == StageId::DoubleChin.index())
-                    || (native_sxb_shadow && i == StageId::DoubleChinShadow.index())
-                    || (native_jw && i == StageId::NeckWrinkles.index())
-                    || (wrinkles323_on
-                        && StageId::from_index(i)
-                            .and_then(features::Wrinkle323Zone::from_stage_id)
-                            .is_some())
-                    || (native_cw && i == StageId::LipWrinkles.index())
-                    || (native_textured && i == StageId::FaceTexturedSmooth.index())
-                    || (native_hair && i == StageId::HairSmooth.index())
-                    || native_teeth.contains(&i)
-                    || (native_glasses && i == StageId::GlassesGlare.index())
-                    || (native_jawline && i == StageId::JawlineEnhance.index())
-            });
-        let has_l3 = if only_native && params.makeup_protect <= 0.5 {
+        let routes = StageRoutes::resolve(&strengths, self.config.retouch_models_dir.as_deref());
+        let projection = NativeProjection::select(
+            self.retouch.caches[View::Preview.slot()].as_ref(),
+            &strengths,
+            &routes,
+            Surface::Viewport,
+        );
+        let has_l3 = if projection.is_some() && params.makeup_protect <= 0.5 {
             recipe_has_l3_grading(
                 recipe,
                 &native_params,
-                native_hyq,
+                routes.get(StageId::EyeDarkCircles) == StageRoute::DarkCircles,
                 strengths[StageId::FaceDeoil.index()] > 0.0,
                 strengths[StageId::EyeWhiten.index()] > 0.0,
                 strengths[StageId::BodySkinUnify.index()] > 0.0,
@@ -282,151 +219,13 @@ impl Session {
         } else {
             true
         };
-        if only_native && !has_l3 && params.makeup_protect <= 0.5 && !interactive_warp_hit {
+        if let Some(projection) = projection.filter(|_| !has_l3 && !interactive_warp_hit) {
             let mut output = source;
             let cancel = self.cancel.clone();
             let preview_cache = self.retouch.caches[View::Preview.slot()]
                 .as_mut()
                 .context("native preview cache unavailable for region")?;
-            if native_hyq {
-                let deg = strengths[StageId::EyeDarkCircles.index()];
-                let Some(Stage { data: StageData::Hyq(data), .. }) =
-                    preview_cache.stages[StageId::EyeDarkCircles.index()].as_mut() else {
-                    bail!("native HYQ material unavailable for region");
-                };
-                data.apply(deg, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_qyd {
-                let deg = strengths[StageId::EyeBag.index()];
-                let Some(Stage { data: StageData::Qyd(data), .. }) =
-                    preview_cache.stages[StageId::EyeBag.index()].as_mut() else {
-                    bail!("native Qyd material unavailable for region");
-                };
-                data.apply(deg, sub.wocan_keep, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_textured {
-                let deg = strengths[StageId::FaceTexturedSmooth.index()];
-                let Some(Stage { data: StageData::Textured(data), .. }) =
-                    preview_cache.stages[StageId::FaceTexturedSmooth.index()].as_mut() else {
-                    bail!("native Textured material unavailable for region");
-                };
-                data.apply(deg, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_hair {
-                let deg = strengths[StageId::HairSmooth.index()];
-                let Some(Stage { data: StageData::HairSmooth(data), .. }) =
-                    preview_cache.stages[StageId::HairSmooth.index()].as_mut() else {
-                    bail!("native HairSmooth material unavailable for region");
-                };
-                data.apply(deg, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_sxb_fold {
-                let deg = strengths[StageId::DoubleChin.index()];
-                let Some(Stage { data: StageData::SxbV2Fold(data), .. }) =
-                    preview_cache.stages[StageId::DoubleChin.index()].as_mut() else {
-                    bail!("native SxbV2Fold material unavailable for region");
-                };
-                data.apply(deg, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_jawline {
-                let deg = strengths[StageId::JawlineEnhance.index()];
-                let Some(Stage { data: StageData::Jawline(data), .. }) =
-                    preview_cache.stages[StageId::JawlineEnhance.index()].as_mut() else {
-                    bail!("native Jawline material unavailable for region");
-                };
-                data.apply(deg, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_sxb_shadow {
-                let deg = strengths[StageId::DoubleChinShadow.index()];
-                let Some(Stage { data: StageData::SxbV2Shadow(data), .. }) =
-                    preview_cache.stages[StageId::DoubleChinShadow.index()].as_mut() else {
-                    bail!("native SxbV2Shadow material unavailable for region");
-                };
-                data.apply(deg, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_jw {
-                let deg = strengths[StageId::NeckWrinkles.index()];
-                let Some(Stage { data: StageData::JwV6(data), .. }) =
-                    preview_cache.stages[StageId::NeckWrinkles.index()].as_mut() else {
-                    bail!("native JwV6 material unavailable for region");
-                };
-                data.apply(deg, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_wrinkles323 {
-                for id in [
-                    StageId::CrowFeet, StageId::ForeheadWrinkles, StageId::FrownWrinkles, StageId::NasalWrinkles,
-                    StageId::CheekWrinkles, StageId::PerioralWrinkles, StageId::NasolabialFolds, StageId::MarionetteLines,
-                ] {
-                    let deg = strengths[id.index()];
-                    if deg <= 0.0 {
-                        continue;
-                    }
-                    let Some(Stage { data: StageData::Wrinkles323(data), .. }) =
-                        preview_cache.stages[id.index()].as_mut() else {
-                        bail!("native Wrinkles323 material unavailable for region");
-                    };
-                    data.apply(deg, sub, &cancel)?;
-                    data.project(&mut output, display_canvas, [x, y], &cancel)?;
-                }
-            }
-            if native_cw {
-                let deg = strengths[StageId::LipWrinkles.index()];
-                let Some(Stage { data: StageData::CwV6(data), .. }) =
-                    preview_cache.stages[StageId::LipWrinkles.index()].as_mut() else {
-                    bail!("native CwV6 material unavailable for region");
-                };
-                data.apply(deg, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_skin_db_flat {
-                let deg = strengths[StageId::FaceNeutralGrayFlat.index()];
-                let Some(Stage { data: StageData::SkinDbFlat(data), .. }) =
-                    preview_cache.stages[StageId::FaceNeutralGrayFlat.index()].as_mut() else {
-                    bail!("native SkinDbFlat material unavailable for region");
-                };
-                data.apply(deg, sub, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_skin_db_stereo {
-                let deg = strengths[StageId::FaceNeutralGrayStereo.index()];
-                let Some(Stage { data: StageData::SkinDbStereo(data), .. }) =
-                    preview_cache.stages[StageId::FaceNeutralGrayStereo.index()].as_mut() else {
-                    bail!("native SkinDbStereo material unavailable for region");
-                };
-                data.apply(deg, sub, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_qyg {
-                let deg = strengths[StageId::FaceDeoil.index()];
-                let Some(Stage { data: StageData::QygV21(data), .. }) =
-                    preview_cache.stages[StageId::FaceDeoil.index()].as_mut() else {
-                    bail!("native QygV21 material unavailable for region");
-                };
-                data.apply(deg, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            if native_eyelid {
-                let deg = strengths[StageId::EyelidEnhance.index()];
-                let Some(Stage { data: StageData::EyelidV2(data), .. }) =
-                    preview_cache.stages[StageId::EyelidEnhance.index()].as_mut() else {
-                    bail!("native EyelidV2 material unavailable for region");
-                };
-                data.apply(deg, sub, &cancel)?;
-                data.project(&mut output, display_canvas, [x, y], &cancel)?;
-            }
-            features::Teeth::project_frame(preview_cache, &native_teeth, &strengths,
-                &mut output, display_canvas, [x, y], &cancel)?;
-            if native_glasses {
-                features::Glasses::project_frame(preview_cache, glasses_degree, &mut output, display_canvas, [x, y], &cancel)?;
-            }
+            projection.project(preview_cache, sub, &mut output, display_canvas, [x, y], &cancel)?;
             return Ok(output);
         }
         let preview_cache = self.retouch.caches[View::Preview.slot()].as_ref();

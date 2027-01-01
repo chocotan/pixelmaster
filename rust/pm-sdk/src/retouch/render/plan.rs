@@ -8,10 +8,10 @@ impl<'a> RenderPlan<'a> {
     pub(super) fn prepare(
         session: &mut Session,
         recipe: &'a Recipe,
-        request: PersistentStageCtx<'a>,
+        request: StageRequest<'a>,
         native_p: AdjustParams,
     ) -> Result<Self> {
-        let PersistentStageCtx {
+        let StageRequest {
             params,
             strengths,
             view,
@@ -188,24 +188,24 @@ impl<'a> RenderPlan<'a> {
     }
 
     pub(super) fn exact_stage(&self, i: usize) -> bool {
-        !self.request.interactive || self.exact_activation[i]
+        !self.request.interactive
+            || self.exact_activation[i]
+            || self.request.routes.get(STAGE_SPECS[i].id).exact_material_only()
     }
 
     pub(super) fn stage_ready(&self, rt: &RetouchRuntime, cache: &Cache, i: usize) -> bool {
         let exact = self.exact_stage(i);
+        let route = self.request.routes.get(STAGE_SPECS[i].id);
         let expected = feature_upstream_for_view_mode_sub(
             self.request.strengths,
             self.sub,
             i,
             self.request.view,
-            exact,
+            exact || route == StageRoute::StripCandidate,
         );
         rt.stage_coverage_valid(cache, i, self.rect, self.halo_pad, &expected)
-            && if exact {
-                stage_matches(&cache.stages[i], &expected)
-            } else {
-                cache.stages[i].is_some()
-            }
+            && (stage_matches(&cache.stages[i], &expected)
+                || (!exact && can_reuse_interactive(&cache.stages[i], route, &expected)))
     }
 
     pub(super) fn endpoint_ready(&self, rt: &RetouchRuntime, cache: &Cache) -> bool {

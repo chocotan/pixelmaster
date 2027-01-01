@@ -7,7 +7,7 @@ use super::{
     recover_cache_error,
     store::get_tiled,
     writer::WritePayload,
-    CacheWorkTimer, PersistentStageCtx, RequestCachePhase,
+    CacheWorkTimer, StageRequest, RequestCachePhase,
 };
 use crate::retouch::{
     registry::{ExecKind, StageId},
@@ -20,7 +20,7 @@ use std::sync::Arc;
 impl Session {
     pub(in crate::retouch) fn try_load_persistent_tiled_stage(
         &mut self,
-        ctx: &PersistentStageCtx<'_>,
+        ctx: &StageRequest<'_>,
         stage: usize,
         exec_pos: usize,
         x: u32,
@@ -230,7 +230,7 @@ impl Session {
     // Only immutable in-memory allocations are queued; disk-backed endpoints keep their existing fallback.
     pub(in crate::retouch) fn persist_tiled_stage_if_settled(
         &mut self,
-        ctx: &PersistentStageCtx<'_>,
+        ctx: &StageRequest<'_>,
         stage: usize,
         need_rect: Option<[u32; 4]>,
         expected_up: &[f32],

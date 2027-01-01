@@ -9,7 +9,7 @@ mod overlap;
 pub(in crate::retouch) mod qyg_hd_glint;
 
 pub(in crate::retouch) use cached::sparse_deltas_from_cached;
-use inference::collect_or_compute_rois_512;
+use inference::{collect_or_compute_rois_512, RoiRequest};
 pub(in crate::retouch) use live::sparse_deltas;
 use overlap::{normalize_overlapping_patches, normalize_qsf_patches};
 pub(in crate::retouch) use qyg_hd_glint::{
@@ -310,34 +310,30 @@ pub(in crate::retouch) fn gpu512_deltas(
     raw_wrinkles: Option<(&mut HashMap<u64, Vec<f32>>, u64)>,
     cancel: &CancellationToken,
 ) -> Result<(Vec<[u32; 4]>, Vec<CachedFeatureDelta512>)> {
-    let (w, h) = (cache.base.width, cache.base.height);
-    let (rois, origin) = {
-        let context = cache
-            .features
-            .as_ref()
-            .context("missing feature mask context")?;
-        (context.rois(stage).to_vec(), context.origin)
-    };
+    let rois = cache
+        .features
+        .as_ref()
+        .context("missing feature mask context")?
+        .rois(stage)
+        .to_vec();
     let stage_id = StageId::from_index(stage).context("invalid retouch stage id")?;
     let edge = stage_id.spec().square_edge().context("GPU512 requires a square ROI")?;
     collect_or_compute_rois_512(
         model,
         outputs,
         cache,
-        stage,
-        stage_id,
         &rois,
-        origin,
-        w,
-        h,
-        edge,
-        strengths,
-        sub,
-        running_rgb,
-        false,
+        RoiRequest {
+            stage: stage_id,
+            edge,
+            strengths,
+            sub,
+            running_rgb,
+            need_gate: false,
+            cancel,
+        },
         completed,
         raw_wrinkles,
-        cancel,
     )?;
     let out = std::mem::take(completed);
     let full_rects = out

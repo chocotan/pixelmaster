@@ -3,13 +3,15 @@ pub(super) use base::render_base_region;
 pub(crate) use base::render_full_base;
 pub(super) use canonical_region::ZoomMaterial;
 pub(super) use coverage::compute_tiled_need_rect;
-use request_cache::PersistentStageCtx;
+use super::request::{ModelSource, StageRequest, StageRoute, StageRoutes};
 
 mod base;
 mod canonical_region;
 mod compose;
 mod coverage;
 mod display;
+mod native;
+use native::{NativeProjection, Surface};
 mod plan;
 mod stage_executor;
 #[cfg(test)]
@@ -17,7 +19,7 @@ mod support_tests;
 
 struct RenderPlan<'a> {
     recipe: &'a Recipe,
-    request: PersistentStageCtx<'a>,
+    request: StageRequest<'a>,
     native_p: AdjustParams,
     l1_p: AdjustParams,
     sub: SparseSubParams,
@@ -421,7 +423,8 @@ impl Session {
         // Any non-relative-grid path (View::Full, View::Comparison, View::Preview miss, or
         // interactive_warp_base miss) produces GPU L1/L3 pixels and must have current warp uploaded.
         self.ensure_gpu_warp_synced(params)?;
-        let request = PersistentStageCtx {
+        let request = StageRequest {
+            routes: StageRoutes::resolve(&strengths, dir.as_deref()),
             params,
             strengths: &strengths,
             canvas,
@@ -446,76 +449,18 @@ impl Session {
             self.prepare_retouch_masks(plan)?;
             self.execute_retouch_stages(plan)?;
         }
-        let native_teeth = features::Teeth::active(
-            self.retouch.caches[plan.request.view.slot()].as_ref(), plan.request.strengths,
+        let surface = if target_extent.is_none_or(|e| e == plan.request.canvas) {
+            Surface::WholeCanvas
+        } else {
+            Surface::Viewport
+        };
+        let projection = NativeProjection::select(
+            self.retouch.caches[plan.request.view.slot()].as_ref(),
+            plan.request.strengths,
+            &plan.request.routes,
+            surface,
         );
-        let glasses_degree = plan.request.strengths[StageId::GlassesGlare.index()];
-        let native_glasses = features::Glasses::active(
-            self.retouch.caches[plan.request.view.slot()].as_ref(), glasses_degree,
-        );
-        let native_hyq = plan.request.native_hyq();
-        let native_qyd = plan.request.native_qyd();
-        let native_qyg = plan.request.native_qyg();
-        let native_eyelid = plan.request.native_eyelid();
-        let native_skin_db_flat = plan.request.strengths[StageId::FaceNeutralGrayFlat.index()] > 0.0;
-        let native_skin_db_stereo = plan.request.strengths[StageId::FaceNeutralGrayStereo.index()] > 0.0;
-        let native_sxb_fold = plan.request.native_sxb();
-        let native_sxb_shadow = plan.request.strengths[StageId::DoubleChinShadow.index()] > 0.0;
-        let native_jw = plan.request.native_jw();
-        let native_wrinkles323 = [
-            StageId::CrowFeet, StageId::ForeheadWrinkles, StageId::FrownWrinkles, StageId::NasalWrinkles,
-            StageId::CheekWrinkles, StageId::PerioralWrinkles, StageId::NasolabialFolds, StageId::MarionetteLines,
-        ]
-        .iter()
-        .any(|&id| plan.request.native_wrinkle323(id));
-        let native_cw = plan.request.native_cw();
-        let native_textured = plan.request.strengths[StageId::FaceTexturedSmooth.index()] != 0.0;
-        let native_clothes = plan.request.strengths[StageId::ClothesWrinkle.index()] > 0.0;
-        let native_hair = plan.request.strengths[StageId::HairSmooth.index()] > 0.0;
-        let native_jawline = plan.request.strengths[StageId::JawlineEnhance.index()] > 0.0;
-        let any_native = !native_teeth.is_empty()
-            || native_glasses
-            || native_hyq
-            || native_qyd
-            || native_qyg
-            || native_eyelid
-            || native_skin_db_flat
-            || native_skin_db_stereo
-            || native_sxb_fold
-            || native_sxb_shadow
-            || native_jw
-            || native_wrinkles323
-            || native_cw
-            || native_textured
-            || native_clothes
-            || native_hair
-            || native_jawline;
-        let only_native = any_native
-            && plan.request.strengths.iter().enumerate().all(|(i, &s)| {
-                s == 0.0
-                    || (native_hyq && i == StageId::EyeDarkCircles.index())
-                    || (native_qyd && i == StageId::EyeBag.index())
-                    || (native_qyg && i == StageId::FaceDeoil.index())
-                    || (native_eyelid && i == StageId::EyelidEnhance.index())
-                    || (native_skin_db_flat && i == StageId::FaceNeutralGrayFlat.index())
-                    || (native_skin_db_stereo && i == StageId::FaceNeutralGrayStereo.index())
-                    || (native_sxb_fold && i == StageId::DoubleChin.index())
-                    || (native_sxb_shadow && i == StageId::DoubleChinShadow.index())
-                    || (native_jw && i == StageId::NeckWrinkles.index())
-                    || (StageId::from_index(i).is_some_and(|id| plan.request.native_wrinkle323(id)))
-                    || (native_cw && i == StageId::LipWrinkles.index())
-                    || (native_textured && i == StageId::FaceTexturedSmooth.index())
-                    || (native_clothes && i == StageId::ClothesWrinkle.index())
-                    || (native_hair && i == StageId::HairSmooth.index())
-                    || native_teeth.contains(&i)
-                    || (native_glasses && i == StageId::GlassesGlare.index())
-                    || (native_jawline && i == StageId::JawlineEnhance.index())
-            });
-        if only_native
-            && !plan.has_l3
-            && plan.request.params.makeup_protect <= 0.5
-            && (!native_clothes || target_extent.is_none_or(|e| e == plan.request.canvas))
-        {
+        if let Some(projection) = projection.filter(|_| !plan.has_l3 && plan.request.params.makeup_protect <= 0.5) {
             let view = plan.request.view;
             let (w, h) = target_extent.unwrap_or(plan.request.canvas);
             let mut output = if matches!(view, View::Preview) && (w, h) != plan.request.canvas {
@@ -527,171 +472,7 @@ impl Session {
             };
             let extent = [output.width, output.height];
             let cache = self.retouch.cache_mut(view).context("missing native stage cache")?;
-            if native_clothes {
-                let ctx = cache.features.as_ref().context("missing context for ClothesWrinkle")?;
-                let (features_ref, stages_mut) = (ctx, &mut cache.stages);
-                match stages_mut[StageId::ClothesWrinkle.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::ClothesWrinkle(data)) => {
-                        data.apply(features_ref, plan.sub, &self.cancel)?;
-                        data.project_frame(&mut output, &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::ClothesWrinkle.component_id()),
-                }
-            }
-            if native_hyq {
-                let degree = plan.request.strengths[StageId::EyeDarkCircles.index()];
-                match cache.stages[StageId::EyeDarkCircles.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::Hyq(data)) => {
-                        data.apply(degree, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::EyeDarkCircles.component_id()),
-                }
-            }
-            if native_qyd {
-                let degree = plan.request.strengths[StageId::EyeBag.index()];
-                match cache.stages[StageId::EyeBag.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::Qyd(data)) => {
-                        data.apply(degree, SparseSubParams::from_params(plan.request.params).wocan_keep, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native Qyd dual-head material"),
-                }
-            }
-            if native_textured {
-                let degree = plan.request.strengths[StageId::FaceTexturedSmooth.index()];
-                match cache.stages[StageId::FaceTexturedSmooth.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::Textured(data)) => {
-                        data.apply(degree, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::FaceTexturedSmooth.component_id()),
-                }
-            }
-            if native_hair {
-                let degree = plan.request.strengths[StageId::HairSmooth.index()];
-                match cache.stages[StageId::HairSmooth.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::HairSmooth(data)) => {
-                        data.apply(degree, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::HairSmooth.component_id()),
-                }
-            }
-            if native_sxb_fold {
-                let degree = plan.request.strengths[StageId::DoubleChin.index()];
-                match cache.stages[StageId::DoubleChin.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::SxbV2Fold(data)) => {
-                        data.apply(degree, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::DoubleChin.component_id()),
-                }
-            }
-            if native_jawline {
-                let degree = plan.request.strengths[StageId::JawlineEnhance.index()];
-                match cache.stages[StageId::JawlineEnhance.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::Jawline(data)) => {
-                        data.apply(degree, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::JawlineEnhance.component_id()),
-                }
-            }
-            if native_sxb_shadow {
-                let degree = plan.request.strengths[StageId::DoubleChinShadow.index()];
-                match cache.stages[StageId::DoubleChinShadow.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::SxbV2Shadow(data)) => {
-                        data.apply(degree, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::DoubleChinShadow.component_id()),
-                }
-            }
-            if native_jw {
-                let degree = plan.request.strengths[StageId::NeckWrinkles.index()];
-                match cache.stages[StageId::NeckWrinkles.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::JwV6(data)) => {
-                        data.apply(degree, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::NeckWrinkles.component_id()),
-                }
-            }
-            if native_wrinkles323 {
-                let sub = SparseSubParams::from_params(plan.request.params);
-                for id in [
-                    StageId::CrowFeet, StageId::ForeheadWrinkles, StageId::FrownWrinkles, StageId::NasalWrinkles,
-                    StageId::CheekWrinkles, StageId::PerioralWrinkles, StageId::NasolabialFolds, StageId::MarionetteLines,
-                ] {
-                    if !plan.request.native_wrinkle323(id) {
-                        continue;
-                    }
-                    let degree = plan.request.strengths[id.index()];
-                    match cache.stages[id.index()].as_mut().map(|s| &mut s.data) {
-                        Some(StageData::Wrinkles323(data)) => {
-                            data.apply(degree, sub, &self.cancel)?;
-                            data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                        }
-                        _ => bail!("missing native stage material for {}", id.component_id()),
-                    }
-                }
-            }
-            if native_cw {
-                let degree = plan.request.strengths[StageId::LipWrinkles.index()];
-                match cache.stages[StageId::LipWrinkles.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::CwV6(data)) => {
-                        data.apply(degree, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::LipWrinkles.component_id()),
-                }
-            }
-            if native_skin_db_flat {
-                let degree = plan.request.strengths[StageId::FaceNeutralGrayFlat.index()];
-                match cache.stages[StageId::FaceNeutralGrayFlat.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::SkinDbFlat(data)) => {
-                        data.apply(degree, plan.sub, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::FaceNeutralGrayFlat.component_id()),
-                }
-            }
-            if native_skin_db_stereo {
-                let degree = plan.request.strengths[StageId::FaceNeutralGrayStereo.index()];
-                match cache.stages[StageId::FaceNeutralGrayStereo.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::SkinDbStereo(data)) => {
-                        data.apply(degree, plan.sub, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::FaceNeutralGrayStereo.component_id()),
-                }
-            }
-            if native_qyg {
-                let degree = plan.request.strengths[StageId::FaceDeoil.index()];
-                match cache.stages[StageId::FaceDeoil.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::QygV21(data)) => {
-                        data.apply(degree, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::FaceDeoil.component_id()),
-                }
-            }
-            if native_eyelid {
-                let degree = plan.request.strengths[StageId::EyelidEnhance.index()];
-                match cache.stages[StageId::EyelidEnhance.index()].as_mut().map(|s| &mut s.data) {
-                    Some(StageData::EyelidV2(data)) => {
-                        data.apply(degree, plan.sub, &self.cancel)?;
-                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
-                    }
-                    _ => bail!("missing native stage material for {}", StageId::EyelidEnhance.component_id()),
-                }
-            }
-            features::Teeth::project_frame(cache, &native_teeth, plan.request.strengths,
-                &mut output, extent, [0, 0], &self.cancel)?;
-            if native_glasses {
-                features::Glasses::project_frame(cache, glasses_degree, &mut output, extent, [0, 0], &self.cancel)?;
-            }
+            projection.project(cache, plan.sub, &mut output, extent, [0, 0], &self.cancel)?;
             let sub_key = compose_sub_key(plan.sub);
             let keep_tex_q =
                 ((plan.request.params.keep_texture / 100.0).clamp(0.0, 1.0) * 1000.0).round() as u32;
@@ -702,13 +483,10 @@ impl Session {
     }
 
     fn execute_retouch_stages(&mut self, plan: &RenderPlan<'_>) -> Result<()> {
-        let PersistentStageCtx {
+        let StageRequest {
             view, strengths, ..
         } = plan.request;
-        let cache = match view {
-            View::Region { .. } => self.retouch.region_caches.last(),
-            _ => self.retouch.caches[view.slot()].as_ref(),
-        }
+        let cache = self.retouch.cache(view)
         .context("retouch cache missing before stage execution")?;
         if plan.endpoint_ready(&self.retouch, cache) {
             self.diagnostics.timings.cache_status = "endpoint_hit".into();
@@ -760,7 +538,8 @@ fn seed_test_endpoint_base(
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, b"CPU fixture producer identity; never loaded")?;
     }
-    let request = PersistentStageCtx {
+    let request = StageRequest {
+        routes: StageRoutes::resolve(&[0.0; COUNT], Some(dir)),
         params: &recipe.params,
         strengths: &[0.0; COUNT],
         view: View::Preview,

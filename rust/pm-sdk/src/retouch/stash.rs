@@ -9,7 +9,7 @@ use crate::{AdjustParams, Frame};
 
 use super::features;
 use super::keys::{FeatureDeltaKey, RamTiledStageKey, TiledBlockKey};
-use super::registry::{self, stage_domains, COUNT, EXEC_ORDER};
+use super::registry::{self, StageId, COUNT};
 use super::{
     Cache, RetouchRuntime, View, FEATURE_DELTA_CACHE_LIMIT, RAM_TILED_STAGE_MAX_BYTES,
     TILED_BLOCK_CACHE_LIMIT,
@@ -64,29 +64,12 @@ impl RetouchRuntime {
     /// on-disk ONNX model digest changes, without evicting unrelated stages or L1/mask caches.
     pub(crate) fn invalidate_model_changed(&mut self, stage: usize) {
         self.model_generation = self.model_generation.wrapping_add(1);
-        self.invalidate_stage_and_downstream(View::Preview, stage);
-        self.invalidate_stage_and_downstream(View::Comparison, stage);
-        self.invalidate_stage_and_downstream(View::Full, stage);
-        let pos = EXEC_ORDER.iter().position(|&s| s == stage).unwrap_or(EXEC_ORDER.len());
-        let dom = stage_domains(stage);
-        let mut affected = [false; COUNT];
-        affected[stage] = true;
-        for &later in EXEC_ORDER.get(pos + 1..).unwrap_or(&[]) {
-            if registry::is_wrinkle_v2_stage(stage) && registry::is_wrinkle_v2_stage(later) {
-                continue;
-            }
-            if stage_domains(later).intersects(dom) {
-                affected[later] = true;
-            }
-        }
-        for c in &mut self.region_caches {
-            for (idx, &dirty) in affected.iter().enumerate() {
-                if dirty {
-                    c.stages[idx] = None;
-                }
-            }
-            c.composed_l2 = None;
-            c.composed_l2_prefix = None;
+        let id = StageId::from_index(stage).expect("registered model stage");
+        let affected = registry::model_consumers(id);
+        let resident = self.caches.iter_mut().flatten().chain(&mut self.region_caches);
+        for cache in resident {
+            let coverage = self.stage_coverages.get_mut(&cache.key);
+            cache.discard_materials((0..COUNT).filter(|&i| affected[i]), coverage);
         }
         self.feature_delta_cache.retain(|k, _| !affected[k.stage]);
         self.feature_delta_order.retain(|k| !affected[k.stage]);
@@ -102,7 +85,7 @@ impl RetouchRuntime {
             keep
         });
         self.ram_tiled_stage_order.retain(|k| !affected[k.stage]);
-        if registry::is_wrinkle_v2_stage(stage) {
+        if (0..COUNT).any(|i| affected[i] && registry::is_wrinkle_v2_stage(i)) {
             self.raw_wrinkles_512.clear();
         }
         self.photo_l2_lru

@@ -33,10 +33,7 @@ impl<'a> StageCache<'a> {
     }
 
     pub(super) fn resident(&self, view: View) -> Option<&Cache> {
-        match view {
-            View::Region { .. } => self.session.retouch.region_caches.last(),
-            _ => self.session.retouch.caches[view.slot()].as_ref(),
-        }
+        self.session.retouch.cache(view)
     }
 
     pub(super) fn output(&self, frame: &FrameExchange<'_>, stage: &StageExchange) -> Option<MaterialIdentity> {
@@ -223,6 +220,16 @@ impl<'a> StageCache<'a> {
         Ok(())
     }
 
+    fn has_local_input(&self, frame: &FrameExchange<'_>, stage: &StageExchange) -> bool {
+        let Some(cache) = self.resident(frame.request.view) else { return false };
+        // An upstream fallback may have passed through several active stages.
+        // Propagate the restriction when the material is published.
+        stage.spec.earlier_dependencies().any(|id| {
+            frame.contributes(id.index()) && cache.stages[id.index()].as_ref().is_some_and(|s| s.local_only)
+        }) || (registry::uses_blemish_input(stage.index(), frame.request.strengths)
+            && cache.stages[StageId::FaceBlemish.index()].as_ref().is_some_and(|s| s.local_only))
+    }
+
     pub(super) fn lookup(
         &mut self,
         frame: &FrameExchange<'_>,
@@ -241,28 +248,8 @@ impl<'a> StageCache<'a> {
                 frame.halo,
                 &stage.upstream,
             ) && (exact
-                || (!matches!(
-                    stage.spec.id,
-                    StageId::FaceTexturedSmooth
-                        | StageId::HairSmooth
-                        | StageId::JawlineEnhance
-                        | StageId::ClothesWrinkle
-                        | StageId::EyeBag
-                        | StageId::FaceNeutralGrayFlat
-                        | StageId::FaceNeutralGrayStereo
-                        | StageId::DoubleChinShadow
-                )
-                    && !(stage.spec.id == StageId::EyeDarkCircles && request.native_hyq())
-                    && !(stage.spec.id == StageId::FaceDeoil && request.native_qyg())
-                    && !(stage.spec.id == StageId::EyelidEnhance && request.native_eyelid())
-                    && !(stage.spec.id == StageId::DoubleChin && request.native_sxb())
-                    && !(stage.spec.id == StageId::NeckWrinkles && request.native_jw())
-                    && !request.native_wrinkle323(stage.spec.id)
-                    && !(stage.spec.id == StageId::LipWrinkles && request.native_cw())
-                    && request.interactive
-                    && cache.stages[i].as_ref().is_some_and(|s| {
-                        !matches!(&s.data, StageData::Teeth(_) | StageData::Glasses(_)) || s.upstream == stage.upstream
-                    })))
+                || (request.interactive
+                    && can_reuse_interactive(&cache.stages[i], stage.route, &stage.upstream)))
         });
         if cfg!(test) {
             self.observe("retouch/stages", self.stage_lookup_key(frame, stage), hit,
@@ -291,24 +278,9 @@ impl<'a> StageCache<'a> {
             ));
             return Ok(true);
         }
-        if matches!(
-            stage.spec.id,
-            StageId::FaceTexturedSmooth
-                | StageId::HairSmooth
-                | StageId::JawlineEnhance
-                | StageId::ClothesWrinkle
-                | StageId::EyeBag
-                | StageId::FaceNeutralGrayFlat
-                | StageId::FaceNeutralGrayStereo
-                | StageId::DoubleChinShadow
-        ) || (stage.spec.id == StageId::EyeDarkCircles && request.native_hyq())
-            || (stage.spec.id == StageId::FaceDeoil && request.native_qyg())
-            || (stage.spec.id == StageId::EyelidEnhance && request.native_eyelid())
-            || (stage.spec.id == StageId::DoubleChin && request.native_sxb())
-            || (stage.spec.id == StageId::NeckWrinkles && request.native_jw())
-            || request.native_wrinkle323(stage.spec.id)
-            || (stage.spec.id == StageId::LipWrinkles && request.native_cw())
+        if stage.route.exact_material_only()
             || matches!(request.view, View::Full)
+            || self.has_local_input(frame, stage)
         {
             return Ok(false);
         }
@@ -700,7 +672,8 @@ impl<'a> StageCache<'a> {
         } else {
             None
         };
-        if let Some(deltas) = output.feature_deltas {
+        let local_only = output.fallback || self.has_local_input(frame, stage);
+        if let Some(deltas) = output.feature_deltas.filter(|_| !local_only) {
             if !frame.request.interactive {
                 self.session.persist_feature_deltas_if_settled(
                     &frame.request,
@@ -734,6 +707,12 @@ impl<'a> StageCache<'a> {
             stage.coverage,
             StageQuality::for_request(frame.request.interactive),
         )?;
+        if local_only {
+            let material = self.session.retouch.cache_mut(frame.request.view)
+                .and_then(|cache| cache.stages[stage.index()].as_mut())
+                .context("missing just-published fallback material")?;
+            material.local_only = true;
+        }
         self.session.retouch.touch_model(stage.index());
         self.session.diagnostics.stages.push(stage.record(
             &output.provider,
@@ -799,7 +778,7 @@ impl<'a> StageCache<'a> {
         pixels: &Pixels,
         blocks: Vec<(TiledBlockKey, Arc<Vec<f32>>)>,
     ) -> Result<()> {
-        if !frame.request.interactive {
+        if !frame.request.interactive && !self.has_local_input(frame, stage) {
             if let Pixels::Memory(buf) = pixels {
                 if need_rect.is_none() {
                     self.session.retouch.insert_ram_tiled_stage(

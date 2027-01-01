@@ -85,23 +85,8 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
                 sub,
             });
         }
-        StageData::Full(_)
-        | StageData::Textured(_)
-        | StageData::Hyq(_)
-        | StageData::Qyd(_)
-        | StageData::QygV21(_)
-        | StageData::EyelidV2(_)
-        | StageData::SkinDbFlat(_)
-        | StageData::SkinDbStereo(_)
-        | StageData::SxbV2Fold(_)
-        | StageData::SxbV2Shadow(_)
-        | StageData::JwV6(_)
-        | StageData::Wrinkles323(_)
-        | StageData::ClothesWrinkle(_)
-        | StageData::HairSmooth(_)
-        | StageData::Teeth(_)
-        | StageData::Glasses(_)
-        | StageData::Jawline(_) => return None,
+        // Only retained HD batches and the native lip residual add detail here.
+        _ => return None,
     };
     let has_relevant = batch.deltas.iter().zip(&batch.full_roi_rects).any(|(d, r)| {
         let rw = r[2].saturating_sub(r[0]);

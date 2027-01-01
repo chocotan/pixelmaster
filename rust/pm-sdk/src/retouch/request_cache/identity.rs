@@ -1,9 +1,9 @@
-use super::{CacheWorkTimer, PersistentStageCtx, RequestCachePhase};
+use super::{CacheWorkTimer, StageRequest, RequestCachePhase};
 use crate::retouch::features::Roi;
-use crate::retouch::keys::{uses_blemish_input, uses_body_unify_input, StageQuality};
+use crate::retouch::keys::StageQuality;
 use crate::retouch::params::{l1_params_for_zones, non_face_l1_params};
 use crate::retouch::registry::{
-    is_non_face_feature_stage, material_warp_footprint, ExecKind, StageId,
+    is_non_face_feature_stage, material_warp_footprint, uses_blemish_input, uses_body_unify_input, ExecKind, StageId,
 };
 use crate::retouch::{View, CORE, HALO};
 use crate::{AdjustParams, Session};
@@ -212,7 +212,7 @@ pub(super) fn compute_execution_contract_digest(
 impl Session {
     pub(super) fn effective_quality_class(
         &self,
-        ctx: &PersistentStageCtx<'_>,
+        ctx: &StageRequest<'_>,
     ) -> RetouchQualityClass {
         #[cfg(feature = "wgpu-backend")]
         let private_export = self.retouch.is_private_export();
@@ -332,7 +332,7 @@ impl Session {
 
     pub(super) fn build_persistent_key(
         &self,
-        ctx: &PersistentStageCtx<'_>,
+        ctx: &StageRequest<'_>,
         stage: usize,
         expected_up: &[f32],
         coord_space: &str,
@@ -373,7 +373,7 @@ impl Session {
         let gpu_coord = self.cache_hub.gpu_coordinator();
         let provider_id = gpu_coord.device_key().canonical_uuid_or_key();
         let ep_id = if self.config.backend == crate::config::Backend::Cpu
-            || std::env::var_os("PM_AI_CPU").is_some()
+            || pm_ai::session::pm_ai_cpu_enabled()
         {
             "cpu"
         } else {
@@ -406,61 +406,30 @@ impl Session {
         let mut upstream_identity =
             PersistentRetouchKey::canonical_upstream_digest(expected_up).ok()?;
         // Strengths alone cannot detect an upstream model replacement across processes.
-        if matches!(
-            stage_id,
-            StageId::HairPart | StageId::HairGray | StageId::HairStrand | StageId::FaceBlemish | StageId::TeethEdge
-                | StageId::GlassesGlare | StageId::BodySkinUnify
-        ) {
-            for id in stage_id.spec().earlier_dependencies() {
-                if ctx.strengths[id.index()] != 0.0 {
-                    let digests = self.retouch.last_model_digests[id.index()]?;
-                    upstream_identity = sha256_bytes(
-                        &serde_json::to_vec(&(upstream_identity, id.index(), digests)).ok()?,
-                    );
-                }
-            }
+        for id in crate::retouch::registry::model_producers(stage_id, ctx.strengths) {
+            let digests = self.retouch.last_model_digests[id.index()]?;
+            upstream_identity = sha256_bytes(
+                &serde_json::to_vec(&(upstream_identity, id.index(), digests)).ok()?,
+            );
         }
 
-        // Body-only endpoints can reuse a different facial warp unless their
-        // key also carries the face-conditioned body material that they read.
-        if uses_body_unify_input(stage, ctx.strengths) {
-            let body = StageId::BodySkinUnify.index();
-            let cache = match ctx.view {
-                View::Region { .. } => self.retouch.region_caches.last(),
-                view => self.retouch.caches[view.slot()].as_ref(),
-            }?;
-            let material = cache.stages[body].as_ref()?;
+        // A strength signature alone cannot identify a face-conditioned body
+        // pass or the crop and masks consumed by the running blemish pass.
+        let inputs = [
+            (StageId::BodySkinUnify, uses_body_unify_input(stage, ctx.strengths)),
+            (StageId::FaceBlemish, ctx.routes.get(stage_id).needs_blemish_key()
+                && uses_blemish_input(stage, ctx.strengths)),
+        ];
+        for (input, required) in inputs {
+            if !required {
+                continue;
+            }
+            let cache = self.retouch.cache(ctx.view)?;
+            let material = cache.stages[input.index()].as_ref()?;
             if material.quality != StageQuality::Exact {
                 return None;
             }
-            let key = self.sparse_key(ctx, body, &material.upstream)?;
-            upstream_identity = sha256_bytes(&[upstream_identity, key.digest()].concat());
-        }
-
-        // Running pixels include the upstream mask and crop, not just its sliders.
-        if uses_blemish_input(stage, ctx.strengths)
-            && !(stage_id == StageId::EyeDarkCircles && ctx.native_hyq())
-            && !(stage_id == StageId::FaceDeoil && ctx.native_qyg())
-            && !(stage_id == StageId::EyelidEnhance && ctx.native_eyelid())
-            && !(stage_id == StageId::DoubleChin && ctx.native_sxb())
-            && !(stage_id == StageId::NeckWrinkles && ctx.native_jw())
-            && !ctx.native_wrinkle323(stage_id)
-            && !(stage_id == StageId::LipWrinkles && ctx.native_cw())
-            && !matches!(
-                stage_id,
-                StageId::FaceNeutralGrayFlat | StageId::FaceNeutralGrayStereo | StageId::DoubleChinShadow
-            )
-        {
-            let blemish = StageId::FaceBlemish.index();
-            let cache = match ctx.view {
-                View::Region { .. } => self.retouch.region_caches.last(),
-                view => self.retouch.caches[view.slot()].as_ref(),
-            }?;
-            let material = cache.stages[blemish].as_ref()?;
-            if material.quality != StageQuality::Exact {
-                return None;
-            }
-            let key = self.sparse_key(ctx, blemish, &material.upstream)?;
+            let key = self.sparse_key(ctx, input.index(), &material.upstream)?;
             upstream_identity = sha256_bytes(&[upstream_identity, key.digest()].concat());
         }
 

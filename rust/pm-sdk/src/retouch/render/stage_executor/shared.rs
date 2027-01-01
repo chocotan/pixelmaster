@@ -40,9 +40,7 @@ fn identity(session: &Session, frame: &FrameExchange<'_>, stage: &StageExchange)
     let gpu = session.cache_hub.gpu_coordinator();
     let catalog = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime().ok()?;
     let mut pins = Vec::new();
-    for id in stage
-        .spec
-        .earlier_dependencies()
+    for id in registry::model_producers(stage.spec.id, r.strengths)
         .chain(std::iter::once(stage.spec.id))
     {
         let i = id.index();
@@ -85,7 +83,7 @@ pub(super) fn offer(session: &Session, frame: &FrameExchange<'_>, stage: &StageE
     let Some(material) = &cache.stages[stage.index()] else {
         return;
     };
-    if material.shared_offered.load(Ordering::Relaxed) {
+    if material.local_only || material.shared_offered.load(Ordering::Relaxed) {
         return;
     }
     if material.quality != StageQuality::Exact || material.upstream != stage.upstream {

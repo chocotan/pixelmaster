@@ -13,6 +13,24 @@ pub(super) struct StageInput<'a> {
     pub rgb: Option<&'a [f32]>,
 }
 
+impl StageExchange {
+    /// Wrinkle zones share one input, as do both eye models. The exclusive
+    /// prefix end applies both to composition and to the source cache key.
+    pub(super) fn input_end(&self) -> usize {
+        if matches!(self.route, StageRoute::Wrinkles(_)) {
+            stage_exec_pos(StageId::CrowFeet.index()).min(self.exec_pos)
+        } else {
+            stage_exec_pos(registry::input_anchor(self.index()))
+        }
+    }
+}
+
+impl FrameExchange<'_> {
+    pub(super) fn contributes(&self, index: usize) -> bool {
+        self.request.strengths[index] != 0.0 && self.filter.is_none_or(|filter| filter[index])
+    }
+}
+
 impl RunningInput {
     /// Materialize only the ordered upstream pixels this model actually consumes.
     /// Geometry-only ROI inputs/masks remain in Cache and are reused by the feature adapter.
@@ -30,8 +48,7 @@ impl RunningInput {
             .context("retouch cache missing during input preparation")?;
         // Native face stages also consume preceding edits. Their ROI fetch
         // adds the ordered change to the HD base.
-        let is_tiled = matches!(stage.spec.prepare(), PreparePolicy::SkinMask(_));
-        let need_running = (is_tiled || has_active_earlier_dep(stage.index(), request.strengths))
+        let need_running = registry::needs_ordered_input(stage.index(), request.strengths)
             && ensure_base_rgb_f32(cache);
         let rgb = if need_running {
             if self.rgb.is_none() {
@@ -39,17 +56,16 @@ impl RunningInput {
                 self.applied_until = 0;
             }
             if let Some(buf) = self.rgb.as_mut() {
-                let stop_pos = if request.native_wrinkle323(stage.spec.id) {
-                    crate::retouch::registry::stage_exec_pos(StageId::CrowFeet.index()).min(stage.exec_pos)
-                } else {
-                    stage_exec_pos(registry::input_anchor(stage.index()))
-                };
+                let stop_pos = stage.input_end();
                 if self.applied_until < stop_pos {
                     for &prev in &EXEC_ORDER[self.applied_until..stop_pos] {
-                        if request.strengths[prev] != 0.0
-                            && frame.filter.is_none_or(|filter| filter[prev])
-                        {
-                            self.restore.begin(prev, request.strengths, cache.features.as_ref(), buf);
+                        if frame.contributes(prev) {
+                            self.restore.begin(
+                                prev,
+                                request.strengths,
+                                cache.features.as_ref(),
+                                buf,
+                            );
                             gpu_compose::apply_stage_to_cpu_input(
                                 cache,
                                 buf,
@@ -63,8 +79,12 @@ impl RunningInput {
                         }
                         // A later model must see the same restored pixels as final composition.
                         self.restore.finish(
-                            prev, cache.features.as_ref(), buf, &cache.base.rgba,
-                            cache.base.width as usize, [0, 0],
+                            prev,
+                            cache.features.as_ref(),
+                            buf,
+                            &cache.base.rgba,
+                            cache.base.width as usize,
+                            [0, 0],
                         );
                     }
                     self.applied_until = stop_pos;

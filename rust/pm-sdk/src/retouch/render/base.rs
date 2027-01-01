@@ -3,7 +3,7 @@ use super::*;
 impl Session {
     /// A containing region with complete endpoints can skip base and model production.
     pub(super) fn prepare_retouch_base(&mut self, plan: &RenderPlan<'_>) -> Result<Option<usize>> {
-        let PersistentStageCtx {
+        let StageRequest {
             view, strengths, ..
         } = plan.request;
         let slot = view.slot();
@@ -172,7 +172,7 @@ impl Session {
                             && old.base.height == plan.rect.height
                             && (old.geom_key == plan.geom_key
                                 || (i != StageId::FaceBlemish.index()
-                                    && !keys::uses_blemish_input(i, strengths)))
+                                    && !registry::uses_blemish_input(i, strengths)))
                             && !footprint.intersects(delta_mask)
                             && !dom.intersects(dirty_domains)
                             && cov_ok
@@ -263,7 +263,7 @@ impl Session {
     }
 
     pub(super) fn prepare_retouch_masks(&mut self, plan: &RenderPlan<'_>) -> Result<()> {
-        let PersistentStageCtx {
+        let StageRequest {
             view,
             params,
             canvas,

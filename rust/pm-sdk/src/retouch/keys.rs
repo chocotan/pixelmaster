@@ -1,7 +1,10 @@
 //! Upstream dependency signatures, stage quality markers, and cache key builders.
 
 use super::params::SparseSubParams;
-use super::registry::{self, is_tiled_stage, stage_domains, StageId, COUNT, EXEC_ORDER};
+use super::registry::{
+    self, is_tiled_stage, uses_blemish_input, uses_body_unify_input, StageId, COUNT, EXEC_ORDER,
+    EXEC_ORDER_IDS,
+};
 use super::{View, HALO};
 
 fn coarse_upstream_bucket(v: f32) -> f32 {
@@ -52,27 +55,6 @@ pub(crate) fn feature_upstream_for_view_mode(
     feature_upstream_for_view_mode_sub(strengths, sub, stage, view, exact_settled)
 }
 
-// RunningInput applies every active prior stage once a consumer needs ordered RGB.
-// A disjoint ROI without its own earlier dependency still reads the base image.
-pub(super) fn uses_blemish_input(stage: usize, strengths: &[f32]) -> bool {
-    let blemish = StageId::FaceBlemish.index();
-    let active = |i| strengths.get(i).is_some_and(|&s| s != 0.0);
-    active(blemish)
-        && registry::stage_exec_pos(stage) > registry::stage_exec_pos(blemish)
-        && StageId::from_index(stage).is_some_and(|id| {
-            id.is_tiled() || id.spec().earlier_dependencies().any(|dep| active(dep.index()))
-        })
-}
-
-// A body-only consumer sees the face reference indirectly through the
-// body tone pass. With that pass off, the two domains stay independent.
-pub(super) fn uses_body_unify_input(stage: usize, strengths: &[f32]) -> bool {
-    let body = StageId::BodySkinUnify.index();
-    strengths.get(body).is_some_and(|&s| s > 0.0)
-        && registry::stage_exec_pos(stage) > registry::stage_exec_pos(body)
-        && stage_domains(stage).intersects(registry::DomainMask::BODY_SKIN)
-}
-
 pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
     strengths: &[f32],
     sub: SparseSubParams,
@@ -85,20 +67,18 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
         let c = v.clamp(0.0, 1.0);
         if exact { c } else { (c * 10.0).round() / 10.0 }
     };
-    let dom = stage_domains(stage);
+    let Some(id) = StageId::from_index(stage) else { return Vec::new() };
     let mut up = Vec::new();
-    for &earlier in &EXEC_ORDER {
+    for other in EXEC_ORDER_IDS {
+        let earlier = other.index();
         if earlier == stage {
             break;
-        }
-        if registry::is_decoupled_same_domain_pair(earlier, stage) {
-            continue;
         }
         if earlier >= strengths.len() {
             continue;
         }
         let via_body = earlier == StageId::FaceSkinUnify.index() && uses_body_unify_input(stage, strengths);
-        if !stage_domains(earlier).intersects(dom) && !via_body {
+        if !id.spec().depends_on(other) && !via_body {
             if earlier != StageId::FaceBlemish.index() || !uses_blemish_input(stage, strengths) {
                 continue;
             }

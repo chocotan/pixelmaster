@@ -55,7 +55,7 @@ impl Session {
         stage: &StageExchange,
         deltas: &[features::CachedFeatureDelta512],
     ) {
-        let PersistentStageCtx {
+        let StageRequest {
             view,
             canvas,
             interactive,

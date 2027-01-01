@@ -20,7 +20,7 @@ use model::ModelRuntime;
 /// Material slots remain in RetouchRuntime: Cache, ROI masks/inputs, endpoints and shared deltas.
 #[derive(Clone)]
 pub(super) struct FrameExchange<'a> {
-    pub request: request_cache::PersistentStageCtx<'a>,
+    pub request: StageRequest<'a>,
     pub(super) exact_activation: [bool; COUNT],
     pub geom_key: &'a str,
     pub cross_geom_key: Option<String>,
@@ -34,7 +34,7 @@ pub(super) struct FrameExchange<'a> {
 
 impl<'a> FrameExchange<'a> {
     pub(super) fn new(
-        request: request_cache::PersistentStageCtx<'a>,
+        request: StageRequest<'a>,
         geom_key: &'a str,
         rect: ViewportRect,
         sub: SparseSubParams,
@@ -76,6 +76,7 @@ impl<'a> FrameExchange<'a> {
         );
         StageExchange {
             spec,
+            route: self.request.routes.get(id),
             access: std::cell::Cell::new(None),
             exec_pos,
             wave: self.schedule.wave_of_stage[id.index()],
@@ -102,6 +103,7 @@ impl<'a> FrameExchange<'a> {
 
 /// Per-stage dependencies and publication contract; no copies of image/mask arrays.
 struct StageExchange {
+    route: StageRoute,
     spec: &'static StageSpec,
     access: std::cell::Cell<Option<crate::execution::CacheAccess>>,
     exec_pos: usize,
@@ -175,7 +177,7 @@ fn execute_with(
         })
     });
     let exact = frame.exact_activation.contains(&true).then(|| FrameExchange {
-        request: request_cache::PersistentStageCtx { interactive: false, ..frame.request },
+        request: StageRequest { interactive: false, ..frame.request },
         ..frame.clone()
     });
     for ((exec_pos, &i), registered) in EXEC_ORDER.iter().enumerate().zip(registry.retouch_stages()) {
@@ -278,10 +280,7 @@ fn execute_with(
                         "ran"
                     };
                     let (tiles, active_px, max_delta_u8) = if status == "ran" || status == "cached" {
-                        let cache_ref = match frame.request.view {
-                            View::Region { .. } => session.retouch.region_caches.last(),
-                            v => session.retouch.caches[v.slot()].as_ref(),
-                        };
+                        let cache_ref = session.retouch.cache(frame.request.view);
                         cache_ref
                             .and_then(|c| c.stages[i].as_ref().map(|st| trace_stage_data_stats(&st.data, c, i)))
                             .unwrap_or((0, 0, 0))

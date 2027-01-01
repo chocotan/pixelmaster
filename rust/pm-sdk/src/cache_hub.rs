@@ -98,6 +98,50 @@ pub(crate) fn validate_base_models(models: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Extra files consumed by otherwise single-graph stages. A template can
+/// select a different model ABI even when the ONNX file itself is unchanged.
+/// Resolve the same files for both RAM preview stamps and persistent keys.
+fn retouch_producer_files(
+    dir: &Path,
+    preset: pm_ai::retouch_endpoint::RetouchPreset,
+) -> (PathBuf, Vec<(&'static str, PathBuf)>) {
+    use pm_ai::retouch_endpoint::RetouchPreset;
+
+    if preset == RetouchPreset::FaceWrinkles {
+        if let (Some(model), Some(template)) = (
+            pm_ai::wrinkles_323::model_path(dir),
+            pm_ai::wrinkles_323::template_path(dir),
+        ) {
+            return (model, vec![("face_wrinkles_template", template)]);
+        }
+    }
+
+    let model = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key()).model;
+    let mut companions = Vec::new();
+    match preset {
+        RetouchPreset::EyeDarkCircles => {
+            if let Some(template) = pm_ai::model_paths::eye_dark_circles_template(&model) {
+                companions.push(("eye_dark_circles_template", template));
+            }
+        }
+        RetouchPreset::FaceTexturedSmooth => {
+            // The adapter verifies the report and the 142 alignment points
+            // before inference. Absent files must also change a previously valid key.
+            for (name, extension) in [
+                ("face_textured_smooth_template", "template.json"),
+                ("face_textured_smooth_report", "onnx.export.json"),
+            ] {
+                let path = model.with_extension(extension);
+                if path.is_file() {
+                    companions.push((name, path));
+                }
+            }
+        }
+        _ => {}
+    }
+    (model, companions)
+}
+
 pub(crate) use pm_ai::analysis_cache::has_usable_masks;
 
 type Renderer = (Box<dyn pm_engine::RenderBackend>, String);
@@ -551,8 +595,21 @@ impl SessionCacheHub {
             let Some(t) = read(&tpl)? else { return Ok(None); };
             return Ok(Some((m.0, Some(t.0))));
         }
-        let path = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key()).model;
+        let (path, companions) = retouch_producer_files(dir, preset);
         let Some(primary) = read(&path)? else { return Ok(None); };
+        if !companions.is_empty() {
+            let mut inputs = Vec::with_capacity(companions.len());
+            for (name, path) in companions {
+                let Some(stamp) = read(&path)? else { return Ok(None) };
+                inputs.push((name, stamp.0));
+            }
+            let dependencies = crate::structured_hash::fast_digest_32(
+                "retouch-digest/companions",
+                1,
+                &(primary.1, inputs),
+            )?;
+            return Ok(Some((primary.0, Some(dependencies))));
+        }
         if preset == pm_ai::retouch_endpoint::RetouchPreset::GlassesGlare {
             if let Some(gate) = pm_ai::retouch_endpoint::glasses::gate_path(&path)? {
                 let Some(gate) = read(&gate)? else { return Ok(None); };
@@ -683,21 +740,6 @@ impl SessionCacheHub {
                 return Ok(None);
             };
             return Ok(Some((d1.0, Some(d2.0))));
-        }
-        if stage_id == crate::retouch::registry::StageId::LipWrinkles && pm_ai::cw_v6::is_installed(dir) {
-            let Some(model) = pm_ai::cw_v6::model_path(dir) else {
-                return Ok(None);
-            };
-            let Some(tpl) = pm_ai::cw_v6::template_path(dir) else {
-                return Ok(None);
-            };
-            let Some(m) = read(&model)? else {
-                return Ok(None);
-            };
-            let Some(t) = read(&tpl)? else {
-                return Ok(None);
-            };
-            return Ok(Some((m.0, Some(t.0))));
         }
         self.retouch_digests(dir, preset, hash_missing)
     }
@@ -830,7 +872,10 @@ impl SessionCacheHub {
                 out.push(("jawline_template", (fast_strong_stamp(&dir.join("retouch/jawline_enhance.template.bin"))?, None)));
                 continue;
             }
-            let path = pm_ai::model_paths::resolve_retouch_paths(dir, spec.preset.key()).model;
+            let (path, companions) = retouch_producer_files(dir, spec.preset);
+            for (name, companion) in companions {
+                out.push((name, (fast_strong_stamp(&companion)?, None)));
+            }
             if spec.preset == pm_ai::retouch_endpoint::RetouchPreset::GlassesGlare {
                 if let Some(gate) = pm_ai::retouch_endpoint::glasses::gate_path(&path)? {
                     let ext = external_weights_candidate(&gate).as_deref().map(fast_strong_stamp).transpose()?;

@@ -1,5 +1,6 @@
 use super::*;
-use super::super::{codec::*, identity::*, store, PersistentStageCtx, recover_cache_error};
+use crate::retouch::request::StageRoutes;
+use super::super::{codec::*, identity::*, store, StageRequest, recover_cache_error};
 use crate::retouch::{registry::{StageId, COUNT}, Pixels, View};
 use crate::{AdjustParams, Session};
 use anyhow::Result;
@@ -549,7 +550,7 @@ fn recoverable_cache_failures_are_misses_but_typed_cancellation_always_propagate
     let mut session = Session::new(crate::SdkConfig { backend: crate::Backend::Cpu, ..Default::default() }).unwrap();
     let params = AdjustParams::default();
     let strengths = [0.0; COUNT];
-    let ctx = PersistentStageCtx { params: &params, strengths: &strengths, canvas: (1, 1), full: (1, 1), view: View::Preview, interactive: false, caller_interactive: false, any_features: false, dir: None };
+    let ctx = StageRequest { routes: StageRoutes::resolve(&strengths, None), params: &params, strengths: &strengths, canvas: (1, 1), full: (1, 1), view: View::Preview, interactive: false, caller_interactive: false, any_features: false, dir: None };
     let _lease = session.cancel.enter(None).unwrap();
     session.cancel.cancel();
     session.cancel.reset();
@@ -789,7 +790,8 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
             let cache = s1.retouch.cache_mut(View::Preview).unwrap();
             cache.features = Some(feat1);
         }
-        let ctx = PersistentStageCtx {
+        let ctx = StageRequest {
+            routes: StageRoutes::resolve(&strengths, Some(&models_dir)),
             params: &params,
             strengths: &strengths,
             canvas: (w, h),
@@ -821,7 +823,8 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
         let cache = s2.retouch.cache_mut(View::Preview).unwrap();
         cache.features = Some(feat2);
     }
-    let ctx2 = PersistentStageCtx {
+    let ctx2 = StageRequest {
+        routes: StageRoutes::resolve(&strengths, Some(&models_dir)),
         params: &params,
         strengths: &strengths,
         canvas: (w, h),
@@ -872,7 +875,7 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
         .is_some());
 
     // InteractiveApprox MUST strictly exclude persistent disk `requestCache` reads & writes!
-    let interactive_ctx = PersistentStageCtx {
+    let interactive_ctx = StageRequest {
         interactive: true,
         ..ctx2
     };
@@ -903,14 +906,15 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
         StageId::NasolabialFolds.spec().preset.key(),
     );
     std::fs::write(&alt_models.model, b"deterministic-flw-bytes").unwrap();
-    let interactive_alt_ctx = PersistentStageCtx {
+    let interactive_alt_ctx = StageRequest {
         params: &alt_params,
+        routes: StageRoutes::resolve(&alt_strengths, Some(&models_dir)),
         strengths: &alt_strengths,
         interactive: true,
         ..ctx2
     };
     s2.persist_feature_deltas_if_settled(&interactive_alt_ctx, stage_alt, &alt_up, &[entry]).unwrap();
-    let settled_alt_ctx = PersistentStageCtx {
+    let settled_alt_ctx = StageRequest {
         interactive: false,
         ..interactive_alt_ctx
     };

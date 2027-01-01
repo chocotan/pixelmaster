@@ -712,6 +712,7 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
 }
 
 // Native queries/renders must not receive controls consumed by the SDK's ONNX stages.
+#[cfg(any(test, feature = "local-retouch", feature = "wgpu-backend"))]
 pub(crate) fn native_params(p: &AdjustParams, dir: Option<&Path>) -> AdjustParams {
     let strengths = released_degrees(p, dir);
     strip_native_retouch_stages(*p, &strengths)

@@ -81,7 +81,8 @@ fn frame<'a>(
     interactive: bool,
 ) -> FrameExchange<'a> {
     FrameExchange::new(
-        request_cache::PersistentStageCtx {
+        StageRequest {
+            routes: StageRoutes::resolve(strengths, None),
             params,
             strengths,
             canvas: (2, 2),
@@ -785,7 +786,8 @@ fn interactive_region_uses_exact_canonical_material_before_model_execution() -> 
     region.features = Some(context);
     session.retouch.region_caches.push(region);
     let view = View::Region { x: 0, y: 0, width: 192, height: 256 };
-    let frame = FrameExchange::new(request_cache::PersistentStageCtx {
+    let frame = FrameExchange::new(StageRequest {
+        routes: StageRoutes::resolve(&strengths, None),
         params: &params, strengths: &strengths, canvas: (192, 256), full: (192, 256),
         view, interactive: true, caller_interactive: true, any_features: true, dir: None,
     }, "g:192x256", ViewportRect::new(0, 0, 192, 256), SparseSubParams::default(), None, None);

@@ -381,17 +381,7 @@ pub(in crate::retouch) fn can_use_gpu_composite(
     if !engine.supports_gpu_retouch_composite() {
         return false;
     }
-    if strengths[StageId::FaceTexturedSmooth.index()] > 1.0
-        || strengths[StageId::EyeBag.index()] > 0.0
-        || strengths[StageId::ClothesWrinkle.index()] > 0.0
-        || strengths[StageId::HairSmooth.index()] > 0.0
-        || strengths[StageId::JawlineEnhance.index()] > 0.0
-        || strengths[StageId::FaceNeutralGrayFlat.index()] > 0.0
-        || strengths[StageId::FaceNeutralGrayStereo.index()] > 0.0
-        || strengths[StageId::DoubleChinShadow.index()] > 0.0
-    {
-        return false;
-    }
+    use crate::retouch::request::StageRoute;
     let n_rgba = cache
         .base
         .width
@@ -405,36 +395,21 @@ pub(in crate::retouch) fn can_use_gpu_composite(
         if deg == 0.0 {
             continue;
         }
-        if matches!(
-            cache.stages[i].as_ref().map(|s| &s.data),
-            Some(
-                StageData::Full(Pixels::Disk { .. })
-                    | StageData::Textured(_)
-                    | StageData::Hyq(_)
-                    | StageData::Qyd(_)
-                    | StageData::QygV21(_)
-                    | StageData::EyelidV2(_)
-                    | StageData::SkinDbFlat(_)
-                    | StageData::SkinDbStereo(_)
-                    | StageData::SxbV2Fold(_)
-                    | StageData::SxbV2Shadow(_)
-                    | StageData::JwV6(_)
-                    | StageData::Wrinkles323(_)
-                    | StageData::CwV6(_)
-                    | StageData::ClothesWrinkle(_)
-                    | StageData::HairSmooth(_)
-                    | StageData::Teeth(_)
-                    | StageData::Glasses(_)
-                    | StageData::Jawline(_)
-            )
-        ) {
+        let id = StageId::ALL[i];
+        let route = StageRoute::base(id);
+        // Preserve the legacy texture threshold before materialization. Once
+        // an endpoint exists, its actual format decides whether it can upload.
+        let cutoff = if route == StageRoute::Texture { 1.0 } else { 0.0 };
+        if (route.exact_material_only() && deg > cutoff)
+            || cache.stages[i].as_ref().is_some_and(|s| !matches!(
+                &s.data, StageData::Full(Pixels::Memory(_)) | StageData::Sparse(_) | StageData::Gpu512(_)
+            ))
+        {
             return false;
         }
-        if let Some(id) = StageId::from_index(i) {
-            if let ExecKind::TiledFullFrame { mask_slot } = id.spec().exec {
-                if matches!(cache.skin_masks[mask_slot.index()], Some(Pixels::Disk { .. })) {
-                    return false;
-                }
+        if let ExecKind::TiledFullFrame { mask_slot } = id.spec().exec {
+            if matches!(cache.skin_masks[mask_slot.index()], Some(Pixels::Disk { .. })) {
+                return false;
             }
         }
     }

@@ -47,10 +47,7 @@ impl Session {
         let can_gpu = !matches!(view, View::Full) && {
             let cache_opt = match contain_region_idx {
                 Some(idx) => self.retouch.region_caches.get(idx),
-                None => match view {
-                    View::Region { .. } => self.retouch.region_caches.last(),
-                    _ => self.retouch.caches[view.slot()].as_ref(),
-                },
+                None => self.retouch.cache(view),
             };
             cache_opt.is_some_and(|c| {
                 gpu_compose::can_use_gpu_composite(
@@ -178,10 +175,7 @@ impl Session {
             let engine = self.engine.as_deref().unwrap();
             let cache_ref = match contain_region_idx {
                 Some(idx) => &self.retouch.region_caches[idx],
-                None => match view {
-                    View::Region { .. } => self.retouch.region_caches.last().unwrap(),
-                    _ => self.retouch.caches[view.slot()].as_ref().unwrap(),
-                },
+                None => self.retouch.cache(view).context("missing retouch cache for display")?,
             };
             let transfer_started = Instant::now();
             let rgba = engine.transfer_l3_rgba8_for_display(
@@ -213,10 +207,7 @@ impl Session {
             let l2_offset = [crop_rect_when_no_l3[0], crop_rect_when_no_l3[1]];
             let base_rgba = match contain_region_idx {
                 Some(idx) => &self.retouch.region_caches[idx].base.rgba,
-                None => match view {
-                    View::Region { .. } => &self.retouch.region_caches.last().unwrap().base.rgba,
-                    _ => &self.retouch.caches[view.slot()].as_ref().unwrap().base.rgba,
-                },
+                None => &self.retouch.cache(view).context("missing retouch cache for transfer")?.base.rgba,
             };
             let transfer_started = Instant::now();
             let mut out = transfer_l3_after_l2_slices(

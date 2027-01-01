@@ -64,6 +64,9 @@ pub(super) struct Stage {
     pub(super) quality: StageQuality,
     pub(super) data: StageData,
     pub(super) gpu_tag: u64,
+    /// A transient fallback is valid for this view, but not under a persistent
+    /// or cross-worker key identifying a different execution provider.
+    pub(super) local_only: bool,
     pub(super) shared_offered: std::sync::atomic::AtomicBool,
     pub(super) flyaway_coverage: Option<Box<[u8]>>,
     /// Retained 512/1024px ROI deltas when a `.native_hd_roi()` stage runs via `StageData::Sparse`
@@ -83,6 +86,7 @@ impl Stage {
             quality,
             data,
             gpu_tag: next_gpu_tag(),
+            local_only: false,
             shared_offered: std::sync::atomic::AtomicBool::new(false),
             flyaway_coverage: None,
             hd_batch: None,

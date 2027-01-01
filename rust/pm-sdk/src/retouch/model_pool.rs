@@ -1,6 +1,7 @@
 //! Typed retouch adapter and business policies for shared runtime model residency.
 
 pub(crate) use super::features::preprocess::RetouchPreprocessCache;
+use super::request::StageRoutes;
 use super::*;
 use crate::runtime::model_manager::{self, ManagedModel, ModelManager};
 use pm_render_contract::gpu_budget::{
@@ -160,24 +161,16 @@ impl Session {
             let free_slots = tier.global_session_cap.saturating_sub(gpu_coord.snapshot().reserved_sessions);
             limit.min(tier.startup_top_k).min(free_slots)
         };
+        if max_warmup == 0 { return; }
+        let routes = StageRoutes::for_prewarm(&self.retouch.model_lru, &directory);
         let jobs: Vec<_> = self.retouch.model_lru.iter().rev().filter_map(|&i| {
             let spec = STAGE_SPECS[i];
-            if matches!(
-                spec.id,
-                StageId::HairSmooth
-                    | StageId::JawlineEnhance
-                    | StageId::ClothesWrinkle
-                    | StageId::FaceNeutralGrayFlat
-                    | StageId::FaceNeutralGrayStereo
-            ) || (spec.id == StageId::FaceDeoil && pm_ai::qyg_v21::is_installed(&directory))
-                || (spec.id == StageId::EyelidEnhance && pm_ai::eyelid_v2::is_installed(&directory))
-            {
-                return None;
-            }
+            let route = routes.get(spec.id);
+            let tiling = route.prewarm_contract(spec.id)?;
             let digests = self.retouch.last_model_digests[i]?;
-            Some((spec.preset, digests, if spec.id.is_tiled() { "tiled" } else { "single_pass" }))
+            Some((spec.preset, digests, route, tiling))
         }).collect();
-        if max_warmup == 0 || jobs.is_empty() || self.configure_ai_runtime().is_err() { return; }
+        if jobs.is_empty() || self.configure_ai_runtime().is_err() { return; }
         let current = self.warmup.generation.clone();
         let foreground = self.warmup.foreground.clone();
         let cache_dir = self.config.cache_dir.clone();
@@ -194,7 +187,7 @@ impl Session {
                     && foreground.load(Ordering::Acquire) == 0 && gpu_coord.can_prewarm(epoch)
                     && Arc::ptr_eq(&cache_hub.gpu_coordinator(), &gpu_coord);
                 let mut warmed = 0;
-                for (preset, digests, tiling) in jobs {
+                for (preset, digests, route, tiling) in jobs {
                     if warmed >= max_warmup || !idle() { return; }
                     let resident_bytes = estimate_model_resident_bytes(preset);
                     let ep = if cpu { "cpu" } else { "cuda" };
@@ -202,7 +195,10 @@ impl Session {
                         preset.key(), digests.0, digests.1, ep, &device_uuid, tiling, true,
                     );
                     let paths = pm_ai::model_paths::resolve_retouch_paths(&directory, preset.key());
-                    if cache_hub.model_digests(&paths.model).ok() != Some(digests) { continue; }
+                    let still_current = || {
+                        cache_hub.retouch_digests(&directory, preset, true).ok().flatten() == Some(digests)
+                    };
+                    if !still_current() || route.verify_pool_inputs(&directory).is_err() { continue; }
                     let candidate = if cpu {
                         RetouchEndpointModel::new_research(preset, paths)
                     } else if let Some(dev) = pm_ai::session::active_cuda_device_id() {
@@ -243,9 +239,9 @@ impl Session {
                     // Drop the candidate before returning the slot and workspace on any failure.
                     let mut model = model;
                     if !idle() || model.prewarm_shape(h, w).is_err() || !idle() { return; }
-                    if !model.matches_provider(ep) || !model.is_shape_warmed(h, w)
-                        || cache_hub.model_digests(model.model_path()).ok() != Some(digests)
-                        || !idle() { return; }
+                    if !model.matches_provider(ep) || !still_current() || !idle() { return; }
+                    // Native glasses only load their session before the first eligible face.
+                    if !model.is_shape_warmed(h, w) { continue; }
                     *ticket.slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(model);
                     if !idle() { return; }
                     if ticket.finish_ready_checked(resident_bytes, cpu).is_err() { return; }

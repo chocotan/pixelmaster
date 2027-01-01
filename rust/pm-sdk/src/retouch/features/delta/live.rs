@@ -13,14 +13,13 @@ pub(in crate::retouch) fn sparse_deltas(
     raw_wrinkles: Option<(&mut HashMap<u64, Vec<f32>>, u64)>,
     cancel: &CancellationToken,
 ) -> Result<(Vec<SparseDeltaPatch>, Vec<CachedFeatureDelta512>)> {
-    let (w, h) = (cache.base.width, cache.base.height);
-    let (rois, origin) = {
-        let context = cache
-            .features
-            .as_ref()
-            .context("missing feature mask context")?;
-        (context.rois(stage).to_vec(), context.origin)
-    };
+    let w = cache.base.width;
+    let rois = cache
+        .features
+        .as_ref()
+        .context("missing feature mask context")?
+        .rois(stage)
+        .to_vec();
     let stage_id = StageId::from_index(stage).context("invalid retouch stage id")?;
     let (edge, normalize_multi_roi) = match stage_id.spec().exec {
         ExecKind::RoiPatch { .. } if stage_id.spec().square_edge().is_none() =>
@@ -46,20 +45,18 @@ pub(in crate::retouch) fn sparse_deltas(
         model,
         outputs,
         cache,
-        stage,
-        stage_id,
         &rois,
-        origin,
-        w,
-        h,
-        edge,
-        strengths,
-        sub,
-        running_rgb,
-        true,
+        RoiRequest {
+            stage: stage_id,
+            edge,
+            strengths,
+            sub,
+            running_rgb,
+            need_gate: true,
+            cancel,
+        },
         completed,
         raw_wrinkles,
-        cancel,
     )?;
     let projection_started = Instant::now();
     for ComputedRoi512 {

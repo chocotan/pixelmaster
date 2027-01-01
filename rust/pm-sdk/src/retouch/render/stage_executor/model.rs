@@ -91,16 +91,38 @@ fn target_matches_model(target: &ExecutionTarget, model: &RetouchEndpointModel) 
     }
 }
 
-impl ModelRuntime {
-    fn canonical_shape_and_transfer(
-        preset: pm_ai::retouch_endpoint::RetouchPreset,
-    ) -> (String, u64) {
+/// Admission and measured workspace peaks must address the same input tensor.
+struct PoolShape {
+    input: (usize, usize, usize),
+    output_channels: usize,
+}
+
+impl PoolShape {
+    fn new(preset: pm_ai::retouch_endpoint::RetouchPreset, key: &RetouchModelKey) -> Self {
         let (h, w) = RetouchEndpointModel::canonical_shape(preset);
-        let shape = format!("1x{}x{h}x{w}", preset.input_channels());
-        let transfer = (h * w * (preset.input_channels() + preset.output_channels()) * 4) as u64;
-        (shape, transfer)
+        let (channels, output_channels) = match key.tiling_mode {
+            // t57 RGB input and separate t9 RGB and t69 opacity outputs.
+            StageRoute::DARK_CIRCLES_CONTRACT => (3, 4),
+            _ => (preset.input_channels(), preset.output_channels()),
+        };
+        Self {
+            input: (channels, h, w),
+            output_channels,
+        }
     }
 
+    fn label(&self) -> String {
+        let (channels, h, w) = self.input;
+        format!("1x{channels}x{h}x{w}")
+    }
+
+    fn transfer_bytes(&self) -> u64 {
+        let (channels, h, w) = self.input;
+        (h * w * (channels + self.output_channels) * std::mem::size_of::<f32>()) as u64
+    }
+}
+
+impl ModelRuntime {
     pub(super) fn targets_for(
         &self,
         _frame: &FrameExchange<'_>,
@@ -124,8 +146,8 @@ impl ModelRuntime {
             return;
         }
         let preset = model.preset();
-        let (h, w) = RetouchEndpointModel::canonical_shape(preset);
-        if model.last_inferred_shape() != Some((preset.input_channels(), h, w)) {
+        let layout = PoolShape::new(preset, key);
+        if model.last_inferred_shape() != Some(layout.input) {
             return;
         }
         let (Some(baseline), Some(after)) = (model.post_load_arena_stats(), model.cuda_arena_stats()) else {
@@ -139,7 +161,7 @@ impl ModelRuntime {
         if delta_allocs == 0 || peak == 0 || baseline.device_id != after.device_id {
             return;
         }
-        let (shape, _) = Self::canonical_shape_and_transfer(preset);
+        let shape = layout.label();
         let label = key.slot_label();
         let recorded = target.gpu().record_verified_shape_peak_for_generation(
             generation,
@@ -168,9 +190,10 @@ impl ModelRuntime {
         key: &RetouchModelKey,
     ) -> std::result::Result<GpuReservationLease, String> {
         let gpu = target.gpu();
-        let (shape, transfer) = Self::canonical_shape_and_transfer(preset);
+        let layout = PoolShape::new(preset, key);
         let generation = gpu.device_generation();
-        let verified_peak = gpu.verified_shape_peak_for_generation(generation, &key.slot_label(), &shape);
+        let verified_peak =
+            gpu.verified_shape_peak_for_generation(generation, &key.slot_label(), &layout.label());
         let fallback_workspace = 96 * 1024 * 1024;
         match gpu.try_acquire_with_transfer(
             &GpuReservationRequest {
@@ -183,7 +206,7 @@ impl ModelRuntime {
                 allow_cpu_fallback: true,
                 label: format!("fg-ws:{}", preset.key()),
             },
-            transfer,
+            layout.transfer_bytes(),
         ) {
             GpuAdmissionDecision::Granted { reservation_id } => {
                 Ok(GpuReservationLease::new(reservation_id, gpu.clone()))
@@ -278,9 +301,7 @@ impl ModelRuntime {
             .request
             .dir
             .context("retouch models directory unavailable")?;
-        if stage.spec.id == StageId::EyeBag {
-            pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.verify_qyd_pair(dir)?;
-        }
+        stage.route.verify_pool_inputs(dir)?;
         let paths = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key());
         let (model_sha, ext_sha) = if auxiliary {
             session.cache_hub.model_digests(&paths.model)?
@@ -288,15 +309,10 @@ impl ModelRuntime {
             session.retouch.last_model_digests[i].context("active retouch model identity unavailable")?
         };
         let resident_bytes = crate::retouch::model_pool::estimate_model_resident_bytes(preset);
-        let tiling = if stage.spec.id == StageId::EyeBag {
-            "qyd_1024_dual_head_wocan_v1"
-        } else if stage.spec.id == StageId::EyeDarkCircles && frame.request.native_hyq() {
-            "hyq_eye_194"
-        } else if stage.spec.id.is_tiled() {
-            "tiled"
-        } else {
-            "single_pass"
-        };
+        let tiling = stage
+            .route
+            .pool_contract(stage.spec.id)
+            .context("retouch stage does not use the endpoint model pool")?;
         let key = RetouchModelKey::build_with_contract(
             preset.key(),
             model_sha,
@@ -369,12 +385,12 @@ impl ModelRuntime {
                     );
                     None
                 } else {
-                    let (shape, transfer) = Self::canonical_shape_and_transfer(preset);
+                    let layout = PoolShape::new(preset, &key);
                     let generation = target_gpu.device_generation();
                     let verified_peak = target_gpu.verified_shape_peak_for_generation(
                         generation,
                         &key.slot_label(),
-                        &shape,
+                        &layout.label(),
                     );
                     let fallback_workspace = 96 * 1024 * 1024;
                     let gpu_req = GpuReservationRequest {
@@ -387,6 +403,7 @@ impl ModelRuntime {
                         allow_cpu_fallback: true,
                         label: format!("fg:{}", preset.key()),
                     };
+                    let transfer = layout.transfer_bytes();
                     let mut decision = ticket.reserve_gpu_slot_with_transfer(&gpu_req, transfer);
                     if matches!(
                         &decision,

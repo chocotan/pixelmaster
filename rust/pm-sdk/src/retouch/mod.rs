@@ -38,6 +38,7 @@ mod rebuild_tests;
 pub(crate) mod refiners;
 pub(crate) mod registry;
 pub(crate) mod role_routing;
+mod request;
 mod request_cache;
 #[cfg(test)]
 pub(crate) use request_cache::RequestCacheWriteStats;
@@ -74,8 +75,10 @@ pub(crate) use l3_transfer::apply_neutral_gray_keep_texture;
 #[cfg(test)]
 use l3_transfer::transfer_l3_after_l2;
 use l3_transfer::{crop_rgba_slice, transfer_l3_after_l2_slices};
+#[cfg(any(test, feature = "local-retouch", feature = "wgpu-backend"))]
+pub(crate) use params::native_params;
 pub(crate) use params::{
-    enabled_with_dir, l1_params, native_params, released_degrees,
+    enabled_with_dir, l1_params, released_degrees,
     strip_native_retouch_stages, warp_delta_mask, without_retouch_model_params,
 };
 use params::{
@@ -319,36 +322,16 @@ impl RetouchRuntime {
         }
     }
 
-    /// Cascade-clear `stage` and every active/populated downstream stage in `EXEC_ORDER` whose
-    /// `DomainMask` overlaps `stage_domains(stage)`, preventing `"stale downstream retouch endpoint"`.
+    /// Keep per-stage pixels and their coverage in lockstep on invalidation.
     fn invalidate_stage_and_downstream(&mut self, view: View, stage: usize) {
-        let pos = stage_exec_pos(stage);
-        let dom = stage_domains(stage);
-        let cache_key = {
-            let Some(cache) = self.cache_mut(view) else { return; };
-            cache.composed_l2 = None;
-            cache.composed_l2_prefix = None;
-            cache.stages[stage] = None;
-            for &later in EXEC_ORDER.get(pos + 1..).unwrap_or(&[]) {
-                if registry::is_decoupled_same_domain_pair(stage, later) {
-                    continue;
-                }
-                if stage_domains(later).intersects(dom) {
-                    cache.stages[later] = None;
-                }
-            }
-            cache.key.clone()
+        let Some(id) = StageId::from_index(stage) else { return };
+        let cache = match view {
+            View::Region { .. } => self.region_caches.last_mut(),
+            _ => self.caches[view.slot()].as_mut(),
         };
-        if let Some(arr) = self.stage_coverages.get_mut(&cache_key) {
-            arr[stage] = None;
-            for &later in EXEC_ORDER.get(pos + 1..).unwrap_or(&[]) {
-                if registry::is_decoupled_same_domain_pair(stage, later) {
-                    continue;
-                }
-                if stage_domains(later).intersects(dom) {
-                    arr[later] = None;
-                }
-            }
+        if let Some(cache) = cache {
+            let coverage = self.stage_coverages.get_mut(&cache.key);
+            cache.discard_materials(registry::affected_stages(id), coverage);
         }
     }
 
@@ -380,10 +363,36 @@ impl RetouchRuntime {
         });
     }
 
+    fn cache(&self, view: View) -> Option<&Cache> {
+        match view {
+            View::Region { .. } => self.region_caches.last(),
+            _ => self.caches[view.slot()].as_ref(),
+        }
+    }
+
     fn cache_mut(&mut self, view: View) -> Option<&mut Cache> {
         match view {
             View::Region { .. } => self.region_caches.last_mut(),
             _ => self.caches[view.slot()].as_mut(),
+        }
+    }
+}
+
+impl Cache {
+    /// Deleting a material must also discard its proof of coverage, including
+    /// the special case where an empty ROI was valid only in the old viewport.
+    fn discard_materials(
+        &mut self,
+        affected: impl Iterator<Item = usize>,
+        mut coverage: Option<&mut [Option<pm_render_contract::StageCoverage>; COUNT]>,
+    ) {
+        self.composed_l2 = None;
+        self.composed_l2_prefix = None;
+        for i in affected {
+            self.stages[i] = None;
+            if let Some(entries) = &mut coverage {
+                entries[i] = None;
+            }
         }
     }
 }

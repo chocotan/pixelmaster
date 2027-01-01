@@ -50,10 +50,7 @@ fn work_domain_session(full: (u32, u32)) -> Result<(Session, Arc<Mutex<Vec<(u32,
     session.engine = Some(Box::new(WorkDomainBackend {
         inner: session.engine.take().unwrap(), full, calls: Arc::clone(&calls), source: None,
     }));
-    let qa = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../ml/qa/ui_preview_performance/20261210_slider_latency_v1/next_optimizations/stable_work_domain");
-    fs::create_dir_all(&qa)?;
-    let source = tempfile::tempdir_in(qa)?;
+    let source = tempfile::tempdir()?;
     let path = source.path().join("source.fixture");
     fs::write(&path, b"CPU planner source identity; no model or GPU")?;
     session.doc.source_stamp = Some(source_stamp(&path)?);

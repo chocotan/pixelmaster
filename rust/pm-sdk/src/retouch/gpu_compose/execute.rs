@@ -47,6 +47,7 @@ pub(in crate::retouch) fn apply_stage_to_cpu_input(
             let patches = features::sparse_deltas_from_cached(cache, stage_idx, &batch.deltas, cancel)?;
             Some(Stage {
                 upstream: stage.upstream.clone(), quality: stage.quality,
+                local_only: stage.local_only,
                 gpu_tag: stage.gpu_tag, shared_offered: std::sync::atomic::AtomicBool::new(false),
                 flyaway_coverage: None, hd_batch: None,
                 data: StageData::Sparse(patches),
@@ -74,14 +75,16 @@ pub(in crate::retouch) fn materialize_gpu512_stages(
             StageData::Gpu512(batch) => Some((
                 st.upstream.clone(),
                 st.quality,
+                st.local_only,
                 batch.full_roi_rects.clone(),
                 batch.deltas.clone(),
             )),
             _ => None,
         });
-        if let Some((upstream, quality, full_roi_rects, deltas)) = cached_opt {
+        if let Some((upstream, quality, local_only, full_roi_rects, deltas)) = cached_opt {
             let patches = features::sparse_deltas_from_cached(cache, stage_idx, &deltas, cancel)?;
             let mut materialized = Stage::with_quality(upstream, StageData::Sparse(patches), quality);
+            materialized.local_only = local_only;
             if StageId::from_index(stage_idx).is_some_and(StageId::supports_native_hd_roi) {
                 materialized.hd_batch = Some(crate::retouch::Gpu512Batch {
                     full_roi_rects,
@@ -302,23 +305,6 @@ fn build_gpu_ops<'a>(
                     let key = splitmix_atlas_key(st.gpu_tag, 1, extent[0], extent[1], 0);
                     planned.push(lerp_endpoint_op(key, extent, deg_norm, ep.as_slice(), mask_slice));
                 }
-                StageData::Textured(_)
-                | StageData::Hyq(_)
-                | StageData::Qyd(_)
-                | StageData::QygV21(_)
-                | StageData::EyelidV2(_)
-                | StageData::SkinDbFlat(_)
-                | StageData::SkinDbStereo(_)
-                | StageData::SxbV2Fold(_)
-                | StageData::SxbV2Shadow(_)
-                | StageData::JwV6(_)
-                | StageData::Wrinkles323(_)
-                | StageData::CwV6(_)
-                | StageData::ClothesWrinkle(_)
-                | StageData::HairSmooth(_)
-                | StageData::Teeth(_)
-                | StageData::Glasses(_)
-                | StageData::Jawline(_) => anyhow::bail!("stage requires native CPU byte composition"),
                 StageData::Full(Pixels::Disk { .. }) => anyhow::bail!("unexpected disk full stage in GPU compositor"),
                 StageData::Gpu512(batch) => {
                     plan_gpu512_stage(cache, stage_idx, stage_id, st.gpu_tag, degree, batch, controls, &mut planned);
@@ -326,6 +312,7 @@ fn build_gpu_ops<'a>(
                 StageData::Sparse(patches) => {
                     plan_sparse_stage(stage_id, st.gpu_tag, degree, patches, controls, &mut planned);
                 }
+                _ => anyhow::bail!("stage requires native CPU byte composition"),
             }
         }
         if crate::retouch::makeup_protect::ends_group(stage_idx) {
