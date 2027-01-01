@@ -1,16 +1,22 @@
+//! Shared cache and lifecycle for prepared semantic ROI masks.
+mod body;
+mod eye;
 mod gate;
+mod grid;
 mod hair_halo;
+mod hands;
+mod makeup;
 mod modes;
+mod skin;
+mod tattoo;
 #[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use pm_ai::body_parser::LocalToneSemantic;
 use pm_ai::retouch_endpoint::SourceMask;
 
-use crate::retouch::dsp::dilate_blur_2d;
 use crate::retouch::features::{CachedRoiMask, Context, MaskMode, Roi, RoiMaskKey};
 use crate::retouch::Cache;
 
@@ -28,7 +34,7 @@ use crate::AdjustParams;
 #[cfg(test)]
 use hair_halo::hair_mask_channels;
 
-// Opt-in phase evidence for the real Electron path; never reports inference as resampling.
+// Record mask preparation separately from inference when CPU tracing is enabled.
 fn cpu_phase_trace(phase: &str, roi: Roi, edge: usize, started: std::time::Instant) {
     if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
         eprintln!(
@@ -75,10 +81,10 @@ pub(super) fn roi_mask_cached_with_gate(
         iris: roi.iris,
         mode: roi.mode,
     };
-    let [l, t, r, b] = rect;
-    let rw = (r - l) as usize;
-    let rh = (b - t) as usize;
     if let Some(cached) = cache.roi_masks.get(&key) {
+        let [l, t, r, b] = rect;
+        let rw = (r - l) as usize;
+        let rh = (b - t) as usize;
         if !need_gate || !cached.any_nonzero || cached.gate_roi.len() == rw * rh {
             cached.record_preprocess_consumption();
             return Ok(cached.clone());
@@ -106,14 +112,16 @@ pub(super) fn roi_mask_cached_with_gate(
     Ok(arc)
 }
 
-enum SampledMask {
-    HairHalo(hair_halo::HairHaloChannels),
-    HairPersonHalo(hair_halo::HairPersonHaloChannels),
-    EyelidCrease(Vec<f32>),
-    TattooFill { skin: Vec<f32>, excl: Vec<f32> },
-    MakeupRemoval(modes::MakeupRemovalChannels),
-    ProtDilation { raw_skin: Vec<f32>, raw_prot: Vec<f32>, occlusion: Vec<f32> },
-    Direct { mask: Vec<f32>, preserved: Vec<f32> },
+type Checkpoint<'a> = &'a (dyn Fn() -> Result<()> + Sync);
+
+/// The cache rect is view-local even when roi.rect covers the global canvas.
+#[derive(Clone, Copy)]
+struct MaskRequest<'a> {
+    context: &'a Context,
+    roi: Roi,
+    rect: [u32; 4],
+    edge: usize,
+    checkpoint: Checkpoint<'a>,
 }
 
 /// Shared prepare executor: semantic/geometry only, with no L1 frame or inference session.
@@ -123,7 +131,7 @@ pub(super) fn build_roi_mask_with_gate(
     rect: [u32; 4],
     edge: usize,
     need_gate: bool,
-    checkpoint: &(dyn Fn() -> Result<()> + Sync),
+    checkpoint: Checkpoint<'_>,
 ) -> Result<Arc<CachedRoiMask>> {
     checkpoint()?;
     anyhow::ensure!(edge > 0 && edge <= 2048, "invalid ROI mask edge");
@@ -136,114 +144,28 @@ pub(super) fn build_roi_mask_with_gate(
         "ROI mask lies outside its canvas"
     );
 
-    let need_prot_dilation = matches!(
-        roi.mode,
-        MaskMode::StrictMole | MaskMode::BlemishVisibleEyeSafe
-            | MaskMode::FaceSkinNoMakeupProtect
-    ) || (roi.mode == MaskMode::Standard
-        && (roi.semantic == LocalToneSemantic::FaceSkin as usize
-            || roi.semantic == LocalToneSemantic::AllSkin as usize));
-
-    let sample_started = std::time::Instant::now();
-    let sampled = if roi.mode == MaskMode::HairHalo {
-        SampledMask::HairHalo(hair_halo::sample_hair_halo_channels(
-            context, roi, rect, edge, checkpoint,
-        )?)
-    } else if roi.mode == MaskMode::HairPersonHalo {
-        SampledMask::HairPersonHalo(hair_halo::sample_hair_person_halo_channels(
-            context, roi, rect, edge, checkpoint,
-        )?)
-    } else if roi.mode == MaskMode::HairGloss {
-        SampledMask::Direct { mask: context.hair_gloss_mask(roi, rect, edge)?, preserved: Vec::new() }
-    } else if roi.mode == MaskMode::HairGray {
-        SampledMask::Direct { mask: context.hair_gray_mask(roi, rect, edge)?, preserved: Vec::new() }
-    } else if roi.mode == MaskMode::HairColorUnify {
-        SampledMask::Direct { mask: context.hair_color_mask(roi, rect, edge)?, preserved: Vec::new() }
-    } else if roi.mode == MaskMode::ClavicleChest {
-        let (mask, preserved) = modes::sample_clavicle(context, roi, rect, edge, checkpoint)?;
-        SampledMask::Direct { mask, preserved }
-    } else if roi.mode == MaskMode::ArmpitFold {
-        SampledMask::Direct {
-            mask: modes::sample_armpit(context, roi, rect, edge, checkpoint)?,
-            preserved: Vec::new(),
-        }
-    } else if roi.mode == MaskMode::EyelidCrease {
-        SampledMask::EyelidCrease(modes::sample_eyelid_crease(
-            context, roi, rect, edge, checkpoint,
-        )?)
-    } else if roi.mode == MaskMode::BodySkinFillInkHoles {
-        let (skin, excl) = modes::sample_tattoo_body_skin(context, roi, rect, edge, checkpoint)?;
-        SampledMask::TattooFill { skin, excl }
-    } else if roi.mode == MaskMode::MakeupRemoval {
-        SampledMask::MakeupRemoval(modes::sample_makeup_removal(
-            context, roi, rect, edge, checkpoint,
-        )?)
-    } else if need_prot_dilation {
-        let (raw_skin, raw_prot, occlusion) =
-            modes::sample_prot_dilation(context, roi, rect, edge, checkpoint)?;
-        SampledMask::ProtDilation { raw_skin, raw_prot, occlusion }
-    } else {
-        let (mask, preserved) =
-            modes::sample_standard_or_sclera(context, roi, rect, edge, checkpoint)?;
-        SampledMask::Direct { mask, preserved }
+    let request = MaskRequest {
+        context,
+        roi,
+        rect,
+        edge,
+        checkpoint,
     };
+    let sample_started = std::time::Instant::now();
+    let (sampled, gate) = modes::SampledMask::sample(request)?;
     checkpoint()?;
     cpu_phase_trace("mask_sample", roi, edge, sample_started);
 
     let morphology_started = std::time::Instant::now();
-    let (mask_grid, preserved) = match sampled {
-        SampledMask::HairHalo(channels) => (
-            hair_halo::build_hair_halo_mask(context, roi, rect, edge, &channels, false),
-            Vec::new(),
-        ),
-        SampledMask::HairPersonHalo(channels) => (
-            hair_halo::build_hair_person_halo_mask_v2(context, roi, rect, edge, &channels),
-            Vec::new(),
-        ),
-        SampledMask::EyelidCrease(mask) => (mask, Vec::new()),
-        SampledMask::TattooFill { skin, excl } => {
-            (modes::tattoo_fill_ink_holes(&skin, &excl, edge), Vec::new())
-        }
-        SampledMask::MakeupRemoval(ch) => (modes::build_makeup_removal_mask(&ch, edge), Vec::new()),
-        SampledMask::ProtDilation { raw_skin, raw_prot, occlusion } => (
-            modes::apply_prot_dilation(context, roi, rect, edge, &raw_skin, &raw_prot, &occlusion),
-            Vec::new(),
-        ),
-        SampledMask::Direct { mask, preserved } => {
-            let grid = match roi.mode {
-                MaskMode::TeethDilated(rad) => dilate_blur_2d(&mask, edge, rad, 4),
-                MaskMode::HairDilated(rad) => {
-                    context.hair_part_support(roi, rect, edge, dilate_blur_2d(&mask, edge, rad, 4))
-                }
-                _ => mask,
-            };
-            (grid, preserved)
-        }
-    };
+    let (mask_grid, preserved) = sampled.finish(request);
     checkpoint()?;
     context.check_projection()?;
     let any_nonzero = mask_grid.iter().any(|&m| m > 0.0);
-    let use_grid_gate = need_prot_dilation
-        || matches!(
-            roi.mode,
-            MaskMode::TeethDilated(_)
-                | MaskMode::HairDilated(_)
-                | MaskMode::HairGloss
-                | MaskMode::HairGray
-                | MaskMode::HairColorUnify
-                | MaskMode::HairHalo
-                | MaskMode::HairPersonHalo
-                | MaskMode::UpperEyelidOnly
-                | MaskMode::EyeSclera
-                | MaskMode::EyelidCrease
-                | MaskMode::BodySkinFillInkHoles
-                | MaskMode::MakeupRemoval
-        );
     cpu_phase_trace("mask_morphology", roi, edge, morphology_started);
 
     let gate_started = std::time::Instant::now();
     let gate_roi = if need_gate && any_nonzero {
-        gate::build_roi_gate(context, roi, rect, edge, &mask_grid, use_grid_gate, checkpoint)?
+        gate.build(request, &mask_grid)?
     } else {
         Vec::new()
     };

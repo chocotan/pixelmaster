@@ -38,11 +38,8 @@ impl Affine2x3 {
         full: (u32, u32),
     ) -> Result<((u32, u32), Self)> {
         use pm_engine::crop::{CropSettings, SourceSize};
-        let size = if quarter_turns % 2 == 0 {
-            full
-        } else {
-            (full.1, full.0)
-        };
+        let orientation = pm_render_contract::orientation::Orientation::new((quarter_turns, flip_h, flip_v));
+        let size = orientation.axes(full.0, full.1);
         let crop = CropSettings {
             quarter_turns,
             flip_h,

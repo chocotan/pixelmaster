@@ -1,83 +1,94 @@
+//! Output support is either a resampled model mask, optionally guarded
+//! at full resolution, or an exact semantic decision at every output pixel.
+use super::{eye::CreaseGuard, MaskRequest};
+use crate::retouch::features::FootSide;
 use anyhow::Result;
 use rayon::prelude::*;
 
-use super::modes::eyelid_crease_excluded;
-use crate::retouch::features::{Context, MaskMode, Roi};
+#[derive(Clone, Copy)]
+pub(super) enum Gate {
+    Grid(GridGuard),
+    Exact(PixelGate),
+}
 
-pub(super) fn build_roi_gate(
-    context: &Context,
-    roi: Roi,
-    rect: [u32; 4],
-    edge: usize,
-    mask_grid: &[f32],
-    use_grid_gate: bool,
-    checkpoint: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<Vec<u8>> {
-    let [l, t, r, b] = rect;
-    let rw = (r - l) as usize;
-    let rh = (b - t) as usize;
-    let origin = context.origin;
-    let mut gate_roi = vec![0u8; rw * rh];
-    if use_grid_gate {
-        let edge_f = edge as f64;
-        let rw_f = rw as f64;
-        let rh_f = rh as f64;
-        let xs: Vec<(usize, usize, f32)> = (0..rw)
-            .map(|lx| {
-                let fx = ((lx as f64 + 0.5) * edge_f / rw_f - 0.5).clamp(0.0, (edge - 1) as f64);
-                let ix = fx.floor() as usize;
-                (ix, (ix + 1).min(edge - 1), (fx - ix as f64) as f32)
-            })
-            .collect();
-        gate_roi
-            .par_chunks_exact_mut(rw)
-            .enumerate()
-            .try_for_each(|(ly, row)| -> Result<()> {
-                checkpoint()?;
-                let fy = ((ly as f64 + 0.5) * edge_f / rh_f - 0.5).clamp(0.0, (edge - 1) as f64);
-                let iy = fy.floor() as usize;
-                let ty = (fy - iy as f64) as f32;
-                let row0 = &mask_grid[iy * edge..][..edge];
-                let row1 = &mask_grid[(iy + 1).min(edge - 1) * edge..][..edge];
-                for (lx, (gate, &(x0, x1, tx))) in row.iter_mut().zip(&xs).enumerate() {
-                    let top = row0[x0] * (1.0 - tx) + row0[x1] * tx;
-                    let bottom = row1[x0] * (1.0 - tx) + row1[x1] * tx;
-                    let mut active = top * (1.0 - ty) + bottom * ty > 0.0;
-                    if active && matches!(roi.mode, MaskMode::EyelidCrease) {
-                        let gx = (l + lx as u32 + origin[0]) as f64;
-                        let gy = (t + ly as u32 + origin[1]) as f64;
-                        let pt = context.semantic_point(gx, gy);
-                        if eyelid_crease_excluded(&pt, roi.slot, 0.18, 0.12) {
-                            active = false;
+#[derive(Clone, Copy)]
+pub(super) enum GridGuard {
+    None,
+    Eyelid,
+    Tattoo,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PixelGate {
+    Semantic,
+    Stretch,
+    Foot(FootSide),
+}
+
+impl Gate {
+    pub(super) fn build(self, request: MaskRequest<'_>, mask_grid: &[f32]) -> Result<Vec<u8>> {
+        let MaskRequest {
+            context,
+            roi,
+            edge,
+            checkpoint,
+            ..
+        } = request;
+        let grid = request.grid();
+        let (rw, rh) = (grid.rw, grid.rh);
+        let mut gate_roi = vec![0u8; rw * rh];
+        match self {
+            Self::Grid(guard) => {
+                let xs: Vec<_> = (0..rw).map(|x| grid.taps(x, rw)).collect();
+                gate_roi.par_chunks_exact_mut(rw).enumerate().try_for_each(
+                    |(ly, row)| -> Result<()> {
+                        checkpoint()?;
+                        let (y0, y1, ty) = grid.taps(ly, rh);
+                        let row0 = &mask_grid[y0 * edge..][..edge];
+                        let row1 = &mask_grid[y1 * edge..][..edge];
+                        for (lx, (gate, &(x0, x1, tx))) in row.iter_mut().zip(&xs).enumerate() {
+                            let top = row0[x0] * (1.0 - tx) + row0[x1] * tx;
+                            let bottom = row1[x0] * (1.0 - tx) + row1[x1] * tx;
+                            let active = top * (1.0 - ty) + bottom * ty > 0.0;
+                            let point = || {
+                                let [gx, gy] = grid.canvas_pixel(lx, ly);
+                                context.semantic_point(gx, gy)
+                            };
+                            let active = active
+                                && match guard {
+                                    GridGuard::None => true,
+                                    GridGuard::Eyelid => {
+                                        CreaseGuard::INPUT.support(&point(), roi.slot).is_some()
+                                    }
+                                    GridGuard::Tattoo => point().tattoo_allowed(roi.slot),
+                                };
+                            *gate = u8::from(active);
                         }
-                    } else if active && matches!(roi.mode, MaskMode::BodySkinFillInkHoles) {
-                        let gx = (l + lx as u32 + origin[0]) as f64;
-                        let gy = (t + ly as u32 + origin[1]) as f64;
-                        active = context.semantic_point(gx, gy).tattoo_allowed(roi.slot);
-                    }
-                    *gate = u8::from(active);
-                }
-                Ok(())
-            })?;
-    } else {
-        gate_roi
-            .par_chunks_exact_mut(rw)
-            .enumerate()
-            .try_for_each(|(ly, row)| -> Result<()> {
-                checkpoint()?;
-                let gy = (t + ly as u32 + origin[1]) as f64;
-                for (lx, gate) in row.iter_mut().enumerate() {
-                    let gx = (l + lx as u32 + origin[0]) as f64;
-                    *gate = u8::from(match roi.mode {
-                        MaskMode::StretchMarks => context.semantic_point(gx, gy).stretch_allowed(roi.slot),
-                        MaskMode::FootLowerLegClean(side) => {
-                            context.semantic_point(gx, gy).foot_output_allowed(roi.slot, side, gx, gy)
+                        Ok(())
+                    },
+                )?;
+            }
+            Self::Exact(policy) => {
+                gate_roi.par_chunks_exact_mut(rw).enumerate().try_for_each(
+                    |(ly, row)| -> Result<()> {
+                        checkpoint()?;
+                        for (lx, gate) in row.iter_mut().enumerate() {
+                            let [gx, gy] = grid.canvas_pixel(lx, ly);
+                            *gate = u8::from(match policy {
+                                PixelGate::Stretch => {
+                                    context.semantic_point(gx, gy).stretch_allowed(roi.slot)
+                                }
+                                PixelGate::Foot(side) => context
+                                    .semantic_point(gx, gy)
+                                    .foot_output_allowed(roi.slot, side, gx, gy),
+                                PixelGate::Semantic => context.allowed(gx, gy, roi) > 0.0,
+                            });
                         }
-                        _ => context.allowed(gx, gy, roi) > 0.0,
-                    });
-                }
-                Ok(())
-            })?;
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+        Ok(gate_roi)
     }
-    Ok(gate_roi)
 }

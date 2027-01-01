@@ -1,5 +1,6 @@
 //! Classify each face once. Cache aligned samples and the unscaled, signed
 //! residual so the edge correction can be evaluated at the output resolution.
+use super::occlusion::GLASSES_SUPPORT;
 use super::*;
 use crate::retouch::dsp::{luma, smoothstep};
 use crate::retouch::guards::edges::sunlit_cliff_keep;
@@ -155,8 +156,7 @@ impl Glasses {
         let mut bands = Vec::new();
         let gated = model.has_glasses_gate()?;
         // strip_landmarks projects positions, preserving the source landmark order.
-        let (_, flip_h, flip_v) = ctx.crop_orientation;
-        let mirrored = flip_h != flip_v;
+        let mirrored = ctx.orientation().mirrored();
         for (slot, &id) in ctx.slot_faces.iter().take(ctx.slot_count()).enumerate() {
             cancel.check()?;
             let scale = ctx.face_stage_scale(id, StageId::GlassesGlare);
@@ -297,7 +297,7 @@ impl Glasses {
                         || ((point.mask(band.slot, Sem::AllFace.as_usize()) <= 0.1
                             || band.below_nose(px, py)
                             || point.mask(band.slot, Sem::Hair.as_usize()) >= 0.5)
-                            && point.fine_mask(band.slot, FineSemantic::EyeGlasses) <= 0.1)
+                            && point.fine_mask(band.slot, FineSemantic::EyeGlasses) <= GLASSES_SUPPORT)
                     {
                         continue;
                     }

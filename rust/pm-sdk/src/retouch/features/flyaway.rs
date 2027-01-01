@@ -342,16 +342,9 @@ pub(in crate::retouch) fn refine_flyaways(
     let rois = context.rois(StageId::HairFlyaway.index()).to_vec();
     // Preserve both the search directions and the tie order on rotated
     // previews. The asymmetric (4, 3) probes otherwise become (3, 4).
-    let (turns, flip_h, flip_v) = context.crop_orientation;
+    let orientation = context.orientation();
     let offsets = NORMALS.map(|(x, y)| {
-        let (dx, dy) = match turns {
-            1 => (-y, x),
-            2 => (-x, -y),
-            3 => (y, -x),
-            _ => (x, y),
-        };
-        let dx = if flip_h { -dx } else { dx };
-        let dy = if flip_v { -dy } else { dy };
+        let (dx, dy) = orientation.canvas_vector(x, y);
         dx + dy * w as isize
     });
     let mut samples = vec![

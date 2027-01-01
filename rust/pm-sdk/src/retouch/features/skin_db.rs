@@ -657,9 +657,9 @@ impl SkinDbStage {
         // The source LM194 and the sampled RGB must be in the same canvas.
         // A crop reflection also changes winding. Keep the model's anatomical order.
         let project_landmarks = !ctx.geometry.is_identity();
-        let (turns, flip_h, flip_v) = ctx.crop_orientation;
-        let reversed = [flip_h ^ matches!(turns, 1 | 2), flip_v ^ matches!(turns, 2 | 3)];
-        let y_sign = if project_landmarks && (flip_h ^ flip_v) {
+        let orientation = ctx.orientation();
+        let reversed = orientation.reversed_axes();
+        let y_sign = if project_landmarks && orientation.mirrored() {
             -1.0
         } else {
             1.0

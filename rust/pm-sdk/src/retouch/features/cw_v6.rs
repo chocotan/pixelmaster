@@ -353,11 +353,10 @@ impl CwV6 {
             "CW v6 requires nonempty native and semantic canvases"
         );
         let tpl = load_template(dir)?;
-        let (turns, flip_h, flip_v) = ctx.crop_orientation;
+        let orientation = ctx.orientation();
         // A reversed pixel centre maps to N-1-x, but a half-open ROI boundary
         // maps to N-x. Carry that one-pixel offset before clipping the bounds.
-        let edge_x = i64::from(flip_h ^ matches!(turns, 1 | 2));
-        let edge_y = i64::from(flip_v ^ matches!(turns, 2 | 3));
+        let [edge_x, edge_y] = orientation.reversed_axes().map(i64::from);
         let sx = full.0 as f32 / ctx.analysis.source_width.max(1) as f32;
         let sy = full.1 as f32 / ctx.analysis.source_height.max(1) as f32;
         let sem_sx = ctx.canvas.0 as f64 / full.0 as f64;
@@ -417,7 +416,7 @@ impl CwV6 {
                 continue;
             }
 
-            let Ok(m_align) = Affine2x3::fit_similarity(&pts, &tpl, flip_h ^ flip_v) else {
+            let Ok(m_align) = Affine2x3::fit_similarity(&pts, &tpl, orientation.mirrored()) else {
                 continue;
             };
             let Some(m_inv) = m_align.invert() else {
@@ -661,11 +660,11 @@ impl CwV6 {
         }
 
         let (w, h) = (ctx.analysis.source_width, ctx.analysis.source_height);
-        let oriented_size = if turns % 2 == 0 { (w, h) } else { (h, w) };
+        let oriented_size = orientation.axes(w, h);
         Ok(Self {
             faces,
             full: [full.0, full.1],
-            source_mip_axes: (full == oriented_size).then_some([edge_x != 0, edge_y != 0]),
+            source_mip_axes: (full == oriented_size).then_some(orientation.reversed_axes()),
             applied_degree: None,
         })
     }
@@ -676,6 +675,9 @@ impl CwV6 {
         if self.applied_degree == Some(key) {
             return Ok(());
         }
+        // A cancellation between faces leaves mixed output until all faces
+        // have been recomputed, even if the next request restores the old value.
+        self.applied_degree = None;
         for f in &mut self.faces {
             cancel.check()?;
             let f_strength = strength * f.role_scale;

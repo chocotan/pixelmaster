@@ -497,11 +497,11 @@ impl SxbV2 {
             "SXB v2 requires nonempty native and semantic canvases"
         );
         let tpl = load_template(dir)?;
-        let (turns, horizontal, vertical) = ctx.crop_orientation;
-        let sign = if horizontal ^ vertical { -1.0 } else { 1.0 };
+        let orientation = ctx.orientation();
+        let sign = if orientation.mirrored() { -1.0 } else { 1.0 };
         // The face box and the yaw estimate are in source coordinates. Its
         // axes swap on an odd quarter turn, including for the dilation radius.
-        let (w, h) = if turns % 2 == 0 { full } else { (full.1, full.0) };
+        let (w, h) = orientation.axes(full.0, full.1);
         let sx = w as f32 / ctx.analysis.source_width.max(1) as f32;
         let sy = h as f32 / ctx.analysis.source_height.max(1) as f32;
         let mut faces = Vec::new();

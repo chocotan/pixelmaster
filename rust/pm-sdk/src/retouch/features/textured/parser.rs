@@ -1,4 +1,4 @@
-use super::super::qyg_v21::hand_guard;
+use super::super::occlusion::{hand_guard, GLASSES_SUPPORT};
 use super::{CancellationToken, Context, Fit, Points};
 use anyhow::{ensure, Result};
 use pm_ai::parser::TexturedParser;
@@ -50,7 +50,7 @@ pub(super) fn visible_skin(
             if bg >= 0.5
                 || bg * 255. >= f32::from(255 - *a)
                 || point.protection(slot) >= 0.5
-                || point.fine_mask(slot, FineSemantic::EyeGlasses) > 0.1
+                || point.fine_mask(slot, FineSemantic::EyeGlasses) > GLASSES_SUPPORT
                 // hand_guard already requires a confident hand in this face
                 // ROI. Preserve its thin fringe through both interpolations.
                 || hands.as_ref().is_some_and(|f| point.face_occlusion(f, [0.; 2]) > 0.)

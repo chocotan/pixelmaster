@@ -1,5 +1,6 @@
 //! Native QYG V2.1 (`rgb_skin [1,4,640,512] -> signed_residual [1,3,640,512]`) 142-pt aligned de-oil.
 //! Requires the matching `face_deoil.onnx` and `face_deoil.template.bin` pair.
+use super::occlusion::{hand_guard, GLASSES_SUPPORT, HAND_CUTOFF};
 use super::*;
 use anyhow::ensure;
 use pm_ai::qyg_v21::{self, QYG_V21_HEIGHT, QYG_V21_PIXELS, QYG_V21_WIDTH};
@@ -7,8 +8,6 @@ use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
 use sha2::{Digest, Sha256};
 
 const TEMPLATE_SHA: &str = "91425d08e72dcac1f6ca3e6f5436e88869583d920826358723ae9f98060dc5e9";
-pub(super) const HAND_CUTOFF: u8 = 64;
-pub(super) const GLASSES_CUTOFF: u8 = 25; // First included byte is 26 (> 0.10).
 const SKIN_FLOOR: u8 = 16;
 type Points142 = [[f32; 2]; 142];
 
@@ -244,81 +243,6 @@ fn upsample_2x_f32_rgb(src: &[f32], sw: usize, sh: usize) -> Vec<f32> {
     out
 }
 
-/// Project occluders from all owners onto the face's proxy rectangle. Protect
-/// the margin in parser cells so preview and export use the same boundary.
-fn face_part_guard(
-    ctx: &Context,
-    slot: usize,
-    checkpoint: &(dyn Fn() -> Result<()> + Sync),
-    parts: &[FineSemantic],
-    cutoff: u8,
-    margin: usize,
-) -> Result<Option<impl Fn(usize) -> f32 + Sync>> {
-    let [l, t, r, b] = ctx.raw_bounds[slot][1];
-    let pw = ctx.analysis.proxy_width as usize;
-    let ph = ctx.analysis.proxy_height as usize;
-    if l >= r || t >= b {
-        return Ok(None);
-    }
-    let radius = (margin * pw.max(ph)).div_ceil(512);
-    let (l, t) = (l.saturating_sub(radius), t.saturating_sub(radius));
-    let (r, b) = ((r + radius).min(pw), (b + radius).min(ph));
-    let (w, h) = (r - l, b - t);
-    let mut plane = vec![0u8; w * h];
-    for fine in ctx.analysis.fine_masks.iter().flatten() {
-        let [x0, y0, x1, y1] = fine.rect.map(|v| v as usize);
-        for y in t.max(y0)..b.min(y1) {
-            if y & 63 == 0 {
-                checkpoint()?;
-            }
-            for x in l.max(x0)..r.min(x1) {
-                let p = &mut plane[(y - t) * w + x - l];
-                for &part in parts {
-                    *p = p.saturating_add(fine.sample(x as u32, y as u32, part));
-                }
-            }
-        }
-    }
-    if !plane.iter().any(|&v| v > cutoff) {
-        return Ok(None);
-    }
-    let expanded = pm_ai::matting::dilate_max(&plane, w, h, radius);
-    Ok(Some(move |p: usize| {
-        let (x, y) = (p % pw, p / pw);
-        if x < l || x >= r || y < t || y >= b {
-            return 0.0;
-        }
-        f32::from(expanded[(y - t) * w + x - l]) / 255.0
-    }))
-}
-
-pub(super) fn hand_guard(
-    ctx: &Context,
-    slot: usize,
-    checkpoint: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<Option<impl Fn(usize) -> f32 + Sync>> {
-    hand_guard_with_margin(ctx, slot, checkpoint, 0)
-}
-
-pub(super) fn hand_guard_with_margin(
-    ctx: &Context,
-    slot: usize,
-    checkpoint: &(dyn Fn() -> Result<()> + Sync),
-    extra_cells: usize,
-) -> Result<Option<impl Fn(usize) -> f32 + Sync>> {
-    // A fingertip can extend two parser cells beyond its high-confidence core.
-    face_part_guard(ctx, slot, checkpoint, &[FineSemantic::LeftHand, FineSemantic::RightHand], HAND_CUTOFF, 2 + extra_cells)
-}
-
-pub(super) fn glasses_guard(
-    ctx: &Context,
-    slot: usize,
-    checkpoint: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<Option<impl Fn(usize) -> f32 + Sync>> {
-    // Cover the interpolation footprint of thin rims and bridges.
-    face_part_guard(ctx, slot, checkpoint, &[FineSemantic::EyeGlasses], GLASSES_CUTOFF, 1)
-}
-
 fn build_skin_support(
     ctx: &Context,
     slot: usize,
@@ -356,7 +280,7 @@ fn build_skin_support(
                 for owner in 0..ctx.slot_count() {
                     // Match the glasses stage's own support threshold at thin rims.
                     let glasses = point.fine_mask(owner, FineSemantic::EyeGlasses);
-                    if glasses > 0.1 {
+                    if glasses > GLASSES_SUPPORT {
                         veto = 1.0;
                         break;
                     }

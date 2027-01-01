@@ -78,14 +78,7 @@ impl Context {
 
     /// Source-frame down in the edited canvas, used only when hips are missing.
     pub(in crate::retouch) fn armpit_down_hint(&self) -> (f32, f32) {
-        let (turns, flip_h, flip_v) = self.crop_orientation;
-        let (x, y) = match turns {
-            1 => (-1., 0.),
-            2 => (0., -1.),
-            3 => (1., 0.),
-            _ => (0., 1.),
-        };
-        (if flip_h { -x } else { x }, if flip_v { -y } else { y })
+        self.orientation().canvas_vector(0.0, 1.0)
     }
 
     pub(super) fn hand_rois(&self) -> &[Roi] {
@@ -459,11 +452,7 @@ impl Context {
         }
 
         let src_max = src_w.max(src_h).max(1.0);
-        let (cw, ch) = if self.crop_orientation.0 % 2 == 1 {
-            (self.canvas.1, self.canvas.0)
-        } else {
-            self.canvas
-        };
+        let (cw, ch) = self.orientation().axes(self.canvas.0, self.canvas.1);
         let is_preview = cw < a.source_width || ch < a.source_height;
         // Source-locked deterministic tile geometry ensures full coverage without excessive
         // redundant perimeter tiles on preview drags.

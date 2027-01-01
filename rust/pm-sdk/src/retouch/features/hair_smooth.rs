@@ -6,6 +6,7 @@ use super::{
 };
 use anyhow::ensure;
 use pm_ai::hair_smooth::{infer_in, infer_with_byte_zero_in};
+use pm_render_contract::orientation::Orientation;
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
 
 const M0: usize = 448;
@@ -15,64 +16,18 @@ const MID_INV: f32 = f32::from_bits(0x3b808080);
 
 // Both heads and all byte resizes must see the original strand direction.
 // The native patch is rectangular, unlike the square endpoint crop.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Orientation {
-    transpose: bool,
-    reverse_x: bool,
-    reverse_y: bool,
-}
-
-impl Orientation {
-    fn new((turns, flip_h, flip_v): (u8, bool, bool)) -> Self {
-        Self {
-            transpose: turns % 2 != 0,
-            reverse_x: flip_h ^ matches!(turns, 1 | 2),
-            reverse_y: flip_v ^ matches!(turns, 2 | 3),
+fn upright_rgb(orientation: Orientation, rgb: Vec<u8>, canvas: (usize, usize)) -> Vec<u8> {
+    if orientation == Orientation::default() {
+        return rgb;
+    }
+    let mut out = vec![0; rgb.len()];
+    for (y, row) in rgb.chunks_exact(canvas.0 * 3).enumerate() {
+        for (x, pixel) in row.chunks_exact(3).enumerate() {
+            let j = 3 * orientation.upright_index(canvas, x, y);
+            out[j..j + 3].copy_from_slice(pixel);
         }
     }
-
-    fn axes<T>(self, x: T, y: T) -> (T, T) {
-        if self.transpose {
-            (y, x)
-        } else {
-            (x, y)
-        }
-    }
-
-    fn canvas_uv(self, u: f64, v: f64) -> (f64, f64) {
-        let (x, y) = self.axes(u, v);
-        (
-            if self.reverse_x { 1. - x } else { x },
-            if self.reverse_y { 1. - y } else { y },
-        )
-    }
-
-    // Canvas index -> upright index, in the same half-open rectangle.
-    fn upright_index(self, i: usize, w: usize, h: usize) -> usize {
-        if self == Self::default() {
-            return i;
-        }
-        let (x, y) = (i % w, i / w);
-        let x = if self.reverse_x { w - 1 - x } else { x };
-        let y = if self.reverse_y { h - 1 - y } else { y };
-        if self.transpose {
-            x * h + y
-        } else {
-            y * w + x
-        }
-    }
-
-    fn upright_rgb(self, rgb: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
-        if self == Self::default() {
-            return rgb;
-        }
-        let mut out = vec![0; rgb.len()];
-        for (i, p) in rgb.chunks_exact(3).enumerate() {
-            let j = 3 * self.upright_index(i, w, h);
-            out[j..j + 3].copy_from_slice(p);
-        }
-        out
-    }
+    out
 }
 
 struct UpsampledBuffers {
@@ -177,7 +132,7 @@ impl HairSmooth {
         let a = &ctx.analysis;
         let (gw, gh) = (a.proxy_width as usize, a.proxy_height as usize);
         let bank = a.bank().context("Hair Smooth requires person analysis")?;
-        let orientation = Orientation::new(ctx.crop_orientation);
+        let orientation = ctx.orientation();
         // Mapping a native-scale rotated crop back to the proxy one pixel
         // at a time can shift the guide after rounding origin and extent.
         let direct = ctx.geometry.is_identity()
@@ -303,7 +258,7 @@ impl HairSmooth {
             }
             let src = fetch(rect)?;
             ensure!(src.len() == w * h * 3, "invalid native Hair Smooth crop");
-            let src = orientation.upright_rgb(src, cw, ch);
+            let src = upright_rgb(orientation, src, (cw, ch));
             let mut mid = if w > 2 * M0 || h > 2 * M0 {
                 resize_u8::<3>(&resize_u8::<3>(&src, w, h, 672, 672), 672, 672, M0, M0)
             } else {
@@ -408,22 +363,25 @@ impl HairSmooth {
             let d = up.detail.as_slice();
             p.delta.resize(p.src.len(), 0);
             p.delta
-                .par_chunks_exact_mut(3)
+                .par_chunks_exact_mut(cw * 3)
                 .enumerate()
-                .for_each(|(canvas, out)| {
-                    let i = orientation.upright_index(canvas, cw, ch);
-                    if p.support[i] != 255 || g[i] == 0 || strength == 0. {
-                        out.fill(0);
-                        return;
-                    }
-                    let m = g[i] as f32 * INV;
-                    // The single Smooth slider controls S. RemoveFrizzy defaults to F=1.
-                    let alpha = rgba[4 * i + 3] as f32 * INV * m;
-                    let detail = (d[i] as f32 - p.detail_zero) * 4. * (m * strength * 0.8);
-                    for c in 0..3 {
-                        let before = p.src[3 * i + c];
-                        let base = before as f32 * (1. - alpha) + rgba[4 * i + c] as f32 * alpha;
-                        out[c] = (base + detail).round_ties_even() as u8 as i16 - before as i16;
+                .for_each(|(y, row)| {
+                    for (x, out) in row.chunks_exact_mut(3).enumerate() {
+                        let i = orientation.upright_index((cw, ch), x, y);
+                        if p.support[i] != 255 || g[i] == 0 || strength == 0. {
+                            out.fill(0);
+                            continue;
+                        }
+                        let m = g[i] as f32 * INV;
+                        // The single Smooth slider controls S. RemoveFrizzy defaults to F=1.
+                        let alpha = rgba[4 * i + 3] as f32 * INV * m;
+                        let detail = (d[i] as f32 - p.detail_zero) * 4. * (m * strength * 0.8);
+                        for c in 0..3 {
+                            let before = p.src[3 * i + c];
+                            let base =
+                                before as f32 * (1. - alpha) + rgba[4 * i + c] as f32 * alpha;
+                            out[c] = (base + detail).round_ties_even() as u8 as i16 - before as i16;
+                        }
                     }
                 });
         }

@@ -42,6 +42,7 @@ mod wrinkles_323;
 pub(super) use wrinkles_323::{Wrinkle323Zone, Wrinkles323Stage};
 pub(crate) use wrinkles_323::clear_shared_cache as clear_wrinkles323_shared_cache;
 mod mask_cache;
+mod occlusion;
 pub(super) use flyaway::refine_flyaways;
 pub(crate) mod preprocess;
 mod resize;
@@ -277,6 +278,11 @@ pub(super) struct PrebuiltSkinMasks {
     masks: [Option<Pixels>; 2],
 }
 impl Context {
+    #[inline]
+    fn orientation(&self) -> pm_render_contract::orientation::Orientation {
+        pm_render_contract::orientation::Orientation::new(self.crop_orientation)
+    }
+
     pub(in crate::retouch) fn slot_count(&self) -> usize {
         self.slots.len()
     }

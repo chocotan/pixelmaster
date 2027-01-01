@@ -254,8 +254,7 @@ impl Textured {
     ) -> Result<Self> {
         let mut parser = pm_ai::parser::TexturedParser::open(models).ok();
         let target = template(model)?;
-        let (_, flip_h, flip_v) = ctx.crop_orientation;
-        let y_sign = if flip_h ^ flip_v { -1. } else { 1. };
+        let y_sign = if ctx.orientation().mirrored() { -1. } else { 1. };
         let mut faces = Vec::new();
         for (index, face) in ctx.analysis.context.faces.iter().enumerate() {
             if !ctx.face_selected(index as i32) {

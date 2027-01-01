@@ -4,6 +4,7 @@ use super::{
     StageId, COUNT,
 };
 use pm_ai::clothes_wrinkle::ClothesWrinkleModelOutput;
+use pm_render_contract::orientation::Orientation;
 use pm_render_contract::semantics::{FineSemantic as Fine, LocalToneSemantic as Sem};
 use rayon::prelude::*;
 
@@ -13,56 +14,31 @@ use rayon::prelude::*;
 #[derive(Clone, Copy)]
 struct GarmentLayout {
     canvas: (usize, usize),
-    transpose: bool,
-    flip_x: bool,
-    flip_y: bool,
+    orientation: Orientation,
 }
 
 impl GarmentLayout {
     fn new(ctx: &Context) -> Self {
-        let (turns, h, v) = ctx.crop_orientation;
         Self {
             canvas: (ctx.canvas.0 as usize, ctx.canvas.1 as usize),
-            transpose: turns % 2 == 1,
-            flip_x: h ^ matches!(turns, 1 | 2),
-            flip_y: v ^ matches!(turns, 2 | 3),
+            orientation: ctx.orientation(),
         }
-    }
-
-    fn axes(self, x: usize, y: usize) -> (usize, usize) {
-        if self.transpose {
-            (y, x)
-        } else {
-            (x, y)
-        }
-    }
-
-    fn flip(self, x: usize, y: usize) -> (usize, usize) {
-        let (w, h) = self.canvas;
-        (
-            if self.flip_x { w - 1 - x } else { x },
-            if self.flip_y { h - 1 - y } else { y },
-        )
     }
 
     fn canvas_pixel(self, x: usize, y: usize) -> (usize, usize) {
-        let (x, y) = self.axes(x, y);
-        self.flip(x, y)
+        self.orientation.canvas_pixel(self.canvas, x, y)
     }
 
     fn restore(self, upright: Vec<u8>, dst: &mut Vec<u8>) {
-        if !self.transpose && !self.flip_x && !self.flip_y {
+        if self.orientation == Orientation::default() {
             *dst = upright;
             return;
         }
-        let (w, h) = self.canvas;
-        let stride = self.axes(w, h).0;
+        let w = self.canvas.0;
         dst.resize(upright.len(), 0);
         dst.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
             for (x, rgb) in row.chunks_exact_mut(3).enumerate() {
-                let (u, v) = self.flip(x, y);
-                let (u, v) = self.axes(u, v);
-                let i = (v * stride + u) * 3;
+                let i = self.orientation.upright_index(self.canvas, x, y) * 3;
                 rgb.copy_from_slice(&upright[i..i + 3]);
             }
         });
@@ -97,7 +73,7 @@ impl ClothesWrinkleStage {
     ) -> Result<Self> {
         let layout = GarmentLayout::new(ctx);
         let (cw, ch) = layout.canvas;
-        let (w, h) = layout.axes(cw, ch);
+        let (w, h) = layout.orientation.axes(cw, ch);
         anyhow::ensure!(
             rgba.len() == w * h * 4
                 && ctx.analysis.proxy_width > 0
