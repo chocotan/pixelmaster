@@ -502,8 +502,8 @@ pub mod goliath29 {
     pub const UPPER_TEETH: usize = 27;
     pub const TONGUE: usize = 28;
 
-    /// Semantic head indices in dense `FineSemantic` order.
-    pub(crate) const FINE_CLASSES: [usize; pm_render_contract::semantics::FineSemantic::COUNT] = [
+    /// Semantic head indices before the derived BodyHairOwner channel.
+    pub(crate) const FINE_CLASSES: [usize; pm_render_contract::semantics::FineSemantic::BodyHairOwner as usize] = [
         LEFT_FOOT,
         LEFT_HAND,
         LEFT_LOW_ARM,

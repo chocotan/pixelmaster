@@ -54,12 +54,14 @@ fn fs_cutout_lip(@builtin(position) p: vec4f) -> @location(0) vec4f {
 struct MeshVertex {
     @builtin(position) position: vec4f,
     @location(0) source: vec2f,
+    @location(1) nose_lip: vec2f,
 }
 
 @vertex
-fn vs_mesh(@location(0) destination: vec2f, @location(1) source: vec2f) -> MeshVertex {
+fn vs_mesh(@location(0) destination: vec2f, @location(1) source: vec2f,
+           @location(2) nose_lip: vec2f) -> MeshVertex {
     let clip = destination * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
-    return MeshVertex(vec4f(clip, 0.0, 1.0), source);
+    return MeshVertex(vec4f(clip, 0.0, 1.0), source, nose_lip);
 }
 
 // 0x3f: combine the two inner Catmull-Rom taps per axis. Keep both signed lobes.
@@ -98,7 +100,17 @@ fn fs_reshape(v: MeshVertex) -> @location(0) vec4f {
     let dst = v.position.xy / size;
     let margin = vec2f(2.49) - abs(4.98 * (v.source - 0.5));
     let edge = clamp(min(margin.x, margin.y), 0.0, 1.0);
-    let uv = dst + (v.source - dst) * edge;
+    // The native subnasale can lie above the visible base of the nose.
+    // Start at the midpoint of the gap in destination space, reach full
+    // travel at the source lip and interpolate coordinates, never two colours.
+    let src_height = v.nose_lip.x;
+    let dst_height = v.nose_lip.y;
+    if dst_height <= 0.0 { return textureLoad(image, vec2i(v.position.xy), 0); }
+    var keep = edge;
+    if src_height < 1.0 {
+        keep *= smoothstep(0.0, (1.0 - src_height) + dst_height, dst_height);
+    }
+    let uv = dst + (v.source - dst) * keep;
     return bicubic(uv * size);
 }
 

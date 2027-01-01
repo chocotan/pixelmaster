@@ -1,4 +1,5 @@
 use super::*;
+use crate::adjust::{ColorPickTarget, PendingColorSample};
 use crate::i18n::{is_en, tr};
 use egui::Key;
 use pm_engine::presets::EditPreset;
@@ -252,6 +253,15 @@ impl Desktop {
                 .frame(egui::Frame::NONE.fill(ctx.style().visuals.extreme_bg_color))
                 .show(ctx, |ui| self.editor.canvas.composition(ui, draft))
                 .inner;
+            // Guided upright solves on pointer release in the canvas, after
+            // the inspector has already checked the lens sliders for changes.
+            let lens = draft.lens();
+            if draft.rendered_lens != lens {
+                draft.rendered_lens = lens;
+                self.editor.edit += 1;
+                self.editor.failed = None;
+                ctx.request_repaint();
+            }
             if confirmed {
                 self.apply_tool(ctx);
             }
@@ -263,6 +273,7 @@ impl Desktop {
             || (!crate::widgets::editing_text(ctx) && ctx.input(|i| i.key_pressed(Key::Escape)))
         {
             self.editor.picking_color = false;
+            self.editor.color_sample = None;
         }
         self.poll_color();
         self.maybe_commit_gesture(ctx);
@@ -331,34 +342,32 @@ impl Desktop {
                 }
             }
         }
-        if let Some((edit, pick)) = self.editor.color_sample.take() {
-            if edit == self.editor.edit {
-                match pick.result() {
-                    Ok(None) => self.editor.color_sample = Some((edit, pick)),
-                    Ok(Some([hue, chroma, lum])) => {
-                        let p = &mut self.doc.as_mut().unwrap().project.photos[self.editor.index]
-                            .params;
-                        if let Some(slot) = p.point_colors.get_mut(p.point_count as usize) {
-                            *slot = pm_engine::point_color::PointColor {
-                                hue,
-                                chroma,
-                                lum,
-                                ..Default::default()
-                            };
-                            p.point_count += 1.;
-                            self.editor.edit += 1;
-                            self.editor.gesture = true;
-                            self.commit(Some("点颜色取样"));
-                        }
-                    }
-                    Err(err) => {
-                        self.error = Some(if is_en() {
-                            format!("Color sample failed · {err:#}")
-                        } else {
-                            format!("取色失败 · {err:#}")
-                        });
-                    }
-                }
+        if self.editor.color_sample.is_none() {
+            return;
+        }
+        let Some(info) = &self.editor.info else {
+            self.editor.color_sample = None;
+            return;
+        };
+        let photo = &mut self.doc.as_mut().unwrap().project.photos[self.editor.index];
+        match PendingColorSample::poll(
+            &mut self.editor.color_sample,
+            self.editor.edit,
+            info,
+            &mut photo.params,
+        ) {
+            Ok(Some(label)) => {
+                self.editor.edit += 1;
+                self.editor.gesture = true;
+                self.commit(Some(label));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.error = Some(if is_en() {
+                    format!("Color sample failed · {err:#}")
+                } else {
+                    format!("取色失败 · {err:#}")
+                });
             }
         }
     }
@@ -672,23 +681,21 @@ impl PhotoSession {
                     .filter(|p| response.clicked() && visible.contains(*p))
                 {
                     let uv = (pos - rect.min) / rect.size();
-                    if crate::adjust::color_pick_target(&response.ctx)
-                        == crate::adjust::ColorPickTarget::LensBlurFocus
-                    {
-                        match worker.sample_depth(uv) {
+                    let target = crate::adjust::color_pick_target(&response.ctx);
+                    if target == ColorPickTarget::LensBlurFocus {
+                        match worker.sample_depth(photo, uv) {
                             Ok(rx) => self.depth_sample = Some((self.edit, rx)),
                             Err(err) => *error = Some(err.to_string()),
                         }
-                        crate::adjust::set_color_pick_target(
-                            &response.ctx,
-                            crate::adjust::ColorPickTarget::PointColor,
-                        );
                     } else {
-                        match worker.sample(photo, uv, false) {
-                            Ok(pick) => self.color_sample = Some((self.edit, pick)),
+                        match PendingColorSample::begin(target, self.edit, |linear| {
+                            worker.sample(photo, uv, linear)
+                        }) {
+                            Ok(pick) => self.color_sample = Some(pick),
                             Err(err) => *error = Some(err.to_string()),
                         }
                     }
+                    crate::adjust::set_color_pick_target(&response.ctx, ColorPickTarget::PointColor);
                     self.picking_color = false;
                 }
             }

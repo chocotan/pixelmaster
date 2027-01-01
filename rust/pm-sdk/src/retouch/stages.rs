@@ -374,6 +374,23 @@ pub(super) fn apply_full_stages_inner(
     }
     Ok(())
 }
+
+/// The deployed sub-heads may exceed the main mask, so retain the full-strength
+/// union. Calibrate confidence before applying either slider. With texture
+/// retention off, the acne slider owns everything outside the spot component.
+/// Keep in sync with MODE_BLEMISH_MULTIHEAD in retouch_composite.wgsl.
+#[inline]
+pub(super) fn blemish_coverage(masks: &[f32], acne: f32, spot: f32) -> f32 {
+    let calibrated = |m: f32| {
+        let m = m.clamp(0.0, 1.0);
+        let t = ((m - 0.12) / 0.14).clamp(0.0, 1.0);
+        m * (t * t * (3.0 - 2.0 * t))
+    };
+    let total = calibrated(masks[0].max(masks[1]).max(masks[2]));
+    let freckles = calibrated(masks[2]);
+    (total - freckles) * acne + freckles * spot
+}
+
 /// Blend a single row (`ly` within `patch`, spanning `lx_start..lx_end`) of a sparse delta patch
 /// into `rgb_row`, where `lx = lx_start` maps to `rgb_row[dst_x0 * 3..]`.
 #[inline]
@@ -404,14 +421,7 @@ fn apply_sparse_patch_row(
                     continue;
                 }
                 let s = src_row + lx * 3;
-                let bm = mm[s];
-                let am = mm[s + 1];
-                let fm = mm[s + 2];
-                let base_u = am.max(fm);
-                let rem = (bm - base_u).max(0.0);
-                let raw_p = ((am * a_val).max(fm * f_val) + rem * (a_val * f_val)).clamp(0.0, 1.0);
-                let db_t = ((raw_p - 0.12) / 0.14).clamp(0.0, 1.0);
-                let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t)) * mask_gate;
+                let eff_p = blemish_coverage(&mm[s..s + 3], a_val, f_val) * mask_gate;
                 let alpha = (deg * eff_p).clamp(0.0, 1.0);
                 if alpha > 1e-4 {
                     let d = (dst_x0 + (lx - lx_start)) * 3;
@@ -750,8 +760,10 @@ fn crop_running_rgb_rect(running_rgb: &[f32], full_w: usize, rect: [u32; 4]) -> 
 
 /// Streaming ordered input builder for giant >20MP exports: applies every active earlier
 /// same-domain stage in `EXEC_ORDER` (both Full Tiled and Sparse ROI) row-by-row up to `stop_stage`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stage_input_ordered(
     base: &Frame,
+    context: Option<&features::Context>,
     stages: &mut [Option<Stage>; COUNT],
     skin_masks: &mut [Option<Pixels>; 2],
     strengths: &[f32; COUNT],
@@ -761,6 +773,7 @@ pub(super) fn stage_input_ordered(
 ) -> Result<SourceRgb> {
     let [left, top, right, bottom] = rect;
     let w = (right - left) as usize;
+    let stop_stage = registry::input_anchor(stop_stage);
     let stop_dom = stage_domains(stop_stage);
     let mut rgb = Vec::with_capacity(w * (bottom - top) as usize * 3);
     for y in top..bottom {
@@ -770,34 +783,39 @@ pub(super) fn stage_input_ordered(
             .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
             .collect();
         let row_off = (y as usize * base.width as usize + left as usize) * 3;
+        let mut restore = makeup_protect::GroupRestore::default();
         for &earlier in &EXEC_ORDER {
             if earlier == stop_stage {
                 break;
             }
             let deg = strengths[earlier];
-            if deg == 0.0 || !stage_domains(earlier).intersects(stop_dom) {
-                continue;
+            if deg != 0.0 && stage_domains(earlier).intersects(stop_dom) {
+                restore.begin(earlier, strengths, context, &row);
+                let is_full = matches!(
+                    stages[earlier].as_ref().map(|s| &s.data),
+                    Some(StageData::Full(_))
+                );
+                if is_full {
+                    apply_single_full_stage_slice(
+                        &mut row,
+                        earlier,
+                        &mut stages[earlier],
+                        skin_masks,
+                        deg,
+                        row_off,
+                    )?;
+                } else if let Some(Stage {
+                    data: StageData::Sparse(patches),
+                    ..
+                }) = stages[earlier].as_ref()
+                {
+                    apply_sparse_patches_row(&mut row, y, left, w, earlier, patches, deg, sub);
+                }
             }
-            let is_full = matches!(
-                stages[earlier].as_ref().map(|s| &s.data),
-                Some(StageData::Full(_))
+            restore.finish(
+                earlier, context, &mut row, &base.rgba[start..start + w * 4],
+                w, [left as usize, y as usize],
             );
-            if is_full {
-                apply_single_full_stage_slice(
-                    &mut row,
-                    earlier,
-                    &mut stages[earlier],
-                    skin_masks,
-                    deg,
-                    row_off,
-                )?;
-            } else if let Some(Stage {
-                data: StageData::Sparse(patches),
-                ..
-            }) = stages[earlier].as_ref()
-            {
-                apply_sparse_patches_row(&mut row, y, left, w, earlier, patches, deg, sub);
-            }
         }
         rgb.extend(row);
     }
@@ -884,6 +902,7 @@ pub(super) fn tiled_endpoint(
         } else {
             stage_input_ordered(
                 &cache.base,
+                cache.features.as_ref(),
                 &mut cache.stages,
                 &mut cache.skin_masks,
                 strengths,
@@ -1243,10 +1262,6 @@ pub(super) fn compose_sized_with_view(
             _ => {}
         }
     }
-    let anchor_idx = MAKEUP_PROTECT_ANCHOR.index();
-    let any_face_skin = EXEC_ORDER.iter().any(|&idx| {
-        strengths[idx] != 0.0 && is_makeup_protected_stage(idx)
-    });
     const STRIP_ROWS: usize = 64;
     let stages_ref: &[Option<Stage>; COUNT] = &*stages;
     let skin_masks_ref: &[Option<Pixels>; 2] = &*skin_masks;
@@ -1260,9 +1275,11 @@ pub(super) fn compose_sized_with_view(
                 .chunks_exact(4)
                 .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
                 .collect();
+            let mut restore = makeup_protect::GroupRestore::default();
             for &stage_idx in &EXEC_ORDER {
                 let degree = strengths[stage_idx];
                 if degree != 0.0 {
+                    restore.begin(stage_idx, &strengths, context, &rgb);
                     let is_full = matches!(
                         stages_ref[stage_idx].as_ref().map(|s| &s.data),
                         Some(StageData::Full(_))
@@ -1435,18 +1452,7 @@ pub(super) fn compose_sized_with_view(
                         }
                     }
                 }
-                if stage_idx == anchor_idx && any_face_skin {
-                    if let Some(ctx) = context.filter(|c| c.is_makeup_protect_enabled()) {
-                        for dy in 0..strip_h {
-                            let y = y0 + dy;
-                            let rslice = &mut rgb[dy * width * 3..(dy + 1) * width * 3];
-                            let cslice = &strip_rgba[dy * width * 4..(dy + 1) * width * 4];
-                            makeup_protect::apply_global_makeup_restore_row(
-                                rslice, cslice, y, width, ctx,
-                            );
-                        }
-                    }
-                }
+                restore.finish(stage_idx, context, &mut rgb, strip_rgba, width, [0, y0]);
             }
             for (i, pixel) in strip_rgba.chunks_exact_mut(4).enumerate() {
                 for c in 0..3 {

@@ -32,6 +32,11 @@ fn resolve_pair(master: f32, left: Option<f32>, right: Option<f32>) -> anyhow::R
 }
 
 impl AdjustParams {
+    /// Role inputs used when binding per-person masks and retouch stages.
+    pub fn role_selection(&self) -> (bool, u8, [u8; 16]) {
+        (self.role_beauty_enabled > 0.5, self.active_role_filter, self.face_role_overrides)
+    }
+
     /// Normalized [coarse, detail] per region; old child-only edits remain active.
     pub fn clothes_bands(&self) -> [[f32; 2]; 2] {
         if let Some(v) = self.retouch_clothes_v2 {
@@ -383,7 +388,7 @@ pub struct AdjustParams {
     pub teeth_brightness: f32, // 0..100 LUT明度，默认70
     pub teeth_desaturation: f32, // 0..100 LUT祛黄，默认70
     pub eye_bright: f32,   // 0..100 亮眼
-    pub eye_red: f32,      // 0..100 祛红血丝
+    pub eye_red: f32,      // 0..100 眼白净化，保留旧配方字段 eyeRed
     pub face_slim: f32,    // 0..100 瘦脸（原版 FaceLift 单极；旧配方负值仍按扩脸方向兼容）
     #[serde(default)]
     pub face_slim_left: f32, // 0..100 左脸独立瘦脸（叠加于主滑块，合计封顶 100）

@@ -1,6 +1,6 @@
 use super::super::*;
 use std::io::Write;
-use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
 use wgpu::util::DeviceExt;
 
 const SHADER: &str = r#"
@@ -157,46 +157,45 @@ fn sample_gpu(
     values
 }
 
-fn sample_cpp(id: LutId, points: &[[f32; 4]]) -> Vec<f32> {
-    let mut child = Command::new(reference())
-        .arg(old_path(id))
-        .arg(id.metadata().edge.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let input: Vec<u8> = points
-        .iter()
-        .flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes()))
-        .collect();
-    // Read stdout concurrently: both input and output can exceed pipe capacity.
-    let writer = std::thread::spawn(move || {
-        stdin.write_all(&input).unwrap();
-    });
-    let output = child.wait_with_output().unwrap();
-    writer.join().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-        .stdout
-        .chunks_exact(4)
-        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
-        .collect()
+// Independent of the production cube decoder and 3D texture coordinates.
+// Interpolate directly in the two source-atlas tiles straddling the blue value.
+fn sample_atlas(id: LutId, points: &[[f32; 4]]) -> Vec<f32> {
+    let atlas = id.source();
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let mut result = Vec::with_capacity(points.len() * 4);
+    for &[r, g, b, _] in points {
+        let z = b * 63.;
+        for c in 0..3 {
+            let plane = |slice: usize| {
+                let x = ((slice % 8) * 64) as f32 + r * 63.;
+                let y = ((slice / 8) * 64) as f32 + g * 63.;
+                let texel = |u: f32, v: f32| {
+                    f32::from(atlas[(v as usize * 512 + u as usize) * 3 + c]) / 255.
+                };
+                let row = |v| mix(texel(x.floor(), v), texel(x.ceil(), v), x.fract());
+                mix(row(y.floor()), row(y.ceil()), y.fract())
+            };
+            result.push(mix(
+                plane(z.floor() as usize),
+                plane(z.ceil() as usize),
+                z.fract(),
+            ));
+        }
+        result.push(1.);
+    }
+    result
 }
 
 #[test]
 #[ignore = "requires GPU; PM_GPU_INDEX=0 cargo test -p pm-gpu-engine --test luts -- --ignored --test-threads=1"]
-fn hardware_trilinear_matches_legacy_cpp_all_28_luts() {
-    let report_path = project().join("ml/qa/wgpu-luts/report.json");
-    std::fs::create_dir_all(report_path.parent().unwrap()).unwrap();
-    if report_path.exists() {
-        std::fs::remove_file(&report_path).unwrap();
-    }
+fn hardware_trilinear_matches_source_atlas_for_every_lut() {
+    let directory = project().join("ml/qa/wgpu-luts");
+    std::fs::create_dir_all(&directory).unwrap();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let report_path = directory.join(format!("report-{stamp}.json"));
     let context = GpuContext::new().unwrap();
     let mut registry = LutRegistry::default();
     let mut pool = texture_pool::TexturePool::new(texture_pool::DEFAULT_TEXTURE_BUDGET);
@@ -205,7 +204,7 @@ fn hardware_trilinear_matches_legacy_cpp_all_28_luts() {
     for id in ALL_LUTS {
         registry.load(&context, &mut pool, id).unwrap();
         let actual = sample_gpu(&context, &registry, id, &points);
-        let expected = sample_cpp(id, &points);
+        let expected = sample_atlas(id, &points);
         assert_eq!(actual.len(), expected.len());
         let mut max_error = 0.0f32;
         let mut max_lsb = 0i32;
@@ -245,7 +244,11 @@ fn hardware_trilinear_matches_legacy_cpp_all_28_luts() {
     assert_eq!(pool.allocated_bytes(), 0);
     let report = format!("{{\"adapter\":\"{}\",\"gate\":\"rounded U8 difference <=1 LSB or F32 <=1e-4\",\"assets\":[{}]}}\n",
         context.identity.name.replace('"',"'"),reports.join(","));
-    std::fs::write(report_path, report).unwrap();
+    std::fs::File::create_new(&report_path)
+        .unwrap()
+        .write_all(report.as_bytes())
+        .unwrap();
+    println!("LUT report {}", report_path.display());
 }
 
 #[test]

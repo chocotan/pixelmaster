@@ -354,7 +354,7 @@ fn model_scope_uses_only_enabled_stages_and_deduplicates_shared_presets() -> Res
     #[cfg(unix)] {
         use std::os::unix::fs::PermissionsExt;
         fs::write(&inactive, b"unreadable unused model")?;
-        fs::set_permissions(&inactive, fs::Permissions::from_mode(0))?;
+        fs::set_permissions(&inactive, fs::Permissions::from_mode(0o000))?;
         assert_eq!(sdk.render_material_identity(&recipe.params, Some(&models))?, scope);
         fs::set_permissions(&inactive, fs::Permissions::from_mode(0o600))?;
     }

@@ -82,12 +82,7 @@ impl OutputToSourceMapper {
             .crop
             .frame(pm_engine::crop::SourceSize { width, height })
             .map_err(anyhow::Error::msg)?;
-        let (kv_src, kh_src) = pm_render_contract::geometry::orient_keystone_from_affine(
-            params.keystone_v,
-            params.keystone_h,
-            crop.affine.map(|v| v as f32),
-            [width as f32, height as f32],
-        );
+        let (kv_src, kh_src) = params.crop.source_keystone(params.keystone_v, params.keystone_h);
         let lens = [params.distortion, kv_src, kh_src];
         anyhow::ensure!(
             lens.iter().all(|v| v.is_finite()),

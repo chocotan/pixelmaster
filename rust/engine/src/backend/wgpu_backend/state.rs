@@ -1,4 +1,4 @@
-use super::super::wgpu_params::GpuSourceInfo;
+use super::super::wgpu_params::{ColorSourceInputs, GpuSourceInfo};
 use crate::curves::CurveBank;
 use anyhow::Result;
 use pm_gpu_engine::uniforms::color::ColorSidecars;
@@ -51,6 +51,7 @@ impl BackendState {
         &self,
         params: &crate::AdjustParams,
     ) -> Result<(ColorSidecars, u32)> {
+        let inputs = ColorSourceInputs::resolve(params);
         let mut sidecars = self.sidecars.clone();
         let mut lut_size = 0u32;
         let lut_id = params.global_lut_id.round().max(0.0) as u32;
@@ -59,12 +60,7 @@ impl BackendState {
                 crate::cube_lut::resolve_global_lut(lut_id, self.global_lut_path.as_deref())?
             {
                 use std::hash::{Hash, Hasher};
-                let input_color_space = if lut_id == crate::cube_lut::CUSTOM_GLOBAL_LUT_ID {
-                    crate::cube_lut::LutInputColorSpace::from_f32(params.global_lut_color_space)
-                        .as_u32()
-                } else {
-                    0
-                };
+                let input_color_space = inputs.lut_space;
                 let rgb_vec = lut.packed_rgb_f32();
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 lut_id.hash(&mut h);
@@ -87,8 +83,8 @@ impl BackendState {
             }
         }
         if params.color_match_strength > 1e-4 {
-            let tone_scale = (params.color_match_tone / 100.0).clamp(0.0, 2.0);
-            let color_scale = (params.color_match_color / 100.0).clamp(0.0, 2.0);
+            let tone_scale = inputs.tone_scale;
+            let color_scale = inputs.color_scale;
             if let Some(ai) = &self.ai_color_match {
                 sidecars.ai_color_match = Some(pm_gpu_engine::uniforms::color::AiColorMatchSidecar {
                     lut_size: ai.lut_size,
@@ -101,21 +97,21 @@ impl BackendState {
                     color_scale,
                     content_hash: ai.content_hash,
                 });
-            } else if params.color_match_stats.is_active() {
+            } else if let Some(reference) = inputs.match_stats {
                 if let Some(src) = self.source_color_match_stats {
                     if src.is_active() {
                         sidecars.color_match = Some(pm_gpu_engine::uniforms::color::ColorMatchTransfer {
                             src_l_q: src.l_quantiles,
-                            ref_l_q: params.color_match_stats.l_quantiles,
+                            ref_l_q: reference.l_quantiles,
                             src_ab_mean: [src.a_mean, src.b_mean],
                             src_ab_std: [src.a_std, src.b_std],
                             ref_ab_mean: [
-                                params.color_match_stats.a_mean,
-                                params.color_match_stats.b_mean,
+                                reference.a_mean,
+                                reference.b_mean,
                             ],
                             ref_ab_std: [
-                                params.color_match_stats.a_std,
-                                params.color_match_stats.b_std,
+                                reference.a_std,
+                                reference.b_std,
                             ],
                             tone_scale,
                             color_scale,
@@ -129,8 +125,7 @@ impl BackendState {
                 crate::sony_sr2::SonyLookCode::from_f32(params.creative_look_id),
                 self.source,
             ) {
-                let illuminant =
-                    crate::sony_sr2::CreativeLookIlluminant::from_f32(params.creative_look_illuminant);
+                let illuminant = inputs.illuminant;
                 let as_shot_kelvin = source.as_shot_wb.map(|wb| wb.kelvin);
                 let effective_kelvin = if params.kelvin > 0.0 {
                     params.kelvin

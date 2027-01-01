@@ -410,6 +410,92 @@ pub(crate) fn rasterize_strict_mole_landmark_protection(lm: &[[f32; 2]], edge: u
     prot
 }
 
+/// Protect the end of a smile or a connected eyeliner stroke. Keep this
+/// separate from the inference mask so the model can still repair
+/// distinct moles near an eye or mouth corner.
+pub(crate) fn preserve_mole_contours(
+    lm: &[[f32; 2]],
+    src: &[f32],
+    delta: &mut [f32],
+    edge: usize,
+    rect: [u32; 4],
+) {
+    if !is_lm194(lm) || edge == 0 {
+        return;
+    }
+    let disk = |cx: f32, cy: f32, radius: f32| {
+        let span = move |c: f32| {
+            ((c - radius).floor() as usize).min(edge)..((c + radius).ceil() as usize).min(edge)
+        };
+        span(cy).flat_map(move |y| {
+            span(cx).filter_map(move |x| {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                (dx * dx + dy * dy <= radius * radius).then_some((3 * (y * edge + x), dx, dy))
+            })
+        })
+    };
+    let [l, t, r, b] = rect;
+    // One bilinear model tap, plus a standard-canvas tap when HD uses
+    // the downsampled preview as a second source.
+    let tap = if edge > (r - l).max(b - t) as usize {
+        1.0 + edge as f32 / (r - l).min(b - t).max(1) as f32
+    } else {
+        1.0
+    };
+    // Project one adjacent contour interval along the mouth, using the
+    // local lip thickness at each corner for the cross-section.
+    let mouth = &lm[lm194::MOUTH_OUTER];
+    let [lx, ly] = mouth_left_corner(lm);
+    let [rx, ry] = mouth_right_corner(lm);
+    let width = (rx - lx).hypot(ry - ly).max(1.0);
+    for i in [lm194::MOUTH_LEFT_CORNER, lm194::MOUTH_RIGHT_CORNER] {
+        let [x, y] = lm[i];
+        let j = i - lm194::MOUTH_OUTER.start;
+        let [a, b] = mouth[(j + mouth.len() - 1) % mouth.len()];
+        let [c, d] = mouth[j + 1];
+        let radius = (a - x).hypot(b - y).max((c - x).hypot(d - y));
+        let half_height = 0.5 * (a - c).hypot(b - d);
+        for (p, dx, dy) in disk(x, y, radius + tap) {
+            if (dx * (ry - ly) - dy * (rx - lx)).abs() <= width * (half_height + tap) {
+                delta[p..p + 3].fill(0.0);
+            }
+        }
+    }
+    let light = |x: f32, y: f32| {
+        crate::retouch::dsp::bilinear(x as f64 - 0.5, y as f64 - 0.5, edge, edge, |ix, iy| {
+            let p = 3 * (iy * edge + ix);
+            crate::retouch::dsp::luma(src[p], src[p + 1], src[p + 2])
+        })
+    };
+    for eye in [&lm[lm194::LEFT_EYE], &lm[lm194::RIGHT_EYE]] {
+        let [x, y] = eye[0];
+        let (wx, wy) = (x - eye[4][0], y - eye[4][1]);
+        let (hx, hy) = (eye[2][0] - eye[6][0], eye[2][1] - eye[6][1]);
+        for (p, dx, dy) in disk(x, y, wx.hypot(wy)) {
+            if dx * wx + dy * wy <= 0.0
+                || dx * hx + dy * hy <= 0.0
+                || delta[p..p + 3].iter().all(|&v| v == 0.0)
+            {
+                continue;
+            }
+            // The stroke between the outer corner and the candidate must
+            // remain darker than the skin on both sides. A separate mole
+            // leaves a skin gap on that path.
+            let ridge = |t: f32| {
+                let (u, v) = (x + dx * t, y + dy * t);
+                let c = light(u, v);
+                c < light(u - dy / 3.0, v + dx / 3.0) && c < light(u + dy / 3.0, v - dx / 3.0)
+            };
+            // Require continuity over the middle half of the path. Two
+            // isolated dark samples can be the corners of separate moles.
+            if (2..=6).all(|i| ridge(i as f32 / 8.0)) {
+                delta[p..p + 3].fill(0.0);
+            }
+        }
+    }
+}
+
 fn fill_rotated_smooth_ellipse(
     buf: &mut [f32],
     edge: usize,

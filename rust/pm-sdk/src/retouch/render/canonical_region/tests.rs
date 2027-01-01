@@ -80,8 +80,8 @@ fn native_display_base_preserves_lens_geometry_color_filters_hdr_and_passive_con
     params.crop.flip_h = true;
     let display = display_source_params(params).context("native effect must enter canonical correction")?;
     let mut expected = serde_json::to_value(params)?;
-    for name in ["skinSmooth", "neutralGrayStereoscopic", "skinGlow", "blemish", "darkCircle",
-        "deoil", "skinTexture", "faceSkinUniform", "bodySkinUniform", "skinClarity",
+    for name in ["skinSmooth", "neutralGrayStereoscopic", "blemish", "darkCircle",
+        "deoil", "faceSkinUniform", "bodySkinUniform",
         "faceHlSmooth", "retouchBodyHLSmooth", "faceMoisturize", "bodyMoisturize"] {
         expected[name] = serde_json::json!(0.0);
     }

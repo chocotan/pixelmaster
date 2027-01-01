@@ -13,6 +13,8 @@ pub fn byte_shader_sources_from_components(pyramid: &str, up: &str) -> [String; 
         .replace("var original:texture_2d<f32>","var original:texture_2d<u32>")
         .replace("texture_storage_2d<rgba16float,write>","texture_storage_2d<rgba8uint,write>")
         .replace("let original_byte=vec3i(round(clamp(encode(source.rgb),vec3f(0.),vec3f(1.))*255.));","let original_byte=vec3i(source.rgb);")
-        .replace("textureStore(linear_out,xy,vec4f(decode(vec3f(mixed)*(1./255.))+max(source.rgb-1.,vec3f(0.)),source.a));","textureStore(linear_out,xy,vec4u(vec3u(mixed),0u));");
+        // Alpha is the ordered S3 write marker. Preserve earlier edits when
+        // this pass rounds back to the input bytes.
+        .replace("textureStore(linear_out,xy,vec4f(decode(vec3f(mixed)*(1./255.))+max(source.rgb-1.,vec3f(0.)),source.a));","textureStore(linear_out,xy,vec4u(vec3u(mixed),select(source.a,255u,any(mixed!=original_byte))));");
     [build, finish]
 }

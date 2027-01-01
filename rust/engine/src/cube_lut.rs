@@ -236,10 +236,18 @@ fn oklab_to_linear_raw_cpu(v: [f32; 3]) -> [f32; 3] {
 
 #[inline]
 fn fit_linear_srgb_gamut_cpu(lin: [f32; 3]) -> [f32; 3] {
-    if lin.iter().all(|&c| (0.0..=1.0).contains(&c)) {
+    // Keep ProPhoto .cube export aligned with S7's oklab_to_srgb_gamut.
+    // Its second pass changes lightness as well as chroma for out-of-gamut
+    // colors. A constant-lightness projection gives different baked colors.
+    let in_gamut = |rgb: [f32; 3]| rgb.iter().all(|&c| (0.0..=1.0).contains(&c));
+    if in_gamut(lin) {
         return lin;
     }
     let ok = linear_to_oklab_cpu(lin);
+    let raw = oklab_to_linear_raw_cpu(ok);
+    if in_gamut(raw) {
+        return raw;
+    }
     let l = ok[0].clamp(0.0, 1.0);
     if l <= 0.0 {
         return [0.0; 3];
@@ -247,23 +255,29 @@ fn fit_linear_srgb_gamut_cpu(lin: [f32; 3]) -> [f32; 3] {
     if l >= 1.0 {
         return [1.0; 3];
     }
-    let mut lo = 0.0_f32;
-    let mut hi = 1.0_f32;
-    for _ in 0..7 {
-        let mid = 0.5 * (lo + hi);
-        let cand = oklab_to_linear_raw_cpu([l, ok[1] * mid, ok[2] * mid]);
-        if cand.iter().all(|&c| (0.0..=1.0).contains(&c)) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
+    let chroma = (ok[1] * ok[1] + ok[2] * ok[2]).sqrt();
+    if chroma <= 1e-6 {
+        return [l * l * l; 3];
     }
-    let fitted = oklab_to_linear_raw_cpu([l, ok[1] * lo, ok[2] * lo]);
-    [
-        fitted[0].clamp(0.0, 1.0),
-        fitted[1].clamp(0.0, 1.0),
-        fitted[2].clamp(0.0, 1.0),
-    ]
+    let project = |anchor: f32, t: f32| {
+        oklab_to_linear_raw_cpu([anchor + (l - anchor) * t, ok[1] * t, ok[2] * t])
+    };
+    let limit = |anchor| {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..10 {
+            let mid = 0.5 * (lo + hi);
+            if in_gamut(project(anchor, mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    let overshoot = chroma * (1.0 - limit(l));
+    let pull = 0.35 * (overshoot / (overshoot + 0.12));
+    let anchor = l + (0.5 - l) * pull;
+    project(anchor, limit(anchor)).map(|v| v.clamp(0.0, 1.0))
 }
 
 fn sample_grid_tetrahedral(
@@ -672,10 +686,53 @@ impl CubeLut3D {
         out
     }
 
-    /// Bake a blend strength (`0.0..=1.0`) against the identity cube into a new standalone LUT.
-    /// Exporting with baked strength prevents double-attenuation when re-imported at 100%.
+    // Blending at the original lattice vertices commutes with interpolation
+    // only if S7 never clamps the input domain or the interpolated result.
+    fn can_blend_native_grid(&self) -> bool {
+        self.domain_min == [0.0; 3]
+            && self.domain_max == [1.0; 3]
+            && self
+                .data
+                .iter()
+                .all(|p| p[..3].iter().all(|v| (0.0..=1.0).contains(v)))
+    }
+
+    /// Bake an sRGB LUT for export and re-import at 100% strength.
+    /// For a restricted domain, the LUT clamps outside it but the original
+    /// color in S7's mix does not. Sample that mix across the whole sRGB cube.
     pub fn baked_with_strength(&self, strength: f32, title_override: Option<&str>) -> Result<Self> {
+        self.baked_for_export(LutInputColorSpace::Srgb, strength, title_override)
+    }
+
+    /// Select the desktop export grid. Preserve the native sRGB grid whenever
+    /// possible and bake other input spaces to a standard 33³ sRGB cube.
+    pub fn baked_for_export(
+        &self,
+        space: LutInputColorSpace,
+        strength: f32,
+        title_override: Option<&str>,
+    ) -> Result<Self> {
+        let edge = match space {
+            LutInputColorSpace::Srgb if strength >= 1.0 || self.can_blend_native_grid() => {
+                return self.blend_native_grid(strength, title_override);
+            }
+            LutInputColorSpace::Srgb => self.size.max(33),
+            _ => 33,
+        };
+        self.resample_srgb(space, strength, edge, title_override)
+    }
+
+    fn blend_native_grid(&self, strength: f32, title_override: Option<&str>) -> Result<Self> {
         let k = strength.clamp(0.0, 1.0);
+        // .cube permits extended RGB values. Clipping them here would
+        // change interior samples even at full strength.
+        if k == 1.0 {
+            let mut baked = self.clone();
+            if let Some(title) = title_override {
+                baked.title = title.to_owned();
+            }
+            return Ok(baked);
+        }
         let n = self.size as usize;
         let denom = (self.size - 1).max(1) as f32;
         let mut baked = Vec::with_capacity(self.data.len());
@@ -714,9 +771,22 @@ impl CubeLut3D {
         out_size: u32,
         title_override: Option<&str>,
     ) -> Result<Self> {
-        if space == LutInputColorSpace::Srgb && out_size == self.size {
-            return self.baked_with_strength(strength, title_override);
+        if space == LutInputColorSpace::Srgb
+            && out_size == self.size
+            && (strength >= 1.0 || self.can_blend_native_grid())
+        {
+            return self.blend_native_grid(strength, title_override);
         }
+        self.resample_srgb(space, strength, out_size, title_override)
+    }
+
+    fn resample_srgb(
+        &self,
+        space: LutInputColorSpace,
+        strength: f32,
+        out_size: u32,
+        title_override: Option<&str>,
+    ) -> Result<Self> {
         let k = strength.clamp(0.0, 1.0);
         let title = title_override
             .map(str::to_owned)

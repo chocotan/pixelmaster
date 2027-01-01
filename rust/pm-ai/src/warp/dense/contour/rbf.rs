@@ -1,7 +1,8 @@
-//! Engine A raised-cosine RBF contour kernels (`Type 1015` & `Type 1016`).
+//! Engine A raised-cosine RBF contour kernels.
 //!
 //! Covers:
-//! - `Type 1015`: `quangu` (`Part[33..34]`), `hegu` (`Part[29..32]`), `chin_len` (`Part[21..22]`)
+//! - `Type 1014`: `temple` (`Part[23..24]`) on two Catmull-Rom arcs.
+//! - `Type 1015`: `quangu` (`Part[33..34]`), `hegu` (`Part[29..32]`), `chin_sharp` and `chin_len` (`Part[17..22]`)
 //!   targeting `pts194[54]` from `pts194[109..142]`.
 //! - `Type 1016`: `face_width` (`Part[25..28]`) using 27-point quadratic Lagrange contour
 //!   resampling projected along the eye axis (`pts194[40] - pts194[22]`).
@@ -31,7 +32,10 @@ impl ContourRbfField {
         if radius <= 1e-4 || scale.abs() <= 1e-7 {
             return;
         }
-        let delta = mul(vec, scale);
+        self.push_delta(center, radius, mul(vec, scale));
+    }
+
+    fn push_delta(&mut self, center: [f32; 2], radius: f32, delta: [f32; 2]) {
         let pad_x = radius + delta[0].abs() + 2.0;
         let pad_y = radius + delta[1].abs() + 2.0;
         self.bounds[0] = self.bounds[0].min(center[0] - pad_x);
@@ -54,23 +58,6 @@ impl ContourRbfField {
         self.bounds
     }
 
-    #[inline]
-    fn eval_forward(&self, pt: [f32; 2]) -> [f32; 2] {
-        let mut cur = pt;
-        for k in &self.kernels {
-            let rx = cur[0] - k.center[0];
-            let ry = cur[1] - k.center[1];
-            let r2 = rx * rx + ry * ry;
-            if r2 < k.radius_sq {
-                let u = r2.sqrt() * k.inv_radius;
-                let w = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
-                cur[0] += k.delta[0] * w;
-                cur[1] += k.delta[1] * w;
-            }
-        }
-        [cur[0] - pt[0], cur[1] - pt[1]]
-    }
-
     /// Invert the sequential forward RBF displacement at destination pixel `dst`.
     #[inline]
     pub(super) fn eval_backward(&self, sx: f32, sy: f32) -> [f32; 2] {
@@ -84,30 +71,77 @@ impl ContourRbfField {
         }
         let dst = [sx, sy];
         let mut src = dst;
-        for _ in 0..3 {
-            let fwd = self.eval_forward(src);
-            src = [dst[0] - fwd[0], dst[1] - fwd[1]];
+        // Undo one push at a time in reverse order. A single push contracts by at
+        // most pi/2 * |delta|/radius. The combined field need not be contractive
+        // where the temple, cheek and width supports overlap.
+        for k in self.kernels.iter().rev() {
+            let offset = sub(src, k.center);
+            let mut r2 = dot(offset, offset);
+            if r2 >= k.radius_sq {
+                continue;
+            }
+            let mut w = 0.0;
+            for _ in 0..8 {
+                let u = (r2.sqrt() * k.inv_radius).min(1.0);
+                let next = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
+                let converged = (next - w).abs() <= 1e-5;
+                w = next;
+                if converged {
+                    break;
+                }
+                let q = sub(offset, mul(k.delta, w));
+                r2 = dot(q, q);
+            }
+            src = sub(src, mul(k.delta, w));
         }
         [src[0] - dst[0], src[1] - dst[1]]
     }
 }
 
-/// Exact 3-point quadratic Lagrange interpolation at `t = 0, 2/7, ..., 2` (8 samples).
+/// Uniform sampling along the chord, interpolating the transverse coordinate
+/// through the *projected* middle landmark. Only a symmetric arc has m = 1/2.
 fn lagrange_3pt_to_8(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2]) -> [[f32; 2]; 8] {
+    let chord = sub(p2, p0);
+    let mid = sub(p1, p0);
+    let span_sq = dot(chord, chord);
+    let m = dot(mid, chord) / span_sq.max(1e-6);
+    let normal = sub(mid, mul(chord, m));
+    let denom = m * (1.0 - m);
+    // A folded or almost end-on profile can make the projected parabola
+    // singular. Keep the bounded parametric arc if its sag would exceed a chord.
+    let bend = if denom > 0.0 && dot(normal, normal) <= 16.0 * denom * denom * span_sq {
+        mul(normal, 1.0 / denom)
+    } else {
+        mul(sub(mid, mul(chord, 0.5)), 4.0)
+    };
     std::array::from_fn(|i| {
-        let t = 2.0 * (i as f32) / 7.0;
-        let l0 = 0.5 * (t - 1.0) * (t - 2.0);
-        let l1 = -t * (t - 2.0);
-        let l2 = 0.5 * t * (t - 1.0);
-        [
-            l0 * p0[0] + l1 * p1[0] + l2 * p2[0],
-            l0 * p0[1] + l1 * p1[1] + l2 * p2[1],
-        ]
+        let t = i as f32 / 7.0;
+        add2(p0, add2(mul(chord, t), mul(bend, t * (1.0 - t))))
     })
 }
 
-/// Build unified Engine A `Type 1015` (`quangu`, `hegu`, `chin_len`) and `Type 1016` (`face_width`)
-/// RBF fields. `Type 1015` runs whenever native 194-pt landmarks are present (`used_type1015 = true`),
+/// First interior sample on the three-point forehead spline (extended 230
+/// or 236). Evaluate just the chord-length natural cubic's outer segment.
+fn temple_handle(outer: [f32; 2], mid: [f32; 2], far: [f32; 2]) -> [f32; 2] {
+    let t = 0.25;
+    let a = sub(mid, outer);
+    let b = sub(far, mid);
+    let h = len(a).max(1e-6);
+    let k = len(b).max(1e-6);
+    let slope_change = sub(mul(b, 1.0 / k), mul(a, 1.0 / h));
+    let curve = (t * t - 1.0) * t * h * h / (2.0 * (h + k));
+    add2(add2(outer, mul(a, t)), mul(slope_change, curve))
+}
+
+/// Of 13 samples per side, only those on the middle span have nonzero factors.
+fn temple_arc([a, b, c, d]: [[f32; 2]; 4], t: f32) -> [f32; 2] {
+    let s = 1.0 - t;
+    let base = add2(b, mul(sub(c, b), t * t * (3.0 - 2.0 * t)));
+    let tangent = sub(mul(sub(c, a), s), mul(sub(d, b), t));
+    add2(base, mul(tangent, 0.5 * t * s))
+}
+
+/// Build unified Engine A contour fields. Types 1014 and 1015 run with native 194-pt landmarks,
 /// letting 106-pt-only legacy sessions fall back to the calibrated 106-pt contour basis; `Type 1016`
 /// (`face_width`) always runs via `resolve_194_points`.
 pub(super) fn build_engine_a_rbfs(
@@ -145,7 +179,34 @@ pub(super) fn build_engine_a_rbfs(
         out.push_kernel(center, vec, scale);
     };
 
-    // 1. Type 1015 `chin_len` (Part[21..22]) when native 194-pt landmarks are available.
+    // Parts 17..20. The seven nonzero pairs are indexed from the chin
+    // outwards. The source grid itself advances along jaw[12..=20].
+    let (sharp_l, sharp_r) = split_strength_pair(p.chin_sharp, p.chin_sharp_left, p.chin_sharp_right);
+    if has_native_194 && (sharp_l != 0.0 || sharp_r != 0.0) {
+        const SHARP: [(f32, f32); 4] = [(0.04, 0.04), (0.08, 0.11), (0.11, 0.09), (0.06, 0.06)];
+        const WIDE: [(f32, f32); 4] = [(0.08, -0.04), (0.08, -0.08), (0.10, -0.09), (0.0, 0.0)];
+        for i in (12usize..16).chain(17..=20) {
+            let (strength, opposite) = if i < 16 { (sharp_l, &jaw[16..]) } else { (sharp_r, &jaw[..=16]) };
+            let (degree, weights) = if strength > 0.0 { (0.85 * strength, SHARP) } else { (-strength, WIDE) };
+            let (param, factor) = weights[i.abs_diff(16) - 1];
+            if degree == 0.0 || param == 0.0 {
+                continue;
+            }
+            let center = jaw[i];
+            let vec = mul(sub(target, center), 2.0 * param);
+            // Keep the actual tip and opposite chain fixed. Projecting onto
+            // the eye axis alone over-truncates support on a tilted chin.
+            let radius = opposite.iter().fold(len(vec), |r, &pt| r.min(len(sub(pt, center))));
+            if radius <= 1e-4 {
+                continue;
+            }
+            let delta = mul(vec, degree * degree * factor);
+            let limit = radius * std::f32::consts::FRAC_1_PI;
+            chin.push_delta(center, radius, mul(delta, limit / len(delta).max(limit)));
+        }
+    }
+
+    // Type 1015 `chin_len` (Part[21..22]) when native 194-pt landmarks are available.
     let cl_t = (p.chin_len / 100.0).clamp(-1.0, 1.0);
     if has_native_194 && cl_t < -1e-4 {
         // Shorten (Part[21]): 9 nodes jaw[12..=20], deg = cl_t < 0
@@ -177,7 +238,30 @@ pub(super) fn build_engine_a_rbfs(
         }
     }
 
-    // 2. Type 1016 `face_width` (Part[25..28], L/R independent)
+    // Type 1014 (parts 23..24). The right-hand arc is sampled top to
+    // bottom as well. Its active indices 18..21 are local samples 5..8.
+    let (tp_l, tp_r) = split_strength_pair(p.temple, p.temple_left, p.temple_right);
+    if has_native_194 && (tp_l != 0.0 || tp_r != 0.0) {
+        let l = temple_handle(pts[160], pts[192], pts[146]);
+        let r = temple_handle(pts[146], pts[192], pts[160]);
+        let left = [l, pts[162], pts[110], pts[111]];
+        let right = [r, pts[144], pts[140], pts[139]];
+        const WEIGHTS: [(f32, f32); 4] = [(0.0875, -0.01), (0.133, -0.21), (0.147, -0.18), (0.133, -0.12)];
+        for (arc, degree, is_right) in [(left, tp_l, false), (right, tp_r, true)] {
+            if degree == 0.0 {
+                continue;
+            }
+            for i in 0..4 {
+                let t = (i + usize::from(is_right)) as f32 * 0.25;
+                let center = temple_arc(arc, t);
+                let (param, factor) = WEIGHTS[if is_right { 3 - i } else { i }];
+                let vec = mul(sub(target, center), 2.0 * param);
+                main.push_kernel(center, vec, degree * degree.abs() * factor);
+            }
+        }
+    }
+
+    // Type 1016 `face_width` (Part[25..28], L/R independent)
     let (fw_l, fw_r) = split_strength_pair(p.face_width, p.face_width_left, p.face_width_right);
     if fw_l.abs() > 1e-4 || fw_r.abs() > 1e-4 {
         let s1 = lagrange_3pt_to_8(pts[109], pts[114], pts[119]);
@@ -203,8 +287,12 @@ pub(super) fn build_engine_a_rbfs(
         } else {
             frame.ex
         };
-        let v_eye = [-u_eye[1], u_eye[0]];
-        let glabella = mul(add2(pts[4], pts[13]), 0.5);
+        let inner_brow = |i: usize| {
+            let tip = mul(add2(pts[i], pts[i + 1]), 0.5);
+            let base = mul(add2(pts[i - 1], pts[i + 2]), 0.5);
+            add2(tip, mul(sub(tip, base), 0.25))
+        };
+        let glabella = mul(add2(inner_brow(4), inner_brow(13)), 0.5);
         let nose_mid = mul(add2(pts[54], pts[57]), 0.5);
         let sub_chin = mul(add2(pts[58], pts[125]), 0.5);
         let mid_anchors: [[f32; 2]; 13] = [
@@ -213,10 +301,9 @@ pub(super) fn build_engine_a_rbfs(
         ];
         let mut tgt = src;
         for k in 0..13 {
-            let pair_mid = mul(add2(src[k], src[26 - k]), 0.5);
-            let anchor = mid_anchors[k];
-            let dy_v = dot(sub(pair_mid, anchor), v_eye);
-            let mid_pt = add2(anchor, mul(v_eye, dy_v));
+            // The eye axis defines only the direction. Distances are measured
+            // to the anchor's image X and the paired contour's mean image Y.
+            let mid_pt = [mid_anchors[k][0], 0.5 * (src[k][1] + src[26 - k][1])];
             let dl = len(sub(mid_pt, src[k]));
             let dr = len(sub(mid_pt, src[26 - k]));
             tgt[k] = add2(src[k], mul(u_eye, dl));
@@ -325,12 +412,12 @@ pub(super) fn build_engine_a_rbfs(
         (1, 0.1435, 0.07),
         (2, 0.1225, 0.07),
         (3, 0.1365, 0.12),
-        (4, 0.105, 0.065),
-        (5, 0.1085, 0.035),
+        (4, 0.105, 0.06),
+        (5, 0.1085, 0.03),
     ];
     const QG_R: [(usize, f32, f32); 5] = [
-        (27, 0.1085, 0.035),
-        (28, 0.105, 0.065),
+        (27, 0.1085, 0.04),
+        (28, 0.105, 0.07),
         (29, 0.1365, 0.12),
         (30, 0.1225, 0.07),
         (31, 0.1435, 0.07),

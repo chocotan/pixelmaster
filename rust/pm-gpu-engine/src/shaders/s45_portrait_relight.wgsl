@@ -105,15 +105,18 @@ fn compute_edge_aware_normal(uv: vec2<f32>, p_center: vec3<f32>, step_uv: vec2<f
 
     let fallback_dx = vec3<f32>(step_uv.x * 2.0 * u.camera.x * u.camera.y * (-p_center.z), 0.0, 0.0);
     let fallback_dy = vec3<f32>(0.0, step_uv.y * 2.0 * u.camera.y * (-p_center.z), 0.0);
-    let dpdx_raw = select(
+    // At a silhouette both depth neighbours may disagree with the centre.
+    // Fade the tangent into the front plane instead of abruptly switching
+    // normals at a confidence threshold, which creates a thin specular line.
+    let dpdx_raw = mix(
         fallback_dx,
         (w_r * dx_r + w_l * dx_l) / max(w_r + w_l, 1e-4),
-        w_r >= 0.05 || w_l >= 0.05
+        smoothstep(0.0, 0.15, max(w_r, w_l))
     );
-    let dpdy_raw = select(
+    let dpdy_raw = mix(
         fallback_dy,
         (w_u * dy_u + w_d * dy_d) / max(w_u + w_d, 1e-4),
-        w_u >= 0.05 || w_d >= 0.05
+        smoothstep(0.0, 0.15, max(w_u, w_d))
     );
     let max_slope_x = max(abs(dpdx_raw.x), 1e-4) * 3.0;
     let max_slope_y = max(abs(dpdy_raw.y), 1e-4) * 3.0;
@@ -432,12 +435,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let w_acc = 1.0 + t0.y + t1.y + t2.y + t3.y;
     let s_orig_est = y_acc / w_acc;
 
+    // A semantic hair mask can extend into unlit background. Bound additive
+    // sheen by locally observed reflectance so dark strands keep their texture
+    // and an uncertain silhouette cannot emit light independently of the photo.
+    let hair_response = s_orig_est / (s_orig_est + 0.08);
+    let material = vec4<f32>(mat.r, mat.g * hair_response, mat.b, mat.a);
     var acc = LightAccum(vec3<f32>(0.0), vec3<f32>(0.0));
     let pxf = vec2<f32>(id.xy);
-    acc = eval_single_light(u.lights[0], full_uv, p_view, v_dir, n_sharp, n_blur, n_face, curvature, d_center, mat, pxf, acc);
-    acc = eval_single_light(u.lights[1], full_uv, p_view, v_dir, n_sharp, n_blur, n_face, curvature, d_center, mat, pxf, acc);
-    acc = eval_single_light(u.lights[2], full_uv, p_view, v_dir, n_sharp, n_blur, n_face, curvature, d_center, mat, pxf, acc);
-    acc = eval_single_light(u.lights[3], full_uv, p_view, v_dir, n_sharp, n_blur, n_face, curvature, d_center, mat, pxf, acc);
+    acc = eval_single_light(u.lights[0], full_uv, p_view, v_dir, n_sharp, n_blur, n_face, curvature, d_center, material, pxf, acc);
+    acc = eval_single_light(u.lights[1], full_uv, p_view, v_dir, n_sharp, n_blur, n_face, curvature, d_center, material, pxf, acc);
+    acc = eval_single_light(u.lights[2], full_uv, p_view, v_dir, n_sharp, n_blur, n_face, curvature, d_center, material, pxf, acc);
+    acc = eval_single_light(u.lights[3], full_uv, p_view, v_dir, n_sharp, n_blur, n_face, curvature, d_center, material, pxf, acc);
 
     let is_person = mat.a;
     let person_bg_w = smoothstep(0.08, 0.82, is_person);

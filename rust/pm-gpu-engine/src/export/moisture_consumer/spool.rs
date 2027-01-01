@@ -88,9 +88,13 @@ impl PlaneSpool {
                 bytes.chunks_exact(8).all(|p| p[6] == 0 && p[7] == 0),
                 "packed reserved lane changed"
             ),
-            PlaneKind::Codes | PlaneKind::WorkingRgba8 => ensure!(
+            PlaneKind::Codes => ensure!(
                 bytes.chunks_exact(4).all(|p| p[3] == 0),
-                "consumer reserved/alpha lane changed"
+                "consumer reserved code lane changed"
+            ),
+            PlaneKind::WorkingRgba8 => ensure!(
+                bytes.chunks_exact(4).all(|p| matches!(p[3], 0 | 255)),
+                "invalid moisture working write marker"
             ),
         }
         let row = core.extent.width as usize * self.descriptor.words() as usize * 4;
@@ -186,7 +190,7 @@ impl PlaneReader<'_> {
         self.spool.read(w, d)
     }
 }
-/// Available only after every native DAG output is sealed. Alpha is exactly zero.
+/// After sealing, public consumers get reserved zero. Ordered S3 retains its write marker.
 pub struct WorkingReader<'a> {
     descriptor: SourceDescriptor,
     spool: &'a mut PlaneSpool,

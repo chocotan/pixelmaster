@@ -53,6 +53,8 @@ const HORIZONTAL_HIP_OFFSET_FACTOR: f32 = 0.22_f32;
 const HORIZONTAL_HEAD_MARGIN_FRAC: f32 = 0.01_f32;
 const FALLBACK_SOLE_CALF_RESERVE: f32 = 0.44_f32;
 const SOLE_SAFETY_PAD_FRAC: f32 = 0.004_f32;
+// Signed shortening may expand the empty floor or the empty band above the head.
+const MAX_BACKGROUND_EXPANSION: f32 = 1.6_f32;
 const MAX_POSITIVE_STRAIN: f32 = 0.65_f32;
 const MIN_NEGATIVE_SPAN_RATIO: f32 = 0.35_f32;
 const MAX_TORSO_OVERLAP_RATIO: f32 = 0.20_f32;
@@ -928,11 +930,13 @@ pub fn prepare_long_legs_with_soles(
         0.0
     };
 
-    // Upward-headroom fallback when bottom sole margin is insufficient (`safe_room < desired_total`,
-    // including `safe_room == 0` when shoes touch the bottom edge): absorb remaining leg elongation
-    // by translating `[hip .. head_band]` rigidly upward into empty top background headroom,
-    // keeping shoes cleanly anchored at the bottom border.
-    let (head_band_along, safe_top_room) = if ankle_low_along > 0.0 && safe_room < desired_total {
+    // The band above all heads can compress during extension or expand during
+    // shortening. Signed child boosts can exhaust the floor even if it would
+    // have been sufficient for a normal positive adjustment.
+    let (head_band_along, safe_top_room) = if ankle_low_along > 0.0
+        && hip_along + 4.0 < axis_len
+        && (safe_room < desired_total || t_eff < 0.0 || c_eff < 0.0)
+    {
         let mut highest_crown_along = hip_along;
         for pose in poses {
             if !pose.score.is_finite() || pose.score <= KP_CONFIDENCE {
@@ -996,11 +1000,12 @@ pub fn prepare_long_legs_with_soles(
             let fh = (f_hi - f_lo).abs();
             highest_crown_along = highest_crown_along.max(f_hi + 0.50 * fh);
         }
-        let head_reserve = (0.045 * r_ref).clamp(2.0, 0.08 * axis_len);
+        let head_reserve = (0.045 * r_ref).max(2.0).min(0.08 * axis_len);
         let head_band = (highest_crown_along + head_reserve).clamp(hip_along + 4.0, axis_len);
         let raw_top = (axis_len - head_band).max(0.0);
-        if raw_top >= 0.015 * axis_len && head_band > hip_along + 4.0 {
-            (head_band, raw_top * 0.70)
+        if raw_top >= (0.015 * axis_len).max(1.0) && head_band > hip_along + 4.0 {
+            let positive_room = if safe_room < desired_total { raw_top * 0.70 } else { 0.0 };
+            (head_band, positive_room)
         } else {
             (axis_len, 0.0)
         }
@@ -1067,15 +1072,28 @@ pub fn prepare_long_legs_with_soles(
         }
     }
 
+    let has_sole_row = sole_along > 2.0 && sole_along < ankle_along - 2.0;
     let (down_shift, up_shift) = if signed {
-        (thigh_shift + calf_shift, 0.0_f32)
+        // A fixed bottom and a lifted ankle stretch the shoes when there is
+        // no floor below them. Transfer only the excess lift to a rigid
+        // downward translation from crown to hip. This keeps both requested
+        // leg segment deltas intact, including the single-segment cases.
+        let lift = -(thigh_shift + calf_shift);
+        let floor_room = if has_sole_row {
+            sole_along * MAX_BACKGROUND_EXPANSION
+        } else {
+            0.0
+        };
+        let crown_room = (axis_len - head_band_along) * MAX_BACKGROUND_EXPANSION;
+        let lower_torso = (lift - floor_room).clamp(0.0, crown_room);
+        (lower_torso - lift, -lower_torso)
     } else {
         let total_shift = (thigh_shift + calf_shift).max(0.0);
         let down = total_shift.min(safe_room);
         let up = (total_shift - down).clamp(0.0, safe_top_room);
         (down, up)
     };
-    let use_headroom = !signed && up_shift > 1e-4 && head_band_along < axis_len - 1.0;
+    let use_headroom = up_shift.abs() > 1e-4 && head_band_along < axis_len - 1.0;
 
     let hip_target = hip_along + up_shift;
     let knee_target = knee_along + up_shift - thigh_shift;
@@ -1160,10 +1178,11 @@ pub fn prepare_long_legs_with_soles(
     };
     // For negative shortening, insert a rigid sole control row between ankle and bottom edge so
     // footwear translates rigidly upward without vertical stretching; only pure floor below expands.
-    let sole_row = if signed && sole_along > 2.0 && sole_along < ankle_along - 2.0 {
+    let sole_row = if signed && has_sole_row {
         let ankle_lift = ankle_target - ankle_along;
         // Clamp floor stretch ratio safely when soles sit very close to the bottom frame border.
-        let safe_sole_lift = ankle_lift.min((sole_along * 1.6).max(ankle_lift * 0.85));
+        let safe_sole_lift =
+            ankle_lift.min((sole_along * MAX_BACKGROUND_EXPANSION).max(ankle_lift * 0.85));
         let sole_target = sole_along + safe_sole_lift;
         if sole_target > 0.0 && sole_target < ankle_target - 1.0 {
             Some(HorizontalControlLine {

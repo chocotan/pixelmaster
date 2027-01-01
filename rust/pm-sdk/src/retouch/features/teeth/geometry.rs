@@ -36,7 +36,11 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
-    pub(super) fn new(points: &[[f32; 2]], full: (u32, u32)) -> Option<Self> {
+    pub(super) fn new(
+        points: &[[f32; 2]],
+        full: (u32, u32),
+        mapper: &crate::masks::OutputToSourceMapper,
+    ) -> Option<Self> {
         let points = points.get(..142)?;
         let full = [full.0, full.1];
         let pixels = (full[0] as usize).checked_mul(full[1] as usize)?;
@@ -57,8 +61,16 @@ impl Geometry {
         }
         // Rounding the short edge makes the two native-to-work scales independent.
         let [sx, sy] = [0, 1].map(|i| (f64::from(work[i]) / f64::from(full[i])) as f32);
-        let scaled = anchors.map(|[x, y]| [x * sx, y * sy]);
+        // A single canvas flip reverses the winding of the ordered LM142
+        // anchors. Restore it for the orientation-preserving fit, then fold
+        // the reflection into both warps. Keep the signed opening test below.
+        let [[x0, y0], [x1, y1], [x2, y2]] =
+            [[0., 0.], [1., 0.], [0., 1.]].map(|uv| mapper.output_to_source_boundary(uv));
+        let (ux, uy, vx, vy) = (x1 - x0, y1 - y0, x2 - x0, y2 - y0);
+        let handedness = if ux * vy < uy * vx { -1. } else { 1. };
+        let scaled = anchors.map(|[x, y]| [x * sx * handedness, y * sy]);
         let ([a, b, tx, c, d, ty], _) = fit_similarity_2d_slice(&scaled, &TARGET)?;
+        let (a, c) = (a * handedness, c * handedness);
         let [ax, by, cx, dy] = [a * sx, b * sy, c * sx, d * sy];
         let cavity: [[f32; 2]; 12] = points[95..107].try_into().ok()?;
         let q = cavity.map(|[x, y]| [ax * x + (by * y + tx), cx * x + (dy * y + ty)]);
@@ -80,7 +92,16 @@ impl Geometry {
         };
         let (x, width) = window(0, 1024)?;
         let (y, height) = window(1, 768)?;
-        let to_work = inverse([a, b, tx - x, c, d, ty - y].map(f64::from));
+        let mut to_work = inverse([a, b, tx - x, c, d, ty - y].map(f64::from));
+        // Reversing an axis before scaling pixel indices yields (N-1-i)*s.
+        // Sampling the reflected work image requires (N*s-1)-i*s instead.
+        // Only the input grid needs this offset, not the native projection.
+        if ux + uy < 0. {
+            to_work[2] += f64::from(sx - 1.);
+        }
+        if vx + vy < 0. {
+            to_work[5] += f64::from(sy - 1.);
+        }
         let to_native = inverse([ax, by, tx - x, cx, dy, ty - y].map(f64::from));
         // The inverse warp stores its strip-to-image matrix in f32 before inversion.
         let from_native = inverse(to_native.map(|v| f64::from(v as f32)));

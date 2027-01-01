@@ -9,7 +9,7 @@
 //! of at most [`LATTICE_MAX_EDGE`] cells per side whose cell centers sit at
 //! `(i + .5) * source / lattice - .5` — the same convention as the dense warp body grid.
 
-use super::body_protect::build_protection;
+use super::body_protect::{build_protection, BodyProtection, SILHOUETTE_RADIUS};
 use super::jacobian::{enforce_corner_fold_and_convergence_guard, enforce_jacobian_safety_in_bbox};
 use crate::analyzer::PhotoAnalysis;
 use crate::body_shaping_scene::SceneDisplacementLattice;
@@ -70,8 +70,7 @@ pub(in crate::warp) struct BodyFieldContext {
     lattice: (usize, usize),
     pose_bboxes: Vec<[f32; 4]>,
     pose_meta: Vec<(f32, Option<usize>)>,
-    /// `1` where the reshape must not move pixels (head, hands), `0` elsewhere.
-    protect: Option<Vec<f32>>,
+    protect: Option<BodyProtection>,
     /// Extra flow smoothing strength `[0, 1]` driven by `body_fluency`.
     fluency_smooth: f32,
 }
@@ -146,10 +145,11 @@ pub(in crate::warp) fn build_stage_lattice(
     cap_magnitude(&mut merged, stage_cap);
     feather_frame(&mut merged, ctx, stage, stage_cap);
     let (step_x, step_y) = (sw as f32 / lw as f32, sh as f32 / lh as f32);
-    enforce_protected_fold_free(&mut merged, ctx.protect.as_deref(), lw, lh, step_x, step_y);
+    let guard = ctx.protect.as_ref();
+    enforce_protected_fold_free(&mut merged, guard, lw, lh, step_x, step_y);
     if let BodyStage::Second(Some(stage1)) = stage {
         merged = compose_over_stage1(&stage1.xy, &merged, ctx);
-        enforce_protected_fold_free(&mut merged, ctx.protect.as_deref(), lw, lh, step_x, step_y);
+        enforce_protected_fold_free(&mut merged, guard, lw, lh, step_x, step_y);
     }
     anyhow::ensure!(merged.iter().all(|v| v.is_finite()), "body stage lattice is not finite");
     Ok(Some(SceneDisplacementLattice {
@@ -191,16 +191,17 @@ pub(super) fn enforce_fold_free(xy: &mut [f32], lw: usize, lh: usize, step_x: f3
 /// never propagates outward or increases displacement inside the protected core).
 fn enforce_protected_fold_free(
     xy: &mut [f32],
-    protect: Option<&[f32]>,
+    protection: Option<&BodyProtection>,
     lw: usize,
     lh: usize,
     step_x: f32,
     step_y: f32,
 ) {
-    let Some(protect) = protect else {
+    let Some(protection) = protection else {
         enforce_fold_free(xy, lw, lh, step_x, step_y);
         return;
     };
+    let protect = protection.guard();
     const CORE_PROTECT: f32 = 0.90;
     let max_protected: Vec<f32> = xy
         .chunks_exact(2)
@@ -280,7 +281,7 @@ fn enforce_protected_fold_free(
             }
         }
         if !any_bad {
-            break;
+            return;
         }
         snap.copy_from_slice(xy);
         let damp = if pass >= 24 { 0.96_f32 } else { 1.0_f32 };
@@ -305,6 +306,15 @@ fn enforce_protected_fold_free(
                 xy[idx * 2 + 1] = (sy / cnt) * damp;
             }
         }
+    }
+    // A tight background transition can fold again after re-pinning. If the
+    // local pass budget is exhausted, run the shared convergence guard with
+    // the protected cores fixed. Keep the pose-only and unprotected path intact.
+    if protection.with_background.is_some() {
+        let pins: Vec<u8> = max_protected.iter().map(|v| u8::from(v.is_finite())).collect();
+        super::jacobian::enforce_corner_fold_and_convergence_guard_with_pin(
+            xy, lw, lh, step_x, step_y, Some(&pins),
+        );
     }
 }
 
@@ -410,7 +420,21 @@ fn person_lattice(
         }
     }
     if let Some(protect) = &ctx.protect {
-        for (cell, &p) in xy.chunks_exact_mut(2).zip(protect) {
+        let (rx, ry) = (0.5 * lw as f32 / ctx.source.0 as f32, 0.5 * lh as f32 / ctx.source.1 as f32);
+        let radius = SILHOUETTE_RADIUS as f32;
+        for (i, cell) in xy.chunks_exact_mut(2).enumerate() {
+            let mut p = protect.head_hand[i];
+            if let Some(guard) = &protect.with_background {
+                // The output silhouette can extend past the input silhouette.
+                // Also sample the midpoint of the backward displacement, limited
+                // to the boundary neighborhood. Do not relax head/hand locks.
+                if guard[i] > p && (cell[0] != 0.0 || cell[1] != 0.0) {
+                    let x = (i % lw) as f32 + (cell[0] * rx).clamp(-radius, radius);
+                    let y = (i / lw) as f32 + (cell[1] * ry).clamp(-radius, radius);
+                    let [mid] = sample_lattice(guard, lw, lh, x, y);
+                    p = p.max(guard[i].min(mid));
+                }
+            }
             let keep = 1.0 - p;
             cell[0] *= keep;
             cell[1] *= keep;
@@ -441,20 +465,24 @@ fn merge_people(people: Vec<Vec<f32>>, ctx: &BodyFieldContext) -> Vec<f32> {
     acc
 }
 
-/// Bilinear sample of an interleaved 2-channel lattice at fractional cell coordinates (clamped).
 fn bilinear(buf: &[f32], w: usize, h: usize, x: f32, y: f32) -> (f32, f32) {
+    let [dx, dy] = sample_lattice(buf, w, h, x, y);
+    (dx, dy)
+}
+
+/// Sample either an interleaved displacement or a scalar mask at clamped cell coordinates.
+fn sample_lattice<const N: usize>(buf: &[f32], w: usize, h: usize, x: f32, y: f32) -> [f32; N] {
     let x = x.clamp(0.0, (w - 1) as f32);
     let y = y.clamp(0.0, (h - 1) as f32);
     let (x0, y0) = (x.floor() as usize, y.floor() as usize);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (tx, ty) = (x - x0 as f32, y - y0 as f32);
-    let at = |xx: usize, yy: usize, c: usize| buf[(yy * w + xx) * 2 + c];
-    let lerp = |c: usize| {
+    let at = |xx: usize, yy: usize, c: usize| buf[(yy * w + xx) * N + c];
+    std::array::from_fn(|c| {
         let top = at(x0, y0, c) + (at(x1, y0, c) - at(x0, y0, c)) * tx;
         let bottom = at(x0, y1, c) + (at(x1, y1, c) - at(x0, y1, c)) * tx;
         top + (bottom - top) * ty
-    };
-    (lerp(0), lerp(1))
+    })
 }
 
 /// Smooth saturation: identity up to `0.8 * cap`, then a tanh knee that never exceeds `cap`.

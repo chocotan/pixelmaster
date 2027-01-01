@@ -26,7 +26,7 @@ use builders::{
 };
 use head_mesh::StructuredHeadPass;
 use kernels::AnalyticOp;
-use masks::BodyProtectMasks;
+pub(super) use masks::BodyProtectMasks;
 
 use super::body_shaping_controls::FeatureKey;
 use super::LiquifyParams;
@@ -220,7 +220,8 @@ impl PreparedAnalyticBody {
                 reason: "disabled by requested pregnant protection",
             });
         } else {
-            let (waist_op, waist_avail, waist_reason) = build_slim_waist(&scene, p.slim_waist);
+            let (waist_op, waist_avail, waist_reason) =
+                build_slim_waist(&scene, p.slim_waist, &masks);
             let waist_applied = waist_op.is_some();
             if let Some(mut op) = waist_op {
                 op.prepare_substeps(sw, sh, &masks);

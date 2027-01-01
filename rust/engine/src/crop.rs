@@ -223,11 +223,37 @@ impl CropFrame {
     /// Write these six values at CROP_AFFINE and 1 at CROP_ACTIVE in the
     /// existing render parameter block; reserve slots and bump AOT/schema first.
     pub fn halide_affine(self) -> [f32; 6] {
-        self.affine.map(|v| v as f32)
+        let mut packed = self.affine.map(|v| v as f32);
+        let [a, b, _, d, e, _] = self.affine;
+        if (b == 0.0 && d == 0.0) || (a == 0.0 && e == 0.0) {
+            // S1 reflects pixel centers about the canvas, then always samples
+            // from the low edge. For a reversed axis it recovers that edge as
+            // high_f32 - span_f32. Use the same rounding for a forward axis.
+            for (i, span) in [(2, a + b), (5, d + e)] {
+                if span > 0.0 {
+                    packed[i] = (self.affine[i] + span) as f32 - span as f32;
+                }
+            }
+        }
+        packed
     }
 }
 
 impl CropSettings {
+    /// Convert screen-axis perspective to the source axes before straightening.
+    /// The discrete turn is known here. It cannot be recovered unambiguously
+    /// from a final crop affine at the ±45° endpoints.
+    pub fn source_keystone(self, vertical: f32, horizontal: f32) -> (f32, f32) {
+        let v = if self.flip_v { -vertical } else { vertical };
+        let h = if self.flip_h { -horizontal } else { horizontal };
+        match self.quarter_turns {
+            1 => (-h, v),
+            2 => (-v, -h),
+            3 => (h, -v),
+            _ => (v, h),
+        }
+    }
+
     pub fn validate(self, source: SourceSize) -> Result<(), String> {
         source.validate()?;
         self.aspect.ratio(source, self.quarter_turns)?;

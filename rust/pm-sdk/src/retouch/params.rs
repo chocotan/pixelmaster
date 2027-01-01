@@ -64,6 +64,7 @@ impl Default for SparseSubParams {
 impl SparseSubParams {
     pub(super) fn from_params(p: &AdjustParams) -> Self {
         let [[clothes_coarse_top, clothes_detail_top], [clothes_coarse_bottom, clothes_detail_bottom]] = p.clothes_bands();
+        let [stereo_wg, stereo_lk] = stereo_channels(p);
         Self {
             wocan_keep: (p.retouch_aegyosal_keep / 100.0).clamp(0.0, 1.0),
             sxb_master: (p.retouch_double_chin / 100.0).clamp(0.0, 1.0),
@@ -80,8 +81,8 @@ impl SparseSubParams {
             clothes_coarse_bottom,
             clothes_detail_top,
             clothes_detail_bottom,
-            stereo_wg: (screen_combine(p.neutral_gray_stereoscopic, p.retouch_feature_lighting) / 100.0).clamp(0.0, 1.0),
-            stereo_lk: (screen_combine(p.neutral_gray_stereoscopic, p.retouch_contour_lighting) / 100.0).clamp(0.0, 1.0),
+            stereo_wg,
+            stereo_lk,
             eyelid_style: p.retouch_eyelid_style.clamp(0.0, 100.0),
             eyelid_width: p.retouch_eyelid_width.clamp(0.0, 100.0),
             eyelid_length: p.retouch_eyelid_length.clamp(0.0, 100.0),
@@ -120,6 +121,19 @@ impl SparseSubParams {
             (self.eyelid_lateral_length.clamp(0.0, 100.0) * 10.0).round() as u32,
         ]
     }
+}
+
+// Existing projects allow a child to run by itself. In either axis alone the
+// calibrated endpoint is 0.4, or 80% of the joint 0.5 endpoint. Bilinear
+// interpolation preserves both axes and keeps each child live at master 100.
+pub(super) const STEREO_SOLO: f32 = 0.8;
+
+fn stereo_channels(p: &AdjustParams) -> [f32; 2] {
+    let m = (p.neutral_gray_stereoscopic / 100.0).clamp(0.0, 1.0);
+    [p.retouch_feature_lighting, p.retouch_contour_lighting].map(|level| {
+        let c = (level / 100.0).clamp(0.0, 1.0);
+        STEREO_SOLO * (m * (1.0 - c) + c * (1.0 - m)) + m * c
+    })
 }
 
 fn screen_combine(a: f32, b: f32) -> f32 {
@@ -253,6 +267,13 @@ impl Session {
     }
 
     pub(crate) fn prune_faceless_retouch(&self, params: &mut AdjustParams) {
+        // At exactly 0.1% only the no-face fallback is eligible. Prune the
+        // working recipe before cache identity and execution are derived.
+        if params.retouch_hair_gray / 100.0 == 0.001
+            && self.doc.analysis.as_ref().is_some_and(|a| !a.context.faces.is_empty())
+        {
+            params.retouch_hair_gray = 0.0;
+        }
         if !self.doc.analysis.as_ref().is_some_and(|a| a.context.faces.is_empty()) {
             return;
         }
@@ -265,6 +286,7 @@ impl Session {
             (StageId::EyeDarkCircles, &mut params.dark_circle),
             (StageId::EyeBag, &mut params.retouch_eye_bag),
             (StageId::EyeRedness, &mut params.retouch_eye_redness),
+            (StageId::EyeWhiten, &mut params.eye_red),
         ] {
             if *value > 0.0 {
                 *value = 0.0;
@@ -417,9 +439,8 @@ fn map_degrees(
     };
     let stereo_installed = features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Stereo768);
     let (skin_db_stereo, feature_lighting, contour_lighting) = if stereo_installed {
-        let wg = screen_combine(p.neutral_gray_stereoscopic, p.retouch_feature_lighting);
-        let lk = screen_combine(p.neutral_gray_stereoscopic, p.retouch_contour_lighting);
-        (wg.max(lk), 0.0, 0.0)
+        let [wg, lk] = stereo_channels(p);
+        (100.0 * wg.max(lk), 0.0, 0.0)
     } else {
         (0.0, p.retouch_feature_lighting, p.retouch_contour_lighting)
     };
@@ -428,16 +449,21 @@ fn map_degrees(
     } else {
         0.0
     };
-    let hair_remove_master = p.retouch_hair_remove.clamp(0.0, 100.0);
-    let hair_flyaway = screen_combine(
-        (hair_remove_master * p.retouch_hair_remove_bg.clamp(0.0, 100.0) / 100.0).clamp(0.0, 100.0),
-        p.retouch_hair_flyaway,
-    );
-    let hair_strand = screen_combine(
-        (hair_remove_master * p.retouch_hair_remove_person.clamp(0.0, 100.0) / 100.0)
-            .clamp(0.0, 100.0),
-        p.retouch_hair_strand,
-    );
+    // The signed control is stored as a normalized f32 with neutral at 0.5.
+    // Test the reference dead zone in that space, retaining exact UI percentages.
+    let hair_unify = p.retouch_hair_color_unify;
+    let hair_degree = 1.0 - 2.0 * ((hair_unify + 100.0) / 200.0);
+    let hair_unify = if hair_degree.abs() > 0.001 { hair_unify } else { 0.0 };
+    // Apply the per-region cutoff to the normalized product. Recipes saved
+    // with the previous independent controls still activate their own branch.
+    let hair_remove = |region: f32, legacy: f32| {
+        let strength = (p.retouch_hair_remove.clamp(0.0, 100.0) / 100.0)
+            * (region.clamp(0.0, 100.0) / 100.0);
+        let degree = if f64::from(strength) < 0.001 { 0.0 } else { strength * 100.0 };
+        if legacy > 0.0 { screen_combine(degree, legacy) } else { degree }
+    };
+    let hair_flyaway = hair_remove(p.retouch_hair_remove_bg, p.retouch_hair_flyaway);
+    let hair_strand = hair_remove(p.retouch_hair_remove_person, p.retouch_hair_strand);
     [
         if p.retouch_textured_smooth / 100.0 > 0.01 { p.retouch_textured_smooth } else { 0.0 },
         p.retouch_nasolabial_folds
@@ -445,7 +471,7 @@ fn map_degrees(
             .max(p.retouch_nasolabial_folds_right)
             .clamp(0.0, 100.0),
         p.retouch_face_skin_unify,
-        p.retouch_body_neutral_gray,
+        if p.retouch_body_neutral_gray / 100.0 > 0.01 { p.retouch_body_neutral_gray } else { 0.0 },
         p.retouch_eye_redness,
         p.retouch_body_blemish,
         p.retouch_body_blemish_deep,
@@ -462,23 +488,23 @@ fn map_degrees(
         qhz,
         p.retouch_neck_wrinkles,
         sxb,
-        p.retouch_armpit_fold,
+        if p.retouch_armpit_fold / 100.0 > 0.001 { p.retouch_armpit_fold } else { 0.0 },
         feature_lighting,
         contour_lighting,
         p.retouch_teeth_blemish,
         p.retouch_teeth_edge.clamp(0.0, 100.0),
         hair_flyaway,
         p.retouch_hair_smooth,
-        p.retouch_hair_gloss,
-        p.retouch_hair_gray,
-        p.retouch_hair_part,
+        if p.retouch_hair_gloss / 100.0 > 0.001 { p.retouch_hair_gloss } else { 0.0 },
+        if p.retouch_hair_gray / 100.0 >= 0.001 { p.retouch_hair_gray } else { 0.0 },
+        if p.retouch_hair_part / 100.0 > 0.001 { p.retouch_hair_part } else { 0.0 },
         hair_strand,
-        p.retouch_hair_color_unify.max(0.0).clamp(0.0, 100.0),
-        (-p.retouch_hair_color_unify).max(0.0).clamp(0.0, 100.0),
+        hair_unify.clamp(0.0, 100.0),
+        (-hair_unify).clamp(0.0, 100.0),
         clothes,
         qyg,
-        p.retouch_hand_veins,
-        p.retouch_hand_neutral,
+        if p.retouch_hand_veins / 100.0 > 0.01 { p.retouch_hand_veins } else { 0.0 },
+        if p.retouch_hand_neutral / 100.0 > 0.01 { p.retouch_hand_neutral } else { 0.0 },
         p.retouch_nasal_wrinkles,
         p.retouch_cheek_wrinkles,
         p.retouch_perioral_wrinkles,
@@ -486,7 +512,7 @@ fn map_degrees(
         0.0, // Sypt disabled: deployed model has 0/73 real tape recall and 38% bare-eyelid lash FP.
         p.retouch_blemish,
         eye_whiten,
-        if p.body_skin_uniform != 0.0 && selected(RetouchPreset::BodySkinUnify) {
+        if p.body_skin_uniform / 100.0 > 0.001 && selected(RetouchPreset::BodySkinUnify) {
             p.body_skin_uniform
         } else {
             0.0
@@ -496,7 +522,7 @@ fn map_degrees(
         p.retouch_teeth_repair,
         p.retouch_eyelid,
         p.retouch_makeup_removal,
-        p.retouch_clavicle,
+        if p.retouch_clavicle / 100.0 > 0.001 { p.retouch_clavicle } else { 0.0 },
         p.retouch_plump,
         p.retouch_jawline,
         p.retouch_tattoo_remove,
@@ -801,7 +827,7 @@ pub(crate) fn without_retouch_model_params(
     p.lens_blur_focus = 0.5;
     p.lens_blur_range = 0.2;
     p.lens_blur_catseye = 0.0;
-    if body_skin_unify_active {
+    if body_skin_unify_active || p.body_skin_uniform / 100.0 <= 0.001 {
         p.body_skin_uniform = 0.0;
     }
     if hyq_active || p.dark_circle / 100.0 <= 0.001 {
@@ -913,7 +939,6 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
         out.mouth_pos = 0.0;
         out.upper_lip = 0.0;
         out.lower_lip = 0.0;
-        out.smile = 0.0;
         out.mouth_shift = 0.0;
         out.mouth_m = 0.0;
         out.mouth_tilt = 0.0;
@@ -921,6 +946,12 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
         out.gum_reduce = 0.0;
         out.gum_reduce_left = 0.0;
         out.gum_reduce_right = 0.0;
+    }
+    // Both corner controls affect the lips and adjacent cheek. Invalidate
+    // mouth-dependent dental stages even for a 3D-only smile edit.
+    if !zones.intersects(WarpZoneMask::MOUTH.union(WarpZoneMask::LOWER_JAW_CHEEK)) {
+        out.smile = 0.0;
+        out.smile_3d = 0.0;
     }
     if ![
         WarpZoneMask::LOWER_JAW_CHEEK,
@@ -974,7 +1005,6 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
         out.face3d_pitch = 0.0;
         out.face3d_yaw = 0.0;
         out.face3d_roll = 0.0;
-        out.smile_3d = 0.0;
     }
     if !zones.intersects(WarpZoneMask::BODY) {
         out.body_slim = 0.0;

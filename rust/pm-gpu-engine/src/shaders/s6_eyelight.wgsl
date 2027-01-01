@@ -60,6 +60,7 @@ fn det2(a:vec2f,b:vec2f)->f32 { return a.x*b.y-a.y*b.x; }
 fn eyelight(d:vec4f, xy:vec2i, source_uv:vec2f)->vec4f {
     for (var id=0u; id<p.eye_hl.y; id++) {
         let scale = irises[id].scale;
+        if scale.w<=0. { continue; }
         let pos = source_uv*scale.xy;
         let bounds = irises[id].bounds;
         if any(pos<bounds.xy) || any(pos>bounds.zw) { continue; }

@@ -183,6 +183,8 @@ pub(crate) enum Kind {
 }
 
 pub(crate) struct Control {
+    /// Stable binding ID, distinct from translated or repeated display labels.
+    pub key: &'static str,
     pub label: &'static str,
     pub texture_channel: Option<u8>,
     pub absolute: Option<AbsolutePair>,
@@ -392,6 +394,7 @@ macro_rules! control {
         crate::beauty::schema::Control {
             $($attr: $value,)*
             ..crate::beauty::schema::Control {
+                key: stringify!($field),
                 label: $label,
                 texture_channel: None,
                 absolute: None,
@@ -539,3 +542,8 @@ pub(crate) fn all_controls() -> impl Iterator<Item = &'static Control> {
         .chain(face_reshape_fields())
         .chain(SECTIONS_BOTTOM.iter().flat_map(Section::fields))
 }
+
+#[cfg(test)]
+mod acceptance;
+#[cfg(test)]
+mod scenarios;

@@ -693,10 +693,11 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
     image::RgbaImage::from_pixel(w, h, image::Rgba([140, 120, 100, 255]))
         .save(&source)
         .unwrap();
+    // EyeBag now has a native path. Exercise the 512-square persistent ROI contract.
     let models_dir = dir.path().join("retouch_models");
     let paths = pm_ai::model_paths::resolve_retouch_paths(
         &models_dir,
-        StageId::EyeBag.spec().preset.key(),
+        StageId::FaceSkinUnify.spec().preset.key(),
     );
     std::fs::create_dir_all(paths.model.parent().unwrap()).unwrap();
     std::fs::write(&paths.model, b"deterministic-fake-onnx-bytes-for-digest-only").unwrap();
@@ -748,9 +749,9 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
     };
 
     let mut params = AdjustParams::default();
-    params.retouch_eye_bag = 42.0;
+    params.retouch_face_skin_unify = 42.0;
     let strengths = crate::retouch::params::degrees_with_dir(&params, Some(&models_dir));
-    let stage = StageId::EyeBag.index();
+    let stage = StageId::FaceSkinUnify.index();
     let expected_up = crate::retouch::feature_upstream_for_view_mode(
         &strengths,
         1.0,

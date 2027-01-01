@@ -816,7 +816,9 @@ fn resample_rgba_to_source_rgb(rgba: &[u8], sw: usize, sh: usize, edge: usize) -
                 for c in 0..3 {
                     let top = rgba[i00 + c] as f32 * (1.0 - tx) + rgba[i10 + c] as f32 * tx;
                     let bot = rgba[i01 + c] as f32 * (1.0 - tx) + rgba[i11 + c] as f32 * tx;
-                    row[x * 3 + c] = (top * (1.0 - ty) + bot * ty) * inv255;
+                    // Interpolating saturated u8 taps in f32 can round one ULP
+                    // above 255. Keep the same unit interval as the area path.
+                    row[x * 3 + c] = ((top * (1.0 - ty) + bot * ty) * inv255).clamp(0.0, 1.0);
                 }
             }
         }
@@ -865,6 +867,7 @@ fn process_native(
         let use_preview_base = matches!(request.view, View::Preview | View::Comparison)
             && (request.full == request.canvas || (!stage_id.spec().preset.supports_teeth_strip()
                 && stage_id != StageId::GlassesGlare
+                && stage_id != StageId::HairSmooth
                 && !(stage_id == StageId::LipWrinkles && request.native_cw())))
             && cache.origin == [0, 0]
             && (cache.base.width, cache.base.height) == request.canvas;
@@ -992,7 +995,7 @@ fn process_native(
         let dir = request.dir.context("missing EyelidV2 model root")?;
         let target = target.context("missing eyelid inference target")?;
         let degree = request.strengths[StageId::EyelidEnhance.index()];
-        return features::EyelidV2::detect(dir, ctx, request.full, degree, frame.sub, fetch, &session.cancel, target)
+        return features::EyelidV2::detect(dir, ctx, request.full, request.params.crop, degree, frame.sub, fetch, &session.cancel, target)
             .map(StageData::EyelidV2);
     }
     if stage_id == StageId::FaceNeutralGrayFlat {
@@ -1023,6 +1026,7 @@ fn process_native(
         let dir = request.dir.context("missing SXB v2 fold model root")?;
         return features::SxbV2::detect(
             pm_ai::sxb_v2::Role::Fold,
+            0.0,
             dir,
             ctx,
             request.full,
@@ -1076,6 +1080,7 @@ fn process_native(
         let dir = request.dir.context("missing SXB v2 shadow model root")?;
         return features::SxbV2::detect(
             pm_ai::sxb_v2::Role::Shadow,
+            request.strengths[StageId::JawlineEnhance.index()],
             dir,
             ctx,
             request.full,

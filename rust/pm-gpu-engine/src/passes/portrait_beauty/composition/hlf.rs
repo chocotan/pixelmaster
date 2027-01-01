@@ -1,4 +1,4 @@
-//! Shared byte DAG for HLF: per-person local ROI Joint-RGB path for Face and Body, full-frame path for legacy sidecars.
+//! HLF byte DAG. Face and Body use a local channel histogram with distinct radii and mask permissions.
 use super::{CompositionPlan, TextureRef};
 use super::super::{
     blur::FrequencyUniform,
@@ -40,6 +40,13 @@ fn resize(plan: &mut CompositionPlan, source: usize, size: [u32; 2], mut u: Freq
     stage(plan, "resize_byte", vec![(0, Image(source)), (8, Write(output))], u, false, size.map(|v| v.div_ceil(8)), bytemuck::cast_slice(&axes).to_vec());
     output
 }
+fn histogram(plan: &mut CompositionPlan, input: usize, u: FrequencyUniform) -> usize {
+    let [w, h, ..] = u.size;
+    let surface = plan.image("HLF channel histogram low", wgpu::TextureFormat::Rgba8Uint, [w, h]);
+    stage(plan, "surface", vec![(0, TextureRef::Image(input)), (8, TextureRef::Write(surface))],
+        u, false, [(w.div_ceil(32) * h).div_ceil(32), 1], vec![]);
+    surface
+}
 /// One per-person HLF ROI (`kind` selects Face or Body tables, mask plane and `detailScale` rule).
 fn append_hlf_roi(
     plan: &mut CompositionPlan,
@@ -55,9 +62,20 @@ fn append_hlf_roi(
     let roi_size = [rw, rh];
     let roi_groups = roi_size.map(|v| v.div_ceil(8));
     let full_groups = size.map(|v| v.div_ceil(8));
-    let r = hlf_math::resolve_for_roi(region.preset(), roi_size, region.full_roi_side, canvas_scale, control[2] / 100.);
-    ensure!(r.processing.iter().all(|v| *v > 0), "HLF face ROI resolved processing dimensions are empty");
-    let (work_size, dec_r) = hlf_math::resolve_roi_work_and_dec(region.preset(), roi_size, region.full_roi_side, canvas_scale);
+    // On a large canvas the Body radius table would saturate while the
+    // photographed features keep growing. Resolve the low planes at the
+    // canonical preview scale, then reconstruct detail from the native source.
+    const BODY_PREVIEW_EDGE: u32 = 2048;
+    let face = region.kind == HlfRegionKind::Face;
+    let long = plan.canvas[0].max(plan.canvas[1]);
+    let low_grid = if !face && long > BODY_PREVIEW_EDGE {
+        roi_size.map(|v| ((v * BODY_PREVIEW_EDGE + long / 2) / long).max(2))
+    } else {
+        roi_size
+    };
+    let r = hlf_math::resolve_for_roi(region.preset(), low_grid, region.full_roi_side, canvas_scale, control[2] / 100.);
+    ensure!(r.processing.iter().all(|v| *v > 0), "HLF ROI resolved processing dimensions are empty");
+    let (work_size, dec_r) = hlf_math::resolve_roi_work_and_dec(region.preset(), low_grid, region.full_roi_side, canvas_scale);
 
     // 1) Extract compact local ROI source RGB8 + warped pure face mask & state318 permission.
     let roi_src = plan.image("HLF face ROI RGB8", wgpu::TextureFormat::Rgba8Uint, roi_size);
@@ -85,6 +103,7 @@ fn append_hlf_roi(
         controls: [control[0] / 100., control[1] / 100., control[2] / 100., 0.],
         flags: [0; 4],
     };
+    u.flags[1] = u32::from(face); // Per-face state318 and area gain.
     let work = resize(plan, roi_src, work_size, u);
     u.size = [work_size[0], work_size[1], work_size[0], work_size[1]];
     let mut current = work;
@@ -95,47 +114,48 @@ fn append_hlf_roi(
         current = output;
     }
     u.flags[0] = 0;
-    let low = resize(plan, current, roi_size, u);
+    let low = resize(plan, current, low_grid, u);
 
-    // 3) 2-Pass separable Joint-RGB RMS-L2 surface filter on local ROI processing extent.
-    let small = if r.processing == roi_size { low } else { resize(plan, low, r.processing, u) };
+    // 3) Each preset samples an unmasked square window in each channel of the low band.
+    let small = if r.processing == low_grid { low } else { resize(plan, low, r.processing, u) };
     u.size = [r.processing[0], r.processing[1], r.processing[0], r.processing[1]];
-    let proc_groups = r.processing.map(|v| v.div_ceil(8));
-    let mut surface = small;
-    for axis in 0..2 {
-        u.flags[0] = axis;
-        let output = plan.image("HLF ROI joint-RGB surface axis", wgpu::TextureFormat::Rgba8Uint, r.processing);
-        stage(
-            plan,
-            "surface_joint_rgb_1d",
-            vec![(0, Image(surface)), (8, Write(output))],
-            u,
-            false,
-            proc_groups,
-            vec![],
-        );
-        surface = output;
-    }
-    u.flags[0] = 0;
-    let surface = if r.processing == roi_size { surface } else { resize(plan, surface, roi_size, u) };
+    let surface = histogram(plan, small, u);
+    let surface = if r.processing == low_grid { surface } else { resize(plan, surface, low_grid, u) };
+    let [low, surface] = if low_grid == roi_size {
+        [low, surface]
+    } else {
+        [low, surface].map(|plane| resize(plan, plane, roi_size, u))
+    };
 
-    // 4) Reduce low vs surface over R >= 200; only Body ROIs use fractional luma.
+    // 4) Reduce low vs surface over R >= 200. Body restores fractional luminance.
+    u.flags[3] = u32::from(!face);
     u.size = [rw, rh, rw, rh];
     let rows = plan.image("HLF face ROI mean rows", wgpu::TextureFormat::Rgba32Uint, [3, rh]);
     let mean = plan.image("HLF face ROI mean stats", wgpu::TextureFormat::Rgba32Uint, [3, 1]);
     stage(plan, "mean_rows", vec![(0, Image(low)), (1, Image(roi_mask)), (2, Image(surface)), (9, Write(rows))], u, false, [rh.div_ceil(8), 1], vec![]);
-    u.flags[3] = u32::from(region.kind == HlfRegionKind::Body);
     stage(plan, "mean_finish", vec![(4, Image(rows)), (9, Write(mean))], u, false, [1, 1], vec![]);
 
-    // 5) Neutral-luma restoration + state318 detail protection + unquantized float high residual.
-    u.flags[2] = region.face_area_pct.to_bits();
+    // 5) Face reuses the prepared byte reconstruction with its own state318 mask and area gain.
+    let scale = if !face && region.face_area_pct < 0. {
+        1.0
+    } else {
+        hlf_math::area_gain(region.face_area_pct)
+    };
+    u.flags[2] = scale.to_bits();
+    // Body smooths the signed low-band correction at the separation scale.
+    // The streamed reader uses this same tap spacing for its input windows.
+    if !face {
+        let step = ((dec_r + 1) / 3).clamp(1, 3);
+        let grid_long = low_grid[0].max(low_grid[1]);
+        u.flags[0] = (step * rw.max(rh) + grid_long / 2) / grid_long;
+    }
     let roi_out = plan.image("HLF face ROI reconstructed", wgpu::TextureFormat::Rgba8Uint, roi_size);
     stage(
         plan,
-        "reconstruct_face_roi",
+        if face { "reconstruct_byte" } else { "reconstruct_face_roi" },
         vec![(0, Image(roi_src)), (1, Image(roi_mask)), (2, Image(low)), (3, Image(surface)), (4, Image(mean)), (8, Write(roi_out))],
         u,
-        false,
+        face,
         roi_groups,
         vec![],
     );
@@ -191,8 +211,7 @@ fn append_full_frame_preset(
     let low = resize(plan, current, size, u);
     let small = if r.processing == size { low } else { resize(plan, low, r.processing, u) };
     u.size = [r.processing[0], r.processing[1], r.processing[0], r.processing[1]];
-    let surface = plan.image("HLF channel histogram low", wgpu::TextureFormat::Rgba8Uint, r.processing);
-    stage(plan, "surface", vec![(0, Image(small)), (8, Write(surface))], u, false, [(r.processing[0].div_ceil(32)*r.processing[1]).div_ceil(32), 1], vec![]);
+    let surface = histogram(plan, small, u);
     let surface = if r.processing == size { surface } else { resize(plan, surface, size, u) };
     u.size = [size[0], size[1], size[0], size[1]];
     let rows = plan.image("HLF exact mean and project face extent rows", wgpu::TextureFormat::Rgba32Uint, [3, size[1]]);
@@ -200,7 +219,7 @@ fn append_full_frame_preset(
     stage(plan, "mean_rows", vec![(0, Image(low)), (1, Image(masks)), (2, Image(surface)), (9, Write(rows))], u, false, [size[1].div_ceil(8), 1], vec![]);
     stage(plan, "mean_finish", vec![(4, Image(rows)), (9, Write(mean))], u, false, [1, 1], vec![]);
     let output = plan.byte("HLF per-region amount byte");
-    stage(plan, "reconstruct_byte", vec![(0, Image(source)), (2, Image(low)), (3, Image(surface)), (4, Image(mean)), (8, Write(output))], u, true, groups, vec![]);
+    stage(plan, "reconstruct_byte", vec![(0, Image(source)), (1, Image(masks)), (2, Image(low)), (3, Image(surface)), (4, Image(mean)), (8, Write(output))], u, true, groups, vec![]);
     Ok(output)
 }
 pub(super) fn append(plan: &mut CompositionPlan, source: usize, masks: usize) -> Result<usize> {

@@ -227,8 +227,14 @@ struct LoadedModel {
     producer: RawRuntimeProducer,
     reservation: Arc<RawSessionMemory>,
 }
+struct SensorPlane {
+    samples: Vec<u16>,
+    width: u32,
+    height: u32,
+}
+
 struct Owners {
-    raw: pm_engine::raw::BayerRaw,
+    raw: SensorPlane,
     model: Arc<Mutex<Option<RawNindDenoise>>>,
     _session: Arc<LoadedModel>,
 }

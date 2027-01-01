@@ -28,20 +28,15 @@ fn main() -> Result<()> {
 }
 
 fn baseline_run(root: &Path) -> Result<()> {
-    arch_check(root)?;
-    check_translations(root)?;
-    for args in [
-        &["test", "--locked", "-p", "pm-gpu-engine", "--test", "shaders"][..],
-        &["test", "--locked", "-p", "pm-desktop", "--bin", "pm-desktop", "ui_review_tests"][..],
-    ] {
-        let status = std::process::Command::new("cargo")
-            .args(args)
-            .current_dir(root)
-            .status()
-            .with_context(|| format!("run cargo {}", args.join(" ")))?;
-        anyhow::ensure!(status.success(), "cargo {} failed ({status})", args.join(" "));
-    }
-    println!("[baseline-run] PASS: arch-check, translations, shaders, and headless ui_review_tests succeeded");
+    let python = std::env::var_os("PYTHON").unwrap_or_else(|| {
+        if cfg!(windows) { "python" } else { "python3" }.into()
+    });
+    let status = std::process::Command::new(python)
+        .args(["scripts/qa.py", "fast"])
+        .current_dir(root)
+        .status()
+        .context("run unified desktop checks")?;
+    anyhow::ensure!(status.success(), "acceptance failed ({status})");
     Ok(())
 }
 

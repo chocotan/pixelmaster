@@ -87,96 +87,28 @@ pub fn resolve(size: [u32; 2], canvas: [u32; 2], preset: Preset, low: f32) -> Re
         range: ((range as f32 * d + range as f32) as u32).min(255),
     }
 }
-/// Resolve HLF parameters anchored to the full-resolution single-person `1.125x` ROI long
-/// side and scaled continuously by `canvas_scale = render_long / full_long`, unifying 2048px
-/// previews and full-resolution exports to the same physical filter scales without divisor jumps.
+/// Both tables are indexed by the person's projected ROI. Full-size metadata is
+/// retained in the API for callers which also project other, scale-dependent passes.
 pub fn resolve_for_roi(
     preset: Preset,
     roi_size: [u32; 2],
-    full_roi_side: u32,
-    canvas_scale: f32,
+    _full_roi_side: u32,
+    _canvas_scale: f32,
     low: f32,
 ) -> Resolved {
-    let (dec_knots, rad_knots, range_base): (&[(u32, u32)], &[(u32, u32)], f32) = match preset {
-        Preset::Face => (&[(384, 3), (768, 5), (2048, 13)], &[(384, 5), (768, 20), (2048, 40)], 15.0),
-        Preset::Body => (&[(768, 3), (2048, 8)], &[(768, 8), (2048, 24)], 13.0),
-    };
-    let anchor = full_roi_side.max(1);
-    let hi_scale = if anchor > 2048 {
-        (anchor as f32 / 2048.0).min(1.35)
-    } else {
-        1.0
-    };
-    let dec_full_f = interpolate(anchor, dec_knots) * hi_scale;
-    // Slight 1.15x spatial radius factor compensates for triangular spatial weighting in
-    // `surface_joint_rgb_1d`, preserving full smoothing width while eliminating box-filter rings.
-    let rad_full_f = interpolate(anchor, rad_knots) * hi_scale * 1.15;
-    let d = low.clamp(0., 1.) - 0.5;
-    let range = ((range_base * d + range_base) as u32).min(255);
-    let scale = canvas_scale.clamp(1e-4, 1.0);
-    let roi_long = roi_size[0].max(roi_size[1]).max(1);
-    let proc_cap = 512u32;
-    let processing = if roi_long <= proc_cap {
-        roi_size
-    } else {
-        let s = proc_cap as f32 / roi_long as f32;
-        [
-            ((roi_size[0] as f32 * s).round() as u32).max(1),
-            ((roi_size[1] as f32 * s).round() as u32).max(1),
-        ]
-    };
-    let proc_long = processing[0].max(processing[1]).max(1) as f32;
-    let phys_proc_scale = (proc_long / roi_long as f32) * scale;
-    let dec = ((dec_full_f * scale).round() as u32).max(1);
-    let radius = if rad_full_f <= 0.0 {
-        0
-    } else {
-        (((rad_full_f * (1.0 + d)) * phys_proc_scale).round() as u32).clamp(1, 255)
-    };
-    Resolved {
-        decomposition_radius: dec,
-        processing,
-        radius,
-        range,
-    }
+    resolve(roi_size, roi_size, preset, low)
 }
 
-/// Exact continuous `(work_size, dec_radius)` for a per-person ROI so small preview ROIs and
-/// full-resolution exports share the same physical decomposition cutoff (`dec_r / work_long`).
+/// Decompose the projected ROI at its integer table radius with the common 9 MP cap.
 pub fn resolve_roi_work_and_dec(
     preset: Preset,
     roi_size: [u32; 2],
     full_roi_side: u32,
     canvas_scale: f32,
 ) -> ([u32; 2], u32) {
-    let dec_knots: &[(u32, u32)] = match preset {
-        Preset::Face => &[(384, 3), (768, 5), (2048, 13)],
-        Preset::Body => &[(768, 3), (2048, 8)],
-    };
-    let anchor = full_roi_side.max(1);
-    let hi_scale = if anchor > 2048 {
-        (anchor as f32 / 2048.0).min(1.35)
-    } else {
-        1.0
-    };
-    let dec_full_f = interpolate(anchor, dec_knots) * hi_scale;
-    let scale = canvas_scale.clamp(1e-4, 1.0);
-    let base_work = work_size(roi_size);
-    let roi_long = roi_size[0].max(roi_size[1]).max(1) as f32;
-    let base_long = base_work[0].max(base_work[1]).max(1) as f32;
-    let ideal_r = (dec_full_f * scale) * (base_long / roi_long);
-    let (work, dec_r) = if ideal_r < 4.0 && ideal_r > 1e-3 {
-        let target_r = ideal_r.ceil().clamp(2.0, 4.0);
-        let up = (target_r / ideal_r).clamp(1.0, 2.5);
-        let ws = [
-            ((base_work[0] as f32 * up).round() as u32).clamp(4, 2048),
-            ((base_work[1] as f32 * up).round() as u32).clamp(4, 2048),
-        ];
-        (ws, target_r as u32)
-    } else {
-        (base_work, (ideal_r.round() as u32).clamp(1, 255))
-    };
-    (work, clipped_radius(dec_r, work).max(1))
+    let work = work_size(roi_size);
+    let radius = resolve_for_roi(preset, roi_size, full_roi_side, canvas_scale, 0.5).decomposition_radius;
+    (work, clipped_radius(radius, work))
 }
 /// Face-preset convenience wrapper for [`resolve_for_roi`].
 pub fn resolve_for_face_roi(roi_size: [u32; 2], full_roi_side: u32, canvas_scale: f32, low: f32) -> Resolved {

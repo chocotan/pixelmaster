@@ -146,24 +146,7 @@ fn face_pose_affinity(face: &Face, pose: &PoseInstance) -> Option<f32> {
 
     let geo = if has_direct_head_kps {
         // Multi-cue head-keypoint-in-face coverage & eye-center alignment (PixCake SplitMask_hp cue).
-        let pad = face_scale * 0.20;
-        let (fx0, fy0, fx1, fy1) = (
-            face.bbox[0] - pad,
-            face.bbox[1] - pad,
-            face.bbox[2] + pad,
-            face.bbox[3] + pad,
-        );
-        let mut vis_head = 0u32;
-        let mut inside_head = 0u32;
-        for kp in COCO_HEAD_KEYPOINTS {
-            let p = pose.keypoints[kp as usize];
-            if p[2] >= KEYPOINT_THRESHOLD {
-                vis_head += 1;
-                if p[0] >= fx0 && p[0] <= fx1 && p[1] >= fy0 && p[1] <= fy1 {
-                    inside_head += 1;
-                }
-            }
-        }
+        let (inside_head, vis_head) = head_coverage(face, pose);
         let head_in_face_cov = if vis_head > 0 {
             inside_head as f32 / vis_head as f32
         } else {
@@ -292,6 +275,82 @@ fn solve_max_weight_bipartite(scores: &[Vec<Option<f32>>]) -> Vec<(usize, usize)
     }
     matches.sort_unstable();
     matches
+}
+
+fn head_coverage(face: &Face, pose: &PoseInstance) -> (u32, u32) {
+    let [l, t, r, b] = face.bbox;
+    let pad = (r - l).max(b - t).max(1.0) * 0.20;
+    let (mut inside, mut visible) = (0, 0);
+    for kp in COCO_HEAD_KEYPOINTS {
+        let [x, y, confidence] = pose.keypoints[kp as usize];
+        if confidence >= KEYPOINT_THRESHOLD {
+            visible += 1;
+            if (l - pad..=r + pad).contains(&x) && (t - pad..=b + pad).contains(&y) {
+                inside += 1;
+            }
+        }
+    }
+    (inside, visible)
+}
+
+/// A synthetic crop can rediscover the main subject when a decoration was
+/// mistaken for a face. Confirm this conflict before any owner slots are built.
+/// Missing evidence, a shallow profile or a low detector score alone never
+/// discard a face.
+pub(crate) fn verify_synthetic_heads(
+    faces: &mut Vec<Face>,
+    poses: &mut Vec<PoseInstance>,
+    boxes: &[crate::person_detector::PersonBox],
+    mut infer: impl FnMut(&Face) -> anyhow::Result<Vec<Face>>,
+) -> anyhow::Result<()> {
+    use crate::person_detector::DetectionSource;
+    let mut rejected = vec![false; faces.len()];
+    for pose in poses.iter() {
+        let Some(index) = pose.face_index else { continue };
+        let face = &faces[index];
+        if !boxes.iter().any(|b| {
+            b.source == DetectionSource::FaceSynthesis && b.bbox == pose.bbox && b.score == face.score
+        }) || head_coverage(face, pose).0 != 0 {
+            continue;
+        }
+        let contradicts = poses.iter().any(|other| {
+            let Some(j) = other.face_index else { return false };
+            j != index && faces[j].score > face.score
+                && head_coverage(&faces[j], pose).0 >= 3
+                && head_coverage(&faces[j], other).0 >= 3
+                && is_duplicate_skeleton(pose, other)
+        });
+        if contradicts && infer(face)?.first().is_some_and(unsubstantiated_fit) {
+            rejected[index] = true;
+        }
+    }
+    if rejected.iter().any(|&drop| drop) {
+        poses.retain(|p| !p.face_index.is_some_and(|i| rejected[i]));
+        let mut keep = rejected.into_iter();
+        faces.retain(|_| !keep.next().unwrap());
+        assign_stable_person_ids(poses);
+        associate_faces(faces, poses);
+    }
+    Ok(())
+}
+
+fn unsubstantiated_fit(face: &Face) -> bool {
+    use crate::anatomy::lm194;
+    let (Some(points), Some(vis)) = (&face.landmarks_194, &face.visibility_142) else {
+        return false;
+    };
+    if !face.valid_visibility_142() || vis.iter().any(|&v| v >= 0.20)
+        || face.kps.contains(&[0.0; 2])
+    {
+        return false;
+    }
+    let [l, t, r, b] = face.bbox;
+    let tolerance = (r - l).max(b - t).max(1.0) * 0.20;
+    let anchors = [lm194::LEFT_PUPIL, lm194::RIGHT_PUPIL, lm194::NOSE_TIP,
+        lm194::MOUTH_LEFT_CORNER, lm194::MOUTH_RIGHT_CORNER];
+    anchors.into_iter().zip(face.kps).filter(|&(i, p)| {
+        (points[i][0] - p[0]).hypot(points[i][1] - p[1]) > tolerance
+    }).count() >= 3
 }
 
 /// Suppresses duplicate top-down poses whose predicted skeletons collapsed onto the same person

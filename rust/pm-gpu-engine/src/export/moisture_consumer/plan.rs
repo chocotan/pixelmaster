@@ -51,6 +51,7 @@ pub struct ConsumerPlan {
     pub(super) edge: u32,
     pub(super) images: Vec<BufferImage>,
     stages: Vec<ConsumerStage>,
+    pub(super) ordered_s3: bool,
 }
 impl ConsumerPlan {
     pub fn new(epoch: ConsumerEpoch, edge: u32) -> Result<Self> {
@@ -98,10 +99,17 @@ impl ConsumerPlan {
             epoch,
             edge,
             images: native.images,
+            ordered_s3: false,
             stages,
         };
         plan.memory_plan()?;
         Ok(plan)
+    }
+    /// The ordered S3 compositor carries a binary write marker between
+    /// operators. Standalone consumers retain their reserved-zero byte API.
+    pub(crate) fn for_composition(mut self) -> Self {
+        self.ordered_s3 = true;
+        self
     }
     pub fn epoch(&self) -> &ConsumerEpoch {
         &self.epoch

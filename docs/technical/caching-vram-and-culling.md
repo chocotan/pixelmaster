@@ -200,10 +200,10 @@ flowchart TD
 4. **面部曝光、微笑表情与单图综合质量分（`overall_score`）**：
    - **宽容肤色曝光分（`compute_region_exposure`）**：在人脸框内统计归一化亮度均值 `mean`、高光死白占比 `hi_frac`（`Y >= 246`）与暗部死黑占比 `lo_frac`（`Y <= 12`）。保留 `[0.22, 0.84]` 宽广无损区间以兼容冷白皮、深肤色及高调/低调光影，仅对越界欠曝/过曝以及 `hi_frac > 8%`、`lo_frac > 18%` 的硬截断施加惩罚（得分域 `[15, 100]`）。
    - **表情几何（`compute_mouth_cues_lm142`）**：以双内唇中心间距除以嘴宽度量张嘴比 `mouth_open_ratio`（`>= 0.22` 标记 `mouth_open`）；综合瞳距（IOD）归一化嘴宽伸展度（权重 `0.45`）、沿面部垂直轴的嘴角上扬度（权重 `0.40`）与微张笑意（权重 `0.15`）合成 `smile_score ∈ [0, 1]`，进而与睁眼裕度合成 `eye_openness_score`。
-   - **综合评分与四档分级**：`overall_score = clamp(0.62 * focus_score + 0.20 * exposure_score + 0.18 * eye_openness_score - 35 * eyes_closed - 30 * is_blurry, 0, 100)`。任一闭眼或失焦直接归入 `Reject`；否则 `>= 70.0` 标为 `Pick`、`[54.0, 70.0)` 标为 `Normal`、`< 54.0` 标为 `Review`。
+   - **综合评分与四档分级**。综合分沿用 `clamp(0.62 * focus_score + 0.20 * exposure_score + 0.18 * eye_openness_score - 35 * eyes_closed - 30 * is_blurry, 0, 100)`。闭眼或失焦时标为 `Reject`。其余照片若曝光分已触底（15），则保留为 `Review`，避免轮廓锐利但主体已失去明暗层次的照片进入精选。其他照片以 70 为默认精选线，54 至精选线以下为 `Normal`，低于 54 为 `Review`。
 5. **抗曝光漂移感知指纹与锚点+末帧双门控连拍聚类（`cluster_and_rank_bursts`）**：
    - **复合感知指纹（`VisualFingerprint`）**：提取 `9×8` 灰度水平差分 `dHash64`、`8×8` 均值结构 `aHash64`，以及 `48×48` 网格采样的 `2×2` 象限空间 HSV 直方图（`4 × (12H + 6S + 6V) = 96` 维 L2 归一化向量；其中明度通道按全图均亮归一化 `rel_val = V / (2 * mean_V)` 以抵抗 `±1.5 EV` 包围曝光与频闪灯回电波动，色相投票按饱和度 `0.25 + 0.75 * S` 加权抑制灰白背景色相跳变）。
-   - **三窗口自适应相似度与双门控防漂移**：照片按 EXIF 毫秒时间戳（解析 `DateTimeOriginal` + `SubSecTimeOriginal`）排序后，新帧归入已有连拍簇必须**同时通过簇首锚点帧（`anchor = members[0]`）与簇尾末帧（`last`）的双重相似度门控**，彻底阻断长连拍镜头缓慢摇移造成的传递性误聚；簇内按 **`!eyes_closed >> !is_blurry >> overall_score >> focus_score`** 严格字典序择优，仅将第 1 名健康帧升格为 `Pick`（`is_group_best = true`），其余同组次优帧自动附加 `DuplicateSuboptimal` 原因并降级为 `Normal`：
+   - **连拍分组与排序**。按 EXIF 拍摄时间排序后，新照片要同时与组首、组尾足够相似，避免一连串的小幅构图变化把不同场景连在一起。组内依次按睁眼、清晰、曝光分未触底、综合分及对焦分排序。即使排第一，闭眼、失焦或曝光分已触底的照片也不会自动成为精选。
 
 | 选片与聚类判定维度 | 核心默认参数契约 (`CullingConfig`) | 防误判物理设计与自适应门控规则 |
 |---|---|---|

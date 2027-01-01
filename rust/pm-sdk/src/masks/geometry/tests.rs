@@ -204,7 +204,6 @@ fn lens_semantic_overlays_and_feature_centers_remain_aligned() -> Result<()> {
     assert!(overlay.2.chunks_exact(4).any(|p| p[3] > 0));
     for params in [
         AdjustParams { hair_color_preset: 3.0, hair_color_amount: 50.0, ..lens },
-        AdjustParams { eyelight_preset: 1.0, eyelight_amount: 50.0, eyelight_left: 100.0, eyelight_right: 100.0, ..lens },
         AdjustParams { makeup_lip_color: 1.0, makeup_lip_amount: 50.0, ..lens },
         AdjustParams { makeup_blush_color: 1.0, makeup_blush_amount: 50.0, ..lens },
         AdjustParams { makeup_contact_preset: 1.0, makeup_contact_amount: 50.0, ..lens },
@@ -214,6 +213,54 @@ fn lens_semantic_overlays_and_feature_centers_remain_aligned() -> Result<()> {
         crate::overlays::apply_frame_overlays(&mut rgba,64,96,0,0,64,96,64,96,Some(&analysis),&params)?;
         assert_ne!(rgba,original,"active semantic overlay must actually change pixels");
         assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
+    }
+    // Eyelight moved to S6. It needs real iris rings, and a second CPU pass would double it.
+    let light = AdjustParams { eyelight_preset: 1.0, eyelight_amount: 50.0,
+        eyelight_left: 100.0, eyelight_right: 100.0, ..lens };
+    let mut points = vec![[0.; 2]; pm_ai::anatomy::lm194::TOTAL];
+    let center = [p[0] as f32 - 0.5, p[1] as f32 - 0.5];
+    for (start, direction, x) in [(18, 1., center[0]), (36, -1., center[0] - 80.)] {
+        points[start + 17] = [x, center[1]];
+        for i in 0..8 {
+            let (s, c) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            points[start + i] = [x - direction * c * 36., center[1] - s * 22.];
+            points[start + 9 + i] = [x - direction * c * 18., center[1] - s * 18.];
+        }
+    }
+    analysis.context.faces[0].landmarks_194 = Some(points);
+    let eyes = crate::masks::build_eyelight_bank(&analysis).expect("two valid native iris rings");
+    assert_eq!(eyes.eyes().len(), 2);
+    let original = [90u8,100,110,255].repeat(64*96);
+    let mut rgba = original.clone();
+    crate::overlays::apply_frame_overlays(&mut rgba,64,96,0,0,64,96,64,96,Some(&analysis),&light)?;
+    assert_eq!(rgba, original, "S6 eyelight must not be applied twice");
+    #[cfg(feature = "wgpu-backend")]
+    {
+        use pm_engine::{RenderBackend, WgpuBackend};
+        let engine = WgpuBackend::new()?;
+        let image = pm_engine::DecodedImage {
+            width: analysis.source_width, height: analysis.source_height,
+            pixels_f16: [0, 0x38, 0, 0x38, 0, 0x38, 0, 0x3c].repeat(1000*1500),
+            encoding: pm_render_contract::SourceEncoding::GammaSrgb,
+            format: "png".into(), as_shot_wb: None, exif: Default::default(), optical: None,
+        };
+        engine.load_source(&image)?;
+        assert!(crate::pipeline::upload_selected_portrait(&engine, &analysis, -1., None, false)?);
+        let base = engine.render_preview_rgba(320,480,&lens)?;
+        let on = engine.render_preview_rgba(320,480,&light)?;
+        let mut hits = [0; 2];
+        for (i, (a, b)) in base.rgba.chunks_exact(4).zip(on.rgba.chunks_exact(4)).enumerate() {
+            assert_eq!(b[3], 255);
+            if a == b { continue; }
+            let xy = mapper.output_to_source_boundary([
+                ((i % 320) as f64 + 0.5) / 320., ((i / 320) as f64 + 0.5) / 480.,
+            ]);
+            let side = usize::from(xy[0] < p[0] - 40.);
+            let r = (xy[0] - p[0] + 80. * side as f64).hypot(xy[1] - p[1]);
+            assert!(r <= 18.5, "S6 changed a pixel outside the projected iris: {xy:?}");
+            hits[side] += 1;
+        }
+        assert!(hits.iter().all(|&n| n > 0), "S6 must light both eyes under lens correction: {hits:?}");
     }
     Ok(())
 }
@@ -365,10 +412,14 @@ fn long_legs_and_body_height_elongate_lower_body_with_positive_sign() {
 
     let wf = build_dense_warp_for_params(&analysis_pose, &live_legs).unwrap();
     assert!(!wf.is_identity(), "pose-anchored long_legs must populate DenseWarpField");
-    // Verify source span mapped to [hip=0.58H, ankle=0.90H] narrows (elongating legs in output)
-    let (_, dy_hip) = wf.sample_at_source(500.0, 870.0);
+    // The projected sole leaves less room than the requested extension. The
+    // headroom fallback lifts the torso rigidly. Sample the inverse field at
+    // the translated hip rather than the old hip (now inside the thigh).
+    let (_, dy_shoulder) = wf.sample_at_source(500.0, 520.0);
+    let (_, dy_hip) = wf.sample_at_source(500.0, 870.0 - dy_shoulder);
     let (_, dy_ank) = wf.sample_at_source(500.0, 1350.0);
-    assert!(dy_hip.abs() < 0.5, "recovered strip fixes the hip, dy_hip={dy_hip}");
+    assert!(dy_shoulder > 12.0, "missing headroom lift: dy_shoulder={dy_shoulder}");
+    assert!((dy_hip - dy_shoulder).abs() < 0.5, "torso changed length: hip={dy_hip} shoulder={dy_shoulder}");
     assert!(dy_ank < -12.0, "ankle should shift up in source to elongate legs: dy_ank={dy_ank}");
 
     let (grid_pose_id, pose_support) = compute_relative_warp_grid_with_support(

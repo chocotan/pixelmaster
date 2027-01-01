@@ -8,8 +8,17 @@ fn validate(source: &str) {
 }
 #[test]
 fn actual_native_shader_compositions_validate() {
-    for source in [hdr::native_hdr_shader_source(), s7_color_finish::hdr::native_hdr_shader_source()] {
-        assert!(source.lines().count()<350,"native bundle must stay below 350 lines: {}",source.lines().count());
+    // Measure the HDR additions separately. Both compositions reuse the
+    // full SDR pipeline, including every local grading and lens operation.
+    for (base, source) in [
+        (include_str!("../src/shaders/s5_tone_local.wgsl"), hdr::native_hdr_shader_source()),
+        (include_str!("../src/shaders/s7_color_finish.wgsl"), s7_color_finish::hdr::native_hdr_shader_source())
+    ] {
+        let shared: std::collections::HashSet<_> = base.lines().collect();
+        let added = source.lines().filter(|line| !shared.contains(line)).count();
+        assert!((1..350).contains(&added), "unexpected HDR-only source size: {added}");
+        assert_eq!(source.matches("fn main(").count(), 1);
+        assert!(source.contains("headroom_image"));
         validate(&source);
     }
     validate(include_str!("../src/shaders/s5_hdr_display.wgsl"));

@@ -8,6 +8,33 @@ use pm_render_contract::geometry::GingivaPlan;
 use wgpu::util::DeviceExt;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+type MeshVertex = [[f32; 2]; 3];
+const VERTEX_BYTES: u64 = std::mem::size_of::<MeshVertex>() as u64;
+
+fn mesh_vertices(face: &pm_render_contract::geometry::GingivaFace) -> [MeshVertex; 90] {
+    // Signed heights above the line through the subnasale (66) parallel to
+    // the mouth corners (26, 42). The common UV area scale cancels in ratios.
+    let [nx, ny] = face.source[66];
+    let [lx, ly] = face.source[26];
+    let [rx, ry] = face.source[42];
+    let height = |[x, y]: [f32; 2]| (rx - lx) * (y - ny) - (ry - ly) * (x - nx);
+    // The entire upper arc must remain mobile, including high smile corners.
+    let clearance = |points: &[[f32; 2]; 90]| {
+        (0..13).chain(26..43).map(|i| height(points[i])).fold(f32::INFINITY, f32::min)
+    };
+    let gap = clearance(&face.source);
+    let base = 0.5 * gap.min(clearance(&face.destination));
+    std::array::from_fn(|i| {
+        let dst = face.destination[i];
+        let src = face.source[i];
+        let ramp = if base > 0.0 && gap.is_finite() {
+            [src, dst].map(|p| (height(p) - base) / (gap - base))
+        } else {
+            [1.0; 2]
+        };
+        [dst, src, ramp]
+    })
+}
 
 struct Pipelines {
     upper_lip: Option<wgpu::RenderPipeline>,
@@ -87,9 +114,9 @@ impl Pipelines {
             },
             copy: pipeline(&mesh_layout, "vs_full", "fs_copy", &[]),
             reshape: pipeline(&mesh_layout, "vs_mesh", "fs_reshape", &[wgpu::VertexBufferLayout {
-                array_stride: 16,
+                array_stride: VERTEX_BYTES,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2],
             }]),
             backfill: pipeline(&layout(2), "vs_full", "fs_backfill", &[]),
         }
@@ -159,7 +186,7 @@ pub(crate) fn encode(
     for face in &plan.faces {
         let indices = u64::from(u32::try_from(face.indices.len())?).div_ceil(2) * 4;
         ensure!(indices <= limits.max_buffer_size, "RemoveGingiva index buffer too large");
-        bytes += 90 * 16 + indices;
+        bytes += 90 * VERTEX_BYTES + indices;
         if let Some(mask) = &face.oral {
             let [w, h] = mask.size;
             ensure!(w.max(h) <= limits.max_texture_dimension_2d, "oral mask exceeds texture limit");
@@ -244,7 +271,7 @@ pub(crate) fn encode(
         pass.draw(0..3, 0..1);
         pass.set_pipeline(&pipelines.reshape);
         for face in &plan.faces {
-            let vertices: [_; 90] = std::array::from_fn(|i| [face.destination[i], face.source[i]]);
+            let vertices = mesh_vertices(face);
             let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gingiva destination/source"),
                 contents: bytemuck::cast_slice(&vertices),

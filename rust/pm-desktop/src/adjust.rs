@@ -27,7 +27,6 @@ pub(crate) use widgets::{
 };
 
 const COLOR_PICK_TARGET_ID: &str = "pm-color-pick-target";
-const WB_FALLBACK_SNAP_ID: &str = "pm-wb-pick-fallback-snap";
 const LIVE_HISTOGRAM_BINS_ID: &str = "pm-live-histogram-bins";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,199 +63,170 @@ fn mul_mat3(m: [f32; 9], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn inv_mat3(m: [f32; 9]) -> Option<[f32; 9]> {
-    let c00 = m[4] * m[8] - m[5] * m[7];
-    let c01 = -(m[3] * m[8] - m[5] * m[6]);
-    let c02 = m[3] * m[7] - m[4] * m[6];
-    let det = m[0] * c00 + m[1] * c01 + m[2] * c02;
-    if !det.is_finite() || det.abs() <= 1e-8 {
+// Solve in the same order as S5. Kelvin adaptation is applied in linear sRGB,
+// followed by the relative temperature/tint matrix in hue-preserving ProPhoto EI.
+// A single inverse chromaticity solve alone would count the tint correction twice.
+fn solve_wb_sample(rgb: [f32; 3], absolute: bool, ohno: bool) -> Option<(f32, f32)> {
+    use pm_engine::raw::kelvin2xy;
+    use pm_engine::wb_ohno::{
+        adapt_linear_sample, neutral_linear_srgb_to_ohno_kelvin_tint, ohno_xy_for_shader,
+    };
+    use pm_gpu_engine::passes::s5_tone_local::white_balance_matrix_input;
+
+    if rgb.iter().any(|v| !v.is_finite() || *v <= 1e-5) || rgb.iter().all(|v| *v > 0.96) {
         return None;
     }
-    let inv = 1.0 / det;
-    Some([
-        c00 * inv,
-        (m[2] * m[7] - m[1] * m[8]) * inv,
-        (m[1] * m[5] - m[2] * m[4]) * inv,
-        c01 * inv,
-        (m[0] * m[8] - m[2] * m[6]) * inv,
-        (m[2] * m[3] - m[0] * m[5]) * inv,
-        c02 * inv,
-        (m[1] * m[6] - m[0] * m[7]) * inv,
-        (m[0] * m[4] - m[1] * m[3]) * inv,
-    ])
-}
-
-/// Forward D65-normalized illuminant linear-sRGB color matching `s5_tone_local.wgsl::raw_wb`.
-fn kelvin_illuminant_srgb(kelvin: f32) -> [f32; 3] {
-    let t = kelvin.clamp(1500.0, 25000.0);
-    let x = if t <= 4000.0 {
-        -0.2661239e9 / (t * t * t) - 0.2343589e6 / (t * t) + 0.8776956e3 / t + 0.179910
-    } else if t <= 7000.0 {
-        -3.0258469e9 / (t * t * t) + 2.1070379e6 / (t * t) + 0.2226347e3 / t + 0.240390
+    let (start, limits, scale) = if absolute {
+        let (k, t) = if ohno {
+            neutral_linear_srgb_to_ohno_kelvin_tint(rgb)?
+        } else {
+            let wb = neutral_linear_srgb_to_kelvin_tint(rgb)?;
+            (wb.kelvin, wb.tint)
+        };
+        ((k, t), (2000., 12500.), 50.)
     } else {
-        -2.0064e9 / (t * t * t) + 1.9018e6 / (t * t) + 0.24748e3 / t + 0.237040
+        ((0., 0.), (-100., 100.), 1.)
     };
-    let y = if t <= 2222.0 {
-        -1.1063814 * x * x * x - 1.34811020 * x * x + 2.18555832 * x - 0.20219683
-    } else if t <= 4000.0 {
-        -0.9549476 * x * x * x - 1.37418593 * x * x + 2.09137015 * x - 0.16748867
+    let reference = if absolute {
+        kelvin2xy(6500.)
     } else {
-        3.0817580 * x * x * x - 5.87338670 * x * x + 3.75112997 * x - 0.37001483
+        ohno_xy_for_shader(5250., 0.)
     };
-    let yy = y.max(1e-4);
-    let xyz = [x / yy, 1.0, (1.0 - x - y) / yy];
-    [
-        (3.2404542 * xyz[0] - 1.5371385 * xyz[1] - 0.4985314 * xyz[2]).max(1e-4),
-        (-0.9692660 * xyz[0] + 1.8760108 * xyz[1] + 0.0415560 * xyz[2]).max(1e-4),
-        (0.0556434 * xyz[0] - 0.2040259 * xyz[1] + 1.0572252 * xyz[2]).max(1e-4),
-    ]
-}
-
-fn solve_relative_wb_temp_tint(linear_rgb: [f32; 3]) -> Option<(f32, f32)> {
-    let [r, g, b] = linear_rgb;
-    if !r.is_finite() || !g.is_finite() || !b.is_finite() || g <= 1e-5 {
-        return None;
-    }
-    let cost = |temp: f32, tint: f32| -> f32 {
-        let [rw, gw, bw] = mul_mat3(native_wb_matrix(temp, tint), [r, g, b]);
-        if gw <= 1e-5 {
+    let input = white_balance_matrix_input(rgb);
+    let cost = |temp: f32, tint: f32| {
+        let pp = if absolute || ohno {
+            let k = if absolute {
+                temp
+            } else {
+                1_000_000. / (1_000_000. / 5250. - 0.8 * temp)
+            };
+            let white = if ohno {
+                ohno_xy_for_shader(k, tint)
+            } else {
+                kelvin2xy(k)
+            };
+            white_balance_matrix_input(adapt_linear_sample(rgb, white, reference))
+        } else {
+            input
+        };
+        let wb = native_wb_matrix(if absolute { 0. } else { temp }, tint);
+        let [r, g, b] = mul_mat3(wb, pp);
+        if g <= 1e-5 {
             return f32::INFINITY;
         }
-        let dr = rw / gw - 1.0;
-        let db = bw / gw - 1.0;
-        dr * dr + db * db + 1e-7 * (temp * temp + tint * tint)
+        (r / g - 1.).powi(2) + (b / g - 1.).powi(2)
     };
-    let mut best_t = 0.0_f32;
-    let mut best_m = 0.0_f32;
-    let mut best_c = cost(0.0, 0.0);
-    for ti in -10..=10 {
-        for mi in -10..=10 {
-            let t = ti as f32 * 10.0;
-            let m = mi as f32 * 10.0;
-            let c = cost(t, m);
-            if c < best_c {
-                best_c = c;
-                best_t = t;
-                best_m = m;
-            }
+    let mut best = (
+        start.0.round().clamp(limits.0, limits.1),
+        start.1.round().clamp(-100., 100.),
+    );
+    let mut error = cost(best.0, best.1);
+    // Search discrete slider values directly, including diagonal moves for
+    // coupled channels. Absolute temperature has a finer final step of 1 K.
+    for step in [32.0_f32, 16., 8., 4., 2., 1., 0.25, 0.0625, 0.02] {
+        let dk = (scale * step).round();
+        if dk < 1. {
+            break;
         }
-    }
-    let mut step = 5.0_f32;
-    while step >= 0.25 {
-        let mut improved = true;
-        while improved {
-            improved = false;
-            for (dt, dm) in [(-step, 0.0), (step, 0.0), (0.0, -step), (0.0, step)] {
-                let nt = (best_t + dt).clamp(-100.0, 100.0);
-                let nm = (best_m + dm).clamp(-100.0, 100.0);
-                let c = cost(nt, nm);
-                if c + 1e-9 < best_c {
-                    best_c = c;
-                    best_t = nt;
-                    best_m = nm;
-                    improved = true;
+        let dt = step.max(1.);
+        for _ in 0..8 {
+            let (t, m) = best;
+            for x in [-dk, 0., dk] {
+                for y in [-dt, 0., dt] {
+                    let pair = (
+                        (t + x).clamp(limits.0, limits.1),
+                        (m + y).clamp(-100., 100.),
+                    );
+                    let candidate = cost(pair.0, pair.1);
+                    if candidate < error {
+                        error = candidate;
+                        best = pair;
+                    }
                 }
             }
+            if best == (t, m) {
+                break;
+            }
         }
-        step *= 0.5;
     }
-    Some((best_t.round().clamp(-100.0, 100.0), best_m.round().clamp(-100.0, 100.0)))
+    error.is_finite().then_some(best)
 }
 
-/// Solve and apply White Balance from pre-WB scene-linear sRGB `[r, g, b]` (D65-anchored).
-pub(crate) fn apply_wb_linear_sample(
-    p: &mut AdjustParams,
-    info: &LoadedPhotoInfo,
-    linear_rgb: [f32; 3],
-) -> bool {
-    if uses_kelvin_wb(p, info) {
-        let solved_ohno = (p.wb_model_version >= 1)
-            .then(|| pm_engine::wb_ohno::neutral_linear_srgb_to_ohno_kelvin_tint(linear_rgb))
-            .flatten();
-        let (next_k, next_t) = if let Some((ok, ot)) = solved_ohno {
-            (ok.round().clamp(2000.0, 12500.0), ot.round().clamp(-100.0, 100.0))
-        } else {
-            let Some(solved) = neutral_linear_srgb_to_kelvin_tint(linear_rgb) else {
-                return false;
-            };
-            (
-                solved.kelvin.round().clamp(2000.0, 12500.0),
-                solved.tint.round().clamp(-100.0, 100.0),
-            )
-        };
-        if (p.kelvin - next_k).abs() > 1e-3 || (p.tint - next_t).abs() > 1e-3 {
-            p.kelvin = next_k;
-            p.tint = next_t;
-            return true;
-        }
-        false
+fn apply_wb_linear_sample(p: &mut AdjustParams, info: &LoadedPhotoInfo, rgb: [f32; 3]) -> bool {
+    let absolute = uses_kelvin_wb(p, info);
+    let Some((next_temp, next_tint)) = solve_wb_sample(rgb, absolute, p.wb_model_version >= 1)
+    else {
+        return false;
+    };
+    let temp = if absolute {
+        &mut p.kelvin
     } else {
-        let Some((next_temp, next_tint)) = solve_relative_wb_temp_tint(linear_rgb) else {
-            return false;
-        };
-        if (p.temperature - next_temp).abs() > 1e-3 || (p.tint - next_tint).abs() > 1e-3 {
-            p.temperature = next_temp;
-            p.tint = next_tint;
-            return true;
-        }
-        false
+        &mut p.temperature
+    };
+    if *temp == next_temp && p.tint == next_tint {
+        return false;
     }
+    *temp = next_temp;
+    p.tint = next_tint;
+    true
 }
 
-/// Recover pre-WB linear sRGB from a post-WB Oklab sample (seamless fallback when canvas sampling
-/// runs through `pick_point_color`).
-fn oklab_post_wb_to_pre_wb_linear(
-    p: &AdjustParams,
-    info: &LoadedPhotoInfo,
-    point: PointColor,
-) -> Option<[f32; 3]> {
-    let (sin_h, cos_h) = point.hue.to_radians().sin_cos();
-    let a = point.chroma * cos_h;
-    let b = point.chroma * sin_h;
-    let l_ = point.lum + 0.3963377774 * a + 0.2158037573 * b;
-    let m_ = point.lum - 0.1055613458 * a - 0.06385417283 * b;
-    let s_ = point.lum - 0.08948418498 * a - 1.291485548 * b;
-    let lc = l_ * l_ * l_;
-    let mc = m_ * m_ * m_;
-    let sc = s_ * s_ * s_;
-    let post = [
-        (4.077186584 * lc - 3.307622433 * mc + 0.2308591902 * sc).max(1e-5),
-        (-1.268576503 * lc + 2.609687090 * mc - 0.3411557376 * sc).max(1e-5),
-        (-0.004196542781 * lc - 0.7033996582 * mc + 1.706796050 * sc).max(1e-5),
-    ];
-    if uses_kelvin_wb(p, info) {
-        let shot_k = info
-            .as_shot_wb
-            .as_ref()
-            .and_then(|wb| wb.first())
-            .copied()
-            .filter(|k| k.is_finite() && *k > 0.0)
-            .unwrap_or(6500.0) as f32;
-        let shot_t = info
-            .as_shot_wb
-            .as_ref()
-            .and_then(|wb| wb.get(1))
-            .copied()
-            .filter(|t| t.is_finite())
-            .unwrap_or(0.0) as f32;
-        let (eff_k, eff_t) = if p.kelvin > 0.0 {
-            (p.kelvin, p.tint)
-        } else {
-            (shot_k, (shot_t + p.tint).clamp(-100.0, 100.0))
+/// Keep the requested color space with the reply. The inspector runs again before
+/// the worker is polled and the user may already have changed the active picker.
+pub(crate) struct PendingColorSample {
+    edit: u64,
+    target: ColorPickTarget,
+    sample: crate::render::Sample,
+}
+
+impl PendingColorSample {
+    pub(crate) fn begin(
+        target: ColorPickTarget,
+        edit: u64,
+        submit: impl FnOnce(bool) -> anyhow::Result<crate::render::Sample>,
+    ) -> anyhow::Result<Self> {
+        // White balance needs pre-WB linear RGB. Point Color uses rendered Oklab LCh.
+        let sample = submit(target == ColorPickTarget::WhiteBalance)?;
+        Ok(Self {
+            edit,
+            target,
+            sample,
+        })
+    }
+
+    pub(crate) fn poll(
+        pending: &mut Option<Self>,
+        edit: u64,
+        info: &LoadedPhotoInfo,
+        p: &mut AdjustParams,
+    ) -> anyhow::Result<Option<&'static str>> {
+        let Some(request) = pending.take().filter(|r| r.edit == edit) else {
+            return Ok(None);
         };
-        let inv_tint = inv_mat3(native_wb_matrix(0.0, eff_t))?;
-        let untinted = mul_mat3(inv_tint, post);
-        let ill = kelvin_illuminant_srgb(eff_k);
-        let d65 = kelvin_illuminant_srgb(6500.0);
-        Some([
-            (untinted[0] * ill[0] / d65[0]).max(1e-5),
-            (untinted[1] * ill[1] / d65[1]).max(1e-5),
-            (untinted[2] * ill[2] / d65[2]).max(1e-5),
-        ])
-    } else {
-        let inv_wb = inv_mat3(native_wb_matrix(p.temperature, p.tint))?;
-        let pre = mul_mat3(inv_wb, post);
-        Some([pre[0].max(1e-5), pre[1].max(1e-5), pre[2].max(1e-5)])
+        let Some(value) = request.sample.result()? else {
+            *pending = Some(request);
+            return Ok(None);
+        };
+        match request.target {
+            ColorPickTarget::WhiteBalance => {
+                Ok(apply_wb_linear_sample(p, info, value).then_some("白平衡吸管"))
+            }
+            ColorPickTarget::PointColor => {
+                let Some(slot) = p.point_colors.get_mut(p.point_count as usize) else {
+                    return Ok(None);
+                };
+                let [hue, chroma, lum] = value;
+                *slot = PointColor {
+                    hue,
+                    chroma,
+                    lum,
+                    ..Default::default()
+                };
+                p.point_count += 1.;
+                Ok(Some("点颜色取样"))
+            }
+            ColorPickTarget::LensBlurFocus => Ok(None),
+        }
     }
 }
 
@@ -451,36 +421,6 @@ pub fn panel_with_histogram(
 ) -> bool {
     let mut changed = false;
     let ctx = ui.ctx().clone();
-
-    // Intercept a completed White Balance eyedropper sample if delivered through the shared
-    // Point Color sample queue (`poll_color`), restoring `point_colors` untouched.
-    if color_pick_target(&ctx) == ColorPickTarget::WhiteBalance {
-        let snap_id = Id::new(WB_FALLBACK_SNAP_ID);
-        let snap = ctx.data(|d| d.get_temp::<(String, usize, Option<PointColor>)>(snap_id));
-        if let Some((snap_path, prev_count, prev_tail)) = snap {
-            let cur_count = (photo.params.point_count.round().max(0.) as usize)
-                .min(photo.params.point_colors.len());
-            if snap_path == info.path && !*picking {
-                if cur_count == prev_count + 1 && prev_count < photo.params.point_colors.len() {
-                    let sampled = photo.params.point_colors[prev_count];
-                    photo.params.point_colors[prev_count] = prev_tail.unwrap_or_default();
-                    photo.params.point_count = prev_count as f32;
-                    if let Some(pre_rgb) = oklab_post_wb_to_pre_wb_linear(&photo.params, info, sampled)
-                    {
-                        let _ = apply_wb_linear_sample(&mut photo.params, info, pre_rgb);
-                    }
-                    changed = true;
-                }
-                ctx.data_mut(|d| d.remove::<(String, usize, Option<PointColor>)>(snap_id));
-                set_color_pick_target(&ctx, ColorPickTarget::PointColor);
-            } else if snap_path != info.path {
-                ctx.data_mut(|d| d.remove::<(String, usize, Option<PointColor>)>(snap_id));
-                set_color_pick_target(&ctx, ColorPickTarget::PointColor);
-            }
-        } else if !*picking {
-            set_color_pick_target(&ctx, ColorPickTarget::PointColor);
-        }
-    }
 
     ui.push_id(("adjust", &info.path), |ui| {
         ui.spacing_mut().item_spacing = vec2(0., 0.);
@@ -930,29 +870,20 @@ fn wb_controls(
 ) -> bool {
     let ctx = ui.ctx().clone();
     let wb_picking = *picking && color_pick_target(&ctx) == ColorPickTarget::WhiteBalance;
-    let cur_count = (p.point_count.round().max(0.) as usize).min(p.point_colors.len());
     let has_presets = info.is_raw && !info.wb_presets.is_empty();
     let hint = "点击照片中的中性白或中性灰区域，自动计算并对齐色温与色调（Esc 取消）";
     let mut changed = false;
 
     let mut toggle_wb_pick = || {
-        if wb_picking {
-            *picking = false;
-            ctx.data_mut(|d| {
-                d.remove::<(String, usize, Option<PointColor>)>(Id::new(WB_FALLBACK_SNAP_ID));
-            });
-            set_color_pick_target(&ctx, ColorPickTarget::PointColor);
-        } else {
-            set_color_pick_target(&ctx, ColorPickTarget::WhiteBalance);
-            let tail = p.point_colors.get(cur_count).copied();
-            ctx.data_mut(|d| {
-                d.insert_temp(
-                    Id::new(WB_FALLBACK_SNAP_ID),
-                    (info.path.clone(), cur_count, tail),
-                );
-            });
-            *picking = true;
-        }
+        *picking = !wb_picking;
+        set_color_pick_target(
+            &ctx,
+            if wb_picking {
+                ColorPickTarget::PointColor
+            } else {
+                ColorPickTarget::WhiteBalance
+            },
+        );
     };
 
     if has_presets {
@@ -1599,3 +1530,6 @@ pub(super) fn toggle(ui: &mut Ui, label: &str, value: &mut f32) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod picker_tests;

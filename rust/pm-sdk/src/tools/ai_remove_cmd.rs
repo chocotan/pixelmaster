@@ -640,6 +640,7 @@ impl Session {
             protect.as_ref(),
             dilate_px,
             feather_px,
+            outer_edge_optimize.unwrap_or(true),
             engine_mode,
             Some(source_crop),
             &[],

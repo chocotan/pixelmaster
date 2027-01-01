@@ -1,22 +1,24 @@
 use super::cranial_mesh_common::clamp_edge_factor;
 use super::crown_mesh::CrownMeshField;
+use super::forehead::{Arch, ForeheadField};
 use super::hair_volume_mesh::HairVolumeMeshField;
 use super::{smoothstep, SemanticWarpGuard};
-use crate::warp::{FaceFrame, LiquifyParams};
+use crate::warp::{dot, uv_mesh::resolve_194_points, FaceFrame, LiquifyParams};
 use crate::Face;
 
 const CRANIAL_RAYS: usize = 27;
 
-/// 27-ray semantic cranial arch & dome field for `hairline` and `hair_crown`.
-///
-/// Ray-casts the semantic hair and face-skin maps across 27 angular rays spanning from left temple
-/// over the top of the head to right temple so:
-///   - `hairline` smoothly lowers/raises the forehead hairline arch while pinning eyebrows and
-///     background at 0.0 px displacement (eliminating straight-line background warping);
-///   - `hair_crown` expands the upper hair silhouette along a wide double-shoulder U-shaped dome
-///     (peaking gently at the left/right crown shoulders rather than forming a pointy peak) while
-///     locking forehead skin and distant background cleanly.
-pub(super) struct CranialArchField {
+pub(super) enum CranialArchField {
+    Hairline {
+        mesh: ForeheadField,
+        down: [f32; 2],
+        brow: [f32; 2],
+    },
+    Legacy(CranialRays),
+}
+
+/// Preserve the semantic ray fallback for analyses with only 106 landmarks.
+pub(super) struct CranialRays {
     center: [f32; 2],
     ex: [f32; 2],
     ey: [f32; 2],
@@ -66,6 +68,38 @@ impl CranialArchField {
         sh: f32,
     ) -> Option<Self> {
         let hl_t = (p.hairline / 100.0).clamp(-1.0, 1.0);
+        // F39 uses a landmark arch independent of hair texture or segmentation.
+        // With a valid 194-point face, crown and volume have their own mesh layers.
+        if hl_t.abs() > 1e-4 {
+            if let Some(pts) = resolve_194_points(face, None) {
+                const RADIAL: [f32; 5] = [0.14, 0.13, 0.10, 0.056, 0.];
+                const PROFILE: [f32; 14] = [
+                    0., 0., 0.02, 0.03, 0.06, 0.11, 0.21, 0.27, 0.33, 0.39, 0.45, 0.46, 0.4699, 0.47,
+                ];
+                // Positive UI moves outwards. The reference degree runs in the
+                // opposite direction along the inward-pointing radius and doubles.
+                let mesh = ForeheadField::radial(&pts, Arch::Hairline, sw, sh, |ring, col| {
+                    2. * hl_t * RADIAL[ring] * PROFILE[col.min(26 - col)]
+                });
+                // The inner rings still move near the brows. Keep a full
+                // bilinear footprint above their highest point, including
+                // under a fringe where the semantic brow mask can be empty.
+                let down = frame.ey;
+                let top = pts[..18]
+                    .iter()
+                    .map(|&point| dot(point, down))
+                    .fold(f32::INFINITY, f32::min);
+                let footprint = guard.map_or(0., |g| {
+                    down[0].abs() * sw / g.w as f32 + down[1].abs() * sh / g.h as f32
+                });
+                let end = top - footprint;
+                return Some(Self::Hairline {
+                    mesh,
+                    down,
+                    brow: [end - 0.15 * frame.iod, end],
+                });
+            }
+        }
         // Landmark-anchored crowns are owned by `CrownMeshField`; this ray-cast crown is only the
         // legacy fallback for analyses without usable `landmarks_194` (it also folds in `hair_crown_top`).
         let hc_t = if CrownMeshField::supports(face) {
@@ -201,7 +235,7 @@ impl CranialArchField {
             center[0] + max_r,
             center[1] + if has_vol { max_r * 0.65 } else { max_r * 0.45 },
         ];
-        Some(Self {
+        Some(Self::Legacy(CranialRays {
             center,
             ex,
             ey,
@@ -217,15 +251,53 @@ impl CranialArchField {
             r_hl,
             r_cr,
             bounds,
-        })
+        }))
     }
 
     #[inline]
     pub(super) fn bounds(&self) -> [f32; 4] {
-        self.bounds
+        match self {
+            Self::Hairline { mesh, .. } => mesh.bounds(),
+            Self::Legacy(rays) => rays.bounds,
+        }
     }
 
     pub(super) fn eval(
+        &self,
+        sx: f32,
+        sy: f32,
+        guard: Option<&SemanticWarpGuard>,
+        fx: f32,
+        fy: f32,
+        fscale_x: f32,
+        fscale_y: f32,
+    ) -> (f32, f32) {
+        match self {
+            Self::Hairline { mesh, down, brow } => {
+                let [x, y] = mesh.eval(sx, sy, guard, fscale_x, fscale_y);
+                if x == sx && y == sy {
+                    return (0., 0.);
+                }
+                let lowest = dot([sx, sy], *down).max(dot([x, y], *down));
+                let mut keep = 1. - smoothstep(brow[0], brow[1], lowest);
+                // Makeup can extend above the detected contour. Respect the
+                // existing feathered brow mask at both ends of the lookup.
+                if let Some(g) = guard {
+                    let mask = g.brow_lock_at(fx, fy).max(g.brow_lock_at(
+                        fx + (x - sx) * fscale_x,
+                        fy + (y - sy) * fscale_y,
+                    ));
+                    keep *= 1. - smoothstep(0.05, 0.25, mask);
+                }
+                ((x - sx) * keep, (y - sy) * keep)
+            }
+            Self::Legacy(rays) => rays.eval(sx, sy, guard, fx, fy, fscale_x, fscale_y),
+        }
+    }
+}
+
+impl CranialRays {
+    fn eval(
         &self,
         sx: f32,
         sy: f32,

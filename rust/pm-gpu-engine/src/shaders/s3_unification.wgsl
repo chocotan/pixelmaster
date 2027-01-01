@@ -11,7 +11,9 @@ struct U {size:vec4u, controls:vec4f, deltas:array<vec4f,51>, bank:vec4u}
 @group(0) @binding(8) var<storage,read> semantic_bank:array<u32>;
 @group(0) @binding(9) var<uniform> p:U;
 @group(0) @binding(10) var byte_out:texture_storage_2d<rgba8uint,write>;
-@group(0) @binding(11) var original:texture_2d<f32>;
+// The byte pass samples the face plane here. The independent finish pass
+// uses the same binding for its linear source.
+@group(0) @binding(11) var source_or_face_guard:texture_2d<f32>;
 @group(0) @binding(12) var linear_out:texture_storage_2d<rgba32float,write>;
 @group(0) @binding(13) var rows:texture_2d<f32>;
 @group(0) @binding(14) var rows_out:texture_storage_2d<rgba32float,write>;
@@ -131,7 +133,27 @@ fn deoil(cur:vec3f,xy:vec2i,mask:f32)->vec3f {
     let b=clamp(cur+(matte-cur),vec3f(0.),vec3f(1.));
     return fma(cur,vec3f(1.-mask),vec3f(0.))+fma(b,vec3f(mask),vec3f(0.));
 }
-fn unified(xy:vec2i,delta:vec3f)->vec3f {
+fn guarded_face(xy:vec2i,skin:f32)->f32 {
+    if skin<=0. || p.controls.x<=0. || p.controls.z==0. {return skin;}
+    // The top atlas plane excludes neck, eyes, glasses, hands and lips.
+    // Sample in source coordinates, including rotated and warped portraits.
+    let extent=vec2i(textureDimensions(source_or_face_guard));
+    let size=vec2i(extent.x,extent.y/i32(p.controls.z));
+    let uv=textureLoad(source_fields,xy,0).rg;
+    if any(uv<vec2f(0.)) || any(uv>vec2f(1.)) {return 0.;}
+    let pos=uv*vec2f(size)-0.5;
+    let cell=vec2i(floor(pos));
+    let lo=clamp(cell,vec2i(0),size-1);
+    let hi=clamp(cell+1,vec2i(0),size-1);
+    let a=textureLoad(source_or_face_guard,lo,0).r;
+    let b=textureLoad(source_or_face_guard,vec2i(hi.x,lo.y),0).r;
+    let c=textureLoad(source_or_face_guard,vec2i(lo.x,hi.y),0).r;
+    let d=textureLoad(source_or_face_guard,hi,0).r;
+    let t=fract(pos);
+    let coverage=min(skin,mix(mix(a,b,t.x),mix(c,d,t.x),t.y));
+    return select(0.,coverage,coverage>64.f/255.f);
+}
+fn unify_colour(xy:vec2i,delta:vec3f,face_limit:f32)->vec3f {
     let m=vec2f(textureLoad(masks,xy,0).rg)*(1./255.);
     let cur=vec3f(textureLoad(current_rgb,xy,0).rgb)*(1./255.);let deoiled=deoil(cur,xy,m.x);
     let fi=vec3f(textureLoad(fine,xy,0).rgb)*(1./255.);let re=vec3f(textureLoad(regional,xy,0).rgb)*(1./255.);let wi=vec3f(textureLoad(wide,xy,0).rgb)*(1./255.);
@@ -144,9 +166,26 @@ fn unified(xy:vec2i,delta:vec3f)->vec3f {
     let dom_w=0.45*fd.a;
     let normal=(divide3(fi,max(by,0.06))+divide3(wi*(1.-dom_w),max(wy,0.06)))+divide3(fd.rgb*dom_w,max(fy,0.08));
     let pore=deoiled-fi;let face_val=clamp(fma(vec3f(face_y*0.5),normal,pore),vec3f(0.),vec3f(1.));let body_val=clamp(body_low+pore,vec3f(0.),vec3f(1.));
-    let fw=m.x*p.controls.x;let bw=m.y*p.controls.y;
+    // Reject uncertain face coverage after organ protection. Body and
+    // deoil retain their own masks, including the low-coverage tail.
+    let fw=min(face_limit,m.x)*p.controls.x;let bw=m.y*p.controls.y;
     let after_face=select(deoiled,weighted(deoiled,face_val,fw),fw>0.);
     return select(after_face,weighted(after_face,body_val,bw),bw>0.);
+}
+fn unified(xy:vec2i,delta:vec3f)->vec3f {
+    return unify_colour(xy,delta,1.);
+}
+fn store_unification(xy:vec2i,value:vec3f) {
+    let previous=textureLoad(current_rgb,xy,0);
+    let next=vec3u(round(clamp(value,vec3f(0.),vec3f(1.))*255.));
+    // A pixel that did not change must bypass the final byte-to-linear
+    // round trip, including protected features and body-only coverage.
+    let changed=p.controls.x>0. && any(next!=previous.rgb);
+    textureStore(byte_out,xy,vec4u(next,select(previous.a,255u,changed)));
+}
+fn write_guarded(xy:vec2i,delta:vec3f) {
+    let face=guarded_face(xy,f32(textureLoad(masks,xy,0).r)*(1./255.));
+    store_unification(xy,unify_colour(xy,delta,face));
 }
 @compute @workgroup_size(8,8)
 fn unify(@builtin(global_invocation_id) id:vec3u) {
@@ -156,12 +195,11 @@ fn unify(@builtin(global_invocation_id) id:vec3u) {
 @compute @workgroup_size(8,8)
 fn unify_face(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);
-    // Body is disabled; this entry has no semantic-bank binding or fabricated bank.
-    textureStore(byte_out,xy,vec4u(vec3u(round(clamp(unified(xy,vec3f(0.)),vec3f(0.),vec3f(1.))*255.)),0u));
+    store_unification(xy,unified(xy,vec3f(0.)));
 }
 @compute @workgroup_size(8,8)
 fn finish(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);let src=textureLoad(original,xy,0);let m=textureLoad(masks,xy,0).rg;
+    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);let src=textureLoad(source_or_face_guard,xy,0);let m=textureLoad(masks,xy,0).rg;
     let value=decode(vec3f(textureLoad(current_rgb,xy,0).rgb)*(1./255.))+max(src.rgb-1.,vec3f(0.));
     textureStore(linear_out,xy,vec4f(select(src.rgb,value,max(m.x,m.y)>0u),src.a));
 }

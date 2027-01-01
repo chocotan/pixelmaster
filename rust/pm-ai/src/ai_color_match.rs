@@ -223,38 +223,9 @@ pub fn decoded_to_srgb_256_nchw(decoded: &DecodedImage) -> Result<Array4<f32>> {
     Ok(out)
 }
 
-/// Load any image file (JPEG/PNG/TIFF/WebP/RAW) into `[1, 3, 256, 256]` upright display sRGB `[0, 1]`.
+/// Use the source decoder and the same FP16-to-display box averages for both
+/// inputs. A separate 8-bit triangle resize makes even F(X, X) non-identity.
 pub fn load_file_to_srgb_256_nchw(path: &Path) -> Result<Array4<f32>> {
-    if let Ok(bytes) = std::fs::read(path) {
-        let orientation = pm_engine::read_source_orientation(&mut std::io::Cursor::new(&bytes));
-        if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() {
-            if let Ok(mut img) = reader.decode() {
-                if orientation != 1 {
-                    if let Some(ori) =
-                        image::metadata::Orientation::from_exif(orientation.min(u8::MAX as u16) as u8)
-                    {
-                        img.apply_orientation(ori);
-                    }
-                }
-                let rgb = image::imageops::resize(
-                    &img.to_rgb8(),
-                    INPUT_SIZE as u32,
-                    INPUT_SIZE as u32,
-                    image::imageops::FilterType::Triangle,
-                );
-                let mut out = Array4::<f32>::zeros((1, 3, INPUT_SIZE, INPUT_SIZE));
-                for y in 0..INPUT_SIZE {
-                    for x in 0..INPUT_SIZE {
-                        let p = rgb.get_pixel(x as u32, y as u32).0;
-                        out[[0, 0, y, x]] = p[0] as f32 / 255.0;
-                        out[[0, 1, y, x]] = p[1] as f32 / 255.0;
-                        out[[0, 2, y, x]] = p[2] as f32 / 255.0;
-                    }
-                }
-                return Ok(out);
-            }
-        }
-    }
     let decoded = pm_engine::decode::decode_file(path)
         .with_context(|| format!("decode reference image {}", path.display()))?;
     decoded_to_srgb_256_nchw(&decoded)

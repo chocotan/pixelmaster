@@ -1,4 +1,4 @@
-//! S6 eye materials. Editable controls stay independent of source-owned geometry.
+//! S6 source-space geometry. Editable controls stay independent of the eye and mouth meshes.
 
 use crate::semantics::PERSON_SLOTS;
 
@@ -123,16 +123,42 @@ impl EyeMesh49 {
     }
 }
 
-/// Sparse, immutable bank. A closed or unavailable eye has no entry.
+/// Three corresponding closed rings in proxy pixel coordinates. Each ring starts
+/// at its left corner and traverses the upper arc and then the lower arc.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LipMesh108 {
+    pub outer: [[f32; 2]; 36],
+    pub inner: [[f32; 2]; 36],
+    pub support: [[f32; 2]; 36],
+    pub open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LipGeometry {
+    pub face: u32,
+    pub slot: u32,
+    pub mesh: LipMesh108,
+}
+
+/// Sparse, immutable S6 bank. A blink omits only the affected eye.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EyelightBank {
     extent: [u32; 2],
     eyes: Vec<EyeMesh49>,
+    lips: Vec<LipGeometry>,
     revision: u64,
 }
 
 impl EyelightBank {
     pub fn new(extent: [u32; 2], eyes: Vec<EyeMesh49>) -> Result<Self, String> {
+        Self::with_lips(extent, eyes, Vec::new())
+    }
+
+    pub fn with_lips(
+        extent: [u32; 2],
+        eyes: Vec<EyeMesh49>,
+        lips: Vec<LipGeometry>,
+    ) -> Result<Self, String> {
         if extent.contains(&0) || eyes.len() > EYELIGHT_MAX_EYES {
             return Err("invalid eyelight extent or eye count".into());
         }
@@ -161,15 +187,46 @@ impl EyelightBank {
                 feed(value.to_bits());
             }
         }
+        let mut seen_lips = [false; PERSON_SLOTS];
+        for lip in &lips {
+            if lip.face as usize >= PERSON_SLOTS
+                || lip.slot as usize >= PERSON_SLOTS
+                || seen_lips[lip.slot as usize]
+            {
+                return Err("invalid or duplicate mouth owner".into());
+            }
+            seen_lips[lip.slot as usize] = true;
+            feed(lip.slot);
+            feed(lip.face);
+            let mesh = &lip.mesh;
+            feed(u32::from(mesh.open));
+            for value in mesh
+                .outer
+                .iter()
+                .chain(&mesh.inner)
+                .chain(&mesh.support)
+                .flatten()
+            {
+                if !value.is_finite() {
+                    return Err("non-finite lip geometry".into());
+                }
+                feed(value.to_bits());
+            }
+        }
         Ok(Self {
             extent,
             eyes,
+            lips,
             revision: revision.max(1),
         })
     }
 
     pub fn eyes(&self) -> &[EyeMesh49] {
         &self.eyes
+    }
+
+    pub fn lips(&self) -> &[LipGeometry] {
+        &self.lips
     }
 
     pub fn extent(&self) -> [u32; 2] {
@@ -181,6 +238,6 @@ impl EyelightBank {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.eyes.is_empty()
+        self.eyes.is_empty() && self.lips.is_empty()
     }
 }

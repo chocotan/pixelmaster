@@ -153,6 +153,20 @@ pub(super) fn build_roi_mask_with_gate(
         SampledMask::HairPersonHalo(hair_halo::sample_hair_person_halo_channels(
             context, roi, rect, edge, checkpoint,
         )?)
+    } else if roi.mode == MaskMode::HairGloss {
+        SampledMask::Direct { mask: context.hair_gloss_mask(roi, rect, edge)?, preserved: Vec::new() }
+    } else if roi.mode == MaskMode::HairGray {
+        SampledMask::Direct { mask: context.hair_gray_mask(roi, rect, edge)?, preserved: Vec::new() }
+    } else if roi.mode == MaskMode::HairColorUnify {
+        SampledMask::Direct { mask: context.hair_color_mask(roi, rect, edge)?, preserved: Vec::new() }
+    } else if roi.mode == MaskMode::ClavicleChest {
+        let (mask, preserved) = modes::sample_clavicle(context, roi, rect, edge, checkpoint)?;
+        SampledMask::Direct { mask, preserved }
+    } else if roi.mode == MaskMode::ArmpitFold {
+        SampledMask::Direct {
+            mask: modes::sample_armpit(context, roi, rect, edge, checkpoint)?,
+            preserved: Vec::new(),
+        }
     } else if roi.mode == MaskMode::EyelidCrease {
         SampledMask::EyelidCrease(modes::sample_eyelid_crease(
             context, roi, rect, edge, checkpoint,
@@ -198,7 +212,9 @@ pub(super) fn build_roi_mask_with_gate(
         SampledMask::Direct { mask, preserved } => {
             let grid = match roi.mode {
                 MaskMode::TeethDilated(rad) => dilate_blur_2d(&mask, edge, rad, 4),
-                MaskMode::HairDilated(rad) => dilate_blur_2d(&mask, edge, rad, 4),
+                MaskMode::HairDilated(rad) => {
+                    context.hair_part_support(roi, rect, edge, dilate_blur_2d(&mask, edge, rad, 4))
+                }
                 _ => mask,
             };
             (grid, preserved)
@@ -212,6 +228,9 @@ pub(super) fn build_roi_mask_with_gate(
             roi.mode,
             MaskMode::TeethDilated(_)
                 | MaskMode::HairDilated(_)
+                | MaskMode::HairGloss
+                | MaskMode::HairGray
+                | MaskMode::HairColorUnify
                 | MaskMode::HairHalo
                 | MaskMode::HairPersonHalo
                 | MaskMode::UpperEyelidOnly
@@ -231,7 +250,7 @@ pub(super) fn build_roi_mask_with_gate(
     cpu_phase_trace("mask_gate", roi, edge, gate_started);
 
     let mask_512 = SourceMask::new(edge, edge, mask_grid)?;
-    let preserved_512 = if roi.iris {
+    let preserved_512 = if roi.iris || roi.mode == MaskMode::ClavicleChest {
         Some(SourceMask::new(edge, edge, preserved)?)
     } else {
         None

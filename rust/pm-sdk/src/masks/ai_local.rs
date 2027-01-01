@@ -1000,25 +1000,34 @@ impl Session {
         let emb = self.ensure_local_sam2_embeddings(&guide)?;
         let models_dir = self.config.models()?.to_path_buf();
 
-        let mut sam_res = self.tools.local_ai_models.sam2(&models_dir)?.segment_with_guide_eps(
-            &emb,
-            &guide,
-            &prompts,
-            fg_box,
-            Sam2Segmenter::DEFAULT_LOGIT_THRESH,
-            1.5e-3,
-        )?;
-        // Retry with pure point prompts if box over-constrained or flooded the frame.
-        if (sam_res.coverage < 0.015 || sam_res.coverage > 0.94) && fg_box.is_some() {
-            if let Ok(retry) = self.tools.local_ai_models.sam2(&models_dir)?.segment_with_guide_eps(
+        let sam = self.tools.local_ai_models.sam2(&models_dir)?;
+        let mut decode = |bounds| {
+            sam.segment_with_guide_eps(
                 &emb,
                 &guide,
                 &prompts,
-                None,
+                bounds,
                 Sam2Segmenter::DEFAULT_LOGIT_THRESH,
                 1.5e-3,
-            ) {
-                if retry.coverage >= 0.015 && retry.coverage <= 0.94 {
+            )
+        };
+        let mut sam_res = decode(fg_box)?;
+        let valid_area = 0.015..=0.94;
+        let invalid_area = !valid_area.contains(&sam_res.coverage);
+        // A saliency box can span several depth planes and include distant scenery
+        // even at normal coverage. Retry only the decoder, keeping all point prompts.
+        if fg_box.is_some() && (invalid_area || sam_res.iou < 0.5) {
+            if let Ok(retry) = decode(None) {
+                // Keep the original area fallback. For a plausible-sized mask require
+                // a confident, tighter alternative that respects every inclusion/exclusion.
+                let tighter = retry.iou >= 0.8
+                    && retry.coverage < sam_res.coverage
+                    && prompts.iter().all(|p| {
+                        let x = ((p.x * gw as f32) as u32).min(gw - 1);
+                        let y = ((p.y * gh as f32) as u32).min(gh - 1);
+                        (retry.mask[(x, y)][0] > 127) == p.positive
+                    });
+                if valid_area.contains(&retry.coverage) && (invalid_area || tighter) {
                     sam_res = retry;
                 }
             }

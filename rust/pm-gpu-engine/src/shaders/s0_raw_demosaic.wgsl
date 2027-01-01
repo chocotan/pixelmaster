@@ -70,11 +70,17 @@ fn encode_sample(raw_u16: u32, idx: u32) -> u32 {
     return u32(clamp(floor(q + 0.5), 0.0, 65535.0));
 }
 
-@compute @workgroup_size(256, 1, 1)
-fn lmmse_encode(@builtin(global_invocation_id) id: vec3<u32>) {
+const ENCODE_THREADS: u32 = 256u;
+@compute @workgroup_size(ENCODE_THREADS, 1, 1)
+fn lmmse_encode(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
     let total_samples = p.dims.x * p.dims.y;
     let total_words = (total_samples + 1u) >> 1u;
-    let pair = id.y * 65536u + id.x;
+    // The CFA buffer is transformed in place. Each pair must be processed
+    // exactly once, even when a large sensor requires several dispatch rows.
+    let pair = id.y * grid.x * ENCODE_THREADS + id.x;
     if pair >= total_words {
         return;
     }

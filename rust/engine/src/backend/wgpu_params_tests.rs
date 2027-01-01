@@ -26,6 +26,9 @@ fn fingerprint(params: &AdjustParams) -> Result<u64> {
         optical_controls(params)?,
     )
     .hash(&mut hash);
+    // These are consumed outside the typed pass uniforms.
+    params.role_selection().hash(&mut hash);
+    format!("{:?}", ColorSourceInputs::resolve(params)).hash(&mut hash);
     Ok(hash.finish())
 }
 #[test]
@@ -352,6 +355,34 @@ fn leaves(value: &Value, path: String, out: &mut Vec<String>) {
 }
 fn context(root: &str) -> Value {
     let mut p = AdjustParams::default();
+    match root {
+        "colorMatchStats" | "colorMatchColor" | "colorMatchTone" | "colorMatchSkinProtect" => {
+            p.color_match_strength = 75.;
+            p.color_match_stats = crate::color_match::ColorMatchStats {
+                valid: 1., l_quantiles: [5.,18.,30.,48.,60.,81.,95.],
+                a_mean: 3., a_std: 6., b_mean: 4., b_std: 5.,
+            };
+        }
+        "creativeLookStrength" | "creativeLookIlluminant" => {
+            p.creative_look_id = 1.;
+            p.creative_look_strength = 50.;
+        }
+        "globalLutStrength" | "globalLutColorSpace" => {
+            p.global_lut_id = crate::cube_lut::CUSTOM_GLOBAL_LUT_ID as f32;
+            p.global_lut_strength = 50.;
+        }
+        "relightEnabled" | "relightAmount" | "relightLights" => {
+            p.relight_enabled = true;
+            p.relight_amount = 70.;
+            for light in &mut p.relight_lights {
+                light.enabled = true;
+                light.kind = 2;
+                light.color_sat = 50.;
+                light.intensity = 80.;
+            }
+        }
+        _ => {}
+    }
     if root == "crop" {
         p.crop.rect = crate::crop::CropRect {
             x: 0.1,
@@ -400,6 +431,7 @@ fn perturb(path: &str, old: &Value) -> Value {
         Value::Number(n) => {
             let v = n.as_f64().unwrap();
             json!(match path {
+                "/colorMatchStats/valid" => 0.0,
                 "/applyCurve" => 0.0,
                 "/lensAutoCrop" => 0.0,
                 "/bwEnabled" => 1.0,
@@ -421,11 +453,28 @@ fn perturb(path: &str, old: &Value) -> Value {
 fn every_serialized_field_and_nested_component_is_owned_and_cannot_silently_disappear() {
     let default = serde_json::to_value(AdjustParams::default()).unwrap();
     let object = default.as_object().unwrap();
-    assert_eq!(fields::FIELDS.len(), object.len());
+    // Optional controls do not appear in the serialized neutral recipe.
+    // Cover the union of both representations and still reject stale entries.
+    let mut optional = AdjustParams::default();
+    optional.reshape_sides_version = Some(1);
+    optional.eye_dist_left = Some(1.);
+    optional.eye_dist_right = Some(2.);
+    optional.brow_dist_left = Some(1.);
+    optional.brow_dist_right = Some(2.);
+    optional.forehead_width_left = Some(1.);
+    optional.forehead_width_right = Some(2.);
+    optional.forehead_height_left = Some(1.);
+    optional.forehead_height_right = Some(2.);
+    optional.retouch_clothes_v2 = Some([1.; 6]);
+    optional.makeup_presets = Some(Default::default());
+    optional.relight_anchor = Some([0.5, 0.5, 0.4, 0.]);
+    let populated = serde_json::to_value(optional).unwrap();
+    let expected: std::collections::BTreeSet<_> = object.keys()
+        .chain(populated.as_object().unwrap().keys()).map(String::as_str).collect();
     let names: std::collections::BTreeSet<_> =
         fields::FIELDS.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), object.len());
-    assert!(object.keys().all(|key| names.contains(key.as_str())));
+    assert_eq!(names.len(), fields::FIELDS.len(), "duplicate field classification");
+    assert_eq!(names, expected);
     let mut paths = Vec::new();
     leaves(&default, String::new(), &mut paths);
     let mut supported = 0;
@@ -502,5 +551,5 @@ fn every_serialized_field_and_nested_component_is_owned_and_cannot_silently_disa
         fields::disposition_path("/crop/aspect/width"),
         Some(Disposition::LegacyNoOp(_))
     ));
-    eprintln!("GPU coverage: {} top-level fields; {} numeric/bool/enum leaves: {supported} supported, {legacy} documented no-ops, {deferred} explicitly deferred, {} SDK-sidecar-driven",object.len(),paths.len(),paths.len()-supported-legacy-deferred);
+    eprintln!("GPU coverage: {} top-level fields; {} numeric/bool/enum leaves: {supported} supported, {legacy} documented no-ops, {deferred} explicitly deferred, {} SDK-sidecar-driven",names.len(),paths.len(),paths.len()-supported-legacy-deferred);
 }

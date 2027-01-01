@@ -82,7 +82,11 @@ impl Cache {
             }),
             _charge: charge,
         });
-        *cache = Some(asset.clone());
+        // The inactive binding belongs to this node only. It must release its
+        // pool reservation when the node drops, even if the pass is reused.
+        if id != 0 {
+            *cache = Some(asset.clone());
+        }
         Ok(asset)
     }
 }

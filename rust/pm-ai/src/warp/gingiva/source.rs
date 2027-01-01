@@ -169,13 +169,18 @@ fn shifted(eye: Point, outer: Point, inner: Point) -> usize {
 
 // Reads F directly. These ratios select supports independently
 // of how the parent attenuates the displacement.
-pub(super) fn side_ratios(q: &[Point; 143]) -> Result<[f32; 2], &'static str> {
+pub(in crate::warp) fn side_ratios(q: &[Point; 143]) -> Result<[f32; 2], &'static str> {
     let line = |a: Point, b: Point| [a[1] - b[1], b[0] - a[0], a[0] * b[1] - b[0] * a[1]];
     let [a, b, c] = line(q[79], q[90]);
     let [d, e, f] = line(q[96], q[102]);
     let det = a * e - d * b;
-    if !det.is_finite() || det.abs() <= 1e-8 {
-        return Err("ill-conditioned Q intersection");
+    if !det.is_finite() {
+        return Err("non-finite Q intersection determinant");
+    }
+    // A missing intersection disables only the left/right foreshortening.
+    // The opening, visibility, pose and final mesh winding still apply.
+    if det.abs() <= 1e-8 {
+        return Ok([1.0; 2]);
     }
     let j = scale([b * f - e * c, d * c - a * f], 1.0 / det);
     let l = (distance(q[117], j) + distance(q[118], j)) * 0.5;
@@ -190,7 +195,7 @@ pub(super) fn side_ratios(q: &[Point; 143]) -> Result<[f32; 2], &'static str> {
 }
 
 // Hermite basis at quarters, with repeated end controls.
-fn perimeter(p: [Point; 5], out: &mut [Point]) {
+pub(in crate::warp) fn perimeter(p: [Point; 5], out: &mut [Point]) {
     out[0] = p[0];
     for i in 0..4usize {
         let m0 = scale(sub(p[i + 1], p[i.saturating_sub(1)]), 0.5);
@@ -215,7 +220,7 @@ fn cheek_midpoint(a: Point, b: Point) -> Result<Point, &'static str> {
 }
 
 // Each segment contributes its start; copy the last knot once.
-fn subdivide(p: &[Point], out: &mut [Point]) -> Result<(), &'static str> {
+pub(in crate::warp) fn subdivide(p: &[Point], out: &mut [Point]) -> Result<(), &'static str> {
     let curve = Curve::fit(p)?;
     let count = (out.len() - 1) / (p.len() - 1);
     for i in 0..p.len() - 1 {

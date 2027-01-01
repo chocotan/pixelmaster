@@ -1,6 +1,115 @@
 //! Capture exact RAW, developed original, verified session and resident leases.
 use super::*;
 
+/// A RAW decoded by S0 can use a different active sensor area from LibRaw.
+/// Reacquire that very mosaic and its shifted CFA only when both the stored
+/// color calibration and the oriented, pre-trim sensor extent match.
+fn source_bayer(
+    path: &Path,
+    decoded: &DecodedImage,
+    color: Option<&pm_engine::dcp::RawColorMeta>,
+) -> Result<(SensorPlane, BayerMetadata)> {
+    if let (Some(optical), Some(color)) = (&decoded.optical, color) {
+        let bounds = optical.sensor_crop;
+        if let Ok(m) = pm_engine::raw::acquire_raw_mosaic(path) {
+            let extent = if m.orientation & 4 != 0 {
+                [m.height, m.width]
+            } else {
+                [m.width, m.height]
+            };
+            if m.rgb_cam == color.rgb_cam
+                && bounds.libraw_oriented_size == extent
+                && bounds.decoded_size == [decoded.width, decoded.height]
+            {
+                let pm_engine::raw::CfaPattern::Bayer(cfa) = m.pattern else {
+                    anyhow::bail!("RAW source is not a Bayer mosaic");
+                };
+                ensure!(
+                    m.samples.len() <= pm_engine::raw::MAX_BAYER_RAW_BYTES / 2,
+                    "Bayer input exceeds the sensor buffer limit"
+                );
+                let red = cfa
+                    .iter()
+                    .flatten()
+                    .position(|&c| c == 0)
+                    .context("Bayer red site missing")?;
+                let black = m.black_levels[0];
+                let white = m.white_levels[0];
+                ensure!(
+                    m.black_levels == [black; 4]
+                        && m.white_levels == [white; 4]
+                        && black >= 0.
+                        && white <= 65535.
+                        && black < white,
+                    "unsupported Bayer black or white levels"
+                );
+                let [x, y] = bounds.crop_origin;
+                return Ok((
+                    SensorPlane {
+                        samples: m.samples,
+                        width: m.width,
+                        height: m.height,
+                    },
+                    BayerMetadata {
+                        cfa_channels: cfa,
+                        red_offset: [(red % 2) as u8, (red / 2) as u8],
+                        black: black.round() as u32,
+                        channel_black: [0; 4],
+                        black_pattern_width: 0,
+                        black_pattern_height: 0,
+                        black_pattern: vec![],
+                        white_level: white.round() as u32,
+                        daylight_wb: m.daylight_wb,
+                        rgb_cam: m.rgb_cam.map(|[r, g, b]| [r, g, b, 0.]),
+                        orientation: u8::try_from(m.orientation)?,
+                        crop: [x, y, decoded.width, decoded.height],
+                    },
+                ));
+            }
+        }
+    }
+    let (raw, crop) =
+        pm_engine::decode::acquire_bayer_for_source(path, decoded.width, decoded.height)?;
+    Ok((
+        SensorPlane {
+            samples: raw.samples,
+            width: raw.width,
+            height: raw.height,
+        },
+        BayerMetadata {
+            cfa_channels: raw.cfa_channels,
+            red_offset: raw.rggb_offsets[0],
+            black: raw.black,
+            channel_black: raw.channel_black,
+            black_pattern_width: raw.black_pattern_width,
+            black_pattern_height: raw.black_pattern_height,
+            black_pattern: raw.black_pattern,
+            white_level: raw.white_level,
+            daylight_wb: raw.daylight_wb,
+            rgb_cam: raw.rgb_cam,
+            orientation: u8::try_from(raw.orientation)?,
+            crop,
+        },
+    ))
+}
+
+// The RawNIND development ABI divides WB gains by their minimum. S0 and
+// LibRaw highlight=2 reserve highlight headroom by dividing by their maximum.
+// Fold the constant conversion into the camera-to-output matrix before blending.
+fn match_daylight_scale(meta: &mut BayerMetadata, decoded: &DecodedImage) {
+    let [r, g, b, g2] = meta.daylight_wb;
+    let min = r.min(g).min(b).min(if g2 > 0. { g2 } else { g });
+    let max = r.max(g).max(b);
+    let withheld = decoded
+        .optical
+        .as_ref()
+        .map_or(0., |opt| opt.withheld_exposure_ev);
+    let scale = min / max * withheld.max(0.).exp2();
+    for v in meta.rgb_cam.iter_mut().flatten() {
+        *v *= scale;
+    }
+}
+
 pub(super) fn build_input(
     session: &mut Session,
     source: FilePin,
@@ -146,8 +255,9 @@ pub(super) fn build_input(
         .path
         .as_deref()
         .context("owned RAW source path missing")?;
-    let (raw, crop) =
-        pm_engine::decode::acquire_bayer_for_source(path, decoded.width, decoded.height)?;
+    let (raw, mut metadata) = source_bayer(path, decoded, session.doc.raw_color_meta.as_ref())?;
+    let crop = metadata.crop;
+    match_daylight_scale(&mut metadata, decoded);
     let descriptor = MappingDescriptor::tight(
         MappingRole::Sidecar,
         ElementType::U16,
@@ -157,20 +267,6 @@ pub(super) fn build_input(
         stamp.content.0,
         stamp.content.1,
     )?;
-    let metadata = BayerMetadata {
-        cfa_channels: raw.cfa_channels,
-        red_offset: raw.rggb_offsets[0],
-        black: raw.black,
-        channel_black: raw.channel_black,
-        black_pattern_width: raw.black_pattern_width,
-        black_pattern_height: raw.black_pattern_height,
-        black_pattern: raw.black_pattern.clone(),
-        white_level: raw.white_level,
-        daylight_wb: raw.daylight_wb,
-        rgb_cam: raw.rgb_cam,
-        orientation: u8::try_from(raw.orientation)?,
-        crop,
-    };
     metadata.validate(descriptor)?;
     let pins = Inputs {
         source,

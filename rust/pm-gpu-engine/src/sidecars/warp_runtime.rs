@@ -10,7 +10,7 @@ use crate::{
     GpuContext,
 };
 use anyhow::{ensure, Context, Result};
-use pm_render_contract::geometry::FaceSurgeryPlan;
+use pm_render_contract::geometry::{FaceSurgeryPlan, WarpFieldView, WarpSampling};
 use std::sync::Arc;
 
 impl crate::WgpuRenderEngine {
@@ -129,20 +129,21 @@ impl SidecarStore {
     pub fn has_warp(&self) -> bool {
         self.warp.slot.content().is_some()
     }
+    pub(crate) fn has_subject_warp(&self) -> bool {
+        matches!(self.warp.slot.content(), Some(WarpContent::Dense(field)) if field.sampling == WarpSampling::Subject)
+    }
     pub fn replace_warp(
         &mut self,
         ctx: &GpuContext,
         pool: &mut TexturePool,
-        width: u32,
-        height: u32,
-        xy: &[f32],
+        field: WarpFieldView<'_>,
     ) -> Result<()> {
         let source = self
             .source
             .ok_or_else(|| anyhow::anyhow!("warp requires a loaded source"))?;
         self.warp
             .slot
-            .set_dense(ctx, pool, source.0, width, height, xy)
+            .set_field(ctx, pool, source.0, field)
     }
     pub fn replace_anchors(
         &mut self,

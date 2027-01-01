@@ -12,15 +12,24 @@ fn sample_mask(xy:vec2i)->vec4f {
     let d=round(textureLoad(face_mask,clamp(b+vec2i(0,1),vec2i(0),size-1),0)*255.);let e=round(textureLoad(face_mask,clamp(b+vec2i(1),vec2i(0),size-1),0)*255.);
     return clamp(mix(mix(a,c,f.x),mix(d,e,f.x),f.y)/255.,vec4f(0.),vec4f(1.));
 }
-fn decode(b:vec3u)->vec3f {
-    let v=vec3f(b)*(1./255.);let d=select(pow((v+0.055)/1.055,vec3f(2.4)),v/12.92,v<=vec3f(0.04045));
-    return select(d,vec3f(1.),b==vec3u(255));
+fn decode(v:vec3f)->vec3f {
+    let d=select(pow((v+0.055)/1.055,vec3f(2.4)),v/12.92,v<=vec3f(0.04045));
+    return select(d,vec3f(1.),v>=vec3f(1.));
 }
 @compute @workgroup_size(8,8)
 fn finish(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=u.size.xy) {return;}let xy=vec2i(id.xy);let src=textureLoad(original,xy,0);let m=sample_mask(xy);
     let cur=textureLoad(current,xy,0);
     let covered=(u.controls.z>0. && cur.a>0u) || select(max(m.r,m.b)*(1.-m.g)>0. || (u.controls.x>0. && m.r*m.a>0.),cur.a>0u,u.controls.y>0.);
-    let result=decode(cur.rgb)+max(src.rgb-1.,vec3f(0.));
+    if u.controls.w>0. {
+        if cur.a==0u { textureStore(output_image,xy,src); return; }
+        // Resolve the standalone gloss layer once at source precision.
+        let linear = saturate(src.rgb);
+        let base = select(1.055*pow(linear,vec3f(1./2.4))-0.055,linear*12.92,linear<=vec3f(0.0031308));
+        let next = mix(base,vec3f(cur.rgb)/255.,f32(cur.a)/255.);
+        textureStore(output_image,xy,vec4f(decode(next)+max(src.rgb-1.,vec3f(0.)),src.a));
+        return;
+    }
+    let result=decode(vec3f(cur.rgb)*(1./255.))+max(src.rgb-1.,vec3f(0.));
     textureStore(output_image,xy,vec4f(select(src.rgb,result,covered),src.a));
 }

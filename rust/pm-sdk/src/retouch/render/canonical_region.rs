@@ -270,7 +270,7 @@ impl Session {
                     || (native_glasses && i == StageId::GlassesGlare.index())
                     || (native_jawline && i == StageId::JawlineEnhance.index())
             });
-        let has_l3 = if only_native && params.makeup_protect == 0.0 {
+        let has_l3 = if only_native && params.makeup_protect <= 0.5 {
             recipe_has_l3_grading(
                 recipe,
                 &native_params,
@@ -282,7 +282,7 @@ impl Session {
         } else {
             true
         };
-        if only_native && !has_l3 && params.makeup_protect == 0.0 && !interactive_warp_hit {
+        if only_native && !has_l3 && params.makeup_protect <= 0.5 && !interactive_warp_hit {
             let mut output = source;
             let cancel = self.cancel.clone();
             let preview_cache = self.retouch.caches[View::Preview.slot()]

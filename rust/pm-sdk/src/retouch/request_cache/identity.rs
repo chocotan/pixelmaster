@@ -1,9 +1,9 @@
 use super::{CacheWorkTimer, PersistentStageCtx, RequestCachePhase};
 use crate::retouch::features::Roi;
-use crate::retouch::keys::{uses_blemish_input, StageQuality};
+use crate::retouch::keys::{uses_blemish_input, uses_body_unify_input, StageQuality};
 use crate::retouch::params::{l1_params_for_zones, non_face_l1_params};
 use crate::retouch::registry::{
-    is_non_face_feature_stage, stage_warp_footprint, DomainMask, ExecKind, StageId, WarpZoneMask,
+    is_non_face_feature_stage, material_warp_footprint, ExecKind, StageId,
 };
 use crate::retouch::{View, CORE, HALO};
 use crate::{AdjustParams, Session};
@@ -12,7 +12,9 @@ use pm_cache::{hash_canonical_f32_slice, sha256_bytes};
 use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
 
 const REQUEST_CACHE_SCHEMA_VER: u32 = 2;
-pub(super) const REQUEST_CACHE_PRODUCER_REV: &str = "pm-retouch-req-v10-s1-refiners";
+// The same implementation fingerprint guards both displayed frames and
+// persisted deltas. A downstream stage can contain any upstream edit.
+pub(super) const REQUEST_CACHE_PRODUCER_REV: &str = crate::retouch::effect_pyramid::EFFECT_PRODUCER;
 pub(super) const REQUEST_BLOB_KEY_LEN: usize = "retouchreq-".len() + 64;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]
@@ -279,12 +281,7 @@ impl Session {
 
     fn l1_identity_digest(&self, params: &AdjustParams, stage: usize) -> [u8; 32] {
         let mut buf = Vec::with_capacity(256);
-        // The visible-face mask samples warped eyes, hands, arms, hair and clothing.
-        let footprint = if stage == StageId::FaceBlemish.index() {
-            WarpZoneMask::ALL
-        } else {
-            stage_warp_footprint(stage)
-        };
+        let footprint = material_warp_footprint(stage);
         buf.push(footprint.0);
         let l1 = if is_non_face_feature_stage(stage) {
             buf.push(1);
@@ -320,7 +317,8 @@ impl Session {
 
     fn effective_mask_digest(&self, params: &AdjustParams) -> [u8; 32] {
         let mut buf = Vec::with_capacity(72);
-        buf.push(u8::from(params.makeup_protect > 0.5));
+        // Protected upstream model inputs now restore the acne and face groups separately.
+        buf.push(if params.makeup_protect > 0.5 { 2 } else { 0 });
         buf.extend_from_slice(&params.active_face.to_bits().to_le_bytes());
         buf.extend_from_slice(&crate::retouch::role_routing::role_policy_key(params).to_le_bytes());
         let cm = *self
@@ -388,24 +386,10 @@ impl Session {
                 "cuda"
             }
         };
-        // Old face and hair deltas may include a different model's crop or
-        // a proxy-only Qsf pass, including through ordered upstream pixels.
-        let producer = if stage_id == StageId::NeckWrinkles
-            || (ctx.strengths[StageId::NeckWrinkles.index()] != 0.0
-                && stage_id.spec().earlier_dependencies().any(|id| id == StageId::NeckWrinkles))
-        {
-            "pm-retouch-req-v14-jw-clipped-neck-s1"
-        } else if stage_id.domains().intersects(DomainMask::HAIR) {
-            "pm-retouch-req-v13-flyaway-rim-hd-s1"
-        } else if stage_id.domains().intersects(DomainMask::FACE_SKIN) {
-            "pm-retouch-req-v11-stage-hd-crops-s1"
-        } else {
-            REQUEST_CACHE_PRODUCER_REV
-        };
-        // The persisted delta is already zone-refined. Distinct stages may share
-        // a preset and ROI, but only the raw inference result is interchangeable.
+        // Distinguish components sharing a preset or a raw inference ROI.
+        let stage_key = format!("{}:{}", preset.key(), stage_id.index());
         let execution_contract = compute_execution_contract_digest(
-            &format!("{}:{}", preset.key(), stage_id.index()),
+            &stage_key,
             ctx.canvas,
             ctx.full,
             edge,
@@ -417,15 +401,15 @@ impl Session {
             ep_id,
             &provider_id,
             tiling_mode,
-            producer,
+            REQUEST_CACHE_PRODUCER_REV,
         );
         let mut upstream_identity =
             PersistentRetouchKey::canonical_upstream_digest(expected_up).ok()?;
         // Strengths alone cannot detect an upstream model replacement across processes.
         if matches!(
             stage_id,
-            StageId::HairPart | StageId::HairStrand | StageId::FaceBlemish | StageId::TeethEdge
-                | StageId::GlassesGlare
+            StageId::HairPart | StageId::HairGray | StageId::HairStrand | StageId::FaceBlemish | StageId::TeethEdge
+                | StageId::GlassesGlare | StageId::BodySkinUnify
         ) {
             for id in stage_id.spec().earlier_dependencies() {
                 if ctx.strengths[id.index()] != 0.0 {
@@ -435,6 +419,22 @@ impl Session {
                     );
                 }
             }
+        }
+
+        // Body-only endpoints can reuse a different facial warp unless their
+        // key also carries the face-conditioned body material that they read.
+        if uses_body_unify_input(stage, ctx.strengths) {
+            let body = StageId::BodySkinUnify.index();
+            let cache = match ctx.view {
+                View::Region { .. } => self.retouch.region_caches.last(),
+                view => self.retouch.caches[view.slot()].as_ref(),
+            }?;
+            let material = cache.stages[body].as_ref()?;
+            if material.quality != StageQuality::Exact {
+                return None;
+            }
+            let key = self.sparse_key(ctx, body, &material.upstream)?;
+            upstream_identity = sha256_bytes(&[upstream_identity, key.digest()].concat());
         }
 
         // Running pixels include the upstream mask and crop, not just its sliders.

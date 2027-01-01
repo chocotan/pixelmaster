@@ -1,11 +1,11 @@
-//! Native CW v6 1:1 upright lip-wrinkle removal (`cw_v6.onnx`).
+//! Native upright lip-wrinkle removal (`lip_wrinkles.onnx`).
 //!
-//! 1:1 mirror of `ml/scripts/cw_v6_pipeline.py` & `ml/scripts/cw_v7_pipeline.py`:
+//! LiplineV0 crop and residual with SDK semantic protection.
 //! 1. Fits 194-point Umeyama similarity transform to the pinned `1152x1536` LiplineV0 template.
 //! 2. Builds upright mouth crop (`H x 512`, `H = 384` if `mh * scale <= 384` else `512`) with
-//!    `BORDER_REPLICATE`, enforcing visibility (`<= 9` occluded among 12 mouth landmarks) and
+//!    a zero border, enforcing visibility (`<= 9` occluded among 12 mouth landmarks) and
 //!    mouth-parse overlap (`>= 0.10`) gates.
-//! 3. Runs `cw_v6.onnx` (`t6 [1,3,H,512] -> t33 [1,4,H,512]`), decodes `rep = (ch0..2 + 1) * 127.5`
+//! 3. Runs `lip_wrinkles.onnx` (`t6 [1,3,H,512] -> t33 [1,4,H,512]`), decodes `rep = (ch0..2 + 1) * 127.5`
 //!    and `m = (ch3 + 1) * 127.5`, gates by `min(m, fp_lip_dil4)` with strict `hair >= 0.25` and
 //!    `3x3`-dilated `teeth >= 0.25` zeroing, applies `0.75` small-ROI attenuation when
 //!    `max(rw, rh) < 300`, and inverse-warps the residual cleanly to the native mouth ROI.
@@ -59,6 +59,11 @@ impl Affine2x3 {
         ]
     }
 
+    fn coefficients(self) -> affine::Affine {
+        let [[a, b, tx], [c, d, ty]] = self.m;
+        [a, b, tx, c, d, ty]
+    }
+
     fn compose(&self, rhs: &Self) -> Self {
         let a = &self.m;
         let b = &rhs.m;
@@ -102,14 +107,17 @@ impl Affine2x3 {
         })
     }
 
-    fn fit_similarity(src: &Points194, dst: &Points194) -> Result<Self> {
+    fn fit_similarity(src: &Points194, dst: &Points194, mirrored: bool) -> Result<Self> {
+        // LM194 indices retain their source-side identity. Undo the reflection
+        // for the fit and fold it into the affine used for both image warps.
+        let sign = if mirrored { -1.0 } else { 1.0 };
         let mean = |p: &Points194, c: usize| {
             p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.0
         };
         let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
         let (mut xx, mut yy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0);
         for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (f64::from(s[0]) - sx, f64::from(s[1]) - sy);
+            let (x, y) = (sign * (f64::from(s[0]) - sx), f64::from(s[1]) - sy);
             let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
             xx += x * x;
             yy += y * y;
@@ -121,105 +129,12 @@ impl Affine2x3 {
         let (a, b) = (dot / var, cross / var);
         let det = a * a + b * b;
         ensure!(det.is_finite() && det > 1e-12, "CW v6 singular similarity");
-        let tx = dx - a * sx + b * sy;
-        let ty = dy - b * sx - a * sy;
+        let tx = dx - sign * a * sx + b * sy;
+        let ty = dy - sign * b * sx - a * sy;
         Ok(Self {
-            m: [[a, -b, tx], [b, a, ty]],
+            m: [[sign * a, -b, tx], [sign * b, a, ty]],
         })
     }
-}
-
-/// Bilinear warp of RGB `u8` with `BORDER_REPLICATE`.
-fn warp_affine_replicate_rgb(
-    src: &[u8],
-    sw: usize,
-    sh: usize,
-    dst_w: usize,
-    dst_h: usize,
-    dst_to_src: &Affine2x3,
-) -> Vec<u8> {
-    let mut out = vec![0u8; dst_w * dst_h * 3];
-    let sw_m = (sw - 1) as isize;
-    let sh_m = (sh - 1) as isize;
-    out.par_chunks_exact_mut(dst_w * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let yf = y as f64;
-            for x in 0..dst_w {
-                let [sx, sy] = dst_to_src.apply(x as f64, yf);
-                let x0 = sx.floor() as isize;
-                let y0 = sy.floor() as isize;
-                let fx = (sx - x0 as f64) as f32;
-                let fy = (sy - y0 as f64) as f32;
-                let ix0 = x0.clamp(0, sw_m) as usize;
-                let ix1 = (x0 + 1).clamp(0, sw_m) as usize;
-                let iy0 = y0.clamp(0, sh_m) as usize;
-                let iy1 = (y0 + 1).clamp(0, sh_m) as usize;
-                let w00 = (1.0 - fx) * (1.0 - fy);
-                let w10 = fx * (1.0 - fy);
-                let w01 = (1.0 - fx) * fy;
-                let w11 = fx * fy;
-                let i00 = (iy0 * sw + ix0) * 3;
-                let i10 = (iy0 * sw + ix1) * 3;
-                let i01 = (iy1 * sw + ix0) * 3;
-                let i11 = (iy1 * sw + ix1) * 3;
-                for c in 0..3 {
-                    let v = f32::from(src[i00 + c]) * w00
-                        + f32::from(src[i10 + c]) * w10
-                        + f32::from(src[i01 + c]) * w01
-                        + f32::from(src[i11 + c]) * w11;
-                    row[x * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        });
-    out
-}
-
-/// Bilinear warp of `f32` 3-channel residual with `BORDER_CONSTANT = 0`.
-fn warp_affine_f32_3ch_zero(
-    src: &[f32],
-    sw: usize,
-    sh: usize,
-    dst_w: usize,
-    dst_h: usize,
-    dst_to_src: &Affine2x3,
-) -> Vec<f32> {
-    let mut out = vec![0.0_f32; dst_w * dst_h * 3];
-    let sw_i = sw as isize;
-    let sh_i = sh as isize;
-    out.par_chunks_exact_mut(dst_w * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let yf = y as f64;
-            for x in 0..dst_w {
-                let [sx, sy] = dst_to_src.apply(x as f64, yf);
-                if sx < -1.0 || sy < -1.0 || sx > sw as f64 || sy > sh as f64 {
-                    continue;
-                }
-                let x0 = sx.floor() as isize;
-                let y0 = sy.floor() as isize;
-                let fx = (sx - x0 as f64) as f32;
-                let fy = (sy - y0 as f64) as f32;
-                let w00 = (1.0 - fx) * (1.0 - fy);
-                let w10 = fx * (1.0 - fy);
-                let w01 = (1.0 - fx) * fy;
-                let w11 = fx * fy;
-                let get = |px: isize, py: isize, c: usize| -> f32 {
-                    if px >= 0 && px < sw_i && py >= 0 && py < sh_i {
-                        src[(py as usize * sw + px as usize) * 3 + c]
-                    } else {
-                        0.0
-                    }
-                };
-                for c in 0..3 {
-                    row[x * 3 + c] = get(x0, y0, c) * w00
-                        + get(x0 + 1, y0, c) * w10
-                        + get(x0, y0 + 1, c) * w01
-                        + get(x0 + 1, y0 + 1, c) * w11;
-                }
-            }
-        });
-    out
 }
 
 /// Grayscale `k x k` square dilation (`cv2.dilate(src, ones((k, k)))`).
@@ -307,7 +222,86 @@ struct FaceCwV6 {
 pub(in crate::retouch) struct CwV6 {
     faces: Vec<FaceCwV6>,
     full: [u32; 2],
+    source_mip_axes: Option<[bool; 2]>,
     applied_degree: Option<u32>,
+}
+
+// S0 halves the source, repeating odd edges at each level. S1 then samples
+// that mip bilinearly. Keep the grid anchored at the source edge, including
+// when the crop reverses one of the axes. Outside the ROI the delta is zero.
+fn mip_taps(
+    source: u32,
+    target: u32,
+    mip: u32,
+    reverse: bool,
+    [lo, hi]: [u32; 2],
+) -> Vec<(usize, Vec<(usize, f32)>)> {
+    let step = 1 << mip;
+    let size = source.div_ceil(step);
+    let mut axis = Vec::new();
+    for i in 0..target {
+        let u = if reverse { target - 1 - i } else { i };
+        let p = ((u as f64 + 0.5) * size as f64 / target as f64 - 0.5)
+            .clamp(0.0, (size - 1) as f64);
+        let j = p.floor() as u32;
+        let t = (p - p.floor()) as f32;
+        let mut taps = Vec::new();
+        for (k, weight) in [(j, 1.0 - t), ((j + 1).min(size - 1), t)] {
+            let start = k * step;
+            let end = (start + step).min(source);
+            let (l, r) = if reverse { (source - end, source - start) } else { (start, end) };
+            if weight == 0.0 || l >= hi || r <= lo {
+                continue;
+            }
+            for offset in 0..step {
+                let mut x = start + offset;
+                if x >= source {
+                    x = k;
+                    for level in (0..mip).rev() {
+                        x = (x * 2 + ((offset >> level) & 1)).min(source.div_ceil(1 << level) - 1);
+                    }
+                }
+                if reverse {
+                    x = source - 1 - x;
+                }
+                if (lo..hi).contains(&x) {
+                    taps.push(((x - lo) as usize, weight / step as f32));
+                }
+            }
+        }
+        if !taps.is_empty() {
+            axis.push((i as usize, taps));
+        }
+    }
+    axis
+}
+
+fn project_source_mip(face: &FaceCwV6, full: [u32; 2], frame: &mut Frame, reversed: [bool; 2]) {
+    let [l, t, r, b] = face.rect;
+    let cols = mip_taps(full[0], frame.width, frame.mip, reversed[0], [l, r]);
+    let rows = mip_taps(full[1], frame.height, frame.mip, reversed[1], [t, b]);
+    let lin: [f32; 256] = std::array::from_fn(|i| pm_engine::srgb_to_linear(i as f32 / 255.0));
+    for (y, ys) in rows {
+        for (x, xs) in &cols {
+            let mut delta = [0.0; 3];
+            for &(iy, wy) in &ys {
+                for &(ix, wx) in xs {
+                    let i = (iy * (r - l) as usize + ix) * 3;
+                    for (c, channel) in delta.iter_mut().enumerate() {
+                        let src = lin[face.roi_src[i + c] as usize];
+                        let dst = lin[face.out_roi[i + c] as usize];
+                        *channel += (dst - src) * (wx * wy);
+                    }
+                }
+            }
+            for (c, d) in delta.into_iter().enumerate() {
+                if d != 0.0 {
+                    let value = &mut frame.rgba[(y * frame.width as usize + x) * 4 + c];
+                    *value = (pm_engine::linear_to_srgb(lin[*value as usize] + d) * 255.0).round() as u8;
+                }
+            }
+        }
+    }
 }
 
 impl CwV6 {
@@ -359,6 +353,11 @@ impl CwV6 {
             "CW v6 requires nonempty native and semantic canvases"
         );
         let tpl = load_template(dir)?;
+        let (turns, flip_h, flip_v) = ctx.crop_orientation;
+        // A reversed pixel centre maps to N-1-x, but a half-open ROI boundary
+        // maps to N-x. Carry that one-pixel offset before clipping the bounds.
+        let edge_x = i64::from(flip_h ^ matches!(turns, 1 | 2));
+        let edge_y = i64::from(flip_v ^ matches!(turns, 2 | 3));
         let sx = full.0 as f32 / ctx.analysis.source_width.max(1) as f32;
         let sy = full.1 as f32 / ctx.analysis.source_height.max(1) as f32;
         let sem_sx = ctx.canvas.0 as f64 / full.0 as f64;
@@ -418,7 +417,7 @@ impl CwV6 {
                 continue;
             }
 
-            let Ok(m_align) = Affine2x3::fit_similarity(&pts, &tpl) else {
+            let Ok(m_align) = Affine2x3::fit_similarity(&pts, &tpl, flip_h ^ flip_v) else {
                 continue;
             };
             let Some(m_inv) = m_align.invert() else {
@@ -464,10 +463,10 @@ impl CwV6 {
                 s_x1 = s_x1.max(p[0]);
                 s_y1 = s_y1.max(p[1]);
             }
-            let rx0 = (s_x0.floor() as i64).clamp(0, full.0 as i64) as u32;
-            let ry0 = (s_y0.floor() as i64).clamp(0, full.1 as i64) as u32;
-            let rx1 = (s_x1.ceil() as i64).clamp(0, full.0 as i64) as u32;
-            let ry1 = (s_y1.ceil() as i64).clamp(0, full.1 as i64) as u32;
+            let rx0 = (s_x0.floor() as i64 + edge_x).clamp(0, full.0 as i64) as u32;
+            let ry0 = (s_y0.floor() as i64 + edge_y).clamp(0, full.1 as i64) as u32;
+            let rx1 = (s_x1.ceil() as i64 + edge_x).clamp(0, full.0 as i64) as u32;
+            let ry1 = (s_y1.ceil() as i64 + edge_y).clamp(0, full.1 as i64) as u32;
             if rx1.saturating_sub(rx0) < 8 || ry1.saturating_sub(ry0) < 8 {
                 continue;
             }
@@ -562,7 +561,15 @@ impl CwV6 {
 
             let roi_src = fetch(rect)?;
             ensure!(roi_src.len() == rw * rh * 3, "CW v6 ROI RGB mismatch");
-            let crop = warp_affine_replicate_rgb(&roi_src, rw, rh, CW_V6_W, h, &m_crop_inv);
+            // The affine is ROI-local. Use the same zero border and 1/32-pixel
+            // interpolation grid for the RGB crop and residual reconstruction.
+            let crop = affine::warp_rgb(
+                &roi_src,
+                [0, 0, rw as u32, rh as u32],
+                m_crop_inv.coefficients(),
+                CW_V6_W,
+                h,
+            );
 
             cancel.check()?;
             let mut t6 = vec![0.0_f32; 3 * n_crop];
@@ -634,7 +641,15 @@ impl CwV6 {
             }
 
             // Inverse warp crop residual -> native ROI (`dst -> src` is `m_crop`).
-            let delta_roi = warp_affine_f32_3ch_zero(&delta_crop, CW_V6_W, h, rw, rh, &m_crop);
+            let to_crop = m_crop.coefficients();
+            let mut delta_roi = vec![0.0; rw * rh * 3];
+            delta_roi.par_chunks_exact_mut(rw * 3).enumerate().for_each(|(y, row)| {
+                for (x, rgb) in row.chunks_exact_mut(3).enumerate() {
+                    rgb.copy_from_slice(&affine::sample_delta(
+                        &delta_crop, CW_V6_W, h, to_crop, x as f64, y as f64,
+                    ));
+                }
+            });
             let out_roi = roi_src.clone();
             faces.push(FaceCwV6 {
                 rect,
@@ -645,9 +660,12 @@ impl CwV6 {
             });
         }
 
+        let (w, h) = (ctx.analysis.source_width, ctx.analysis.source_height);
+        let oriented_size = if turns % 2 == 0 { (w, h) } else { (h, w) };
         Ok(Self {
             faces,
             full: [full.0, full.1],
+            source_mip_axes: (full == oriented_size).then_some([edge_x != 0, edge_y != 0]),
             applied_degree: None,
         })
     }
@@ -670,7 +688,7 @@ impl CwV6 {
                 .enumerate()
                 .for_each(|(i, dst)| {
                     let v = f32::from(f.roi_src[i]) + f.delta_roi[i] * f_strength;
-                    *dst = v.round().clamp(0.0, 255.0) as u8;
+                    *dst = v.round_ties_even().clamp(0.0, 255.0) as u8;
                 });
         }
         self.applied_degree = Some(key);
@@ -691,7 +709,7 @@ impl CwV6 {
         let out_roi: Vec<u8> = roi_src
             .iter()
             .zip(&delta_roi)
-            .map(|(&s, &d)| (f32::from(s) + d).round().clamp(0.0, 255.0) as u8)
+            .map(|(&s, &d)| (f32::from(s) + d).round_ties_even().clamp(0.0, 255.0) as u8)
             .collect();
         Self {
             faces: vec![FaceCwV6 {
@@ -702,6 +720,7 @@ impl CwV6 {
                 out_roi,
             }],
             full,
+            source_mip_axes: None,
             applied_degree: Some(1.0_f32.to_bits()),
         }
     }
@@ -721,7 +740,7 @@ impl CwV6 {
             for (i, dst) in delta_u8.iter_mut().enumerate() {
                 let s = i32::from(f.roi_src[i]);
                 let out_u8 = (s as f32 + f.delta_roi[i] * f_strength)
-                    .round()
+                    .round_ties_even()
                     .clamp(0.0, 255.0) as i32;
                 let d = (out_u8 - s) as f32;
                 if d != 0.0 {
@@ -817,6 +836,14 @@ impl CwV6 {
         let inv_area = 1.0 / (sx * sy);
         for f in &self.faces {
             cancel.check()?;
+            // A native-frame area average has the wrong phase when composited
+            // over the preview pyramid. Keep ROI/export and cropped paths intact.
+            if downsample && canvas == [frame.width, frame.height] && origin == [0, 0] {
+                if let Some(axes) = self.source_mip_axes {
+                    project_source_mip(f, self.full, frame, axes);
+                    continue;
+                }
+            }
             let [l, t, r, b] = f.rect;
             let (rw, rh) = ((r - l) as usize, (b - t) as usize);
             if rw == 0 || rh == 0 {
@@ -1117,6 +1144,7 @@ mod tests {
                 out_roi,
             }],
             full,
+            source_mip_axes: None,
             applied_degree: Some(1.0_f32.to_bits()),
         }
     }

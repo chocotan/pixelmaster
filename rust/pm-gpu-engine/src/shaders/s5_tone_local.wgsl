@@ -39,7 +39,12 @@ fn white_y(kelvin: f32, x: f32) -> f32 {
     if clamp(kelvin, 1667.0, 25000.0) < 4000.0 { return -1.1063814*x*x*x - 1.34811020*x*x + 2.18555832*x - 0.20219683; }
     return -3.0*x*x + 2.87*x - 0.275;
 }
-fn wb_dot(v: vec3<f32>, w: vec3<f32>) -> f32 { return v.x*w.x+v.y*w.y+v.z*w.z; }
+fn wb_dot(v: vec3<f32>, w: vec3<f32>) -> f32 {
+    // Match native_wb_dot's reduction order. Implicit multiply/add
+    // contraction can change a half-float tie on a source reload.
+    let products = fma(v, w, vec3(0.0));
+    return fma(1.0, fma(1.0, products.x, products.y), products.z);
+}
 fn cat_cone(v: vec3<f32>) -> vec3<f32> {
     return vec3(wb_dot(v,vec3(0.401288,0.650173,-0.051461)),
         wb_dot(v,vec3(-0.250268,1.204414,0.045854)),
@@ -59,12 +64,22 @@ fn raw_wb(rgb: vec3<f32>) -> vec3<f32> {
     let tint = clamp(p.white_balance.z / 100.0, -1.0, 1.0);
     var sx = white_x(k) - tint * 0.02;
     var sy = white_y(k, white_x(k)) + tint * 0.05;
+    var dx = white_x(reference_k);
+    var dy = white_y(reference_k, dx);
     if p.sharpen.w > 0.5 && p.calibration[1].w > 1e-4 && p.calibration[2].w > 1e-4 {
         sx = p.calibration[1].w;
         sy = p.calibration[2].w;
+        if !raw && p.wb_matrix[0].w > 1e-4 && p.wb_matrix[1].w > 1e-4 {
+            dx = p.wb_matrix[0].w;
+            dy = p.wb_matrix[1].w;
+        }
     }
-    let dx = white_x(reference_k);
-    let dy = white_y(reference_k, dx);
+    // At identity a CAT round trip can push individual channels of raster
+    // white across 1.0 into the linear HDR branch at negative EV. The optional
+    // native matrix still runs separately after exposure.
+    if !raw && abs(sx-dx) < 1e-6 && abs(sy-dy) < 1e-6 {
+        return clean3(rgb);
+    }
     let xyz = vec3(wb_dot(rgb,vec3(0.4124564,0.3575761,0.1804375)),
         wb_dot(rgb,vec3(0.2126729,0.7151522,0.0721750)),
         wb_dot(rgb,vec3(0.0193339,0.1191920,0.9503041)));

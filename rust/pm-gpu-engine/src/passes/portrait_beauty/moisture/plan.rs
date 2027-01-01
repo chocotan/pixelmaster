@@ -35,6 +35,10 @@ pub struct MoisturePlan {
     pub width: u32,
     pub height: u32,
     pub padded: [u32; 2],
+    // The packed pyramid follows the source axes. Public extents and textures
+    // stay in display order so rotating a non-square image uses the same bytes.
+    pub(crate) orientation: u32,
+    pub(super) phase: [u32; 2],
     pub images: Vec<BufferImage>,
     pub slots: Vec<BufferSlot>,
     pub(super) stages: Vec<Stage>,
@@ -46,16 +50,57 @@ impl MoisturePlan {
         p: &MoistureParams,
         coverage: MaskCoverage,
     ) -> Result<Self> {
+        Self::for_canvas([width, height], [width, height], [0, 0], None, p, coverage)
+    }
+
+    pub(crate) fn for_canvas(
+        [width, height]: [u32; 2],
+        canvas: [u32; 2],
+        origin: [u32; 2],
+        crop_affine: Option<[f32; 6]>,
+        p: &MoistureParams,
+        coverage: MaskCoverage,
+    ) -> Result<Self> {
         p.validate()?;
         ensure!(width > 0 && height > 0, "S3 moisture empty canvas");
         ensure!(
             width.max(height) <= 16384 && u64::from(width) * u64::from(height) <= 100_000_000,
             "S3 moisture source envelope exceeded"
         );
+        // A mirror or quarter-turn changes which end of a display axis
+        // anchors the even taps. Arbitrary straighten angles stay in display
+        // order. The grid must not switch on the face when the independent
+        // body slider is raised. Bits 0/1 reverse display x/y, bit 2 transposes.
+        let orientation = match crop_affine {
+            Some([a, b, _, d, e, _]) if !p.is_identity() => {
+                let tol = a.abs().max(b.abs()).max(d.abs()).max(e.abs()) * 1e-6;
+                if a.abs() <= tol && e.abs() <= tol && b.abs() > tol && d.abs() > tol {
+                    4 | u32::from(d < 0.) | (u32::from(b < 0.) << 1)
+                } else if b.abs() <= tol && d.abs() <= tol {
+                    u32::from(a < 0.) | (u32::from(e < 0.) << 1)
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        // A reversed window may end on an arbitrary pan coordinate. Extend
+        // the leading halo to the preceding global 64px pyramid boundary.
+        let phase = std::array::from_fn(|i| {
+            if orientation == 0 {
+                0
+            } else if orientation & (1 << i) == 0 {
+                origin[i] % 64
+            } else {
+                canvas[i].saturating_sub(origin[i]).saturating_sub([width, height][i]) % 64
+            }
+        });
         let mut plan = Self {
             width,
             height,
-            padded: [width.div_ceil(64) * 64, height.div_ceil(64) * 64],
+            orientation,
+            phase,
+            padded: [(width + phase[0]).div_ceil(64) * 64, (height + phase[1]).div_ceil(64) * 64],
             images: vec![],
             slots: vec![],
             stages: vec![],

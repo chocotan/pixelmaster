@@ -322,7 +322,7 @@ impl PortraitStage {
             catchlight_horizontal: &scratch[1],
         };
         let (face, semantics) = portrait.masks();
-        let node = pass.prepare_with_slot_mask(
+        let mut node = pass.prepare_with_slot_mask(
             ctx,
             pool,
             &mut self.registry,
@@ -344,6 +344,7 @@ impl PortraitStage {
             portrait.selected_slot_mask,
             portrait.eyelight.as_deref(),
         )?;
+        node.set_sclera_radius(params.eye_red_radius([roi.canvas_width, roi.canvas_height]));
         batch.reserve_buffers(pool, node.buffer_bytes())?;
         node.encode(&ctx.device, encoder.as_mut().unwrap(), input, &output)?;
         // The next frame starts after final readback, so this registry cannot change mid-submit.

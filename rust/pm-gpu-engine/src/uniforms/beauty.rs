@@ -17,8 +17,8 @@ unsafe impl bytemuck::Pod for BeautyParams {}
 impl Default for BeautyParams {
     fn default() -> Self {
         Self {
-            face_hl: [0., 55., 50., 0.],
-            body_hl: [0., 55., 50., 0.],
+            face_hl: [0., 50., 50., 0.],
+            body_hl: [0., 50., 50., 0.],
             smooth: [0., 50., 0., 0.],
             repair: [0.; 4],
             unify: [0.; 4],

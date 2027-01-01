@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 
 const EPS: f64 = f64::from_bits(0x401a028f5c28f5c3);
 const TILE: usize = 256;
+pub(super) const OVERLAP_THRESHOLD: u8 = 50;
 static LOG: LazyLock<[u8; 256]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
         if i == 0 {
@@ -96,9 +97,9 @@ pub(super) fn skip_background(
     }
     let (mut total, mut overlap) = (0usize, 0usize);
     for (&m, &b) in mask.iter().zip(bytes) {
-        if m > 50 {
+        if m > OVERLAP_THRESHOLD {
             total += 1;
-            overlap += usize::from(b > 50);
+            overlap += usize::from(b > OVERLAP_THRESHOLD);
         }
     }
     total > 0 && (overlap as f32) / (total as f32) < 0.5
@@ -156,7 +157,7 @@ fn protect_hair_seam(mask: &mut [u8], rgb: &[[u8; 3]], w: usize) {
     let mut z = Vec::with_capacity(opened.len());
     for (i, &m) in roi.indices(w).zip(&opened) {
         let [r, g, b] = rgb[i].map(u32::from);
-        let y = ((77 * b + 150 * g + 29 * r + 128) >> 8) as u8;
+        let y = ((77 * r + 150 * g + 29 * b + 128) >> 8) as u8;
         let value = LOG[(y & m) as usize];
         if m >= 51 {
             hist[(value as usize / 10).min(24)] += 1;
@@ -235,9 +236,14 @@ pub(super) fn monochrome(rgb: &[[u8; 3]], w: usize) -> bool {
     values[hi] <= 0.15 && mean <= f64::from(0.085f32) && (ss / sample.len() as f32).sqrt() <= 0.045
 }
 
-// BGR2GRAY on the dyed pixel, distinct from the seam's integer approximation.
-pub(super) fn gray([r, g, b]: [u8; 3]) -> u8 {
+fn gray([r, g, b]: [u8; 3]) -> u8 {
     ((3735 * u32::from(b) + 19235 * u32::from(g) + 9798 * u32::from(r) + 16384) >> 15) as u8
+}
+
+// The final low-chroma copy uses BGR2GRAY on the unchanged RGB byte layout.
+// The seam histogram and PM's detail guide above/below use RGB luminance.
+pub(super) fn monochrome_gray([r, g, b]: [u8; 3]) -> u8 {
+    gray([b, g, r])
 }
 
 // Compute once on the complete pre-dye proxy, so adjacent tiles share detail.

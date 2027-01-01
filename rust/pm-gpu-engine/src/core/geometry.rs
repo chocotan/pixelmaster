@@ -40,7 +40,9 @@ impl CorePipeline {
         let optical_lut = self.active_optical_lut.as_ref().map(|lut| lut.binding(&ctx.device));
         let kernel = WarpKernel::validate(warp, params.geometry.full_size)?;
         let size = [roi.width, roi.height];
-        let windowed = source_key.roi.mip == 0 && size != [roi.canvas_width,roi.canvas_height]
+        // Even a full output canvas can be a small native crop of a much larger
+        // source. A placeholder must go through the bounded source-window reader.
+        let windowed = source_key.roi.mip == 0
             && [input.width(), input.height()] != [source_key.roi.width, source_key.roi.height];
         let expanded = size.map(|v| v + 2 * halo);
         let key = NodeKey {

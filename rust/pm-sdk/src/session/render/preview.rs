@@ -43,9 +43,7 @@ fn base_uses_analysis(recipe: &Recipe) -> bool {
     !recipe.makeup_face_overrides.is_empty() || portrait_uses_analysis(p)
         || p.is_relight_active()
         || p.portrait_blur > 0.1
-        || (p.color_match_strength > 0.0
-            && (p.color_match_stats.is_active() || recipe.color_match_ref_path.is_some())
-            && p.color_match_skin_protect > 0.0)
+        || recipe.color_match_uses_skin_masks()
         || !recipe.local_curves.is_empty() || p.lt_mask > 0.0
         || p.lt_adjustment_bank.iter().chain(p.lt_hsl_bank.iter()).any(|&v| v != 0.0)
         || p.lt_curve_active.iter().any(|&v| v != 0)
@@ -61,9 +59,7 @@ impl Session {
             || portrait_uses_analysis(p)
             || p.is_relight_active()
             || p.portrait_blur > 0.1
-            || (p.color_match_strength > 0.0
-                && (p.color_match_stats.is_active() || recipe.color_match_ref_path.is_some())
-                && p.color_match_skin_protect > 0.0)
+            || recipe.color_match_uses_skin_masks()
             || retouch::enabled_with_dir(p, self.config.retouch_models_dir.as_deref())
             || p.lt_adjustment_bank[..AI * CONTROLS].iter().any(|&v| v != 0.)
             || p.lt_hsl_bank[..AI * pm_engine::PM_LOCAL_ADJUSTMENT_HSL_VALUES].iter().any(|&v| v != 0.)

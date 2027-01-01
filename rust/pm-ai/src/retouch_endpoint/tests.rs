@@ -357,14 +357,14 @@ use super::*;
         assert_eq!(wrinkles.key(), "face_wrinkles");
         assert_eq!(wrinkles.input_channels(), 4);
         assert_eq!(wrinkles.output_channels(), 3);
-        assert_eq!(wrinkles.model_bytes(), 10_514_378);
+        assert_eq!(wrinkles.model_bytes(), 18_981_583);
         assert_eq!(wrinkles.relative_model_path(), "exports/retouch/face_wrinkles.onnx");
 
         let multi = RetouchPreset::FaceBlemish;
         assert_eq!(multi.input_channels(), 4);
         assert_eq!(multi.output_channels(), 6);
-        assert_eq!(multi.model_bytes(), 13_853_901);
-        assert_eq!(RetouchPreset::EyeRedness.model_bytes(), 24_750_465);
+        assert_eq!(multi.model_bytes(), 17_491_899);
+        assert_eq!(RetouchPreset::EyeRedness.model_bytes(), 7_694_258);
 
         let base = std::env::temp_dir().join(format!("pm-ai-retouch-telemetry-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);

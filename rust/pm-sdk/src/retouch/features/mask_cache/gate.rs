@@ -1,5 +1,4 @@
 use anyhow::Result;
-use pm_ai::body_parser::LocalToneSemantic;
 use rayon::prelude::*;
 
 use super::modes::eyelid_crease_excluded;
@@ -54,21 +53,7 @@ pub(super) fn build_roi_gate(
                     } else if active && matches!(roi.mode, MaskMode::BodySkinFillInkHoles) {
                         let gx = (l + lx as u32 + origin[0]) as f64;
                         let gy = (t + ly as u32 + origin[1]) as f64;
-                        let pt = context.semantic_point(gx, gy);
-                        let hard_excl = pt
-                            .mask(roi.slot, LocalToneSemantic::Clothes as usize)
-                            .max(pt.mask(roi.slot, LocalToneSemantic::Hair as usize))
-                            .max(pt.mask(roi.slot, LocalToneSemantic::AllFace as usize));
-                        let bg_excl = (1.0
-                            - pt.mask(roi.slot, LocalToneSemantic::WholePerson as usize)
-                                .max(pt.mask(roi.slot, LocalToneSemantic::BodySkin as usize)))
-                        .clamp(0.0, 1.0);
-                        if hard_excl >= 0.25
-                            || (bg_excl >= 0.50
-                                && pt.mask(roi.slot, LocalToneSemantic::BodySkin as usize) < 0.15)
-                        {
-                            active = false;
-                        }
+                        active = context.semantic_point(gx, gy).tattoo_allowed(roi.slot);
                     }
                     *gate = u8::from(active);
                 }
@@ -83,7 +68,13 @@ pub(super) fn build_roi_gate(
                 let gy = (t + ly as u32 + origin[1]) as f64;
                 for (lx, gate) in row.iter_mut().enumerate() {
                     let gx = (l + lx as u32 + origin[0]) as f64;
-                    *gate = u8::from(context.allowed(gx, gy, roi) > 0.0);
+                    *gate = u8::from(match roi.mode {
+                        MaskMode::StretchMarks => context.semantic_point(gx, gy).stretch_allowed(roi.slot),
+                        MaskMode::FootLowerLegClean(side) => {
+                            context.semantic_point(gx, gy).foot_output_allowed(roi.slot, side, gx, gy)
+                        }
+                        _ => context.allowed(gx, gy, roi) > 0.0,
+                    });
                 }
                 Ok(())
             })?;

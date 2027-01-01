@@ -7,6 +7,7 @@
 
 use super::{DeltaRefiner, RefineCtx};
 use crate::retouch::dsp::bilinear;
+use crate::retouch::registry::StageId;
 use rayon::prelude::*;
 use std::sync::LazyLock;
 
@@ -208,8 +209,14 @@ fn percentile_mut(vals: &mut [f32], p: f32) -> f32 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaintGuardMode {
-    /// Standard paint/blush guard (`Blemish`, `FaceSkinUnify`, `NeutralGray`, `Textured`).
+    /// Standard paint/blush guard (`Blemish`, `NeutralGray`, `Textured`).
     PaintOnly,
+    /// Preserve small painted ornaments in the optional makeup protection field.
+    Makeup,
+    /// Preserve detected paint cores under facial plumping.
+    PaintCore,
+    /// Diffuse redness is a target. Start colour protection from definite pigment.
+    Unify,
     /// Legacy `StageId::FaceDeoil` guard (paint + darker chromatic patch guard).
     DeoilLegacy,
     /// Native `QygV21` paint + paint-gap closing guard (no `dark_colored` branch; early-returns
@@ -218,22 +225,17 @@ enum PaintGuardMode {
 }
 
 /// Core `[0..1]` non-skin facial paint / blush / cheek-art protection field computed on a compact
-/// `gw x gh` (<= 256px) grid from RGB `[0..1]` and face skin mask `[0..1]`.
+/// `gw x gh` (up to 512px for makeup, 256px otherwise) grid from RGB `[0..1]` and face skin mask `[0..1]`.
 fn compute_paint_guard_grid(
     rgb: &[f32],
     mask: &[f32],
     w: usize,
     h: usize,
-    include_specular_dark: bool,
+    mode: PaintGuardMode,
 ) -> Option<(usize, usize, Vec<f32>)> {
     if w < 32 || h < 32 || rgb.len() != w * h * 3 || mask.len() != w * h {
         return None;
     }
-    let mode = if include_specular_dark {
-        PaintGuardMode::DeoilLegacy
-    } else {
-        PaintGuardMode::PaintOnly
-    };
     compute_paint_guard_grid_sampled(
         w,
         h,
@@ -241,6 +243,16 @@ fn compute_paint_guard_grid(
         |si| [rgb[si * 3], rgb[si * 3 + 1], rgb[si * 3 + 2]],
         |si| mask[si],
     )
+}
+
+/// Return the actual confidence plane before quantization or projection.
+pub(in crate::retouch) fn makeup_guard_grid(
+    rgb: &[f32],
+    mask: &[f32],
+    w: usize,
+    h: usize,
+) -> Option<(usize, usize, Vec<f32>)> {
+    compute_paint_guard_grid(rgb, mask, w, h, PaintGuardMode::Makeup)
 }
 
 fn compute_paint_guard_grid_sampled(
@@ -254,9 +266,10 @@ fn compute_paint_guard_grid_sampled(
         return None;
     }
     let max_dim = w.max(h);
-    let scale = if max_dim > 256 { 256.0 / max_dim as f64 } else { 1.0 };
-    let gw = ((w as f64 * scale).round() as usize).clamp(32, 256);
-    let gh = ((h as f64 * scale).round() as usize).clamp(32, 256);
+    let limit = if mode == PaintGuardMode::Makeup { 512 } else { 256 };
+    let scale = if max_dim > limit { limit as f64 / max_dim as f64 } else { 1.0 };
+    let gw = ((w as f64 * scale).round() as usize).clamp(32, limit);
+    let gh = ((h as f64 * scale).round() as usize).clamp(32, limit);
     let n = gw * gh;
 
     let mut l_arr = vec![0.0f32; n];
@@ -422,11 +435,29 @@ fn compute_paint_guard_grid_sampled(
         let warm_lit_keep = 1.0 - warm_skin_hue * spec_lit;
         vc *= warm_lit_keep;
         vg *= 0.20 + 0.80 * warm_lit_keep;
-        if mode != PaintGuardMode::PaintOnly {
+        if matches!(mode, PaintGuardMode::DeoilLegacy | PaintGuardMode::QygV21PaintGap) {
             // De-oil modes also attenuate `pink_cand` on bright specular shine so oil glare
             // sitting on top of blushed cheeks can still be removed cleanly.
             pc *= 1.0 - spec_lit;
             pg *= 1.0 - 0.75 * spec_lit;
+        }
+        if mode == PaintGuardMode::Makeup {
+            // A cast shadow or white specular highlight can be far from the
+            // skin reference in a*b* while losing chroma. Only permit compact
+            // vivid seeds when there is also a local pigment gain.
+            let gain = c_arr[i] - c0;
+            // Warm skin shadows can gain saturation along the same hue.
+            // Measure the component transverse to the face chroma axis as
+            // well. A nearly neutral reference has no reliable axis.
+            let axis = a0.hypot(b0);
+            let transverse = (a_arr[i] * b0 - b_arr[i] * a0).abs() / axis.max(1.);
+            let hue_weight = smoothstep(3.0, 10.0, axis);
+            vc *= smoothstep(20.0, 30.0, gain) *
+                (1. - hue_weight * (1. - smoothstep(10.0, 18.0, transverse)));
+            vg *= smoothstep(10.0, 18.0, gain) *
+                (1. - hue_weight * (1. - smoothstep(5.0, 11.0, transverse)));
+            non_skin_hue[i] *= smoothstep(3.0, 10.0, gain);
+            nsh_gate[i] *= smoothstep(1.0, 6.0, gain);
         }
         pink_cand[i] = pc;
         pink_gate[i] = pg;
@@ -440,18 +471,31 @@ fn compute_paint_guard_grid_sampled(
     let er_r = (0.0085 * min_g).round().max(2.0) as usize;
     let step_r = (0.015 * min_g).round().max(3.0) as usize;
 
+    // A weak warm-colour seed can grow over a whole flushed cheek. For
+    // unification require a coherent core at the existing saturation point,
+    // but keep the soft gates that recover its blended edges.
+    let seed = |lo, hi, v| {
+        if mode == PaintGuardMode::Unify && v < hi {
+            0.0
+        } else {
+            smoothstep(lo, hi, v)
+        }
+    };
     let mut pink_seed: Vec<f32> = morph_sep_2d(&pink_cand, gw, gh, er_r, true)
         .into_iter()
-        .map(|v| smoothstep(0.15, 0.45, v))
+        .map(|v| seed(0.15, 0.45, v))
         .collect();
     let any_pink = pink_seed.iter().any(|&v| v > 1e-3);
     if any_pink {
         geodesic_dilate_disk(&mut pink_seed, &pink_gate, gw, gh, step_r, 4);
     }
 
-    let mut vivid_seed: Vec<f32> = morph_sep_2d(&vivid_cand, gw, gh, er_r, true)
+    // A painted dot can disappear in the general acne-scale erosion. For
+    // vivid pigment only, use the same compact spatial seed as thin strokes.
+    let vivid_r = if mode == PaintGuardMode::Makeup { 1 } else { er_r };
+    let mut vivid_seed: Vec<f32> = morph_sep_2d(&vivid_cand, gw, gh, vivid_r, true)
         .into_iter()
-        .map(|v| smoothstep(0.20, 0.50, v))
+        .map(|v| seed(0.20, 0.50, v))
         .collect();
     let any_vivid = vivid_seed.iter().any(|&v| v > 1e-3);
     if any_vivid {
@@ -535,11 +579,29 @@ fn compute_paint_guard_grid_sampled(
     let soft_r = match mode {
         PaintGuardMode::DeoilLegacy => (0.025 * min_g).round().max(4.0) as usize,
         PaintGuardMode::QygV21PaintGap => (0.012 * min_g).round().max(2.0) as usize,
-        PaintGuardMode::PaintOnly => (0.010 * min_g).round().max(2.0) as usize,
+        PaintGuardMode::PaintOnly
+        | PaintGuardMode::Makeup
+        | PaintGuardMode::PaintCore
+        | PaintGuardMode::Unify => {
+            (0.010 * min_g).round().max(2.0) as usize
+        }
     };
     let mut guard = smooth_blur_2d(&dilated, gw, gh, soft_r);
     for i in 0..n {
+        // Keep detected paint opaque under forehead/cheek highlights.
+        // Only the outward edge needs feathering.
+        if matches!(mode, PaintGuardMode::PaintCore | PaintGuardMode::Unify) {
+            guard[i] = guard[i].max(dilated[i]);
+        }
         guard[i] = (guard[i] * w_skin[i]).clamp(0.0, 1.0);
+    }
+    if mode == PaintGuardMode::Makeup && any_vivid {
+        // Preserve the coherent saturated core through edge interpolation.
+        // A soft halo alone would dilute a small forehead ornament.
+        let solid = morph_sep_2d(&vivid_seed, gw, gh, halo_r, false);
+        for i in 0..n {
+            guard[i] = guard[i].max(solid[i] * w_skin[i]);
+        }
     }
     Some((gw, gh, guard))
 }
@@ -692,16 +754,22 @@ pub(crate) fn attenuate_qyg_v21_paint_gap_residual(
 }
 
 fn attenuate_roi_delta_with_guard(
-    input_px: &[f32],
-    mask_px: &[f32],
-    edge: usize,
+    ctx: &RefineCtx<'_>,
     delta_512: &mut [f32],
-    include_specular_dark: bool,
+    mode: PaintGuardMode,
 ) {
+    let edge = ctx.edge;
     let Some((gw, gh, guard)) =
-        compute_paint_guard_grid(input_px, mask_px, edge, edge, include_specular_dark)
+        compute_paint_guard_grid(ctx.input_px, ctx.mask_px, edge, edge, mode)
     else {
         return;
+    };
+    // The affine colour field is resampled again on the way to the canvas.
+    // Keep its bilinear neighbours out of a protected paint stroke.
+    let guard = if mode == PaintGuardMode::Unify {
+        morph_sep_2d(&guard, gw, gh, 1, false)
+    } else {
+        guard
     };
     let sx = gw as f64 / edge as f64;
     let sy = gh as f64 / edge as f64;
@@ -769,7 +837,8 @@ pub(crate) fn attenuate_face_skin_mask_for_paint(
                 roi_mask[di] = face_mask[si];
             }
         }
-        let Some((gw, gh, guard)) = compute_paint_guard_grid(&roi_rgb, &roi_mask, rw, rh, false)
+        let Some((gw, gh, guard)) =
+            compute_paint_guard_grid(&roi_rgb, &roi_mask, rw, rh, PaintGuardMode::PaintOnly)
         else {
             continue;
         };
@@ -789,13 +858,18 @@ pub(crate) fn attenuate_face_skin_mask_for_paint(
     }
 }
 
-/// Refiner for `StageId::FaceSkinUnify`: preserves non-skin cheek paint /
+/// Refiner for `StageId::FaceSkinUnify` and `StageId::Plump`: preserves non-skin cheek paint /
 /// blush / cosplay artwork without touching acne, spots, pores, or nose highlights.
 pub(crate) struct FaceSkinPaintGuardRefiner;
 
 impl DeltaRefiner for FaceSkinPaintGuardRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        attenuate_roi_delta_with_guard(ctx.input_px, ctx.mask_px, ctx.edge, delta_512, false);
+        let mode = if ctx.stage == StageId::FaceSkinUnify {
+            PaintGuardMode::Unify
+        } else {
+            PaintGuardMode::PaintCore
+        };
+        attenuate_roi_delta_with_guard(ctx, delta_512, mode);
         None
     }
 }
@@ -806,7 +880,7 @@ pub(crate) struct DeoilSpecularGuardRefiner;
 
 impl DeltaRefiner for DeoilSpecularGuardRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        attenuate_roi_delta_with_guard(ctx.input_px, ctx.mask_px, ctx.edge, delta_512, true);
+        attenuate_roi_delta_with_guard(ctx, delta_512, PaintGuardMode::DeoilLegacy);
         None
     }
 }

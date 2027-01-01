@@ -166,6 +166,7 @@ pub enum Command {
     },
     SampleDepth {
         source: u64,
+        recipe: Box<Recipe>,
         uv: [f64; 2],
         reply: mpsc::Sender<Result<f32>>,
     },
@@ -613,6 +614,7 @@ impl Worker {
                         }
                         Command::SampleDepth {
                             source,
+                            recipe,
                             uv: [x, y],
                             reply,
                         } => {
@@ -621,7 +623,7 @@ impl Worker {
                                 .as_ref()
                                 .filter(|_| renderer.source == source)
                                 .with_context(|| tr("照片已切换，取样取消"))
-                                .map(|session| session.sample_lens_blur_depth(x, y));
+                                .and_then(|session| session.pick_lens_blur_depth(x, y, &recipe));
                             let _ = reply.send(result);
                             ctx.request_repaint();
                             continue;
@@ -1072,7 +1074,7 @@ impl Worker {
     }
 
     pub fn sample(&self, photo: &PhotoEntry, uv: egui::Vec2, raw: bool) -> Result<Sample> {
-        let (reply, rx) = mpsc::channel();
+        let (reply, sample) = Sample::channel();
         self.submit(Command::Sample {
             source: self.foreground.current(),
             recipe: Box::new(recipe(photo)),
@@ -1080,13 +1082,14 @@ impl Worker {
             raw,
             reply,
         })?;
-        Ok(Sample(rx))
+        Ok(sample)
     }
 
-    pub fn sample_depth(&self, uv: egui::Vec2) -> Result<mpsc::Receiver<Result<f32>>> {
+    pub fn sample_depth(&self, photo: &PhotoEntry, uv: egui::Vec2) -> Result<mpsc::Receiver<Result<f32>>> {
         let (reply, rx) = mpsc::channel();
         self.submit(Command::SampleDepth {
             source: self.foreground.current(),
+            recipe: Box::new(recipe(photo)),
             uv: [uv.x as f64, uv.y as f64],
             reply,
         })?;
@@ -1189,6 +1192,11 @@ impl Worker {
 
 pub struct Sample(mpsc::Receiver<Result<[f32; 3]>>);
 impl Sample {
+    pub(crate) fn channel() -> (mpsc::Sender<Result<[f32; 3]>>, Self) {
+        let (sender, receiver) = mpsc::channel();
+        (sender, Self(receiver))
+    }
+
     pub fn result(&self) -> Result<Option<[f32; 3]>> {
         match self.0.try_recv() {
             Ok(value) => value.map(Some),

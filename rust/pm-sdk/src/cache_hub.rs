@@ -857,11 +857,20 @@ impl SessionCacheHub {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        Ok(Some(pm_cache::sha256_bytes(&serde_json::to_vec(&(
-            models,
-            dcp,
-            lens_override,
-        ))?)))
+        let inputs = (models, dcp, lens_override);
+        // The path and saved statistics alone cannot identify a rendered LUT.
+        // Retain the old key for recipes without an external reference.
+        if let Some(path) = recipe.color_match_ref_path.as_deref()
+            .filter(|_| recipe.params.color_match_strength > 0.)
+        {
+            let Ok(reference) = self.source_sha256(path) else { return Ok(None) };
+            let Some(model) = config.models_dir.as_deref()
+                .map(|root| pm_ai::model_paths::resolve_model_file(root, "ai_color_match"))
+                .and_then(|path| self.model_digests_verified(&path))
+            else { return Ok(None) };
+            return Ok(Some(pm_cache::sha256_bytes(&serde_json::to_vec(&(inputs, reference, model))?)));
+        }
+        Ok(Some(pm_cache::sha256_bytes(&serde_json::to_vec(&inputs)?)))
     }
 
     #[cfg(test)]

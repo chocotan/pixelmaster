@@ -331,19 +331,25 @@ impl DeltaRefiner for NasolabialZoneRefiner {
     }
 }
 
-/// Smooth below-nose anatomical belt for facial stubble / beard (`Qhz`, `Qhq`):
-/// preserves 100% of philtrum, upper-lip, jawline, and chin below the nasal base
-/// while strictly protecting cheeks, nose bridge, and under-eyes.
+/// Lower-face support for stubble and beard shadow. The face-skin channel
+/// includes ears, so restrict both endpoints to the jaw and protect the
+/// nostril and lip contours even where the parser assigns them to skin.
 /// Also returns a dense-beard core protection mask (`0..1`) used when `retouch_beard_protect`
 /// is enabled to preserve intentional mustache/goatee shapes while clearing stray stubble.
 pub(super) struct BeardBelowNoseRefiner;
 
 impl DeltaRefiner for BeardBelowNoseRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
+        let Some(lm) = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge) else {
+            delta_512.fill(0.0);
+            return None;
+        };
         let eye_mid = HeadFrame::eye_mid(&lm);
         let sub = lm_geom::nose_subnasale(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, sub)?;
+        let Some(frame) = HeadFrame::from_landmarks(&lm, eye_mid, sub) else {
+            delta_512.fill(0.0);
+            return None;
+        };
         let ie = frame.inter_eye;
         let nose_v = 0.5 * (frame.proj_v(sub) + frame.proj_v(lm_geom::nose_tip(&lm)));
         HeadRollBelt::KeepBelow {
@@ -352,8 +358,35 @@ impl DeltaRefiner for BeardBelowNoseRefiner {
         }
         .apply(&frame, ctx.edge, delta_512);
 
-        // Estimate reference upper-cheek skin luminance to detect dense intentional beard hair.
         let edge = ctx.edge;
+        if lm_geom::is_lm194(&lm) {
+            use crate::masks::hlf::fill_polygon_u8;
+            let nose = [61, 62, 63, 64, 65, 58, 72, 71, 70, 69, 68].map(|i| lm[i]);
+            let mut allowed = vec![0; edge * edge];
+            fill_polygon_u8(&mut allowed, edge, edge, &lm[lm194::JAW], 1);
+            fill_polygon_u8(&mut allowed, edge, edge, &nose, 0);
+            fill_polygon_u8(&mut allowed, edge, edge, &lm[lm194::MOUTH_OUTER], 0);
+            // The two concave nostril anchors lie inside the openings. Close
+            // those notches down to the subnasale in the head's own frame.
+            let to_base = |p: [f32; 2]| {
+                let dy = (frame.proj_v(sub) - frame.proj_v(p)).max(0.0);
+                [p[0] + dy * frame.ey[0], p[1] + dy * frame.ey[1]]
+            };
+            for (outer, inner) in [lm_geom::nose_left_nostril_pair(&lm), lm_geom::nose_right_nostril_pair(&lm)] {
+                fill_polygon_u8(&mut allowed, edge, edge, &[outer, inner, sub, to_base(outer)], 0);
+            }
+            // Leave a one-texel border for bilinear reprojection.
+            for (i, rgb) in delta_512.chunks_exact_mut(3).enumerate() {
+                let x = i % edge;
+                if allowed[i] == 0 || x == 0 || x + 1 == edge || i < edge || i + edge >= allowed.len()
+                    || [i - edge, i, i + edge].iter().any(|&j| allowed[j - 1..=j + 1].contains(&0))
+                {
+                    rgb.fill(0.0);
+                }
+            }
+        }
+
+        // Estimate reference upper-cheek skin luminance to detect dense intentional beard hair.
         let mut skin_sum = 0.0f32;
         let mut skin_cnt = 0u32;
         for y in (0..edge).step_by(2) {

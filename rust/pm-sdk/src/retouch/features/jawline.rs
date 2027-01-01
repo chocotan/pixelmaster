@@ -3,7 +3,7 @@ use super::{resize::resize_u8, *};
 use anyhow::ensure;
 use geometry::{crop, resize_f32, Geometry, Points, N};
 use pm_ai::jawline::{infer_in, infer_with_input, Heads};
-use pm_render_contract::semantics::LocalToneSemantic as Sem;
+use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
 use sha2::{Digest, Sha256};
 
 mod geometry;
@@ -65,12 +65,25 @@ fn protection(
                         .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
                     "Jawline invalid skin support"
                 );
-                let skin = (face + neck).min(1.);
+                let mut skin = (face + neck).min(1.);
                 if skin == 0. {
                     continue;
                 }
                 let mut veto = false;
                 for owner in 0..ctx.slot_count() {
+                    // The face parser can classify an occluding hand as skin.
+                    // Follow the body parser's neck visibility rule for all
+                    // owners, including a second person touching this face.
+                    let arm: f32 = [
+                        FineSemantic::LeftHand,
+                        FineSemantic::RightHand,
+                        FineSemantic::LeftLowArm,
+                        FineSemantic::RightLowArm,
+                    ]
+                    .into_iter()
+                    .map(|part| point.fine_mask(owner, part))
+                    .sum();
+                    skin = skin.min((1. - 2. * arm).max(0.));
                     for semantic in [Sem::Hair, Sem::Clothes, Sem::Background] {
                         let p = point.mask(owner, semantic.as_usize());
                         ensure!(
@@ -222,6 +235,11 @@ impl Jawline {
             "Jawline requires person semantic analysis"
         );
         let target = template(dir)?;
+        // The LM194 indices are in source order. A reflected canvas reverses
+        // their winding independently of the profile model's yaw flip.
+        let [[x, y], [u, v], [p, q]] =
+            [[0., 0.], [1., 0.], [0., 1.]].map(|uv| ctx.geometry.output_to_source_boundary(uv));
+        let mirrored = (u - x) * (q - y) < (p - x) * (v - y);
         let mut faces = Vec::new();
         for (id, face) in ctx.analysis.context.faces.iter().enumerate() {
             if !ctx.face_selected(id as i32) {
@@ -248,7 +266,7 @@ impl Jawline {
                 points.iter().flatten().all(|v| v.is_finite()),
                 "Jawline invalid output landmarks for face {id}"
             );
-            let Some(geo) = Geometry::new(&points, &target, full)? else {
+            let Some(geo) = Geometry::new(&points, &target, full, mirrored)? else {
                 pm_ai::portrait_trace::event(
                     "jawline_empty_roi",
                     || serde_json::json!({"face":id,"reason":"roi_smaller_than_10"}),
@@ -274,7 +292,7 @@ impl Jawline {
                 serde_json::json!({
                     "face":id,"slot":slot,"roi":geo.rect,"canvas_wh":[full.0,full.1],
                     "full_extent":[full.0,full.1],"fit":geo.matrix(),"fit_local":geo.local_matrix(),"yaw_ratio":geo.yaw,
-                    "profile":geo.profile,"flip":geo.flip,"k":geo.k,
+                    "profile":geo.profile,"flip":geo.flip,"canvas_mirrored":mirrored,"k":geo.k,
                     "roles":if geo.profile {vec![1,2]} else {vec![0]},
                     "role_ids":if geo.profile {vec!["jawline_side","jawline_side_hd"]} else {vec!["jawline_front"]},
                     "preclean":false,"child":false,"subset":"three_role_no_age_routing",

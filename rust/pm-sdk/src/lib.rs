@@ -89,7 +89,7 @@ pub use operation::{CancellationToken, OperationStamp, SdkCancellation};
 pub use session_state::AnalysisRevisions;
 pub use ai_remove::{
     AiRemoveEngine, AiRemoveOutcome, AiRemoveRequest, AiRemoveResult, AiRemoveRgbKey,
-    AiRemoveWorker, MaskTarget, MaskTarget as AiRemoveMaskTarget, PreparedAiRemove,
+    AiRemoveWorker, MaskTarget, MaskTarget as AiRemoveMaskTarget, PasserbyHitMap, PreparedAiRemove,
     SubjectProtectMode, SubjectProtectMode as AiRemoveProtectMode,
 };
 pub use pm_ai::model_paths::ModelCatalogSnapshot;

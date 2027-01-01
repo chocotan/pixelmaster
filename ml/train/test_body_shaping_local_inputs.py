@@ -6,7 +6,7 @@ Run: CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discove
 No models, private teacher code or GPU load. Synthetic fixtures/logs/receipts stay
 in ml/qa/body_shaping_v1/local_input_parity; all build products stay in
 ml/build/body_shaping_v1. Cargo/rustc run sequentially, with at most two jobs.
-The Cargo harness references on-disk Rust modules, never generated Rust source.
+The executor tests run in the pm-ai workspace crate.
 """
 from __future__ import annotations
 
@@ -189,9 +189,11 @@ class PythonRustLocalParityTests(unittest.TestCase):
         def run(command, log):
             receipt["commands"].append([str(part) for part in command])
             completed = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
-                                       text=True, timeout=240)
+                                       text=True, timeout=1200 if command[0] == cargo else 240)
             (directory/log).write_text(completed.stdout+completed.stderr, encoding="utf-8")
             self.assertEqual(completed.returncode, 0, completed.stdout+completed.stderr)
+            if command[0] == cargo:
+                self.assertRegex(completed.stdout, r"test result: ok\. [1-9]\d* passed")
 
         try:
             run([rustc, "--version"], "rust_version.log")
@@ -231,19 +233,11 @@ class PythonRustLocalParityTests(unittest.TestCase):
                                          "max_image_abs": image_error, "max_matrix_abs": matrix_error,
                                          "u8_mismatches": mismatches})
             self.assertEqual(offset, len(content), "unexpected trailing Rust output")
-            # This manifest only references existing files. No Rust program is emitted by Python.
-            manifest = directory/"Cargo.toml"
-            manifest.write_text(
-                '[package]\nname = "pm-body-shaping-local-cpu-tests"\nversion = "0.0.0"\nedition = "2021"\n'
-                '[workspace]\n[lib]\npath = '+json.dumps(os.path.relpath(EXECUTOR, directory))+'\n'
-                '[dependencies]\nanyhow = "1"\n'
-                'image = { version = "0.25", default-features = false }\n'
-                'ort = { version = "=2.0.0-rc.13", features = ["load-dynamic", "ndarray", "cuda"] }\n'
-                'serde = { version = "1", features = ["derive"] }\nserde_json = "1"\nsha2 = "0.10"\n',
-                encoding="utf-8")
-            shutil.copyfile(ROOT/"rust/Cargo.lock", directory/"Cargo.lock")
-            run([cargo, "test", "--offline", "--jobs", "2", "--manifest-path", str(manifest),
-                 "--lib", "--", "--test-threads=2", "--nocapture"], "rust_executor_units.log")
+            # Use the workspace crate and lockfile so the executor and its dependencies
+            # stay identical to the production build.
+            run([cargo, "test", "--offline", "--locked", "--jobs", "2", "-p", "pm-ai",
+                 "--lib", "--", "body_shaping_local_v1::tests::", "--test-threads=2", "--nocapture"],
+                "rust_executor_units.log")
             self.assertEqual(hashes(protected), receipt["protected_sha256"], "house flow inputs changed during verification")
             receipt["output_sha256"] = hashlib.sha256(content).hexdigest()
             receipt["status"] = "passed"

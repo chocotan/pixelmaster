@@ -654,8 +654,9 @@ fn stage_cache_persists_and_restores_exact_deltas_without_loading_models() -> Re
     let qa = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ml/qa/stage_executor");
     fs::create_dir_all(&qa)?;
     let fixture = tempfile::tempdir_in(qa)?;
+    // EyeBag now has a native path. Exercise the 512-square persistent ROI contract.
     let models = fixture.path().join("models");
-    let stage_id = StageId::EyeBag;
+    let stage_id = StageId::FaceSkinUnify;
     let model =
         pm_ai::model_paths::resolve_retouch_paths(&models, stage_id.spec().preset.key()).model;
     fs::create_dir_all(model.parent().unwrap())?;

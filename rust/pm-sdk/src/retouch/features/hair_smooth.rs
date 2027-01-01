@@ -1,5 +1,9 @@
 //! Hair Smooth. Decode both tanh heads to bytes before any resampling.
-use super::{resize::resize_u8, *};
+use super::{
+    hair_bounds::{hair_bounds, hair_span, protect_occlusion, union},
+    resize::resize_u8,
+    *,
+};
 use anyhow::ensure;
 use pm_ai::hair_smooth::{infer_in, infer_with_byte_zero_in};
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
@@ -8,6 +12,68 @@ const M0: usize = 448;
 const M1: usize = 384;
 const INV: f32 = f32::from_bits(0x3b808081);
 const MID_INV: f32 = f32::from_bits(0x3b808080);
+
+// Both heads and all byte resizes must see the original strand direction.
+// The native patch is rectangular, unlike the square endpoint crop.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Orientation {
+    transpose: bool,
+    reverse_x: bool,
+    reverse_y: bool,
+}
+
+impl Orientation {
+    fn new((turns, flip_h, flip_v): (u8, bool, bool)) -> Self {
+        Self {
+            transpose: turns % 2 != 0,
+            reverse_x: flip_h ^ matches!(turns, 1 | 2),
+            reverse_y: flip_v ^ matches!(turns, 2 | 3),
+        }
+    }
+
+    fn axes<T>(self, x: T, y: T) -> (T, T) {
+        if self.transpose {
+            (y, x)
+        } else {
+            (x, y)
+        }
+    }
+
+    fn canvas_uv(self, u: f64, v: f64) -> (f64, f64) {
+        let (x, y) = self.axes(u, v);
+        (
+            if self.reverse_x { 1. - x } else { x },
+            if self.reverse_y { 1. - y } else { y },
+        )
+    }
+
+    // Canvas index -> upright index, in the same half-open rectangle.
+    fn upright_index(self, i: usize, w: usize, h: usize) -> usize {
+        if self == Self::default() {
+            return i;
+        }
+        let (x, y) = (i % w, i / w);
+        let x = if self.reverse_x { w - 1 - x } else { x };
+        let y = if self.reverse_y { h - 1 - y } else { y };
+        if self.transpose {
+            x * h + y
+        } else {
+            y * w + x
+        }
+    }
+
+    fn upright_rgb(self, rgb: Vec<u8>, w: usize, h: usize) -> Vec<u8> {
+        if self == Self::default() {
+            return rgb;
+        }
+        let mut out = vec![0; rgb.len()];
+        for (i, p) in rgb.chunks_exact(3).enumerate() {
+            let j = 3 * self.upright_index(i, w, h);
+            out[j..j + 3].copy_from_slice(p);
+        }
+        out
+    }
+}
 
 struct UpsampledBuffers {
     rgba: Vec<u8>,
@@ -30,6 +96,7 @@ struct Patch {
 pub(in crate::retouch) struct HairSmooth {
     patches: Vec<Patch>,
     full: (u32, u32),
+    orientation: Orientation,
     applied: Option<f32>,
 }
 
@@ -48,14 +115,9 @@ fn decode(v: f32) -> u8 {
     ((v + 1.) * 127.5).round_ties_even() as u8
 }
 
-// Preserve the soft guide. Exclude detached detections from the owner's support and framing.
-fn bounds(
-    guide: &[u8],
-    owned: &mut [u8],
-    w: usize,
-    h: usize,
-    face: Option<[usize; 4]>,
-) -> Option<[usize; 4]> {
+// Keep the soft guide and contour crop separate from the final write mask.
+// A detached foreground object such as a microphone may be labeled as hair.
+fn protect_detached(guide: &[u8], owned: &mut [u8], w: usize, h: usize, [l, t, r, b]: [usize; 4]) {
     let mut seen = vec![false; w * h];
     let mut components = Vec::new();
     let mut pixels = Vec::new();
@@ -64,7 +126,6 @@ fn bounds(
         if seen[i] || guide[i] <= 50 {
             continue;
         }
-        let mut bbox = [w, h, 0, 0];
         let start = pixels.len();
         let mut linked = 0;
         stack.push(i);
@@ -72,20 +133,12 @@ fn bounds(
         while let Some(p) = stack.pop() {
             let (x, y) = (p % w, p / w);
             pixels.push(p);
-            if let Some([l, t, r, b]) = face {
-                let height = b - t;
-                if (l..r).contains(&x)
-                    && (t.saturating_sub(height / 4)..t + 3 * height / 4).contains(&y)
-                {
-                    linked += 1;
-                }
+            let height = b - t;
+            if (l..r).contains(&x)
+                && (t.saturating_sub(height / 4)..t + 3 * height / 4).contains(&y)
+            {
+                linked += 1;
             }
-            bbox = [
-                bbox[0].min(x),
-                bbox[1].min(y),
-                bbox[2].max(x + 1),
-                bbox[3].max(y + 1),
-            ];
             for j in y.saturating_sub(1)..=(y + 1).min(h - 1) {
                 for k in x.saturating_sub(1)..=(x + 1).min(w - 1) {
                     let q = j * w + k;
@@ -97,35 +150,20 @@ fn bounds(
             }
         }
         let count = pixels.len() - start;
-        components.push((start..pixels.len(), bbox, linked >= count.min(60)));
+        components.push((start..pixels.len(), linked >= count.min(60)));
     }
     let anchored = components
         .iter()
-        .any(|(ids, _, linked)| *linked && ids.len() >= 2000);
-    let mut kept = Vec::new();
-    for (ids, bbox, linked) in components {
-        if anchored && !linked {
-            for &p in &pixels[ids] {
-                owned[p] = 0;
+        .any(|(ids, linked)| *linked && ids.len() >= 2000);
+    if anchored {
+        for (ids, linked) in components {
+            if !linked {
+                for &p in &pixels[ids] {
+                    owned[p] = 0;
+                }
             }
-        } else {
-            kept.push((ids.len(), bbox));
         }
     }
-    let peak = kept.iter().map(|c| c.0).max()?;
-    kept.into_iter()
-        .filter(|(n, _)| n * 20 > peak)
-        .map(|(_, b)| b)
-        .reduce(union)
-}
-
-fn union(a: [usize; 4], b: [usize; 4]) -> [usize; 4] {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].max(b[2]),
-        a[3].max(b[3]),
-    ]
 }
 
 impl HairSmooth {
@@ -138,10 +176,21 @@ impl HairSmooth {
     ) -> Result<Self> {
         let a = &ctx.analysis;
         let (gw, gh) = (a.proxy_width as usize, a.proxy_height as usize);
-        ensure!(
-            gw > 0 && gh > 0 && a.bank().is_some(),
-            "Hair Smooth requires person analysis"
-        );
+        let bank = a.bank().context("Hair Smooth requires person analysis")?;
+        let orientation = Orientation::new(ctx.crop_orientation);
+        // Mapping a native-scale rotated crop back to the proxy one pixel
+        // at a time can shift the guide after rounding origin and extent.
+        let direct = ctx.geometry.is_identity()
+            || (!ctx.warp_active
+                && orientation.axes(full.0, full.1) == (a.source_width, a.source_height)
+                && [(0., 0.), (1., 0.), (0., 1.)].into_iter().all(|(u, v)| {
+                    let (x, y) = orientation.canvas_uv(u, v);
+                    ctx.geometry.output_to_source_boundary([x, y])
+                        == [
+                            u * f64::from(a.source_width),
+                            v * f64::from(a.source_height),
+                        ]
+                }));
         let mut patches = Vec::new();
         for slot in 0..ctx.slot_count() {
             let id = ctx.slot_faces[slot];
@@ -193,60 +242,50 @@ impl HairSmooth {
                         t + ((b - y) * sy) as usize,
                     ]
                 });
-            let Some(hair) = bounds(&mask, &mut owned, gw, gh, face) else {
+            let Some(hair) = hair_bounds(&mask, gw, gh) else {
                 continue;
             };
-            let bbox = face.map_or(hair, |f| union(hair, f));
-            let pad = ((bbox[2] - bbox[0]) as f32 * 0.2) as usize;
-            let [l, t, r, b] = [
-                bbox[0].saturating_sub(pad),
-                bbox[1].saturating_sub(pad),
-                (bbox[2] + pad).min(gw),
-                (bbox[3] + pad).min(gh),
-            ];
-            let source = [
-                l as f64 / sx as f64,
-                t as f64 / sy as f64,
-                r as f64 / sx as f64,
-                b as f64 / sy as f64,
-            ];
-            let Some(norm) = ctx.geometry.project_source_rect(source)? else {
+            if let Some(f) = face {
+                protect_detached(&mask, &mut owned, gw, gh, f);
+                protect_occlusion(bank, &mut owned, gw, f);
+            }
+            let [l, t, r, b] = face.map_or(hair, |f| union(hair, f));
+            let pad = ((r - l) as f32 * 0.2) as usize;
+            let Some((x, nw, l, mw)) = hair_span(l, r, pad, gw, a.source_width) else {
                 continue;
             };
-            let rect = if ctx.geometry.is_identity() {
-                // The reference rounds the origin and span separately on the native grid.
-                let x = (l as f32 / sx).round() as u32;
-                let y = (t as f32 / sy).round() as u32;
-                [
-                    x,
-                    y,
-                    (x + ((r - l) as f32 / sx).round() as u32).min(full.0),
-                    (y + ((b - t) as f32 / sy).round() as u32).min(full.1),
-                ]
-            } else {
-                std::array::from_fn(|i| {
-                    let n = if i % 2 == 0 { full.0 } else { full.1 };
-                    (norm[i] * n as f64).round().clamp(0., n as f64) as u32
-                })
+            let Some((y, nh, t, mh)) = hair_span(t, b, pad, gh, a.source_height) else {
+                continue;
             };
+            let native = [x as u32, y as u32, (x + nw) as u32, (y + nh) as u32];
+            let Some(norm) = ctx.geometry.project_source_rect(native.map(f64::from))? else {
+                continue;
+            };
+            let rect = std::array::from_fn(|i| {
+                let n = if i % 2 == 0 { full.0 } else { full.1 };
+                (norm[i] * n as f64).round().clamp(0., n as f64) as u32
+            });
             let [x, y, x1, y1] = rect;
-            let (w, h) = (x1.saturating_sub(x) as usize, y1.saturating_sub(y) as usize);
+            let (cw, ch) = (x1.saturating_sub(x) as usize, y1.saturating_sub(y) as usize);
+            let (w, h) = orientation.axes(cw, ch);
             if w < 3 || h < 3 {
                 continue;
             }
-            let (mw, mh) = (r - l, b - t);
             let crop = |data: &[u8]| {
                 let mut out = vec![0; mw * mh];
                 for (j, row) in out.chunks_exact_mut(mw).enumerate() {
-                    if ctx.geometry.is_identity() {
-                        row.copy_from_slice(&data[(t + j) * gw + l..(t + j) * gw + r]);
+                    if direct {
+                        let offset = (t + j) * gw + l;
+                        row.copy_from_slice(&data[offset..offset + mw]);
                     } else {
                         for (i, v) in row.iter_mut().enumerate() {
+                            let (u, z) = orientation.canvas_uv(
+                                (i as f64 + 0.5) / mw as f64,
+                                (j as f64 + 0.5) / mh as f64,
+                            );
                             let src = ctx.geometry.output_to_source_boundary([
-                                (x as f64 + (i as f64 + 0.5) * w as f64 / mw as f64)
-                                    / full.0 as f64,
-                                (y as f64 + (j as f64 + 0.5) * h as f64 / mh as f64)
-                                    / full.1 as f64,
+                                (x as f64 + u * cw as f64) / full.0 as f64,
+                                (y as f64 + z * ch as f64) / full.1 as f64,
                             ]);
                             *v = data[((src[1] * sy as f64) as usize).min(gh - 1) * gw
                                 + ((src[0] * sx as f64) as usize).min(gw - 1)];
@@ -264,6 +303,7 @@ impl HairSmooth {
             }
             let src = fetch(rect)?;
             ensure!(src.len() == w * h * 3, "invalid native Hair Smooth crop");
+            let src = orientation.upright_rgb(src, cw, ch);
             let mut mid = if w > 2 * M0 || h > 2 * M0 {
                 resize_u8::<3>(&resize_u8::<3>(&src, w, h, 672, 672), 672, 672, M0, M0)
             } else {
@@ -317,6 +357,7 @@ impl HairSmooth {
         Ok(Self {
             patches,
             full,
+            orientation,
             applied: None,
         })
     }
@@ -325,9 +366,10 @@ impl HairSmooth {
         self.patches
             .iter()
             .map(|p| {
-                let up = p.upsampled.as_ref().map_or(0, |u| {
-                    u.rgba.len() + u.guide.len() + u.detail.len()
-                });
+                let up = p
+                    .upsampled
+                    .as_ref()
+                    .map_or(0, |u| u.rgba.len() + u.guide.len() + u.detail.len());
                 (p.src.len()
                     + p.rgba.len()
                     + p.guide.len()
@@ -350,10 +392,12 @@ impl HairSmooth {
         }
         self.applied = None;
         let strength = degree / 100.;
+        let orientation = self.orientation;
         for p in &mut self.patches {
             cancel.check()?;
             let [l, t, r, b] = p.rect;
-            let (w, h) = ((r - l) as usize, (b - t) as usize);
+            let (cw, ch) = ((r - l) as usize, (b - t) as usize);
+            let (w, h) = orientation.axes(cw, ch);
             let up = p.upsampled.get_or_insert_with(|| UpsampledBuffers {
                 rgba: resize_u8::<4>(&p.rgba, M0, M0, w, h),
                 guide: resize_u8::<1>(&p.guide, M0, M0, w, h),
@@ -366,7 +410,8 @@ impl HairSmooth {
             p.delta
                 .par_chunks_exact_mut(3)
                 .enumerate()
-                .for_each(|(i, out)| {
+                .for_each(|(canvas, out)| {
+                    let i = orientation.upright_index(canvas, cw, ch);
                     if p.support[i] != 255 || g[i] == 0 || strength == 0. {
                         out.fill(0);
                         return;

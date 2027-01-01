@@ -8,7 +8,7 @@ fn len([x, y]: [f32; 2]) -> f32 {
 use anyhow::{ensure, Context, Result};
 use pm_render_contract::geometry::{GingivaFace, OralMask};
 
-mod source;
+pub(super) mod source;
 mod native;
 pub use native::inputs as native_inputs;
 
@@ -211,9 +211,10 @@ pub fn prepare_face(f: &Landmarks, [d240, d241]: [f32; 2], size: [u32; 2]) -> Re
     let v = mul(sub(f.p[105], f.p[99]), 0.05999999865889549_f32);
     ensure!(v != [0.0; 2], "degenerate P opening");
     let src = source::build(&f.p, &f.q, ratios).map_err(anyhow::Error::msg)?;
-    let uv = |[x, y]: [f32; 2]| [x / size[0] as f32, y / size[1] as f32];
+    // Source points already use full-frame pixels. An identity scale avoids
+    // rounding through normalized UV before the Delaunay in-circle test.
     let mesh =
-        subdiv2d::triangulate_source_px(&src.map(uv), size).context("1009 source subdivision")?;
+        subdiv2d::triangulate_source_px(&src, [1, 1]).context("1009 source subdivision")?;
     let src = if mesh.duplicates.is_empty() {
         source::stabilize(
             src,
@@ -227,6 +228,8 @@ pub fn prepare_face(f: &Landmarks, [d240, d241]: [f32; 2], size: [u32; 2]) -> Re
     } else {
         src
     };
+    let [sx, sy] = size.map(|n| 1.0 / n as f32);
+    let uv = |[x, y]: [f32; 2]| [x * sx, y * sy];
     let source = src.map(uv);
     let weights = coefficients(a, b);
     let destination: [[f32; 2]; 90] = std::array::from_fn(|i| uv(add2(src[i], mul(v, weights[i]))));

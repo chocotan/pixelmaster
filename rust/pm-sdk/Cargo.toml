@@ -27,3 +27,8 @@ sha2 = "0.10"
 
 [build-dependencies]
 sha2 = "0.10"
+
+[dev-dependencies]
+exr = "1.74"
+jxl-oxide = "0.12"
+kamadak-exif = "0.6"

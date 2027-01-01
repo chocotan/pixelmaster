@@ -5,6 +5,23 @@ pub use face_surgery::{FaceSurgeryMesh, FaceSurgeryPlan};
 mod gingiva;
 pub use gingiva::{GingivaFace, GingivaPlan, OralMask, UpperLipField};
 
+/// Reconstruction for an already composed inverse warp. No slider amplitudes
+/// cross this boundary. A subject edit can reveal the stationary background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WarpSampling {
+    #[default]
+    WholeImage,
+    Subject,
+}
+
+/// Borrowed, interleaved inverse displacements in full-source pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct WarpFieldView<'a> {
+    pub size: [u32; 2],
+    pub xy: &'a [f32],
+    pub sampling: WarpSampling,
+}
+
 /// Shared S1 lens distortion and keystone perspective constants.
 pub mod lens_constants {
     pub const PERSPECTIVE_GAIN: f32 = 0.35;

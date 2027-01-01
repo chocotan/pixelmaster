@@ -45,8 +45,7 @@ impl RawNindDenoise {
         crate::model_manifest::verify_regular_nonempty_file(path)?;
         let stamp = pm_cache::FileStamp::from_path(path)?;
         let weights_sha256: String = stamp.digest().iter().map(|b| format!("{b:02x}")).collect();
-        let (session, selection) =
-            crate::session::pm_session_with_ep_assignments(model_path, cpu)?;
+        let (session, selection) = crate::session::pm_rawnind_session(model_path, cpu)?;
         let digest = crate::model_manifest::artifact_dependency_digest(
             &["rawnind_bayer.onnx"],
             "rawnind-bayer-gain-preserved-v1",

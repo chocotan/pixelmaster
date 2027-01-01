@@ -1,6 +1,7 @@
 use pm_gpu_engine::lut_registry::*;
 use pm_gpu_engine::{texture_pool, GpuContext};
-use std::{path::PathBuf, process::Command, sync::OnceLock};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, fs, path::PathBuf};
 mod luts {
     pub mod gpu;
 }
@@ -9,86 +10,108 @@ fn project() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn reference() -> &'static PathBuf {
-    static EXE: OnceLock<PathBuf> = OnceLock::new();
-    EXE.get_or_init(|| {
-        let out = project().join("ml/qa/wgpu-luts");
-        std::fs::create_dir_all(&out).unwrap();
-        let exe = out.join("lut-reference");
-        let status = Command::new("c++")
-            .args(["-std=c++17", "-O2", "-ffp-contract=off"])
-            .arg(project().join("ml/tools/verify_wgpu_lut_reference.cpp"))
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        exe
-    })
-}
-
-fn old_path(id: LutId) -> PathBuf {
-    let folder = if id.metadata().edge == 33 {
-        "portrait"
-    } else {
-        "reference"
-    };
-    project()
-        .join("rust/pm-halide-worker/halide/assets")
-        .join(folder)
-        .join(id.metadata().name)
-}
-
 #[test]
-fn migration_hashes_metadata_and_originals_match() {
-    let output = Command::new("python3")
-        .arg(project().join("ml/tools/migrate_wgpu_portrait_luts.py"))
-        .arg("--check")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(ALL_LUTS.len(), 28);
-    assert_eq!(ALL_CURVES.len(), 3);
+fn migration_snapshot_and_catalog_match_public_assets() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/luts");
+    // The migration inventory records historical upload sizes (including 33³).
+    // Pin its source hashes and provenance independently of today's runtime edges.
+    let manifest = include_str!("../assets/luts/manifest.json").replace("\r\n", "\n");
     assert_eq!(
-        ALL_LUTS.iter().map(|id| id.source().len()).sum::<usize>() + 3 * 256 + CONTOUR_SOURCE.len(),
-        22_151_936
+        format!("{:x}", Sha256::digest(manifest.as_bytes())),
+        "df90993b933352fb866026676a0bca2617ca156e6d620da12fb0d8c112f825ac",
+        "audit the public LUT inventory and provenance if the snapshot changes"
     );
+    assert_eq!(ALL_LUTS.len(), 32);
+    assert_eq!(ALL_CURVES.len(), 3);
+    let mut names = BTreeSet::new();
+    let mut total = 0;
+    let mut check = |id: &str, name: &str, bytes: &[u8], kind: &str, digest: &str| {
+        let stem = name.split_once('.').unwrap().0.replace('-', "");
+        assert!(
+            stem.eq_ignore_ascii_case(id),
+            "{id}: unexpected asset {name}"
+        );
+        assert!(names.insert(name.to_owned()), "duplicate LUT asset {name}");
+        let file = fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(file == bytes, "{name}: embedded payload differs from file");
+        let hash = format!("{:x}", Sha256::digest(&file));
+        assert_eq!(hash, digest, "{name}: catalog SHA-256");
+        // The snapshot is one record per line. All fields must belong to this asset.
+        let fields = [
+            format!(r#""name": "{name}""#),
+            format!(r#""sha256": "{hash}""#),
+            format!(r#""bytes": {},"#, bytes.len()),
+            format!(r#""kind": "{kind}""#),
+        ];
+        assert!(
+            manifest
+                .lines()
+                .any(|line| fields.iter().all(|field| line.contains(field))),
+            "{name}: inconsistent snapshot record"
+        );
+        total += bytes.len();
+    };
     for id in ALL_LUTS {
         let meta = id.metadata();
+        assert_eq!(meta.edge, 64, "{id:?}");
         assert_eq!(meta.source_bytes, 512 * 512 * 3);
-        assert_eq!(meta.sha256.len(), 64);
         assert_eq!(id.source().len(), meta.source_bytes);
+        check(
+            &format!("{id:?}"),
+            meta.name,
+            id.source(),
+            "cube",
+            meta.sha256,
+        );
     }
     for id in ALL_CURVES {
-        assert_eq!(id.metadata().source_bytes, 256);
-        assert_eq!(id.metadata().edge, 0);
-        assert_eq!(id.metadata().sha256.len(), 64);
+        let meta = id.metadata();
+        assert_eq!(meta.edge, 0, "{id:?}");
+        assert_eq!(meta.source_bytes, 256);
+        assert_eq!(id.source().len(), meta.source_bytes);
+        check(
+            &format!("{id:?}"),
+            meta.name,
+            id.source(),
+            "curve",
+            meta.sha256,
+        );
     }
+    check(
+        "PortraitContourMaps",
+        "portrait-contour-maps.bin",
+        CONTOUR_SOURCE,
+        "contour",
+        "5304ebaf3b724b16053e9c9d297e07dd1951ff3a1cdc0843c177454664e52ad1",
+    );
+    assert_eq!(total, 25_297_664);
+    let shipped: BTreeSet<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".rgb") || name.ends_with(".lut") || name.ends_with(".bin"))
+        .collect();
+    assert_eq!(names, shipped);
 }
 
 #[test]
-fn all_cube_bytes_and_preset_quantization_match_independent_cpp() {
+fn all_cube_bytes_match_independent_atlas_traversal() {
     for id in ALL_LUTS {
-        let rgba = decode_lut(id, id.source()).unwrap();
-        let expected = Command::new(reference())
-            .arg(old_path(id))
-            .arg(id.metadata().edge.to_string())
-            .env("PM_LUT_DUMP_PACKED", "1")
-            .output()
-            .unwrap();
-        assert!(expected.status.success());
-        assert_eq!(expected.stdout.len() / 3, rgba.len() / 4);
-        for (index, (actual, expected)) in rgba
-            .chunks_exact(4)
-            .zip(expected.stdout.chunks_exact(3))
-            .enumerate()
-        {
-            assert_eq!(&actual[..3], expected, "{id:?} cube vertex {index}");
-            assert_eq!(actual[3], 255);
+        let source = id.source();
+        let rgba = decode_lut(id, source).unwrap();
+        assert_eq!(source.len(), 512 * 512 * 3);
+        assert_eq!(rgba.len(), 64 * 64 * 64 * 4);
+        // Walk the original 2D image and invert its tile layout. Production
+        // instead visits XYZ cube coordinates and gathers from the atlas.
+        for (pixel, expected) in source.chunks_exact(3).enumerate() {
+            let (x, y) = (pixel % 512, pixel / 512);
+            let blue = (y / 64) * 8 + (x / 64);
+            let offset = 4 * (blue * 4096 + (y % 64) * 64 + (x % 64));
+            assert_eq!(
+                &rgba[offset..offset + 3],
+                expected,
+                "{id:?} atlas ({x}, {y})"
+            );
+            assert_eq!(rgba[offset + 3], 255, "{id:?} alpha ({x}, {y})");
         }
     }
 }

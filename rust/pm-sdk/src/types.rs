@@ -128,6 +128,12 @@ impl Default for Recipe {
     }
 }
 impl Recipe {
+    pub(crate) fn color_match_uses_skin_masks(&self) -> bool {
+        self.params.color_match_strength > 0.0
+            && self.params.color_match_skin_protect > 0.0
+            && (self.params.color_match_stats.is_active() || self.color_match_ref_path.is_some())
+    }
+
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = std::fs::canonicalize(path.as_ref())?;
         let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;

@@ -147,11 +147,7 @@ impl MakeupTilePlan {
         // WGSL round is ties-to-even, including the 240 scale transitions.
         // Catchlights are sampled from the per-eye sidecar bank: no detection/feather halo.
         let (feather_radius, detect_radius) = (0, 0);
-        let red = if active && params.eye_red > 0. {
-            (size / 240.).round_ties_even().clamp(2., 12.) as u32
-        } else {
-            0
-        };
+        let red = if active { params.eye_red_radius(domain.full_canvas) } else { 0 };
         let radius = (size / 360.).clamp(1.5, 8.);
         let main_negative = red.max(if bright { radius.ceil() as u32 } else { 0 });
         // pixel_bilinear unconditionally fetches b+1 even at integral centers.

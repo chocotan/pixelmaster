@@ -3,7 +3,9 @@ use crate::{icons, style::ACCENT, widgets::gesture_position};
 use egui::{
     pos2, vec2, Color32, CursorIcon, Painter, Pos2, Rect, Response, Stroke, StrokeKind, Vec2,
 };
+use pm_engine::auto_geometry::{GuidedAxis, GuidedLine};
 use pm_engine::crop::{drag_crop, CropAspect, CropFrame, CropHandle, CropRect, CropSettings};
+use pm_render_contract::geometry::{lens_backmap, lens_constants, lens_inverse_backmap};
 
 #[derive(Default)]
 pub(super) struct Overlay {
@@ -115,6 +117,42 @@ impl Grip {
 }
 
 impl super::Composition {
+    // Guides live on the full source. Solve them in the oriented, uncorrected
+    // frame, even when the user draws the third or fourth line on a live preview.
+    fn oriented_guides(&self, frame: CropFrame) -> impl Iterator<Item = GuidedLine> + '_ {
+        let orient = move |p: [f32; 2]| {
+            frame
+                .source_to_output([
+                    p[0] as f64 * self.source.width as f64,
+                    p[1] as f64 * self.source.height as f64,
+                ])
+                .map(|x| x as f32)
+        };
+        self.guided_lines.iter().map(move |line| {
+            GuidedLine::from_uv_auto(
+                orient(line.p0),
+                orient(line.p1),
+                (frame.native_width / frame.native_height) as f32,
+            )
+        })
+    }
+
+    fn guide_transform(&self) -> (egui::emath::Rot2, [f32; 3]) {
+        let crop = self.params.crop;
+        let sign = if crop.flip_h != crop.flip_v { -1. } else { 1. };
+        let rotation = egui::emath::Rot2::from_angle((sign * crop.straighten).to_radians() as f32);
+        let gain = lens_constants::PERSPECTIVE_GAIN / 100.;
+        // Distortion is already present in the reference used to draw guides.
+        (
+            rotation,
+            [
+                0.,
+                self.params.keystone_v * gain,
+                self.params.keystone_h * gain,
+            ],
+        )
+    }
+
     pub fn overlay(&mut self, response: &Response, painter: &Painter, rect: Rect) -> bool {
         let clip = painter.clip_rect().intersect(response.interact_rect);
         if !response.enabled() || !rect.is_finite() || !clip.intersect(rect).is_positive() {
@@ -289,14 +327,23 @@ impl super::Composition {
             }
         }
         if !self.guided_lines.is_empty() {
-            for gl in &self.guided_lines {
-                let pts = [
-                    rect.lerp_inside(vec2(gl.p0[0], gl.p0[1])),
-                    rect.lerp_inside(vec2(gl.p1[0], gl.p1[1])),
-                ];
+            let (rotation, lens) = self.guide_transform();
+            let projected = |uv: [f32; 2]| {
+                let [x, y] = lens_inverse_backmap(
+                    [
+                        (uv[0] * rect.width()) as f64,
+                        (uv[1] * rect.height()) as f64,
+                    ],
+                    [rect.width(), rect.height()],
+                    lens,
+                );
+                rect.center() + rotation * (vec2(x as f32, y as f32) - rect.size() * 0.5)
+            };
+            for gl in self.oriented_guides(frame) {
+                let pts = [projected(gl.p0), projected(gl.p1)];
                 let col = match gl.axis {
-                    pm_engine::auto_geometry::GuidedAxis::Vertical => Color32::from_rgb(56, 189, 248),
-                    pm_engine::auto_geometry::GuidedAxis::Horizontal => Color32::from_rgb(251, 191, 36),
+                    GuidedAxis::Vertical => Color32::from_rgb(56, 189, 248),
+                    GuidedAxis::Horizontal => Color32::from_rgb(251, 191, 36),
                 };
                 painter.line_segment(pts, (3.2, Color32::from_black_alpha(180)));
                 painter.line_segment(pts, (1.8, col));
@@ -402,25 +449,34 @@ impl Drag {
                 if delta.length() <= 12.0 {
                     return None;
                 }
+                let (rotation, lens) = editor.guide_transform();
                 let to_uv = |pt: Pos2| -> [f32; 2] {
-                    let u = ((pt.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-                    let v = ((pt.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-                    [u, v]
+                    let unrotated = rotation.inverse() * (pt - rect.center()) + rect.size() * 0.5;
+                    let [u, v] = lens_backmap(
+                        [unrotated.x, unrotated.y],
+                        [rect.width(), rect.height()],
+                        lens,
+                    );
+                    let [x, y] = frame
+                        .output_to_source([(u / rect.width()) as f64, (v / rect.height()) as f64]);
+                    [
+                        (x as f32 / editor.source.width as f32).clamp(0., 1.),
+                        (y as f32 / editor.source.height as f32).clamp(0., 1.),
+                    ]
                 };
                 let aspect = rect.width() / rect.height().max(1.0);
-                let line = pm_engine::auto_geometry::GuidedLine::from_uv_auto(
+                let line = GuidedLine::from_uv_auto(
                     to_uv(self.origin),
                     to_uv(end),
-                    aspect,
+                    editor.source.width as f32 / editor.source.height as f32,
                 );
                 if editor.guided_lines.len() >= 4 {
                     editor.guided_lines.remove(0);
                 }
                 editor.guided_lines.push(line);
-                if let Some(sol) = pm_engine::auto_geometry::solve_guided_upright(
-                    &editor.guided_lines,
-                    aspect,
-                ) {
+                let oriented: Vec<_> = editor.oriented_guides(frame).collect();
+                if let Some(sol) = pm_engine::auto_geometry::solve_guided_upright(&oriented, aspect)
+                {
                     editor.params.keystone_v = (sol.keystone_v as f32).clamp(-100.0, 100.0);
                     editor.params.keystone_h = (sol.keystone_h as f32).clamp(-100.0, 100.0);
                     let crop = editor.params.crop;

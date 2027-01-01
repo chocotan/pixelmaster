@@ -19,6 +19,26 @@ fn raised_cosine(x: f32, center: f32, half_width: f32) -> f32 {
     }
 }
 
+/// A wide outward push can cross the eye guard's entire feather. Evaluate
+/// the source lock at the displacement that will actually be sampled. A
+/// single full-step lookup reverses the map where that lookup hits the core.
+#[inline]
+fn rbf_guard_scale(dst: f32, source_keep: impl Fn(f32) -> f32) -> f32 {
+    let mut lo = dst * source_keep(dst);
+    if lo < dst && lo < dst * source_keep(lo) {
+        let mut hi = dst;
+        for _ in 0..10 {
+            let t = 0.5 * (lo + hi);
+            if t <= dst * source_keep(t) {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+    }
+    lo
+}
+
 /// Smooth 33-knot continuous canonical face-space contour deformation field for one face.
 pub(super) struct CanonicalContourField {
     origin: [f32; 2],
@@ -38,9 +58,9 @@ pub(super) struct CanonicalContourField {
     inward_left: [f32; CONTOUR_KNOTS],
     inward_right: [f32; CONTOUR_KNOTS],
     chin_pushes: Vec<ChinPush>,
-    /// Unified Engine A Type 1015/1016 RBF kernels (`quangu`, `hegu`, `face_width`).
+    /// Engine A Type 1014/1015/1016 kernels (`temple`, `quangu`, `hegu`, `face_width`).
     rbf_main: ContourRbfField,
-    /// Engine A Type 1015 `chin_len` RBF kernels (shares `chin_occ_at` guard with `chin_sharp`).
+    /// Engine A Type 1015 `chin_sharp` and `chin_len` kernels, with occluder protection.
     rbf_chin: ContourRbfField,
     /// Chin-tip vertical projection (`dianxiaba`, plus 106-pt fallback for `chin_len`).
     chin_pt: [f32; 2],
@@ -201,15 +221,14 @@ impl CanonicalContourField {
         // double-stacks with jawline contour pushes or squashes the chin into the lips.
         let (slim_l_t, slim_r_t) = crate::warp::uv_mesh::face_slim_strengths(p);
         let cl_t = (p.chin_len / 100.0).clamp(-1.0, 1.0);
-        let chin_pushes = chin_sharp_pushes(face, frame, p);
         let (rbf_main, rbf_chin, has_194_rbf) = build_engine_a_rbfs(face, frame, p);
+        let chin_pushes = if has_194_rbf { Vec::new() } else { chin_sharp_pushes(face, frame, p) };
         let (qg_l_t, qg_r_t) = split_strength_pair(p.quangu, p.quangu_left, p.quangu_right);
         let (hg_l_t, hg_r_t) = split_strength_pair(p.hegu, p.hegu_left, p.hegu_right);
         let (tp_l_t, tp_r_t) = split_strength_pair(p.temple, p.temple_left, p.temple_right);
 
         // Calibrated smooth-basis amplitudes (C² linear summation along the jawline has zero blob scalloping).
-        // When 194-pt Engine A RBFs are active, `quangu`, `hegu`, `chin_len`, and `face_width`
-        // run via exact Type 1015 / Type 1016 kernels; 106-pt fallback retains corrected polarity.
+        // Avoid adding the 106-point contour fallback over the native RBFs.
         let slim_amp = if use_neural_slim { 0.0 } else { 0.056 * bw };
         let quad_curve = |t: f32| t * (0.28 + 0.72 * t.abs());
         // Positive cheekbone, jaw and temple inputs expand outward (negative inward amplitude).
@@ -224,8 +243,11 @@ impl CanonicalContourField {
                 -quad_curve(hg_r_t) * hg_scale(hg_r_t),
             )
         };
-        let tp_amp_l = -quad_curve(tp_l_t) * 0.042 * bw;
-        let tp_amp_r = -quad_curve(tp_r_t) * 0.042 * bw;
+        let (tp_amp_l, tp_amp_r) = if has_194_rbf {
+            (0.0, 0.0)
+        } else {
+            (-quad_curve(tp_l_t) * 0.042 * bw, -quad_curve(tp_r_t) * 0.042 * bw)
+        };
         let sxb_amp = if p.shouxiaba != 0.0 {
             (p.shouxiaba / 100.0).clamp(-1.0, 1.0) * 0.032 * bw
         } else {
@@ -467,6 +489,9 @@ impl CanonicalContourField {
         // Broad smooth chin-tip vertical arch (`chin_len`, `dianxiaba`),
         // tapered cleanly below the lower lip so the mouth stays untouched and the chin projects
         // gracefully without forming a narrow triangular nub.
+        // Route the projection arch through the chin-specific two-sided guard
+        // below. Its support overlaps the neck, collars and held microphones.
+        let mut arch = 0.0;
         if self.chin_dy.abs() > 0.05 {
             let cdx = sx - self.chin_pt[0];
             let cdy = sy - self.chin_pt[1];
@@ -479,7 +504,7 @@ impl CanonicalContourField {
                 let lip_fade = smoothstep(-0.22 * self.fh, -0.04 * self.fh, cly);
                 let e = 1.0 - r2;
                 let w = e * e * lip_fade;
-                d_local_y -= self.chin_dy * w;
+                arch = -self.chin_dy * w;
             }
         }
 
@@ -503,7 +528,11 @@ impl CanonicalContourField {
         d_local_x += f_local_x;
         d_local_y += f_local_y;
 
-        let mut chin = self.rbf_chin.eval_backward(sx, sy);
+        // Parts 17..22 act first in the forward map, so look up their inverse
+        // after undoing the remaining contour parts at this destination.
+        let rbf_m = self.rbf_main.eval_backward(sx, sy);
+        let mut chin = self.rbf_chin.eval_backward(sx + rbf_m[0], sy + rbf_m[1]);
+        let projection = self.ey.map(|v| v * arch);
         for push in &self.chin_pushes {
             let rx = sx - push.center[0];
             let ry = sy - push.center[1];
@@ -514,10 +543,10 @@ impl CanonicalContourField {
                 chin[1] -= push.delta[1] * w;
             }
         }
-        let rbf_m = self.rbf_main.eval_backward(sx, sy);
         if d_local_x.abs() < 1e-4
             && d_local_y.abs() < 1e-4
             && chin == [0.0; 2]
+            && arch == 0.0
             && rbf_m == [0.0; 2]
         {
             return (0.0, 0.0);
@@ -532,41 +561,71 @@ impl CanonicalContourField {
                 * (1.0 - g.organ_lock_at(fx, fy))
                 * (1.0 - g.glasses_lock_at(fx, fy))
                 * self.fallback_eye_keep(sx, sy);
-            let keep = |dst: f32, dx: f32, dy: f32, occ: fn(&SemanticWarpGuard, f32, f32) -> f32| {
-                let src_fx = fx + dx * fscale_x;
-                let src_fy = fy + dy * fscale_y;
-                dst * (1.0 - g.organ_lock_at(src_fx, src_fy))
-                    * (1.0 - g.glasses_lock_at(src_fx, src_fy))
-                    * self.fallback_eye_keep(sx + dx, sy + dy)
-                    * (1.0 - occ(g, src_fx, src_fy))
-            };
             if dx != 0.0 || dy != 0.0 {
                 let src_fx = fx + dx * allow * fscale_x;
                 let src_fy = fy + dy * allow * fscale_y;
-                let k = allow
+                let limit = allow
                     * (1.0 - g.organ_lock_at(src_fx, src_fy))
-                    * (1.0 - g.glasses_lock_at(src_fx, src_fy))
-                    * self.fallback_eye_keep(sx + dx * allow, sy + dy * allow);
+                    * (1.0 - g.glasses_lock_at(src_fx, src_fy));
+                let eye_keep = |t| self.fallback_eye_keep(sx + dx * t, sy + dy * t);
+                let k = if rbf_m != [0.0; 2] {
+                    rbf_guard_scale(limit, eye_keep)
+                } else {
+                    limit * eye_keep(allow)
+                };
                 dx *= k;
                 dy *= k;
             }
-            if chin != [0.0; 2] {
-                let dst = allow * (1.0 - g.chin_occ_at(fx, fy));
-                let k = keep(
-                    dst,
-                    dx + chin[0] * dst,
-                    dy + chin[1] * dst,
-                    SemanticWarpGuard::chin_occ_at,
-                );
-                dx += chin[0] * k;
-                dy += chin[1] * k;
-            }
+            // Give each contribution its own support. Turning a second
+            // control on at arbitrarily low strength must not change the
+            // occlusion policy of an already visible projection.
+            let mut apply_chin = |delta: [f32; 2], project: bool| {
+                if delta == [0.0; 2] {
+                    return;
+                }
+                let blocker = |x, y| {
+                    if project {
+                        g.chin_material_at(x, y)
+                    } else {
+                        g.chin_occ_at(x, y)
+                    }
+                };
+                // Include the bilinear footprint on both sides. Projection
+                // moves with soft tissue, even where a fingertip touches it.
+                let occlusion = |x, y| {
+                    if !project && self.rbf_chin.is_empty() {
+                        return blocker(x, y);
+                    }
+                    blocker(x, y)
+                        .max(blocker(x - 1.0, y))
+                        .max(blocker(x + 1.0, y))
+                        .max(blocker(x, y - 1.0))
+                        .max(blocker(x, y + 1.0))
+                };
+                let dst = allow * (1.0 - occlusion(fx, fy));
+                let src_dx = dx + delta[0] * dst;
+                let src_dy = dy + delta[1] * dst;
+                let src_fx = fx + src_dx * fscale_x;
+                let src_fy = fy + src_dy * fscale_y;
+                let k = dst * (1.0 - g.organ_lock_at(src_fx, src_fy))
+                    * (1.0 - g.glasses_lock_at(src_fx, src_fy))
+                    * self.fallback_eye_keep(sx + src_dx, sy + src_dy)
+                    * (1.0 - occlusion(src_fx, src_fy));
+                dx += delta[0] * k;
+                dy += delta[1] * k;
+            };
+            apply_chin(projection, true);
+            apply_chin(chin, false);
         } else {
-            dx += chin[0];
-            dy += chin[1];
+            dx += chin[0] + projection[0];
+            dy += chin[1] + projection[1];
             let k_dst = self.fallback_organ_keep(sx, sy);
-            let k_src = self.fallback_organ_keep(sx + dx * k_dst, sy + dy * k_dst);
-            let k = k_dst * k_src;
+            let organ_keep = |t| self.fallback_organ_keep(sx + dx * t, sy + dy * t);
+            let k = if rbf_m != [0.0; 2] || (chin != [0.0; 2] && !self.rbf_chin.is_empty()) {
+                rbf_guard_scale(k_dst, organ_keep)
+            } else {
+                k_dst * organ_keep(k_dst)
+            };
             dx *= k;
             dy *= k;
         }

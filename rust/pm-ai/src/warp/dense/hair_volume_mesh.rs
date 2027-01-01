@@ -20,12 +20,14 @@ use super::cranial_mesh_common::{
     binomial3, clamp_edge_factor, delaunay_2d_u16, face_core_keep, lerp, sub2, TriangleGridIndex,
     RINGS, RING_SCALE,
 };
+use super::crown_mesh::CrownClearance;
 use super::{smoothstep, SemanticWarpGuard};
 use crate::analyzer::PhotoAnalysis;
 use crate::anatomy::lm194;
 use crate::body_parser::LocalToneSemantic;
 use crate::warp::LiquifyParams;
 use crate::Face;
+use image::{GrayImage, Luma};
 
 const SLOTS: usize = 29;
 const HALF_SLOT: usize = (SLOTS - 1) / 2;
@@ -370,9 +372,67 @@ impl VolumeSlotGuards {
     }
 }
 
+/// Distance to the portrait in field cells, cropped to the moving triangles.
+/// A contraction needs a continuous transition on the newly exposed background.
+struct ContractionEdge {
+    origin: [f32; 2],
+    width: usize,
+    height: usize,
+    distance: Vec<f32>,
+}
+
+impl ContractionEdge {
+    fn build(bounds: [f32; 4], g: &SemanticWarpGuard, scale: [f32; 2]) -> Self {
+        let start = |x: f32, s: f32, size: usize| {
+            ((x + 0.5) * s - 1.5).floor().clamp(0., (size - 1) as f32)
+        };
+        let ox = start(bounds[0], scale[0], g.w);
+        let oy = start(bounds[1], scale[1], g.h);
+        let end = |x: f32, s: f32, start: f32, size: usize| {
+            ((x + 0.5) * s + 1.5 - start).ceil().clamp(1., size as f32 - start) as usize
+        };
+        let width = end(bounds[2], scale[0], ox, g.w);
+        let height = end(bounds[3], scale[1], oy, g.h);
+        let mask = GrayImage::from_fn(width as u32, height as u32, |x, y| {
+            let (u, v) = (x as f32 + ox, y as f32 + oy);
+            let confidence = g.hair_at(u, v).max(g.face_fg_at(u, v));
+            Luma([if confidence >= 0.5 { 255 } else { 0 }])
+        });
+        let mut distance = crate::inpaint::edt_sq_2d(&mask);
+        for d in &mut distance {
+            *d = d.sqrt();
+        }
+        Self {
+            origin: [ox, oy],
+            width,
+            height,
+            distance,
+        }
+    }
+
+    fn limit(&self, fx: f32, fy: f32, amount: f32) -> f32 {
+        let x = (fx - self.origin[0]).clamp(0., (self.width - 1) as f32);
+        let y = (fy - self.origin[1]).clamp(0., (self.height - 1) as f32);
+        let row = |j: usize| {
+            let i = j * self.width;
+            lerp(
+                self.distance[i + x as usize],
+                self.distance[i + (x as usize + 1).min(self.width - 1)],
+                x.fract(),
+            )
+        };
+        let d = lerp(row(y as usize), row((y as usize + 1).min(self.height - 1)), y.fract());
+        // The second ring already sheds up to 0.14 px of motion per radial
+        // pixel (0.2 * 0.28 * 0.75 / 0.3). Limit the extra loss to 1/6 to
+        // leave room for tangential changes without a fixed background halo.
+        (1. - d / (6. * amount.max(1e-6))).clamp(0., 1.)
+    }
+}
+
 /// One deformed hair-volume mesh layer (positive expansion or negative contraction).
 struct VolumeLayer {
     grid: TriangleGridIndex,
+    contracts: bool,
 }
 
 impl VolumeLayer {
@@ -412,7 +472,10 @@ impl VolumeLayer {
             }
         }
         let grid = TriangleGridIndex::build(src, &dst, tris, true);
-        Self { grid }
+        Self {
+            grid,
+            contracts: recipe.params[0] < 0.,
+        }
     }
 
     #[inline]
@@ -428,6 +491,8 @@ impl VolumeLayer {
 
 pub(super) struct HairVolumeMeshField {
     layers: Vec<VolumeLayer>,
+    clearance: CrownClearance,
+    edge: Option<ContractionEdge>,
     sw: f32,
     sh: f32,
     bounds: [f32; 4],
@@ -439,16 +504,18 @@ impl HairVolumeMeshField {
         p: &LiquifyParams,
         analysis: &PhotoAnalysis,
         active_face: Option<usize>,
-        has_guard: bool,
-        sw: f32,
-        sh: f32,
+        guard: Option<&SemanticWarpGuard>,
+        neighbors: &[[[f32; 2]; lm194::TOTAL]],
+        field: [usize; 2],
     ) -> Option<Self> {
+        let sw = analysis.source_width as f32;
+        let sh = analysis.source_height as f32;
         let recipes = recipes(p);
         if recipes.is_empty() || sw < 1.0 || sh < 1.0 {
             return None;
         }
         let anchors = VolumeAnchors::from_face(face)?;
-        let slots = if has_guard {
+        let slots = if guard.is_some() {
             VolumeSlotGuards::from_analysis(&anchors, analysis, active_face, sw, sh)
         } else {
             VolumeSlotGuards::neutral()
@@ -505,8 +572,28 @@ impl HairVolumeMeshField {
         if bounds[0] > bounds[2] || bounds[1] > bounds[3] {
             return None;
         }
+        let scale = [field[0] as f32 / sw, field[1] as f32 / sh];
+        let edge = guard.and_then(|g| {
+            let layer = layers.iter().find(|l| l.contracts)?;
+            Some(ContractionEdge::build(layer.bounds(), g, scale))
+        });
+        let clearance = CrownClearance::build(
+            bounds,
+            &anchors.inner,
+            &anchors.base,
+            anchors.pole,
+            // All-face edits also move the neighboring silhouette. Only lock
+            // unselected heads. Face cores stay locked in both modes.
+            if active_face.is_some() { neighbors } else { &[] },
+            guard,
+            field,
+            scale,
+            None,
+        );
         Some(Self {
             layers,
+            clearance,
+            edge,
             sw,
             sh,
             bounds,
@@ -548,22 +635,40 @@ impl HairVolumeMeshField {
                 let mut keep = face_core_keep(g, px, py, dx, dy, fscale_x, fscale_y);
                 let g_fx = (px + 0.5) * fscale_x - 0.5;
                 let g_fy = (py + 0.5) * fscale_y - 0.5;
-                let s_fx = (px + dx * keep + 0.5) * fscale_x - 0.5;
-                let s_fy = (py + dy * keep + 0.5) * fscale_y - 0.5;
-                // Keep full hair fluff expansion wherever destination OR source touches hair,
-                // while locking pure background walls/tiles and hand occluders outside hair.
-                let hair_support =
-                    smoothstep(0.04, 0.35, g.hair_at(g_fx, g_fy).max(g.hair_at(s_fx, s_fy)));
-                let bg_norm = (g.bg_lock_at(g_fx, g_fy) / 0.85).clamp(0.0, 1.0);
-                let bg_wall_keep = 1.0 - (1.0 - hair_support) * smoothstep(0.22, 0.68, bg_norm);
-                let solid_keep = 1.0 - g.solid_occ_at(g_fx, g_fy);
-                keep *= (bg_wall_keep * solid_keep).clamp(0.0, 1.0);
+                if layer.contracts {
+                    if let Some(edge) = &self.edge {
+                        keep *= edge.limit(g_fx, g_fy, (dx * fscale_x).hypot(dy * fscale_y));
+                    }
+                } else {
+                    let s_fx = (px + dx * keep + 0.5) * fscale_x - 0.5;
+                    let s_fy = (py + dy * keep + 0.5) * fscale_y - 0.5;
+                    // A foreground label can also describe a hand, a prop or
+                    // another person. Require hair at one end of the sample
+                    // so gaps between those objects don't ripple on expansion.
+                    let hair = g.hair_at(g_fx, g_fy).max(g.hair_at(s_fx, s_fy));
+                    // Inside the silhouette a thin accessory can split the
+                    // hair mask. Keep weak evidence there while requiring
+                    // stronger coverage over exposed background.
+                    let cutoff = 0.20 * g.pure_bg_at(g_fx, g_fy);
+                    keep *= smoothstep(cutoff, cutoff + 0.30, hair);
+                }
                 dx *= keep;
                 dy *= keep;
             }
             px += dx;
             py += dy;
         }
-        (px - sx, py - sy)
+        let dx = px - sx;
+        let dy = py - sy;
+        if dx == 0.0 && dy == 0.0 {
+            return (0.0, 0.0);
+        }
+        // Reserve the diagonal footprint of the bilinear field lookup.
+        let keep = self.clearance.limit(
+            (sx + 0.5) * fscale_x - 0.5,
+            (sy + 0.5) * fscale_y - 0.5,
+            (dx * fscale_x).hypot(dy * fscale_y) * std::f32::consts::SQRT_2,
+        );
+        (dx * keep, dy * keep)
     }
 }

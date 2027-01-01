@@ -164,19 +164,8 @@ def fields():
         r = np.hypot((x - cx) / rx, (y - cy) / ry)
         return 0.5 * (1.0 + np.cos(np.pi * np.minimum(1.0, r)))
 
-    def r_bump(cx, cy, rx, ry, theta=0.0):
-        c, s = np.cos(theta), np.sin(theta)
-        dx, dy = x - cx, y - cy
-        r = np.hypot((c * dx + s * dy) / rx, (-s * dx + c * dy) / ry)
-        return 0.5 * (1.0 + np.cos(np.pi * np.minimum(1.0, r)))
-
-    def smooth_box(u, lo, hi, edge):
-        a = np.clip((u - (lo - edge)) / edge, 0.0, 1.0)
-        b = np.clip(((hi + edge) - u) / edge, 0.0, 1.0)
-        return (0.5 * (1.0 - np.cos(np.pi * a))) * (0.5 * (1.0 - np.cos(np.pi * b)))
-
-    def falloff(distance):
-        return 0.5 * (1.0 + np.cos(np.pi * np.clip(distance, -1.0, 1.0)))
+    def rising(t, lo, hi):
+        return 0.5 - 0.5 * np.cos(np.pi * np.clip((t - lo) / (hi - lo), 0.0, 1.0))
 
     def radial_outer(r_start, r_end):
         u = np.clip((radius - r_start) / (r_end - r_start), 0.0, 1.0)
@@ -185,42 +174,73 @@ def fields():
     def vector(dx, dy):
         return np.stack(np.broadcast_arrays(dx, dy), axis=-1) / SIZE
 
-    # Slots 0..3 (VFace L/R +/-): steep ~67 deg lift+taper hugging lower chin flanks v126-127 / v135-136.
-    # Strictly zero on mouth (v74/v84), mid-cheek (v122), midline chin tip (v131), and outer rings >= 2.
-    for s in (-1, 1):
-        lobe = r_bump(s * 0.47, 0.89, 0.46, 0.30, theta=s * 0.52)
-        side_gate = np.where(s * x > 0.0, np.clip((s * x) / 0.18, 0.0, 1.0), 0.0)
-        side_gate = 0.5 * (1.0 - np.cos(np.pi * side_gate))
-        mouth_r = np.hypot((x - s * 0.36) / 0.25, (y - 0.49) / 0.15)
-        mouth_guard = 1.0 - falloff(np.maximum(mouth_r - 0.65, 0.0))
-        w = lobe * side_gate * mouth_guard * radial_outer(1.03, 1.24)
-        v = vector(s * 11.6 * w, 26.6 * w)
-        yield v
-        yield -v
+    # Slots 0..3: follow the jaw arc. Widening covers a shorter, more lateral
+    # segment than narrowing. Keep the chin centre and mouth corners stationary.
+    angle = np.arctan2(y, np.abs(x))
+    lip_clearance = np.hypot((np.abs(x) - .39) / .16, (y - .49) / .14)
+    jaw_support = rising(lip_clearance, .75, 1.5)
+    for side in (-1, 1):
+        for sign, center, span, start, dx, dy in (
+            (1, 1.10, .485, .585, 6.3, 16.1),
+            (-1, 1.035, .43, .685, 6.95, 13.3),
+        ):
+            along = 1.0 - rising(np.abs(angle - center), .04, span)
+            across = rising(radius, start, .96) * radial_outer(.978, 1.172)
+            w = sign * along * across * rising(side * x, .045, .15) * jaw_support
+            yield vector(side * dx * w, dy * w)
 
-    # Slots 4..5 (ShortFace): full lower-face lift + gentle bilateral jaw taper.
-    sf_outer = radial_outer(1.00, 1.45)
-    sf_dy = (26.5 * bump(0.0, 0.94, 1.45, 0.68) + 11.5 * bump(0.0, 0.50, 1.25, 0.65)) * sf_outer
-    sf_dx = 6.5 * np.tanh(x / 0.35) * bump(0.0, 0.72, 1.35, 0.55) * sf_outer
-    yield vector(sf_dx, sf_dy)
-    yield vector(-sf_dx, -sf_dy)
+    # Slots 4..5: both directions carry the mouth and jaw together, with more
+    # lateral taper on shortening. Start below the lower eyelids even after blur.
+    side_y = y - .21 * rising(np.abs(x), .25, .98)
+    mid = rising(side_y, .04, .50)
+    low = rising(side_y, .40, 1.)
+    sides = np.tanh(x / .27) * rising(np.abs(x), .06, .47) * rising(y, .23, .70)
+    # A broad lift carries the lateral cheek, while lengthening tapers
+    # towards a narrower central section below the jaw.
+    chin = np.hypot(.62 * x, y)
+    up = radial_outer(1.31, 1.49) * (1.0 - rising(chin, 1.02, 1.48))
+    yield vector(8.0 * sides * up, (9.6 * mid + 10.1 * low) * up)
+    lower = rising(y, .39, 1.0)
+    down = radial_outer(1.21, 1.495) * (1.0 - rising(np.abs(x), .4, 1.035))
+    jaw_sides = rising(np.abs(x), .5, .9) * radial_outer(.98, 1.2)
+    dx = np.tanh(x / .27) * rising(y, .04, .34) * (6.9 * jaw_sides + 1.4 * down)
+    yield vector(-dx, -(9.1 * mid + 10.3 * lower) * down)
 
-    # Slots 6..13 (ChinTuck, Philtrum, MidFace, LowerFace): full-width horizontal shelves scaled to FW=620px.
-    for dy in (
-        36.0 * smooth_box(x, -0.50, 0.50, 0.58) * bump(0.0, 0.95, 1.42, 0.44) * radial_outer(0.99, 1.22),
-        21.0 * smooth_box(x, -0.62, 0.62, 0.48) * smooth_box(y, 0.48, 0.96, 0.16) * radial_outer(0.90, 1.12),
-        18.2 * smooth_box(x, -0.64, 0.64, 0.48) * smooth_box(y, 0.28, 0.96, 0.18) * radial_outer(0.90, 1.12),
-        42.0 * smooth_box(x, -0.58, 0.58, 0.60) * bump(0.0, 0.94, 1.48, 0.53) * radial_outer(0.99, 1.24),
+    # Slots 6..7: backward sampling places peak contraction on the inner jaw
+    # and peak extension on the outer jaw, well below the mouth.
+    jaw_width = 1.0 - rising(np.abs(x), .32, 1.06)
+    jaw_up = rising(y, .565, .91) * radial_outer(.94, 1.32) * jaw_width
+    jaw_down = rising(y, .564, 1.095) * radial_outer(1.107, 1.31) * jaw_width
+    yield vector(0., 27.5 * jaw_up)
+    yield vector(0., -29.5 * jaw_down)
+
+    # Slots 8..11: the philtrum starts at the nose base and the mid-face starts
+    # on the bridge. Compensate the scale from v55 to keep the chin moving.
+    band = 1.0 - rising(np.abs(x), .85, 1.2)
+    shelf = np.hypot(.79 * x, y)
+    philtrum_y = y - .29 * rising(np.abs(x), .28, .9)
+    bridge_y = y - .095 * rising(np.abs(x), .30, .88)
+    for anatomy, start, up, down, top, bottom in (
+        (philtrum_y, .28, .45, .48, 14.0, 16.3),
+        (bridge_y, .045, .235, .25, 13.2, 15.5),
     ):
-        v = vector(0.0, dy)
-        yield v
-        yield -v
+        drift = band * (top + (bottom - top) * rising(y, .36, 1.0))
+        yield vector(0., drift * rising(anatomy, start, up) * (1.0 - rising(shelf, .91, 1.18)))
+        yield vector(0., -drift * rising(anatomy, start, down) * (1.0 - rising(shelf, 1., 1.185)))
+
+    # Slots 12..13: changing the lower third translates both lips and the jaw.
+    # The shallow bilateral component tapers under the corners of the mouth.
+    taper = 3.0 * np.tanh(x / .24) * bump(0., .595, 1.02, .275)
+    upper = 10.0 * rising(philtrum_y, .27, .46) * band * (1.0 - rising(shelf, .918, 1.24))
+    lower = 10.0 * rising(philtrum_y, .27, .48) * band * (1.0 - rising(shelf, 1.03, 1.30))
+    yield vector(taper, upper + 17.0 * jaw_up)
+    yield vector(-taper, -lower - 18.5 * jaw_down)
 
     # Slot 14 (MouthMPos, gain=0.7): central upper-lip tubercle pull DOWN (-dy) + Cupid peaks & corners lift UP (+dy).
-    tubercle = bump(0.0, 0.470, 0.155, 0.090)
+    tubercle = bump(0.0, 0.458, 0.117, 0.138)
     cupid_l, cupid_r = bump(-0.18, 0.435, 0.11, 0.055), bump(0.18, 0.435, 0.11, 0.055)
-    corner_l, corner_r = bump(-0.37, 0.490, 0.135, 0.085), bump(0.37, 0.490, 0.135, 0.085)
-    yield vector(4.6 * (corner_l - corner_r), -14.8 * tubercle + 4.1 * (cupid_l + cupid_r) + 6.4 * (corner_l + corner_r))
+    corner_l, corner_r = bump(-0.37, 0.522, 0.165, 0.148), bump(0.37, 0.522, 0.165, 0.148)
+    yield vector(3.7 * (corner_l - corner_r), -9.8 * tubercle + 2.8 * (cupid_l + cupid_r) + 5.25 * (corner_l + corner_r))
 
     # Slot 15 (FaceLift, gain=1.5): broad sweeping jawline ribbon from upper cheek through
     # jaw angle and lower mandible, zero on organs, tight outer-ring dy falloff (ring 3..5 = 0).
@@ -333,7 +353,7 @@ def validate(data):
             require((x+w <= N//2 if side < 0 else x >= N//2) and
                     (dx*sign*side >= 0).all() and dx.any(), f'{name} jaw side/sign')
             direction = ('-dx' if side*sign < 0 else '+dx') + ', ' + direction
-        elif i in (4, 5):
+        elif i in (4, 5, 12, 13):
             require((dy*sign >= 0).all() and (dy*sign > 0).any(), f'{name} vertical sign')
             require(2*x+w == N and np.array_equal(dx, -dx[:, ::-1]) and
                     np.array_equal(dy, dy[:, ::-1]) and (dx[:, :w//2]*sign <= 0).all()

@@ -6,13 +6,12 @@ stages. `FrequencyPass` consumes that same plan. The retired Gaussian/sparse
 bilateral shader and local Halide beauty builder are not reference outputs.
 
 The face preset interpolates decomposition radii 3/5/13 at long edges
-384/768/2048, low radii 5/20/40, range15, and divisors1/2/2/3 at
-768/769/2047/2048. Body uses decomposition3/8 and low8/24 at768/2048,
-range10, divisors1/2 at768/769. Radius interpolation truncates before the low
-curve and divisor; decomposition interpolation adds0.5 before truncation.
-The low curve maps0/0.5/1 to-0.5/0/0.5. Project full-canvas dimensions anchor
-these curves; the project currently supplies a full-canvas prepared domain,
-not the reference pipeline's unclosed photo ROI producer.
+384/768/2048, low radii 5/20/40, range 15, and divisors 1/2 at 768/769.
+Atlas mode resolves each preset against its projected ROI. The Body low band uses the canonical preview scale on large canvases.
+Legacy full-frame mode uses canvas dimensions. The Body preset uses
+decomposition 3/8 and low radii 8/24 at 768/2048, range 10, and divisors
+1/2/2/3 at 768/769/2047/2048. The integer low radius is scaled by
+`1 + (low - 0.5)` before division. The decomposition radius rounds to nearest.
 
 The decomposition caps working area at9M and uses even dimensions plus2, RGB8
 linear resize, then two integer triangular axes, each divided and truncated
@@ -31,24 +30,19 @@ The universal packed LUT occupies16MiB; its reservation, integer statistics
 images and exact resize buffers are included in the shared budget. There is no
 F16 intermediate in HLF.
 
-Amount maps through(0,0),(0.3,0.5),(1,1). High gain is
-`((H+H)-1)*S+1`. Reconstructed color, amount blend and coverage blend have separate
-truncation boundaries. The project retains its six UI controls in0..100 units
-and explicitly maps each to worker floats with`/100`; this does not assert
-reference teacher UI-percent equivalence. Body controls remain in the renderer regardless
+In the prepared byte path amount maps through (0,0), (0.3,0.5), (1,1).
+The base high gain is `((H+H)-1)*S+1`. In legacy mode reconstructed color,
+amount and coverage have separate truncation boundaries. The project retains
+its six UI controls in 0..100 units, with high neutral at 50.
+Body controls remain in the renderer regardless
 of installed models. The SDK's historical body model stage retains its ordinal
 for cache/dependency compatibility but always receives zero strength, so it
 cannot consume high/low or apply the effect twice. Other model routes are unchanged.
 
-The project source-mask sampling, feature protection and normalized world
-coordinates remain unchanged. Face and body run independently on one unchanged
-source; project overlap normalizes their byte results and applies max coverage
-once. For`S`, the current project face-mask bounding extent supplies face area:
-1%=>0.3,5%=>0.7; absent face coverage retains1. This is a documented project
-geometry mapping, not the original face-box producer. Genuine optional
-`state318` detail-permission blending is implemented by the scalar reference;
-production omits it because no independently identified producer exists in the
-current input contract. Skin coverage is never substituted for that permission.
+Legacy mode computes face and body from the same source, normalizes their
+overlap and applies maximum coverage once. It derives `S` from the face-mask
+extent (1% maps to 0.3, 5% maps to 0.7, absent face coverage retains 1).
+It has no `state318` detail plane.
 
 The linear exit preserves original alpha and mask0 values and restores source
 HDR residual once. F32 stays F32. Explicit F16 output uses the existing project
@@ -87,17 +81,51 @@ implied by CPU/source validation.
 
 ## Per-person ROI path (Face and Body)
 
-With a Face+Body atlas sidecar (`set_hlf_data(.., body_planned = true)`), both presets run per person through
-`extract_face_roi` -> decomposition -> `surface_joint_rgb_1d` -> `reconstruct_face_roi` -> `composite_face_roi`
-(`composition/hlf.rs::append_hlf_roi`). The mask texture is vertically stacked: top plane Face, bottom plane
-Body (`R` mask, `G` `state+0x318` low-frequency permission, `B` 1-based owner per kind, `A` reserved); the plane is
-selected by `FrequencyUniform.region.w` (`hlf_math::mask_plane`). Chain order is every Face ROI, then every Body
-ROI, each reading the previous result, so Face+Body can never overwrite one another. Body-specific data
-(`pm-sdk/src/masks/body_hlf.rs`): skin minus FaceSkin/AllFace/Hair/Clothes, `>= 11` gate, `tri_blur(5)` feather
-(inward-only clip), `state318 = tri_blur(11)(erode_9x9(feather))`, COCO-shoulder collar arc attenuating the mask by
-`0.7`, ROI = skin `>= 4` bbox `+-25px` then `1.125x`, `detailScale` from the person's face area (`1.0` when the photo
-has no face, encoded as `HLF_NO_FACE_AREA_PCT`). Body tables: decomposition 3/8, low radius 8/24 at 768/2048,
-range 10, divisors 1/2/2/3 at 768/769/2047/2048, `resolve_for_roi(Preset::Body, ..)`. Preview/export scale is the
-continuous `canvas_scale` anchored to the full-resolution ROI side (no preview-sync upsampling of the high band).
-Luma restoration is neutral (`clamp(Yb-Ya, -6, 6)` shift, no per-channel `+2` spline) and the high residual is float.
+The vertically stacked atlas has Face on top and Body below. Each plane
+stores coverage in R, `state318` low-frequency permission in G and a 1-based
+owner ID in B. A is reserved. All face regions run first, followed by body
+regions, each reading the previous result.
+
+Face uses `extract_face_roi`, byte decomposition, `surface`,
+`reconstruct_byte` and `composite_face_roi`. The SDK excludes the ears and
+facial features before feathering, clips to visible skin, pads the mask extent
+by 25 pixels and expands it by 1.125. The detected face area supplies `S`.
+The LUT lift is applied equally to all three channels to limit color drift.
+Only the low band is blended with its original values by G. A positive
+high-frequency boost is damped by `1 / (1 + (maxAbsHigh / 18)^2)` against
+halos. The reconstructed byte is truncated, then the degree and coverage
+are blended before one final round. A zero mask keeps the incoming RGBA bytes.
+
+Body uses the same triangular decomposition, channel histogram, amount curve
+and area gain. A body without a linked face uses `S = 1`. Its SDK plane in
+`pm-sdk/src/masks/body_hlf.rs` excludes the face, jaw, hair and clothes.
+The per-person ROI encloses skin at or above 4, padded by 25 proxy pixels at
+the reference scale and expanded by 1.125. Coverage uses the 11 threshold
+and an inward-clipped triangular feather of radius 5. The low-band permission
+uses 9×9 erosion and triangular blur of radius 11, with the existing smaller
+erosion fallback for thin skin. The shoulder arc attenuates coverage once
+by up to 70%.
+
+When faces are available only associated owner slots contribute. An image
+with no detected faces uses one global body ROI, union coverage and a
+single set of means, preserving measured shoulders across the slots.
+
+Body reconstruction in `reconstruct_face_roi` preserves the floating high
+residual and uses the fractional per-person luminance offset clamped to
+±6 levels. A 5×5 binomial kernel filters the signed low correction, weighted
+by the smaller of coverage and low permission. Its tap spacing is the
+decomposition radius divided by three and rounded, clamped to 1–3 low-grid
+pixels, then projected into the actual output. Streamed mask
+and low input windows include two such steps of padding on each side.
+Both detail directions taper at weak skin support and strong edges. An existing
+ring guard limits low corrections that reinforce edges. The final mask blend
+rounds once. An unchanged RGB byte triplet keeps the incoming change marker.
+The streamed color planes preserve this marker through extraction, reconstruction
+and compositing.
+
+On canvases longer than 2048 pixels, Body uses the same canonical preview
+edge as the SDK to resolve its decomposition and low filter grids. Both low
+planes are resized to the native ROI before the mean and correction passes.
+High detail still comes from that ROI's original pixels, including in a
+full-resolution preview. Face scheduling is independent of this cap.
 Sidecars without Body planes (`body_planned = false`) keep the legacy full-frame Body path described above.

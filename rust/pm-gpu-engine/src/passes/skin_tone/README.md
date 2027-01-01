@@ -1,6 +1,6 @@
 # S4 skin tone node
 
-`SkinTonePass` is a `RenderPassNode` factory for the current Halide production S4 chain. It remains independent of CorePipeline and SidecarStore. The default production backend is unchanged.
+`SkinTonePass` builds the S4 skin-color node shared by wgpu preview and export.
 
 ## Layers and public API
 
@@ -10,7 +10,7 @@
 - `bindings.rs`: required LUT selection, upload of the complete set, then immutable borrowing.
 - `curve_asset.rs` / `curves.rs`: immutable sampling assets and generated numerical data.
 - `statistics.rs`: source-domain skin mean producer, separate from rendered pixels.
-- `uniforms/skin.rs`: typed controls and compact GPU upload layout.
+- `uniforms/skin.rs`: typed controls and compact graph parameters.
 
 ```rust,ignore
 let pass = SkinTonePass::new(&context)?;
@@ -28,22 +28,17 @@ let hdr = pass.prepare_for_format(
 
 Inputs may independently be linear `Rgba16Float` or `Rgba32Float`. Outputs must match the selected format; other formats return an error. `RenderPassNode::output_format()` exposes it. The factory caches full-LUT and curves-only pipelines for both formats. F32 uses the original math with an F32 storage declaration and **no** fp16 rounding; F16 composes the shared `passes/precision.rs` nearest-even boundary. Coordinate images remain RGBA32Float throughout.
 
-`SkinToneUniform` is **224B**: seven parameter vectors plus eight preset HSL vectors. `curve_rows` contains brightness/contrast row indices, an output-precision discriminator, and cold/green LUT direction bits, so graph parameter/cache fingerprints cannot alias F16/F32 or equal-strength opposite-direction results. The node owns no per-photo cache. Identity nodes allocate/upload nothing and dispatch nothing; callers follow the graph's input-alias identity convention rather than expecting a format-conversion draw.
+`SkinToneUniform` retains the 224-byte graph parameters, including the eight signed sector controls. The cache key distinguishes warm/cold, magenta/green, monochrome, lightness direction, the presence of an active preset palette and F16/F32 output. On a cache miss, `gpu.rs` expands the controls to a 2,448-byte shader uniform. It contains five control vectors and two 74-entry HSL palettes. Each palette covers a full turn at 5° intervals plus two wrap samples. Identity nodes allocate and dispatch nothing.
 
 ## Supported operation order and domains
 
-The node implements the actual `tone_color.cpp` chain in order:
+1. Adaptive `skinTranslucency` applies the brightness and contrast curves and its own ProPhoto palette.
+2. `skinWhiten`, `skinRuddy`, signed `skinTemperature`, signed `skinTint` and `skinTonePreset` (IDs 1–8) use five sequential 64³ color lookups in normalized gamma sRGB. Each enabled stage reads the preceding result. Every 512² atlas keeps its original lattice. The older 33³ preset sizes in the migration manifest describe the retired packing step.
+3. The monochrome guard restores source hue and saturation with adjusted lightness. The preset palette blends against the original skin coverage separately from the LUT-specific teeth protection. Below a normalized degree of 0.9999 the palette scales and truncates H/S/L to integers, with negative L clamped to zero. Full strength preserves the signed controls. An all-zero palette skips the color round trip.
+4. Signed `faceBright` (−100 through +100) adjusts Oklab lightness with a soft highlight ceiling and a chroma-preserving gamut rolloff. Monochrome protection runs again when needed.
+5. S4 converts to linear RGB, restores highlights above 1 and preserves the source alpha.
 
-1. `skinWhiten`, `skinRuddy`, signed `skinTemperature` (cold/warm), signed `skinTint` (green/magenta).
-2. Adaptive `skinTranslucency`: reference-aligned degree/HSV-V mean bins (`S=0` for `deg<=90`, `C` trunc-toward-zero, `L*mL` `+0.5` rounding), measured brightness/contrast curves and uniform ProPhoto eight-sector HSL.
-3. `skinTonePreset` 1..8 and `skinTonePresetAmount`: the reference's quantized 33³ LUT, then its Red/Orange/Yellow ProPhoto HSL adjustments. Presets 1..4 retain semantic teeth exclusion.
-4. Signed `faceBright` (`-100..+100`): analytic Oklab perceptual skin lightness with soft highlight ceiling (`<=251.7/255`), exact black/white endpoint anchoring, and equal-hue chroma-protected gamut rolloff (no 3D LUT required).
-5. `SKIN_GREY` monochrome protection: when the `<=512` source mip passes the 32×32 `max-min <= 10` grey detector, preserve source HSL `(H, S)` and replace only `L`.
-6. Convert back to scene-linear once, restore `max(original-1,0)` once, keep original alpha and the reference's finite/nonnegative cleanup.
-
-Color cubes operate in normalized **gamma sRGB**, using non-sRGB `Rgba8Unorm` hardware trilinear sampling at `(rgb*(N-1)+.5)/N`. ProPhoto uses the S4 matrix coefficients and the checked-in ei/ek tables; it is not the different S7 matrix. No generic filter approximation is used.
-
-S3 owns spatial/AI skin processing, body/face uniformity, deoil, dark circles, texture, etc. The product `faceBright` field is also consumed inside S3; this node implements only its late S4 LUT contribution. Teeth/eye/lip/brow makeup and contour composition belong to S6. Those are not advertised as complete product support here.
+The GPU samples `Rgba8Unorm` trilinearly at `(rgb*63+.5)/64`. If the preset palette is active, S4 interpolates the eight texels in F32 to avoid accumulating sub-texel rounding before the palette. Other controls retain hardware filtering. The palette uses D50-adapted matrices and a nearest-filtered 4,096-step transfer grid. The sRGB decode grid samples `i/4096`. The encode and measured ei/ek grids sample `i/4095`. The 257-point project curves approximate the two contrast functions.
 
 ## Inputs, geometry and statistics
 
@@ -67,11 +62,15 @@ The producer returns `SkinMeanMeasurement` with typed statistics, selected face,
 
 The Registry owns both 3D LUTs and a **21,512B** immutable readonly curve storage buffer. Binding13 is `array<f32>` with layout `ei[257], ek[257], 19×256 original U8 samples represented exactly as F32`. Large samples are not embedded in parameter uniforms.
 
-The Registry uses a single `reserve_assets(total)` reservation and one 8 MiB LRU for both asset kinds; masks keep their separate sidecar owner. `resident_bytes()` includes curves; `resident_count()` counts 3D LUTs only. `load_skin_curve_atlas` / `skin_curve_atlas` provide the owned readonly asset. `trim` / `clear` release both kinds. Every LUT upload is submitted inside its error scope before publication, preventing later eviction of deferred `write_texture` work.
+The registry uses a single external reservation and one 8 MiB LRU for both asset kinds. Masks keep their separate sidecar owner. `resident_bytes()` includes curves; `resident_count()` counts 3D LUTs only. `load_skin_curve_atlas` / `skin_curve_atlas` provide the owned readonly asset. `trim` / `clear` release both kinds. Every LUT upload is submitted inside its error scope before publication, preventing later eviction of deferred `write_texture` work.
 
-An all-active S4 set requires **5,408,140B**. Curves-only translucency uploads no 3D texture. The complete active set is verified resident before any bindings are borrowed. Budget failures never construct a partially valid bind group. Retain the node through submission to prevent later registry mutation while an encoder still references its assets.
+Five active 64³ RGBA8 cubes and the curve buffer require **5,264,392 bytes**. Curves-only translucency uploads no 3D texture. The complete active set is verified resident before any bindings are borrowed. Budget failures never construct a partially valid bind group. Retain the node through submission to prevent later registry mutation while an encoder still references its assets.
 
-## Native operation-order repair
+## Historical Halide migration results
+
+The figures below apply to the original migration snapshot, before the 64³ preset and palette changes.
+
+### Native operation-order repair
 
 The enhanced test exposed35 adaptive-bin mismatches. Halide21 first folds ramp coordinates, then LLVM reassociates each weighted F32 lerp to an affine segment; rounding the original source expression in a different order moves the final floor by one.
 
@@ -79,7 +78,7 @@ For degree>50, native lowering computes `F32(F32(degree*0.6f)+F32(-5.00000190734
 
 Examples: degree75/mean140 yields41; degree57.5/mean160 yields29; degree19/mean180 yields8. All60,835 exhaustive/boundary/random native checks now agree.
 
-## Validation and artifacts
+### Validation and artifacts
 
 ```sh
 cargo test --manifest-path rust/Cargo.toml -p pm-gpu-engine --test skin_tone --test luts

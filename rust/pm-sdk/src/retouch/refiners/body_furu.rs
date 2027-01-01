@@ -20,7 +20,7 @@ impl DeltaRefiner for FuruRefiner {
         let oy = (t + ctx.context.origin[1]) as f64;
 
         let proj_pt = |kp: [f32; 3], thr: f32| -> Option<[f32; 2]> {
-            if kp[2] < thr || !kp[0].is_finite() || !kp[1].is_finite() {
+            if kp[2] < thr || !kp.iter().all(|p| p.is_finite()) {
                 return None;
             }
             let uv = ctx.context.source_to_output([kp[0] as f64, kp[1] as f64])?;
@@ -64,15 +64,16 @@ impl DeltaRefiner for FuruRefiner {
             .max(torso_scale)
             .max(arm_len(l_sh, l_el).max(arm_len(r_sh, r_el)) * 1.15)
             .max(edge as f32 * 0.8);
+        let hint = ctx.context.armpit_down_hint();
         let (down_x, down_y) = if let Some((hx, hy)) = hip_mid {
             let (vx, vy) = (hx - sh_mx, hy - sh_my);
             let len = vx.hypot(vy);
-            if len > 4.0 { (vx / len, vy / len) } else { (0.0, 1.0) }
+            if len > 4.0 { (vx / len, vy / len) } else { hint }
         } else if sh_w > 4.0 {
             let (px, py) = (-sh_dy / sh_w, sh_dx / sh_w);
-            if py >= 0.0 { (px, py) } else { (-px, -py) }
+            if px * hint.0 + py * hint.1 >= 0.0 { (px, py) } else { (-px, -py) }
         } else {
-            (0.0, 1.0)
+            hint
         };
         let front_pose = l_sh.is_some() && r_sh.is_some() && sh_w >= ref_scale * 0.45;
         let (in_x, in_y) = if sh_w > 4.0 {

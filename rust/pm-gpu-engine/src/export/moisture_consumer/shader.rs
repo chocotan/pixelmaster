@@ -148,6 +148,14 @@ pub fn shader_sources_from_components(
             )?;
         }
     }
+    // The bounded reader applies the face-atlas cap to each fetched source texel.
+    // It needs no resident full-size guard binding.
+    let guard = sources[2].find("fn guarded_mask(")
+        .ok_or_else(|| anyhow::anyhow!("missing moisture protection sampler"))?;
+    let sample = sources[2].find("fn mask_at(")
+        .ok_or_else(|| anyhow::anyhow!("missing moisture coverage"))?;
+    ensure!(guard < sample, "invalid moisture sampler order");
+    sources[2].replace_range(guard..sample, "");
     // Copy the production coordinate arithmetic verbatim into an IO-only GPU
     // prepass. CPU merely follows these indices to gather four original texels.
     let up = &sources[2];
@@ -171,7 +179,7 @@ pub fn shader_sources_from_components(
     ] {
         replace(
             &mut sources[2],
-            &format!("textureLoad(face_mask,{old},0)"),
+            &format!("guarded_mask({old})"),
             &format!(
                 "textureLoad(face_mask,vec2i((xy.x-i32(u.tile.x))*4+{tap},xy.y-i32(u.tile.y)),0)"
             ),

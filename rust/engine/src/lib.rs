@@ -62,11 +62,13 @@ pub(crate) use color_math::{calibration_matrix, calibration_matrix_v2};
 mod encode;
 mod exif_export;
 pub use encode::{
-    build_exif_tiff_from_info, encode_jpeg, encode_jpeg_with_options, encode_jxl,
+    build_exif_tiff_from_info, encode_jpeg, encode_jpeg_with_metadata, encode_jpeg_with_options,
+    encode_jxl, encode_jxl_with_metadata,
     encode_png_with_metadata, encode_tiff_with_metadata, icc_profile_for_color_space,
     read_source_exif_tiff_bytes, read_source_exif_tiff_bytes_with_options, ExifExportOptions,
     ExportColorSpace,
 };
+pub use exif_export::export_exif_tiff_bytes;
 #[cfg(feature = "turbo")]
 pub use encode::encode_jpeg_turbo;
 

@@ -6,6 +6,50 @@ use crate::{lut_registry::LutRegistry, texture_pool::TexturePool, GpuContext};
 use anyhow::{ensure, Result};
 use wgpu::util::DeviceExt;
 
+type Palette = [[f32; 4]; 74];
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShaderParams {
+    amounts: [f32; 4],
+    finishing: [f32; 4],
+    face_mask: [u32; 4],
+    local_mask: [u32; 4],
+    curve_rows: [u32; 4],
+    translucency: Palette,
+    preset: Palette,
+}
+
+// Five-degree intervals, plus the first two samples for interpolation across red.
+// Evaluate the sector knots in f64 once per dispatch instead of per skin pixel.
+fn palette(controls: [[f32; 4]; 8]) -> Palette {
+    const CENTERS: [usize; 9] = [0, 6, 11, 19, 32, 46, 55, 66, 72];
+    const POS: [f64; 8] = [30., 30., 36., 58.5, 63., 40.5, 49.5, 30.];
+    const NEG: [f64; 8] = [30., 30., 30., 36., 58.5, 63., 40.5, 49.5];
+    let knots: [[f64; 3]; 8] = std::array::from_fn(|i| {
+        let [h, s, l, _] = controls[i].map(|v| f64::from(v) / 100.);
+        let range = if h < 0. { NEG[i] } else { POS[i] };
+        [h * range / 60., s, l]
+    });
+    let offset = if knots[0][0] < 0. { 6. } else { 0. };
+    let mut samples = [[0.; 4]; 74];
+    for i in 0..8 {
+        let (a, b) = (CENTERS[i], CENTERS[i + 1]);
+        for (j, sample) in samples[a..b].iter_mut().enumerate() {
+            let t = j as f64 / (b - a) as f64;
+            for (c, value) in sample[..3].iter_mut().enumerate() {
+                *value = (knots[i][c] + t * (knots[(i + 1) % 8][c] - knots[i][c])) as f32;
+            }
+        }
+    }
+    samples.copy_within(..2, 72);
+    // The base hue ramp uses the lower f32 neighbor of 1/12.
+    for (j, sample) in samples.iter_mut().enumerate() {
+        sample[0] += j as f32 * f32::from_bits(0x3daa_aaaa) + offset;
+    }
+    samples
+}
+
 pub struct SkinTonePass {
     pipelines: Pipelines,
 }
@@ -128,9 +172,19 @@ impl SkinTonePass {
             .inputs
             .masks
             .ok_or_else(|| anyhow::anyhow!("S4 portrait mask missing"))?;
+        let p = &node.packed;
+        let params = ShaderParams {
+            amounts: p.amounts,
+            finishing: p.finishing,
+            face_mask: p.face_mask,
+            local_mask: p.local_mask,
+            curve_rows: p.curve_rows,
+            translucency: palette([p.translucency_hsl; 8]),
+            preset: palette(p.preset_hsl),
+        };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("S4 controls and active curve rows"),
-            contents: bytemuck::bytes_of(&node.packed),
+            contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let source_view = input.create_view(&Default::default());

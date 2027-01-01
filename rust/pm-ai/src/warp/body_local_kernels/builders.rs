@@ -10,7 +10,7 @@ use super::kernels::{
     normalize_cosine_overlaps, AnalyticOp, CosineControl, ProtectFlags, RadialCircle,
     VerticalTorsoStretch,
 };
-use super::masks::BodyProtectMasks;
+use super::masks::{BodyProtectMasks, LimbProtection};
 use crate::analyzer::PhotoAnalysis;
 use crate::body_parser::LocalToneSemantic;
 use crate::body_shaping_local_v1::LocalBodyShapingMask;
@@ -18,6 +18,13 @@ use crate::warp::neck_anchors::{estimate_neck_anchors_for_face, forward_anchors_
 use pm_render_contract::semantics::Bank;
 
 type P = [f32; 2];
+
+// The lower radius is a sampling preference. A tiny person or a narrow
+// image can provide less room, so the geometric upper bound takes precedence.
+#[inline]
+fn bounded_radius(preferred: f32, minimum: f32, available: f32) -> f32 {
+    preferred.max(minimum).min(available.max(0.))
+}
 
 const KP_CONF: f32 = 0.30;
 const KP_NOSE: usize = 0;
@@ -620,7 +627,7 @@ pub(crate) fn build_slim_legs(
                 if let Some(down) = unit(sub(knee, hip)) {
                     let bone_len = len(sub(knee, hip));
                     let n = normal(down);
-                    let max_scan = (bone_len * 0.95).clamp(24.0, ctx.sw.min(ctx.sh) * 0.30);
+                    let max_scan = bounded_radius(bone_len * 0.95, 24.0, ctx.sw.min(ctx.sh) * 0.30);
                     let mut hits = 0usize;
                     for (idx, &t) in [0.18_f32, 0.40, 0.62, 0.84].iter().enumerate() {
                         let c = mix(hip, knee, t);
@@ -639,7 +646,7 @@ pub(crate) fn build_slim_legs(
                                 continue;
                             }
                             let Some(in_dir) = unit(sub(slice_c, edge)) else { continue };
-                            let radius = (half_w * 1.45).clamp(14.0, ctx.sw.min(ctx.sh) * 0.16);
+                            let radius = bounded_radius(half_w * 1.45, 14.0, ctx.sw.min(ctx.sh) * 0.16);
                             let shift = half_w * 0.175 * w_taper * t_s;
                             let bg_mode = if t_s > 0.0 { 1 } else { 2 };
                             if let Some(ctrl) = CosineControl::new(
@@ -649,8 +656,7 @@ pub(crate) fn build_slim_legs(
                                 shift,
                                 ProtectFlags {
                                     face: true,
-                                    hand: true,
-                                    arm_hand: false,
+                                    limbs: LimbProtection::Hands,
                                     bg_mode,
                                 },
                             ) {
@@ -669,7 +675,7 @@ pub(crate) fn build_slim_legs(
                 if let Some(down) = unit(sub(ankle, knee)) {
                     let bone_len = len(sub(ankle, knee));
                     let n = normal(down);
-                    let max_scan = (bone_len * 0.75).clamp(18.0, ctx.sw.min(ctx.sh) * 0.22);
+                    let max_scan = bounded_radius(bone_len * 0.75, 18.0, ctx.sw.min(ctx.sh) * 0.22);
                     let mut hits = 0usize;
                     for (idx, &t) in [0.02_f32, 0.24, 0.46, 0.68, 0.88].iter().enumerate() {
                         let c = mix(knee, ankle, t);
@@ -691,7 +697,7 @@ pub(crate) fn build_slim_legs(
                                 continue;
                             }
                             let Some(in_dir) = unit(sub(slice_c, edge)) else { continue };
-                            let radius = (half_w * 1.50).clamp(12.0, ctx.sw.min(ctx.sh) * 0.14);
+                            let radius = bounded_radius(half_w * 1.50, 12.0, ctx.sw.min(ctx.sh) * 0.14);
                             let shift = half_w * 0.18 * w_taper * s_eff;
                             let bg_mode = if s_eff > 0.0 { 1 } else { 2 };
                             if let Some(ctrl) = CosineControl::new(
@@ -701,8 +707,7 @@ pub(crate) fn build_slim_legs(
                                 shift,
                                 ProtectFlags {
                                     face: true,
-                                    hand: true,
-                                    arm_hand: false,
+                                    limbs: LimbProtection::Hands,
                                     bg_mode,
                                 },
                             ) {
@@ -787,7 +792,7 @@ pub(crate) fn build_shoulder_width(
             } else {
                 [0.95_f32, 0.88, 0.75]
             };
-            let radius = (0.44 * sh_w).clamp(18.0, ctx.sw.min(ctx.sh) * 0.24);
+            let radius = bounded_radius(0.44 * sh_w, 18.0, ctx.sw.min(ctx.sh) * 0.24);
             let base_shift = 0.095 * sh_w * s;
             let bg_mode = if s > 0.0 { 2 } else { 1 };
             for j in 0..3 {
@@ -806,8 +811,7 @@ pub(crate) fn build_shoulder_width(
                     base_shift * weights[j],
                     ProtectFlags {
                         face: true,
-                        hand: true,
-                        arm_hand: false,
+                        limbs: LimbProtection::Hands,
                         bg_mode,
                     },
                 ) {
@@ -881,8 +885,8 @@ pub(crate) fn build_right_shoulder(
                 continue;
             };
             let b_anchor = add(s_edge, mul(down, 0.18 * sh_w));
-            let r_s = (0.36 * sh_w).clamp(16.0, ctx.sw.min(ctx.sh) * 0.20);
-            let r_b = (0.30 * sh_w).clamp(14.0, ctx.sw.min(ctx.sh) * 0.17);
+            let r_s = bounded_radius(0.36 * sh_w, 16.0, ctx.sw.min(ctx.sh) * 0.20);
+            let r_b = bounded_radius(0.30 * sh_w, 14.0, ctx.sw.min(ctx.sh) * 0.17);
             for (anchor, radius, weight) in [(s_edge, r_s, 1.0_f32), (b_anchor, r_b, 0.67_f32)] {
                 if !in_canvas(anchor, ctx.sw, ctx.sh) {
                     continue;
@@ -894,8 +898,7 @@ pub(crate) fn build_right_shoulder(
                     0.075 * sh_w * weight * s,
                     ProtectFlags {
                         face: true,
-                        hand: true,
-                        arm_hand: false,
+                        limbs: LimbProtection::Hands,
                         bg_mode: 2,
                     },
                 ) {
@@ -1036,7 +1039,7 @@ pub(crate) fn build_swan_neck(
                             ) {
                                 let mid = mix(a, b, 0.35);
                                 let n = normal(u_b);
-                                let scan_lim = (len(sub(b, a)) * 0.75).clamp(16.0, s_span * 0.85);
+                                let scan_lim = bounded_radius(len(sub(b, a)) * 0.75, 16.0, s_span * 0.85);
                                 if let (Some(ep), Some(en)) = (
                                     scan_limb_half_edge(mask, mid, n, cls, scan_lim, ctx.sw, ctx.sh),
                                     scan_limb_half_edge(
@@ -1271,10 +1274,8 @@ pub(crate) fn build_swan_neck(
             // necklaces, bows, and center chest straps remain completely undisturbed.
             let lat_from_center = dot(sub(p2, anc.neck_bot_c), out_dir).max(anc.half_w_bot);
             let max_r2_center = (lat_from_center * 0.92).max(12.0);
-            let r2 = (1.5 * l_ab)
-                .min(max_r2_center)
-                .clamp(14.0, ctx.sw.min(ctx.sh) * 0.14);
-            let r3 = (1.0 * l_ab).clamp(12.0, ctx.sw.min(ctx.sh) * 0.10);
+            let r2 = bounded_radius((1.5 * l_ab).min(max_r2_center), 14.0, ctx.sw.min(ctx.sh) * 0.14);
+            let r3 = bounded_radius(l_ab, 12.0, ctx.sw.min(ctx.sh) * 0.10);
             let shift2 = (0.34 * l_ab * s).min(0.32 * r2);
             // Combined with P2's 0.25 cosine overlap at P3 (after overlap normalization), 0.58*shift2
             // delivers ~0.71*shift2 net drop at P3, leveling sloped trapezius cleanly without a scoop.
@@ -1291,8 +1292,7 @@ pub(crate) fn build_swan_neck(
                     shift,
                     ProtectFlags {
                         face: true,
-                        hand: true,
-                        arm_hand: false,
+                        limbs: LimbProtection::Hands,
                         bg_mode: 1,
                     },
                 ) {
@@ -1365,7 +1365,7 @@ pub(crate) fn build_hips(
         // Round 1: wide, smooth ±25° outward-downward rounding at left & right hip curves.
         let cos25 = (25.0_f32).to_radians().cos();
         let sin25 = (25.0_f32).to_radians().sin();
-        let radius_hip = (0.58 * hip_span).clamp(24.0, ctx.sw.min(ctx.sh) * 0.25);
+        let radius_hip = bounded_radius(0.58 * hip_span, 24.0, ctx.sw.min(ctx.sh) * 0.25);
         let shift_hip = 0.095 * hip_span * s;
         for (edge, out_lat) in [(hl, mul(lat, -1.0)), (hr, lat)] {
             let dir = add(mul(out_lat, cos25), mul(down, sin25));
@@ -1376,8 +1376,7 @@ pub(crate) fn build_hips(
                 shift_hip,
                 ProtectFlags {
                     face: true,
-                    hand: true,
-                    arm_hand: true,
+                    limbs: LimbProtection::ArmsAndHands,
                     bg_mode: 2,
                 },
             ) {
@@ -1392,7 +1391,7 @@ pub(crate) fn build_hips(
             let wr = ctx.march_edge(waist_c, lat, max_scan, ctx.step, is_torso_or_hip);
             if let (Some(wl), Some(wr)) = (wl, wr) {
                 let waist_span = len(sub(wr, wl)).max(12.0);
-                let radius_w = (0.42 * waist_span).clamp(18.0, ctx.sw.min(ctx.sh) * 0.18);
+                let radius_w = bounded_radius(0.42 * waist_span, 18.0, ctx.sw.min(ctx.sh) * 0.18);
                 let shift_w = 0.032 * waist_span * s;
                 for (edge, in_lat) in [(wl, lat), (wr, mul(lat, -1.0))] {
                     if let Some(ctrl) = CosineControl::new(
@@ -1402,8 +1401,7 @@ pub(crate) fn build_hips(
                         shift_w,
                         ProtectFlags {
                             face: true,
-                            hand: true,
-                            arm_hand: true,
+                            limbs: LimbProtection::ArmsAndHands,
                             bg_mode: 1,
                         },
                     ) {
@@ -1475,12 +1473,11 @@ pub(crate) fn build_chest_enlarge(
         // Dual breast centers at 0.72A+0.28B and 0.28A+0.72B; zero displacement outside radius!
         let c_left = add(mix(a_pt, b_pt, 0.28), mul(down, 0.04 * torso_len));
         let c_right = add(mix(a_pt, b_pt, 0.72), mul(down, 0.04 * torso_len));
-        let radius = (0.33 * span).clamp(12.0, ctx.sw.min(ctx.sh) * 0.16);
+        let radius = bounded_radius(0.33 * span, 12.0, ctx.sw.min(ctx.sh) * 0.16);
         let gain = 0.36 * s;
         let protect = ProtectFlags {
             face: true,
-            hand: true,
-            arm_hand: true,
+            limbs: LimbProtection::ArmsAndHands,
             bg_mode: 0, // Strictly zero outside circle; stays inside torso.
         };
         for center in [c_left, c_right] {
@@ -1547,8 +1544,7 @@ pub(crate) fn build_chest_lift(
         let up = mul(down, -1.0);
         let protect = ProtectFlags {
             face: true,
-            hand: true,
-            arm_hand: true,
+            limbs: LimbProtection::ArmsAndHands,
             bg_mode: 1,
         };
         // Two 15-stroke passes across the full bust line (including center chest!).
@@ -1559,7 +1555,7 @@ pub(crate) fn build_chest_lift(
         for (line_c, radius, step_shift) in pass_specs {
             let start = sub(line_c, mul(lat, 0.36 * span));
             let end = add(line_c, mul(lat, 0.36 * span));
-            let r_clamped = radius.clamp(12.0, ctx.sw.min(ctx.sh) * 0.16);
+            let r_clamped = bounded_radius(radius, 12.0, ctx.sw.min(ctx.sh) * 0.16);
             for i in 0..15 {
                 let u = i as f32 / 14.0;
                 // Gentle bell emphasis across the two breast mounds & center without pinching edges.
@@ -1621,7 +1617,7 @@ pub(crate) fn build_slim_arm(
             let Some(down) = unit(sub(b, a)) else { continue };
             let bone_len = len(sub(b, a));
             let n = normal(down);
-            let max_scan = (bone_len * 0.65).clamp(14.0, ctx.sw.min(ctx.sh) * 0.14);
+            let max_scan = bounded_radius(bone_len * 0.65, 14.0, ctx.sw.min(ctx.sh) * 0.14);
             let mut seg_controls = Vec::new();
             let mut hits = 0usize;
             for &t in ts {
@@ -1640,7 +1636,7 @@ pub(crate) fn build_slim_arm(
                         continue;
                     }
                     let Some(in_dir) = unit(sub(slice_c, edge)) else { continue };
-                    let radius = (half_w * 1.55).clamp(10.0, ctx.sw.min(ctx.sh) * 0.10);
+                    let radius = bounded_radius(half_w * 1.55, 10.0, ctx.sw.min(ctx.sh) * 0.10);
                     let shift = half_w * 0.17 * s;
                     let bg_mode = if s > 0.0 { 1 } else { 2 };
                     if let Some(ctrl) = CosineControl::new(
@@ -1650,8 +1646,7 @@ pub(crate) fn build_slim_arm(
                         shift,
                         ProtectFlags {
                             face: true,
-                            hand: true,
-                            arm_hand: false,
+                            limbs: LimbProtection::Hands,
                             bg_mode,
                         },
                     ) {
@@ -1683,6 +1678,7 @@ pub(crate) fn build_slim_arm(
 pub(crate) fn build_slim_waist(
     ctx: &SceneContext<'_>,
     raw: f32,
+    masks: &BodyProtectMasks,
 ) -> (Option<AnalyticOp>, bool, &'static str) {
     if ctx.bank.is_none() {
         return (None, false, "requires valid scene WholePerson bank");
@@ -1724,12 +1720,18 @@ pub(crate) fn build_slim_waist(
                     continue;
                 }
                 let half_w = len(sub(edge, center)).max(6.0);
-                hits += 1;
                 if s < 1e-4 {
+                    hits += 1;
                     continue;
                 }
-                let radius = (half_w * 0.92).clamp(16.0, ctx.sw.min(ctx.sh) * 0.16);
-                let shift = half_w * 0.175 * bell * s;
+                // Apply limb protection per sample. A raised arm near one
+                // edge must not suppress an entire side of the waist.
+                let preferred = bounded_radius(half_w * 0.92, 16.0, ctx.sw.min(ctx.sh) * 0.16);
+                let mut radius = preferred;
+                if let Some(slot) = pose.slot {
+                    radius = masks.limit_radius_to_owner(slot, edge, radius);
+                }
+                let shift = half_w * 0.175 * bell * s * (radius / preferred);
                 if let Some(ctrl) = CosineControl::new(
                     edge,
                     in_dir,
@@ -1737,11 +1739,11 @@ pub(crate) fn build_slim_waist(
                     shift,
                     ProtectFlags {
                         face: true,
-                        hand: true,
-                        arm_hand: true,
+                        limbs: LimbProtection::StationaryArms,
                         bg_mode: 1,
                     },
                 ) {
+                    hits += 1;
                     person_controls.push(ctrl);
                 }
             }
@@ -1849,16 +1851,19 @@ pub(crate) fn build_body_fluency(
                 if shift <= 1e-4 {
                     continue;
                 }
-                let mut radius = (half_w * 0.72).clamp(16.0, ctx.sw.min(ctx.sh) * 0.12);
+                let mut radius = bounded_radius(half_w * 0.72, 16.0, ctx.sw.min(ctx.sh) * 0.12);
                 // Cap radius against nearby arm/hand seams or adjacent people along outward and
                 // vertical probes so kernel support reaches zero before touching an arm.
                 let probe_step = ctx.step.max(2.0);
-                let diag_up = unit(add(out_dir, mul(down, -0.45))).unwrap_or(out_dir);
-                let diag_dn = unit(add(out_dir, mul(down, 0.45))).unwrap_or(out_dir);
+                // These are perpendicular unit directions, not source-pixel
+                // segments. The 1.5 px minimum in unit() rejects both diagonals.
+                let diagonal = |slope: f32| {
+                    mul(add(out_dir, mul(down, slope)), slope.hypot(1.0).recip())
+                };
                 let rays = [
                     (out_dir, true),
-                    (diag_up, true),
-                    (diag_dn, true),
+                    (diagonal(-0.45), true),
+                    (diagonal(0.45), true),
                     (down, false),
                     (mul(down, -1.0), false),
                 ];
@@ -1881,6 +1886,9 @@ pub(crate) fn build_body_fluency(
                     }
                 }
                 radius = radius.min(min_hazard);
+                if let Some(slot) = pose.slot {
+                    radius = masks.limit_radius_to_owner(slot, p, radius);
+                }
                 if radius < 10.0 {
                     continue;
                 }
@@ -1891,8 +1899,7 @@ pub(crate) fn build_body_fluency(
                     shift,
                     ProtectFlags {
                         face: true,
-                        hand: true,
-                        arm_hand: true,
+                        limbs: LimbProtection::ArmsAndHands,
                         bg_mode: 1,
                     },
                 ) {
@@ -1964,7 +1971,7 @@ pub(crate) fn build_vertical_torso(
                 head_top_y = head_top_y.min(face.bbox[1] - 0.55 * fh);
             }
         }
-        let head_top_y = head_top_y.clamp(0.0, sh_mid[1]);
+        let head_top_y = head_top_y.clamp(0.0, sh_mid[1].max(0.0));
 
         avail = true;
         if s.abs() < 1e-4 {
@@ -1998,7 +2005,7 @@ pub(crate) fn build_vertical_torso(
         let crown_fade_t = 0.42_f32;
         let person_w = (pose.bbox[2] - pose.bbox[0]).abs().max(sh_w * 1.4);
         let base_inner = (0.52 * person_w).clamp(0.75 * sh_w, 1.45 * sh_w);
-        let base_pad = (0.45 * sh_w).clamp(24.0, ctx.sw * 0.22);
+        let base_pad = bounded_radius(0.45 * sh_w, 24.0, ctx.sw * 0.22);
 
         // Clip lateral envelope independently on `-lat` (left) and `+lat` (right) against all
         // neighboring poses in the scene so multi-person group portraits and `active_face`

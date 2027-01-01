@@ -206,7 +206,12 @@ impl RenderBackend for WgpuBackend {
         self.publish_face_surgery(plan)
     }
     fn set_warp_field(&self, w: u32, h: u32, xy: &[f32]) -> Result<()> {
-        self.publish_warp(w, h, xy)
+        self.publish_warp(pm_render_contract::geometry::WarpFieldView {
+            size: [w, h], xy, sampling: Default::default(),
+        })
+    }
+    fn set_dense_warp(&self, field: pm_render_contract::geometry::WarpFieldView<'_>) -> Result<()> {
+        self.publish_warp(field)
     }
     fn set_optical_lut(
         &self,

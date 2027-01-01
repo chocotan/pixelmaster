@@ -2,8 +2,11 @@
 // LightCraft b70ae174 ToneMap::hdr/display_hdr (MIT), ArtCraft Team et al., 2026.
 struct NativeHdrParams { mode: vec4<f32>, rendition_a: vec4<f32>, rendition_b: vec4<f32> }
 fn native_wb_dot(v: vec3<f32>, w: vec3<f32>) -> f32 {
-    let products=fma(v,w,vec3(0.0));
-    return fma(1.0,fma(1.0,products.x,products.y),products.z);
+    // Canonicalize signed zero before adding. This also preserves the
+    // individually rounded products for cancellation-sensitive inputs.
+    let product = v * w;
+    let products = select(product, vec3(0.0), product == vec3(0.0));
+    return (products.x + products.y) + products.z;
 }
 fn native_from_cat(cone: vec3<f32>) -> vec3<f32> {
     // Original Float AOT folds inverse CAT × RGB coefficients before its nine-term reduction.
@@ -23,7 +26,7 @@ fn native_from_cat(cone: vec3<f32>) -> vec3<f32> {
 }
 fn hdr_enabled(h: NativeHdrParams) -> bool { return h.mode.x>0.5 && h.mode.z>0.5; }
 fn hdr_display(detailed: vec3<f32>, display: vec3<f32>, raw: bool, whites: f32, h: NativeHdrParams) -> vec4<f32> {
-    let peak=select(1.0,pow(2.0,clamp(h.mode.y,0.0,5.0)),hdr_enabled(h));
+    let peak=select(1.0,h.mode.w,hdr_enabled(h));
     var scale=1.0; var normalized=display;
     if hdr_enabled(h) && peak>1.0 {
         let luma=detailed.r*0.2126+detailed.g*0.7152+detailed.b*0.0722;

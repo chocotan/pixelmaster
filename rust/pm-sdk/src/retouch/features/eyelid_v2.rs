@@ -26,6 +26,57 @@ const BROW_R: [usize; 9] = [9, 10, 11, 12, 13, 14, 15, 16, 17];
 
 type Points194 = [[f32; 2]; 194];
 
+/// Both networks expect an upright eye, with the original corner ordering.
+/// Undo only the discrete crop orientation. Straightening, lens correction
+/// and shape edits remain part of the image and the projected landmarks.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct EyeOrientation {
+    transpose: bool,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+impl EyeOrientation {
+    fn new(crop: pm_engine::crop::CropSettings) -> Self {
+        Self {
+            transpose: crop.quarter_turns % 2 == 1,
+            flip_x: crop.flip_h ^ matches!(crop.quarter_turns, 1 | 2),
+            flip_y: crop.flip_v ^ matches!(crop.quarter_turns, 2 | 3),
+        }
+    }
+
+    fn axes<T>(self, x: T, y: T) -> (T, T) {
+        if self.transpose { (y, x) } else { (x, y) }
+    }
+
+    fn upright(self, (w, h): (u32, u32), (u, v): (f32, f32)) -> [f32; 2] {
+        let x = if self.flip_x { 1.0 - u } else { u };
+        let y = if self.flip_y { 1.0 - v } else { v };
+        let (x, y) = self.axes(x * w as f32, y * h as f32);
+        [x - 0.5, y - 0.5]
+    }
+
+    fn output_pixel(self, (w, h): (usize, usize), x: usize, y: usize) -> (usize, usize) {
+        let (x, y) = self.axes(x, y);
+        let x = if self.flip_x { w - 1 - x } else { x };
+        let y = if self.flip_y { h - 1 - y } else { y };
+        (x, y)
+    }
+
+    fn output_rect(self, full: (u32, u32), [l, t, r, b]: [usize; 4]) -> [u32; 4] {
+        let size = (full.0 as usize, full.1 as usize);
+        let (x0, y0) = self.output_pixel(size, l, t);
+        let (x1, y1) = self.output_pixel(size, r - 1, b - 1);
+        [x0.min(x1) as u32, y0.min(y1) as u32, x0.max(x1) as u32 + 1, y0.max(y1) as u32 + 1]
+    }
+
+    fn output_offset(self, w: usize, h: usize, x: usize, y: usize) -> usize {
+        let (ow, oh) = self.axes(w, h);
+        let (ox, oy) = self.output_pixel((ow, oh), x, y);
+        (oy * ow + ox) * 3
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::retouch) enum EyelidStyle {
     Flat = 0,
@@ -207,39 +258,8 @@ fn cubic_weights(t: f32) -> [f32; 4] {
 }
 
 #[inline]
-fn sample_bicubic_u8_clamp(
-    src: &[u8],
-    sw: usize,
-    sh: usize,
-    u: f32,
-    v: f32,
-) -> [f32; 3] {
-    let ix = u.floor() as isize;
-    let iy = v.floor() as isize;
-    let wx = cubic_weights(u - ix as f32);
-    let wy = cubic_weights(v - iy as f32);
-    let max_x = sw as isize - 1;
-    let max_y = sh as isize - 1;
-    let mut acc = [0.0_f32; 3];
-    for ky in 0..4 {
-        let py = (iy + ky as isize - 1).clamp(0, max_y) as usize;
-        let wy_k = wy[ky];
-        let row = py * sw;
-        for kx in 0..4 {
-            let px = (ix + kx as isize - 1).clamp(0, max_x) as usize;
-            let w = wy_k * wx[kx];
-            let base = (row + px) * 3;
-            acc[0] += f32::from(src[base]) * w;
-            acc[1] += f32::from(src[base + 1]) * w;
-            acc[2] += f32::from(src[base + 2]) * w;
-        }
-    }
-    acc
-}
-
-#[inline]
-fn sample_bicubic_f32_border(
-    src: &[f32],
+fn sample_bicubic_border<T: Copy + Into<f32>>(
+    src: &[T],
     sw: usize,
     sh: usize,
     u: f32,
@@ -275,9 +295,9 @@ fn sample_bicubic_f32_border(
             };
             let w = wy_k * wx[kx];
             let base = (row + px) * 3;
-            acc[0] += src[base] * w;
-            acc[1] += src[base + 1] * w;
-            acc[2] += src[base + 2] * w;
+            acc[0] += src[base].into() * w;
+            acc[1] += src[base + 1].into() * w;
+            acc[2] += src[base + 2].into() * w;
         }
     }
     acc
@@ -292,7 +312,7 @@ fn resize_bicubic_u8_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize)
         let row = y * dw * 3;
         for x in 0..dw {
             let u = (x as f32 + 0.5) * sx - 0.5;
-            let c = sample_bicubic_u8_clamp(src, sw, sh, u, v);
+            let c = sample_bicubic_border(src, sw, sh, u, v, true);
             let k = row + x * 3;
             dst[k] = sat8_round_even(c[0]);
             dst[k + 1] = sat8_round_even(c[1]);
@@ -311,7 +331,7 @@ fn resize_bicubic_f32_rgb(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usiz
         let row = y * dw * 3;
         for x in 0..dw {
             let u = (x as f32 + 0.5) * sx - 0.5;
-            let c = sample_bicubic_f32_border(src, sw, sh, u, v, true);
+            let c = sample_bicubic_border(src, sw, sh, u, v, true);
             let k = row + x * 3;
             dst[k] = c[0];
             dst[k + 1] = c[1];
@@ -326,23 +346,23 @@ fn warp_affine_bicubic_u8_rgb(
     sw: usize,
     sh: usize,
     inv: Affine2x3,
-    dw: usize,
-    dh: usize,
+    [left, top, dw, dh]: [usize; 4],
 ) -> Vec<u8> {
     let mut dst = vec![0u8; dw * dh * 3];
+    // OpenCV affine tables round each part of the map at 1/1024 px
+    // before quantizing to the 1/32 px interpolation grid.
+    let fixed = |v: f64| (1024.0 * v).round_ties_even() as i64;
     let m = inv.m;
     for y in 0..dh {
-        let yf = y as f64;
+        let yf = (top + y) as f64;
+        let ox = fixed(m[0][1] * yf + m[0][2]) + 16;
+        let oy = fixed(m[1][1] * yf + m[1][2]) + 16;
         let row = y * dw * 3;
         for x in 0..dw {
-            let xf = x as f64;
-            let u = (m[0][0] * xf + m[0][1] * yf + m[0][2]) as f32;
-            let v = (m[1][0] * xf + m[1][1] * yf + m[1][2]) as f32;
-            let c = if u < -1.0 || v < -1.0 || u > sw as f32 || v > sh as f32 {
-                [0.0, 0.0, 0.0]
-            } else {
-                sample_bicubic_u8_clamp(src, sw, sh, u, v)
-            };
+            let xf = (left + x) as f64;
+            let u = ((ox + fixed(m[0][0] * xf)) >> 5) as f32 / 32.0;
+            let v = ((oy + fixed(m[1][0] * xf)) >> 5) as f32 / 32.0;
+            let c = sample_bicubic_border(src, sw, sh, u, v, false);
             let k = row + x * 3;
             dst[k] = sat8_round_even(c[0]);
             dst[k + 1] = sat8_round_even(c[1]);
@@ -386,6 +406,37 @@ fn polygon_area(pts: &[[f32; 2]], ids: &[usize]) -> f64 {
         sum += f64::from(a[0]) * f64::from(b[1]) - f64::from(b[0]) * f64::from(a[1]);
     }
     0.5 * sum.abs()
+}
+
+/// Landmark visibility describes the contour, including the lash line when an
+/// eye is closed. Require actual sclera/iris coverage in each remover crop.
+fn visible_eye(
+    ctx: &Context,
+    slot: usize,
+    full: (u32, u32),
+    [l, t, r, b]: [u32; 4],
+    area: f64,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let sx = f64::from(ctx.canvas.0) / f64::from(full.0);
+    let sy = f64::from(ctx.canvas.1) / f64::from(full.1);
+    let mut visible = 0usize;
+    for y in t..b {
+        if y & 63 == 0 {
+            cancel.check()?;
+        }
+        let cy = (y as f64 + 0.5) * sy - 0.5;
+        for x in l..r {
+            let cx = (x as f64 + 0.5) * sx - 0.5;
+            let probability = ctx.mask(cx, cy, slot, Sem::Eyes.as_usize());
+            visible += usize::from(sat8_round_even(probability * 255.0) > 100);
+        }
+    }
+    let coverage = visible as f64 / area;
+    pm_ai::portrait_trace::event("eyelid_visibility", || {
+        serde_json::json!({"slot":slot, "rect":[l,t,r,b], "visible":visible, "area":area, "coverage":coverage})
+    });
+    Ok(coverage >= 0.6)
 }
 
 #[inline]
@@ -453,8 +504,9 @@ fn style_base_lift(style: EyelidStyle, u_ml: f64) -> f64 {
     let arch = (std::f64::consts::PI * u).sin();
     match style {
         EyelidStyle::Open => 0.010 + 0.145 * u.powf(0.65) + 0.032 * arch,
-        EyelidStyle::Flat => 0.098 + 0.052 * u.powf(0.70) + 0.024 * arch,
-        EyelidStyle::Parallel => 0.132 + 0.018 * u + 0.018 * arch,
+        // Flat and Parallel share the same template. The medial taper and
+        // lateral shortening for Flat are already applied by normalize_style.
+        EyelidStyle::Flat | EyelidStyle::Parallel => 0.132 + 0.018 * u + 0.018 * arch,
         EyelidStyle::Eu => 0.150 + 0.022 * u + 0.045 * arch,
         EyelidStyle::Moon => 0.035 + 0.135 * arch.max(0.0).powf(1.10),
         EyelidStyle::Single => 0.0,
@@ -673,15 +725,15 @@ fn compute_crease_curve_256(
         }
     }
 
-    let px_per_unit = span / 150.0;
+    // Width is a vertical shift in the already normalized 256 eye tile.
     for i in 0..pts_x.len() {
         let x = pts_x[i];
         if style == EyelidStyle::Open {
             let u = (x - x_min) / span;
             let u_ml = (if is_left { 1.0 - u } else { u }).clamp(0.0, 1.0);
-            pts_y[i] -= u_ml.sqrt() * (w * px_per_unit);
+            pts_y[i] -= u_ml.sqrt() * w;
         } else {
-            pts_y[i] -= w * px_per_unit;
+            pts_y[i] -= w;
         }
         let brow_y = interp_1d(x, &br_x, &br_y);
         let lid_y = polyval(&lid_poly, ((x - x_min) / span).clamp(0.0, 1.0));
@@ -690,6 +742,7 @@ fn compute_crease_curve_256(
         pts_y[i] = pts_y[i].clamp(y_ceil, y_floor);
     }
 
+    let px_per_unit = span / 150.0;
     let ext_lat = (l + l_lat) * px_per_unit;
     let ext_med = if style == EyelidStyle::Open {
         0.0
@@ -1016,6 +1069,7 @@ fn build_common_eye_mask(
     slot: Option<usize>,
     face_rect: [u32; 4],
     full: (u32, u32),
+    orientation: EyeOrientation,
     pts: &[[f32; 2]],
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
@@ -1032,9 +1086,12 @@ fn build_common_eye_mask(
                 if y & 63 == 0 {
                     cancel.check()?;
                 }
-                let cy = (t as f64 + y as f64 + 0.5) * scale_y - 0.5;
                 for (x, out) in row.iter_mut().enumerate() {
-                    let cx = (l as f64 + x as f64 + 0.5) * scale_x - 0.5;
+                    let (ox, oy) = orientation.output_pixel(
+                        (full.0 as usize, full.1 as usize), l as usize + x, t as usize + y,
+                    );
+                    let cx = (ox as f64 + 0.5) * scale_x - 0.5;
+                    let cy = (oy as f64 + 0.5) * scale_y - 0.5;
                     let point = ctx.semantic_point(cx, cy);
                     let skin = point.mask(slot, Sem::FaceSkin.as_usize());
                     let mut excl = 0.0_f32;
@@ -1103,6 +1160,7 @@ struct EyeCache {
 }
 
 struct FaceCache {
+    /// Output coordinates. The RGB, masks and eye workspaces stay upright until delta projection.
     rect: [u32; 4],
     role_scale: f32,
     src: Vec<u8>,
@@ -1116,6 +1174,7 @@ pub(in crate::retouch) struct EyelidV2 {
     cpu_only: bool,
     faces: Vec<FaceCache>,
     full: (u32, u32),
+    orientation: EyeOrientation,
     applied: Option<AppliedKey>,
 }
 
@@ -1170,6 +1229,7 @@ impl EyelidV2 {
         dir: &Path,
         ctx: &Context,
         full: (u32, u32),
+        crop: pm_engine::crop::CropSettings,
         degree: f32,
         sub: SparseSubParams,
         mut fetch: F,
@@ -1180,8 +1240,8 @@ impl EyelidV2 {
         F: FnMut([u32; 4]) -> Result<Vec<u8>>,
     {
         let tpl = load_template_1024(dir)?;
-        let fw = full.0 as usize;
-        let fh = full.1 as usize;
+        let orientation = EyeOrientation::new(crop);
+        let (fw, fh) = orientation.axes(full.0 as usize, full.1 as usize);
         let sx = full.0 as f32 / ctx.analysis.source_width.max(1) as f32;
         let sy = full.1 as f32 / ctx.analysis.source_height.max(1) as f32;
         let cpu_only = eyelid_v2::target_is_cpu(target);
@@ -1199,9 +1259,18 @@ impl EyelidV2 {
             let Some(lm194) = face.landmarks_194.as_deref().filter(|p| p.len() >= 142) else {
                 continue;
             };
-            let pts: Vec<[f32; 2]> = lm194.iter().map(|p| [p[0] * sx, p[1] * sy]).collect();
-            if !pts[..142].iter().flatten().all(|v| v.is_finite()) {
+            if !lm194.iter().flatten().all(|v| v.is_finite()) {
                 continue;
+            }
+            let mut pts = Vec::with_capacity(lm194.len());
+            for &[x, y] in lm194 {
+                let p = if ctx.geometry.is_identity() {
+                    [x * sx, y * sy]
+                } else {
+                    let uv = ctx.geometry.source_to_output_norm(x + 0.5, y + 0.5)?;
+                    orientation.upright(full, uv)
+                };
+                pts.push(p);
             }
             let yaw_deg = face.pose_euler.map_or(0.0_f32, |e| e[1]);
             if yaw_deg.abs() > 55.0 {
@@ -1226,11 +1295,15 @@ impl EyelidV2 {
             struct PendingEye {
                 is_left: bool,
                 rem_rect: [usize; 4],
+                aligned_rect: [usize; 4],
                 inv_rect: [usize; 4],
                 m_mat: Affine2x3,
                 upper_pts_256: [[f32; 2]; 5],
                 lower_brow_256: [[f32; 2]; 5],
             }
+            let slot = ctx.slot_faces[..ctx.slot_count()]
+                .iter()
+                .position(|&idx| idx == fi as i32);
             let mut pending = Vec::new();
             for is_left in [true, false] {
                 let ids = if is_left { &EYE_IDS_L[..] } else { &EYE_IDS_R[..] };
@@ -1267,8 +1340,16 @@ impl EyelidV2 {
                         continue;
                     }
                 }
-                if polygon_area(&pts, contour) <= 10.0 {
+                let area = polygon_area(&pts, contour);
+                if area <= 10.0 {
                     continue;
+                }
+                if let Some(slot) = slot {
+                    let [x, y, w, h] = r_rect;
+                    let rect = orientation.output_rect(full, [x, y, x + w, y + h]);
+                    if !visible_eye(ctx, slot, full, rect, area, cancel)? {
+                        continue;
+                    }
                 }
                 let [ax, ay, aw, ah] = eye_rect(&q_pts, ids, 1024, 1024, 25.0);
                 let aw_s = aw.max(1) as f64;
@@ -1306,6 +1387,7 @@ impl EyelidV2 {
                 pending.push(PendingEye {
                     is_left,
                     rem_rect: r_rect,
+                    aligned_rect: [ax, ay, aw, ah],
                     inv_rect: [x0, y0, x1 - x0, y1 - y0],
                     m_mat,
                     upper_pts_256,
@@ -1316,7 +1398,10 @@ impl EyelidV2 {
                 continue;
             }
 
-            // Compute minimal face-level eye-band union ROI (with 4px bicubic margin).
+            // Include the footprints of both bicubic lookups in the source ROI.
+            let mut face_to_local = f_mat.inverse()?;
+            let [a, b, _] = face_to_local.m[0];
+            let pad = (2.0 + 2.0 * (a.abs() + b.abs())).ceil() as usize;
             let (mut ul, mut ut, mut ur, mut ub) = (fw, fh, 0usize, 0usize);
             for pe in &pending {
                 for r in [pe.rem_rect, pe.inv_rect] {
@@ -1326,25 +1411,33 @@ impl EyelidV2 {
                     ub = ub.max(r[1] + r[3]);
                 }
             }
-            ul = ul.saturating_sub(4);
-            ut = ut.saturating_sub(4);
-            ur = (ur + 4).min(fw);
-            ub = (ub + 4).min(fh);
+            ul = ul.saturating_sub(pad);
+            ut = ut.saturating_sub(pad);
+            ur = (ur + pad).min(fw);
+            ub = (ub + pad).min(fh);
             if ur <= ul || ub <= ut {
                 continue;
             }
             let face_rect = [ul as u32, ut as u32, ur as u32, ub as u32];
             let face_w = ur - ul;
             let face_h = ub - ut;
-            let src = fetch(face_rect)?;
-            ensure!(src.len() == face_w * face_h * 3, "eyelid_v2 ROI RGB size mismatch");
+            let output_rect = orientation.output_rect(full, [ul, ut, ur, ub]);
+            let rgb = fetch(output_rect)?;
+            ensure!(rgb.len() == face_w * face_h * 3, "eyelid_v2 ROI RGB size mismatch");
+            let src = if orientation == EyeOrientation::default() {
+                rgb
+            } else {
+                let mut pixels = Vec::with_capacity(rgb.len());
+                for y in 0..face_h {
+                    for x in 0..face_w {
+                        let p = orientation.output_offset(face_w, face_h, x, y);
+                        pixels.extend_from_slice(&rgb[p..p + 3]);
+                    }
+                }
+                pixels
+            };
 
-            let slot = ctx
-                .analysis
-                .slot_faces()
-                .iter()
-                .position(|&idx| idx >= 0 && idx as usize == fi);
-            let mcommon = build_common_eye_mask(ctx, slot, face_rect, full, &pts, cancel)?;
+            let mcommon = build_common_eye_mask(ctx, slot, face_rect, full, orientation, &pts, cancel)?;
 
             // Stage 1: run Remover once per valid eye and build clean local canvas.
             let mut clean = src.clone();
@@ -1406,23 +1499,32 @@ impl EyelidV2 {
                 dr_list.push(dr);
             }
 
-            // Extract 256x256 canonical clean eye tiles from `clean`.
+            // Keep the intermediate 1024 face raster quantization. Only materialize
+            // the part touched by each 256 eye tile, including the cubic halo.
+            face_to_local.m[0][2] -= ul as f64;
+            face_to_local.m[1][2] -= ut as f64;
             let shift_local_to_full = Affine2x3 {
                 m: [[1.0, 0.0, ul as f64], [0.0, 1.0, ut as f64]],
             };
             let mut eyes = Vec::with_capacity(pending.len());
             for (pe, dr) in pending.into_iter().zip(dr_list.into_iter()) {
                 let local_to_eye = Affine2x3::compose(pe.m_mat, shift_local_to_full);
-                let Ok(eye_to_local) = local_to_eye.inverse() else {
-                    continue;
+                let [ax, ay, aw, ah] = pe.aligned_rect;
+                let l = ax.saturating_sub(1);
+                let t = ay.saturating_sub(1);
+                let w = (ax + aw + 2).min(1024) - l;
+                let h = (ay + ah + 2).min(1024) - t;
+                let aligned = warp_affine_bicubic_u8_rgb(
+                    &clean, face_w, face_h, face_to_local, [l, t, w, h],
+                );
+                let eye_to_patch = Affine2x3 {
+                    m: [
+                        [aw as f64 / GENERATOR_SIZE as f64, 0.0, (ax - l) as f64],
+                        [0.0, ah as f64 / GENERATOR_SIZE as f64, (ay - t) as f64],
+                    ],
                 };
                 let tile_clean_u8 = warp_affine_bicubic_u8_rgb(
-                    &clean,
-                    face_w,
-                    face_h,
-                    eye_to_local,
-                    GENERATOR_SIZE,
-                    GENERATOR_SIZE,
+                    &aligned, w, h, eye_to_patch, [0, 0, GENERATOR_SIZE, GENERATOR_SIZE],
                 );
                 let mut tile_clean_nchw = vec![0.0_f32; 3 * GENERATOR_PIXELS];
                 for i in 0..GENERATOR_PIXELS {
@@ -1456,7 +1558,7 @@ impl EyelidV2 {
             }
             if !eyes.is_empty() {
                 faces.push(FaceCache {
-                    rect: face_rect,
+                    rect: output_rect,
                     role_scale,
                     src,
                     mcommon,
@@ -1471,6 +1573,7 @@ impl EyelidV2 {
             cpu_only,
             faces,
             full,
+            orientation,
             applied: None,
         };
         // Execute initial Stage 2 directly under the active `StandaloneTarget` retry loop so any
@@ -1506,8 +1609,9 @@ impl EyelidV2 {
 
         for f in &mut self.faces {
             cancel.check()?;
-            let fw = (f.rect[2] - f.rect[0]) as usize;
-            let fh = (f.rect[3] - f.rect[1]) as usize;
+            let (fw, fh) = self.orientation.axes(
+                (f.rect[2] - f.rect[0]) as usize, (f.rect[3] - f.rect[1]) as usize,
+            );
             f.delta.clear();
             f.delta.resize(f.src.len(), 0);
             let effective_degree = key.degree * f.role_scale;
@@ -1613,12 +1717,12 @@ impl EyelidV2 {
                         {
                             continue;
                         }
-                        let dz = sample_bicubic_f32_border(
+                        let dz = sample_bicubic_border(
                             &z_tile,
                             GENERATOR_SIZE,
                             GENERATOR_SIZE,
-                            u,
-                            v,
+                            (u * 32.0).round_ties_even() / 32.0,
+                            (v * 32.0).round_ties_even() / 32.0,
                             false,
                         );
                         let wk = p * 3;
@@ -1631,9 +1735,14 @@ impl EyelidV2 {
                 }
             }
 
-            let _ = fh;
-            for i in 0..f.src.len() {
-                f.delta[i] = i16::from(work[i]) - i16::from(f.src[i]);
+            for y in 0..fh {
+                for x in 0..fw {
+                    let i = (y * fw + x) * 3;
+                    let j = self.orientation.output_offset(fw, fh, x, y);
+                    for c in 0..3 {
+                        f.delta[j + c] = i16::from(work[i + c]) - i16::from(f.src[i + c]);
+                    }
+                }
             }
         }
         self.applied = Some(key);

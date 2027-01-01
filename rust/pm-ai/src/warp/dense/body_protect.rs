@@ -19,6 +19,10 @@ use crate::pose::PoseInstance;
 const KEYPOINT_CONFIDENCE: f32 = 0.3;
 const DILATE_KERNEL_1024: f32 = 19.0;
 const BLUR_SIGMA_1024: f32 = 4.0;
+/// Both AI stages process the same silhouette. Keep the transition local to the
+/// canonical sampling lattice so a nearby line does not travel with the torso.
+pub(super) const SILHOUETTE_RADIUS: usize = 2;
+const SILHOUETTE_SIGMA: f32 = 1.3;
 
 /// Head placement of one pose in source pixels.
 struct HeadFrame {
@@ -93,13 +97,26 @@ fn wrist_circles(pose: &PoseInstance, long_edge: f32) -> Vec<(f32, f32, f32)> {
         .collect()
 }
 
+/// Keep the anatomical lock separate so that expanding silhouettes can pull
+/// foreground into a transition pixel without unlocking a face or a hand.
+pub(super) struct BodyProtection {
+    pub(super) head_hand: Vec<f32>,
+    pub(super) with_background: Option<Vec<f32>>,
+}
+
+impl BodyProtection {
+    pub(super) fn guard(&self) -> &[f32] {
+        self.with_background.as_deref().unwrap_or(&self.head_hand)
+    }
+}
+
 /// Soft protection mask on the `lw x lh` lattice (`1` = protected). `None` without any pose.
 pub(super) fn build_protection(
     analysis: &PhotoAnalysis,
     lw: usize,
     lh: usize,
     bg_protect: bool,
-) -> Option<Vec<f32>> {
+) -> Option<BodyProtection> {
     let poses = &analysis.context.poses;
     if poses.is_empty() {
         return None;
@@ -188,6 +205,7 @@ pub(super) fn build_protection(
     let mut soft: Vec<f32> = dilated.iter().map(|&on| f32::from(u8::from(on))).collect();
     gaussian_blur(&mut soft, lw, lh, 1, BLUR_SIGMA_1024 * scale);
     soft.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+    let mut with_background = None;
     if bg_protect {
         if let Some(bank) = bank {
             let pw = analysis.proxy_width as usize;
@@ -213,20 +231,19 @@ pub(super) fn build_protection(
                     }
                 }
                 if any_fg {
-                    let r_halo = (0.011 * lw.min(lh) as f32).clamp(4.0, 10.0).round() as usize;
-                    let fg_dilated = dilate_disk(&fg_union, lw, lh, r_halo);
+                    let fg_dilated = dilate_disk(&fg_union, lw, lh, SILHOUETTE_RADIUS);
                     let mut fg_soft: Vec<f32> =
                         fg_dilated.iter().map(|&on| f32::from(u8::from(on))).collect();
-                    gaussian_blur(&mut fg_soft, lw, lh, 1, (0.50 * r_halo as f32).max(2.0));
-                    for (dst, fg_v) in soft.iter_mut().zip(fg_soft.iter()) {
-                        let bg_mask = (1.0 - fg_v.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                        *dst = dst.max(bg_mask);
+                    gaussian_blur(&mut fg_soft, lw, lh, 1, SILHOUETTE_SIGMA);
+                    for (fg, &lock) in fg_soft.iter_mut().zip(&soft) {
+                        *fg = lock.max(1.0 - fg.clamp(0.0, 1.0));
                     }
+                    with_background = Some(fg_soft);
                 }
             }
         }
     }
-    Some(soft)
+    Some(BodyProtection { head_hand: soft, with_background })
 }
 
 /// Binary dilation with a disk of `radius` cells (a `MORPH_ELLIPSE` with equal axes).

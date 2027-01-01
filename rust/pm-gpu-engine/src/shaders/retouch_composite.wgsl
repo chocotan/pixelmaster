@@ -36,6 +36,8 @@ const MODE_QHQ_PROTECT: u32 = 7u;
 const MODE_CLOTHES_TOP_BOTTOM: u32 = 8u;
 const MODE_LERP_ENDPOINT: u32 = 9u;
 const MODE_MASK_SUPPORT_ONLY: u32 = 10u;
+// The snapshot command (11) is a texture copy on the command encoder.
+const MODE_MAKEUP_RESTORE: u32 = 12u;
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var delta_tex: texture_2d<f32>;
@@ -193,12 +195,13 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
             let a_val = clamp(p.weights0.z, 0., 1.);
             let f_val = clamp(p.weights0.w, 0., 1.);
             let t_val = clamp(p.weights1.x, 0., 1.);
-            let base_u = max(mm.y, mm.z);
-            let rem = max(mm.x - base_u, 0.);
-            let raw_p = clamp(max(mm.y * a_val, mm.z * f_val) + rem * (a_val * f_val), 0., 1.);
-            let db_t = clamp((raw_p - 0.12) / 0.14, 0., 1.);
+            // Match stages::blemish_coverage. Filter the total and spot
+            // confidences once, before weighting their disjoint components.
+            let raw = vec2f(max(mm.x, max(mm.y, mm.z)), mm.z);
+            let db_t = clamp((raw - vec2f(0.12)) / 0.14, vec2f(0.), vec2f(1.));
+            let masks = raw * (db_t * db_t * (vec2f(3.) - 2. * db_t));
             let mask_gate = smoothstep(0.04, 0.45, mask_val);
-            let eff_p = raw_p * (db_t * db_t * (3. - 2. * db_t)) * mask_gate;
+            let eff_p = ((masks.x - masks.y) * a_val + masks.y * f_val) * mask_gate;
             let alpha = clamp(deg * eff_p, 0., 1.) * feather;
             if alpha > 1e-4 {
                 var hf = vec3f(0.);
@@ -295,6 +298,18 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
             if ratio > 1e-4 {
                 out_canon = clamp(canon + (delta_raw * feather) * ratio, vec3f(0.), vec3f(1.));
             }
+        }
+    } else if mode == MODE_MAKEUP_RESTORE {
+        // Exact RGB byte-domain mix. Keep an unmodified floating-point channel
+        // intact for subsequent corrections when the group did not edit it.
+        let code = floor(255. * clamp(mask_val, 0., 1.) + 0.5);
+        // Fully opaque makeup must restore negative changes exactly as well.
+        let m = select(code, 256., code >= 255.);
+        let post = floor(255. * clamp(canon, vec3f(0.), vec3f(1.)) + 0.5);
+        let pre = floor(255. * clamp(delta_raw, vec3f(0.), vec3f(1.)) + 0.5);
+        if m > 0. {
+            let restored = floor(((256. - m) * post + m * pre) / 256.) / 255.;
+            out_canon = select(restored, canon, post == pre);
         }
     } else if mode == MODE_LERP_ENDPOINT {
         let alpha = clamp(deg * base_alpha, 0., 1.);

@@ -1,7 +1,7 @@
 //! Source-owned S6 geometry. Only the native 142 + 52 output has measured iris rings.
 
 use pm_ai::{analyzer::PhotoAnalysis, anatomy::lm194};
-use pm_render_contract::eye_material::{EyeMesh49, EyelightBank};
+use pm_render_contract::eye_material::{EyeMesh49, EyelightBank, LipGeometry};
 
 type Point = [f32; 2];
 
@@ -12,9 +12,10 @@ pub(crate) fn build_eyelight_bank(analysis: &PhotoAnalysis) -> Option<EyelightBa
         eprintln!("[pm-sdk] eyelight: invalid analysis dimensions");
         return None;
     }
-    // Invert analyzer::ProxyTransform: the first and last pixel centers coincide.
-    let sx = (extent[0] - 1) as f32 / (source[0] - 1) as f32;
-    let sy = (extent[1] - 1) as f32 / (source[1] - 1) as f32;
+    // S1 writes (source pixel index + 0.5) / source extent. S6 multiplies
+    // that UV by the proxy extent, so its positions measure from pixel edges.
+    let sx = extent[0] as f32 / source[0] as f32;
+    let sy = extent[1] as f32 / source[1] as f32;
     let mut slots = analysis.slot_faces();
     if analysis.local_tone_bank.is_none() && slots.iter().all(|&i| i < 0) {
         // Match PhotoAnalysis::assign_face_slots for face-only analyses.
@@ -28,6 +29,7 @@ pub(crate) fn build_eyelight_bank(analysis: &PhotoAnalysis) -> Option<EyelightBa
     }
     let uv = standard_uv();
     let mut eyes = Vec::new();
+    let mut lips = Vec::new();
     for (slot, &id) in slots.iter().enumerate() {
         let Some(face) = analysis.context.faces.get(id as usize) else {
             continue;
@@ -40,9 +42,16 @@ pub(crate) fn build_eyelight_bank(analysis: &PhotoAnalysis) -> Option<EyelightBa
             eprintln!("[pm-sdk] eyelight face {id}: missing or invalid native 194 landmarks");
             continue;
         };
+        if let Some(mesh) = super::build_lip_mesh(face, source, extent) {
+            lips.push(LipGeometry {
+                face: id as u32,
+                slot: slot as u32,
+                mesh,
+            });
+        }
         // A 106-point synthesis fills each entire ring with the pupil point.
         let p: [Point; lm194::TOTAL] =
-            std::array::from_fn(|i| [native[i][0] * sx, native[i][1] * sy]);
+            std::array::from_fn(|i| [(native[i][0] + 0.5) * sx, (native[i][1] + 0.5) * sy]);
         for side in 0..2 {
             match build_eye(&p, id as u32, slot as u32, side, &uv, extent) {
                 Ok(Some(eye)) => eyes.push(eye),
@@ -51,10 +60,10 @@ pub(crate) fn build_eyelight_bank(analysis: &PhotoAnalysis) -> Option<EyelightBa
             }
         }
     }
-    if eyes.is_empty() {
+    if eyes.is_empty() && lips.is_empty() {
         return None;
     }
-    EyelightBank::new(extent, eyes)
+    EyelightBank::with_lips(extent, eyes, lips)
         .map_err(|err| eprintln!("[pm-sdk] eyelight: {err}"))
         .ok()
 }
@@ -97,18 +106,18 @@ fn build_eye(
         return Err("degenerate or synthetic native iris ring".into());
     }
 
-    let upper = lid_arc([0, 1, 2, 3, 4].map(|i| p[k + i]));
-    let lower = lid_arc([4, 5, 6, 7, 0].map(|i| p[k + i]));
+    let upper = [0, 1, 2, 3, 4].map(|i| p[k + i]);
+    let lower = [4, 5, 6, 7, 0].map(|i| p[k + i]);
     let q = distance(p[k + 2], p[k + 6]) / (width + 0.0001);
     if q <= 0.6 {
         let mid = std::array::from_fn(|d| (p[brow][d] + p[brow + 1][d]) * 0.5);
-        if closed(&upper, &lower, side, mid) {
+        if closed(&blink_arc(upper), &blink_arc(lower), side, mid) {
             return Ok(None);
         }
     }
     let mut lid = [[0.0; 2]; 24];
-    lid[..12].copy_from_slice(&upper[..12]);
-    lid[12..].copy_from_slice(&lower[..12]);
+    lid[..12].copy_from_slice(&lid_arc(upper)?);
+    lid[12..].copy_from_slice(&lid_arc(lower)?);
     let outer = ring.map(|v| std::array::from_fn(|d| center[d] + 1.55_f32 * (v[d] - center[d])));
     let mesh = EyeMesh49 {
         face,
@@ -136,8 +145,8 @@ fn cross(a: Point, b: Point) -> f32 {
     a[0] * b[1] - a[1] * b[0]
 }
 
-// Cubic Hermite arc with half-difference tangents, three intervals per segment.
-fn lid_arc(p: [Point; 5]) -> [Point; 13] {
+// Blink detection uses cubic Hermite tangents and three intervals per segment.
+fn blink_arc(p: [Point; 5]) -> [Point; 13] {
     std::array::from_fn(|i| {
         let j = i / 3;
         if i % 3 == 0 {
@@ -154,12 +163,35 @@ fn lid_arc(p: [Point; 5]) -> [Point; 13] {
     })
 }
 
+// For masking, sample each whole arc at equal chord-length intervals. The
+// thirteenth point starts the opposite arc, so each corner occurs only once.
+fn lid_arc(p: [Point; 5]) -> Result<[Point; 12], String> {
+    if p.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("degenerate eyelid arc".into());
+    }
+    Ok(natural_spline(p, |j, s| {
+        let t = s[4] * j as f64 / 12.;
+        let i = s[1..4].partition_point(|&knot| knot < t);
+        (i, (t - s[i]) / (s[i + 1] - s[i]))
+    }))
+}
+
 fn closed(upper: &[Point; 13], lower: &[Point; 13], side: u32, brow: Point) -> bool {
     // Both blink arcs run image-left to image-right; the contour itself is cyclic.
     let index = |i: usize| if side == 0 { i } else { 12 - i };
     let start = upper[index(0)];
     let end = upper[index(12)];
-    let sign = if cross(sub(end, start), sub(brow, start)) < 0.0 {
+    let axis = sub(end, start);
+    // LM194 may predict a narrow but non-intersecting opening on a wink. Use
+    // the culling module's roll-normalized EAR at the three original knot
+    // pairs. A blink must suppress only this eye, even after moving the light.
+    let gap = |i: usize| cross(axis, sub(upper[i], lower[12 - i])).abs();
+    let width_squared = axis[0] * axis[0] + axis[1] * axis[1];
+    let ear = (gap(3) + 2. * gap(6) + gap(9)) / (4. * width_squared);
+    if ear < pm_ai::culling::CullingConfig::default().ear_single_eye_threshold {
+        return true;
+    }
+    let sign = if cross(axis, sub(brow, start)) < 0.0 {
         1.0
     } else {
         -1.0
@@ -207,29 +239,41 @@ fn iris(z: Point, inner: [Point; 8], outer: [Point; 8]) -> [Point; 49] {
 /// Chord-length natural cubic through nine knots (repeat the first point).
 /// End curvatures are zero, even though the ring closes geometrically.
 fn spline(ring: [Point; 8]) -> [Point; 24] {
-    let h: [f64; 8] = std::array::from_fn(|i| distance(ring[i], ring[(i + 1) % 8]) as f64);
-    let mut out = [[0.0; 2]; 24];
+    let knots: [Point; 9] = std::array::from_fn(|i| ring[i % 8]);
+    natural_spline(knots, |j, _| (j / 3, (j % 3) as f64 / 3.))
+}
+
+// Both meshes use a natural cubic. Each caller specifies a segment and local
+// fraction for every output vertex, since only the iris retains every knot.
+fn natural_spline<const N: usize, const M: usize>(
+    points: [Point; N],
+    sample: impl Fn(usize, &[f64; N]) -> (usize, f64),
+) -> [Point; M] {
+    let mut s = [0.; N];
+    for i in 1..N {
+        s[i] = s[i - 1] + distance(points[i - 1], points[i]) as f64;
+    }
+    let h = |i: usize| s[i + 1] - s[i];
+    let mut out = [[0.0; 2]; M];
     for axis in 0..2 {
-        let x = |i: usize| ring[i % 8][axis] as f64;
-        let slope = |i: usize| (x(i + 1) - x(i)) / h[i];
-        let mut second = [0.0; 9];
-        let mut upper = [0.0; 9];
+        let x = |i: usize| points[i][axis] as f64;
+        let slope = |i: usize| (x(i + 1) - x(i)) / h(i);
+        let mut second = [0.0; N];
+        let mut upper = [0.0; N];
         // Eliminate the tridiagonal system, then back-substitute.
-        for i in 1..8 {
-            let diag = 2.0 * (h[i - 1] + h[i]) - h[i - 1] * upper[i - 1];
-            upper[i] = h[i] / diag;
-            second[i] = (6.0 * (slope(i) - slope(i - 1)) - h[i - 1] * second[i - 1]) / diag;
+        for i in 1..N - 1 {
+            let diag = 2.0 * (h(i - 1) + h(i)) - h(i - 1) * upper[i - 1];
+            upper[i] = h(i) / diag;
+            second[i] = (6.0 * (slope(i) - slope(i - 1)) - h(i - 1) * second[i - 1]) / diag;
         }
-        for i in (1..8).rev() {
+        for i in (1..N - 1).rev() {
             second[i] -= upper[i] * second[i + 1];
         }
-        for i in 0..8 {
-            for j in 0..3 {
-                let b = j as f64 / 3.0;
-                let a = 1.0 - b;
-                let curve = (a * a * a - a) * second[i] + (b * b * b - b) * second[i + 1];
-                out[3 * i + j][axis] = (a * x(i) + b * x(i + 1) + h[i] * h[i] * curve / 6.0) as f32;
-            }
+        for (j, point) in out.iter_mut().enumerate() {
+            let (i, b) = sample(j, &s);
+            let a = 1.0 - b;
+            let curve = (a * a * a - a) * second[i] + (b * b * b - b) * second[i + 1];
+            point[axis] = (a * x(i) + b * x(i + 1) + h(i) * h(i) * curve / 6.0) as f32;
         }
     }
     out

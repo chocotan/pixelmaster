@@ -468,7 +468,9 @@ fn project_guided_point(
     let denom = (scale + kv * pky + kh * pkx).max(0.20 * scale);
     let ox = (pkx / denom) * aspect;
     let oy = pky / denom;
-    let rad = -straighten_deg.to_radians();
+    // Guide points travel from source to display, the inverse of CropFrame's
+    // output-to-source sampling transform. Positive angles rotate clockwise.
+    let rad = straighten_deg.to_radians();
     let (s, c) = rad.sin_cos();
     [ox * c - oy * s, ox * s + oy * c]
 }

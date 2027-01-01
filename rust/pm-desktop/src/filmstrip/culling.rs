@@ -223,35 +223,6 @@ impl CullingState {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub(super) fn is_burst_hidden(&self, path: &Path) -> bool {
-        if !self.collapse_bursts {
-            return false;
-        }
-        let Some(r) = self.results.get(path) else {
-            return false;
-        };
-        let Some(gid) = r.group_id else {
-            return false;
-        };
-        if r.group_size.unwrap_or(1) < 2 || self.expanded_bursts.contains(&gid) {
-            return false;
-        }
-        r.group_rank != Some(1)
-    }
-
-    pub(super) fn burst_stack_info(&self, path: &Path) -> Option<(u32, u32, bool)> {
-        if !self.collapse_bursts {
-            return None;
-        }
-        let r = self.results.get(path)?;
-        let gid = r.group_id?;
-        let gsize = r.group_size?;
-        if gsize < 2 || r.group_rank != Some(1) {
-            return None;
-        }
-        Some((gid, gsize, self.expanded_bursts.contains(&gid)))
-    }
-
     pub(super) fn hydrate_from_doc(&mut self, doc: &Document) {
         if self.hydrated {
             return;
@@ -727,8 +698,8 @@ impl Filmstrip {
                 "combine",
                 collapse_label,
                 pick(
-                    "折叠每组连拍只显示最佳张，点击卡片连拍徽标可展开",
-                    "Collapse each burst to its best pick; click tile badge to expand",
+                    "每组只显示当前筛选中排名最高的照片，点击连拍徽标展开",
+                    "Show the highest-ranked matching photo in each burst. Click its badge to expand.",
                 ),
                 if self.culling.collapse_bursts {
                     Look::Active
@@ -1008,4 +979,74 @@ pub(super) fn paint_strip_culling_indicator(
     };
     let center = Pos2::new(image.right() - 7., image.top() + 7.);
     ui.painter().circle_filled(center, 3.6, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filmstrip::View;
+    use pm_engine::project::PhotoEntry;
+
+    #[test]
+    fn collapsed_burst_keeps_filtered_matches_and_expands_only_those_frames() {
+        let mut culling = CullingState::default();
+        let photos = ["best.jpg", "blink.jpg", "blur.jpg"].map(|name| PhotoEntry::new(name.into()));
+        for (i, photo) in photos.iter().enumerate() {
+            let saved = SavedCullingMeta {
+                status: if i == 0 { CullingStatus::Pick } else { CullingStatus::Reject },
+                reasons: Vec::new(),
+                overall_score: 90.0,
+                focus_score: if i == 2 { 10.0 } else { 90.0 },
+                is_blurry: i == 2,
+                eyes_closed: i == 1,
+                min_ear: 0.3,
+                face_count: 1,
+                smile_score: 0.0,
+                mouth_open: false,
+                exposure_score: 96.0,
+                used_eye_focus: true,
+                capture_timestamp_ms: None,
+                group_id: Some(7),
+                group_rank: Some(i as u32 + 1),
+                group_size: Some(3),
+                is_group_best: i == 0,
+            };
+            culling.results.insert(photo.path.clone(), saved.into());
+        }
+        let mut view = View::default();
+        let refresh = |view: &mut View, state: &CullingState| {
+            view.visible = (0..photos.len())
+                .filter(|&i| state.matches_photo(&photos[i].path))
+                .collect();
+            view.collapse_matching_bursts(&photos, state);
+        };
+        culling.toggle_collapse_bursts();
+        refresh(&mut view, &culling);
+        assert_eq!(view.visible, [0]);
+        assert_eq!(view.burst_stacks.get(&0), Some(&(7, 3, false)));
+
+        culling.set_filter(AiCullingFilter::Blurry);
+        refresh(&mut view, &culling);
+        assert_eq!(view.visible, [2]);
+        assert!(view.burst_stacks.is_empty());
+
+        culling.set_filter(AiCullingFilter::Rejects);
+        refresh(&mut view, &culling);
+        assert_eq!(view.visible, [1]);
+        assert_eq!(view.burst_stacks.get(&1), Some(&(7, 2, false)));
+        culling.toggle_burst_group_expanded(7);
+        refresh(&mut view, &culling);
+        assert_eq!(view.visible, [1, 2]);
+        assert_eq!(view.burst_stacks.get(&1), Some(&(7, 2, true)));
+
+        culling.toggle_burst_group_expanded(7);
+        culling.set_filter(AiCullingFilter::All);
+        refresh(&mut view, &culling);
+        assert_eq!(view.visible, [0]);
+        assert_eq!(view.burst_stacks.get(&0), Some(&(7, 3, false)));
+        culling.toggle_collapse_bursts();
+        refresh(&mut view, &culling);
+        assert_eq!(view.visible, [0, 1, 2]);
+        assert!(view.burst_stacks.is_empty());
+    }
 }

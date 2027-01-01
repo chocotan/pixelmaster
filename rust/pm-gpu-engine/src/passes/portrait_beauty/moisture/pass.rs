@@ -115,7 +115,7 @@ impl MoisturePass {
         for stage in &plan.stages {
             self.stage(
                 device, encoder, input, output, p, inputs, &plan, buffers, stage, false,
-                super::scale_step(plan.width, plan.height),
+                super::scale_step(plan.width, plan.height), None,
             )?;
         }
         Ok(())
@@ -129,17 +129,26 @@ impl MoisturePass {
     /// apply the same physical smoothing scale as 2048px previews.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_byte_for_canvas(&self, device:&wgpu::Device, encoder:&mut wgpu::CommandEncoder, input:&wgpu::Texture, output:&wgpu::Texture, p:&MoistureParams, inputs:&MoistureInputs<'_>, resources:&MoistureResources<'_>, full_canvas:[u32;2])->Result<()> {
-        let plan=MoisturePlan::new(input.width(),input.height(),p,inputs.beauty.coverage)?;
+        let plan = MoisturePlan::new(input.width(), input.height(), p, inputs.beauty.coverage)?;
+        self.encode_byte_with_guard(device,encoder,input,output,p,inputs,resources,full_canvas,None,&plan)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_byte_with_guard(&self, device:&wgpu::Device, encoder:&mut wgpu::CommandEncoder, input:&wgpu::Texture, output:&wgpu::Texture, p:&MoistureParams, inputs:&MoistureInputs<'_>, resources:&MoistureResources<'_>, full_canvas:[u32;2], guard:Option<&wgpu::Texture>,plan:&MoisturePlan)->Result<()> {
+        ensure!([plan.width,plan.height]==[input.width(),input.height()],"S3 moisture plan/texture extent mismatch");
         if plan.is_identity() {return Ok(());}
         inputs.beauty.validate(input.width(),input.height())?;
         ensure!(input!=output && [input.width(),input.height()]==[output.width(),output.height()],"S3 moisture byte alias/extent mismatch");
         for (t,usage) in [(input,wgpu::TextureUsages::TEXTURE_BINDING),(output,wgpu::TextureUsages::STORAGE_BINDING)] {
             ensure!(t.format()==wgpu::TextureFormat::Rgba8Uint && t.usage().contains(usage) && t.dimension()==wgpu::TextureDimension::D2 && t.depth_or_array_layers()==1 && t.mip_level_count()==1 && t.sample_count()==1 && t.width().max(t.height())<=device.limits().max_texture_dimension_2d,"S3 moisture byte texture contract");
         }
-        resources.validate(&plan)?;
+        resources.validate(plan)?;
         ensure!(plan.slots.iter().all(|s|s.bytes<=u64::from(device.limits().max_storage_buffer_binding_size)),"S3 moisture full-canvas packed buffer exceeds device binding bound");
         let step=super::scale_step(full_canvas[0].max(plan.width), full_canvas[1].max(plan.height));
-        for stage in &plan.stages {self.stage(device,encoder,input,output,p,inputs,&plan,resources,stage,true,step)?;}
+        if let Some(atlas)=guard {
+            let face=inputs.beauty.face_mask.unwrap();
+            ensure!(atlas.width()==face.width() && (atlas.height()==face.height() || atlas.height()==2*face.height()),"S3 moisture guard extent mismatch");
+        }
+        for stage in &plan.stages {self.stage(device,encoder,input,output,p,inputs,plan,resources,stage,true,step,guard)?;}
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -156,6 +165,7 @@ impl MoisturePass {
         stage: &Stage,
         byte: bool,
         scale_step: u32,
+        guard: Option<&wgpu::Texture>,
     ) -> Result<()> {
         let mut dimensions = [[1u32; 2]; 4];
         for (i, dim) in dimensions.iter_mut().enumerate() {
@@ -164,8 +174,19 @@ impl MoisturePass {
                 *dim = [image.width, image.height];
             }
         }
+        let mut extent = [stage.width, stage.height];
+        if plan.orientation & 4 != 0 {
+            extent.swap(0, 1);
+            for dim in &mut dimensions {
+                dim.swap(0, 1);
+            }
+        }
+        let flags = match stage.entry {
+            "build" | "finish" => plan.orientation,
+            _ => stage.flags,
+        };
         let u = Uniform {
-            size: [stage.width, stage.height, stage.level, stage.flags],
+            size: [extent[0], extent[1], stage.level, flags],
             ab: [
                 dimensions[0][0],
                 dimensions[0][1],
@@ -178,7 +199,7 @@ impl MoisturePass {
                 dimensions[3][0],
                 dimensions[3][1],
             ],
-            canvas: [plan.width, plan.height, plan.padded[0], plan.padded[1]],
+            canvas: [plan.width, plan.height, plan.phase[0], plan.phase[1]],
             controls: [p.face_amount / 100., p.body_amount / 100., 0., scale_step as f32],
         };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -213,6 +234,8 @@ impl MoisturePass {
                 (9, inputs.beauty.face_mask.unwrap()),
                 (10, inputs.beauty.source_fields.unwrap()),
                 (11, output),
+                // Aliasing both inputs makes the extra organ exclusion exactly zero.
+                (13, guard.unwrap_or_else(|| inputs.beauty.face_mask.unwrap())),
             ],
             _ => vec![],
         };
@@ -240,7 +263,7 @@ impl MoisturePass {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(stage.width.div_ceil(8), stage.height.div_ceil(8), 1);
+        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
         Ok(())
     }
 }

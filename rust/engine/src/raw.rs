@@ -641,7 +641,8 @@ pub fn acquire_bayer(path: &Path) -> Result<BayerRaw> {
     })().with_context(|| format!("LibRaw Bayer acquisition failed: {}", path.display()))
 }
 
-fn kelvin2xy(k_in: f32) -> [f32; 2] {
+/// Classic RAW white point used by the S5 shader and white-balance picker.
+pub fn kelvin2xy(k_in: f32) -> [f32; 2] {
     let k = k_in.clamp(1667.0, 25000.0);
     let x = if k < 4000.0 {
         -0.2661239e9 / (k * k * k) - 0.2343589e6 / (k * k) + 0.8776956e3 / k + 0.179910

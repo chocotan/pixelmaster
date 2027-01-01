@@ -269,6 +269,7 @@ impl Desktop {
                                 Sense::hover()
                             },
                         );
+                        crate::trace::qa_rect(ui, response.id, icon, rect);
                         let label_t = tr(label);
                         let hint_t = tr(hint);
                         response.widget_info(|| {

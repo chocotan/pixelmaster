@@ -103,7 +103,7 @@ fn cached_mapping(
             if let Some(plan) = cached_plan {
                 let _ = engine.set_face_surgery_plan(plan)?;
             } else {
-                publish_legacy(engine, &built.field)?;
+                publish_dense(engine, &built, &liquify)?;
             }
         }
         return Ok(built);
@@ -151,7 +151,7 @@ fn cached_mapping(
     };
     drop(evicted);
     drop(unused_built);
-    if let Some(engine) = publish { publish_legacy(engine, &result.field)?; }
+    if let Some(engine) = publish { publish_dense(engine, &result, &liquify)?; }
     Ok(result)
 }
 
@@ -200,12 +200,26 @@ pub(crate) fn upload_geometry_anchors(
     Ok(built.body_support.clone())
 }
 
-fn publish_legacy(engine: &dyn RenderBackend, field: &pm_ai::warp::DenseWarpField) -> Result<()> {
+fn publish_dense(
+    engine: &dyn RenderBackend,
+    built: &pm_ai::warp::DenseWarpBuild,
+    params: &LiquifyParams,
+) -> Result<()> {
+    use pm_render_contract::geometry::{WarpFieldView, WarpSampling};
+    let field = &built.field;
     pm_render_contract::span_timing::measure("prepare.warpUpload", "prepare.geometry", || {
         if field.is_identity() {
             engine.set_warp_field(1, 1, &[0.0, 0.0])
         } else {
-            engine.set_warp_field(field.width, field.height, &field.xy)
+            let protected = params.body_bg_protect > 0.5
+                && ["upperBodyLen", "waistLen", "shoulderWidth", "rightShoulder"]
+                    .iter()
+                    .any(|key| built.body_support.feature(key).is_some_and(|f| f.applied));
+            engine.set_dense_warp(WarpFieldView {
+                size: [field.width, field.height],
+                xy: &field.xy,
+                sampling: if protected { WarpSampling::Subject } else { WarpSampling::WholeImage },
+            })
         }
     })
 }

@@ -49,29 +49,38 @@ fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     }
     let pupil=weights.pupil;
     let strength=p.eyes.x*weights.aperture;
-    let hi=select(0.,weights.catchlight,pupil>=0.5 && p.eyes.z>0.);
-    let has_pupil=pupil>0. && (p.eyes.w>0. || hi>0.);
+    // A zero highlight gain preserves the original reflection under iris sharpening.
+    // Its spatial mask and the enable condition for the iris LUT are independent.
+    let hi=select(0.,weights.catchlight,pupil>=0.5);
+    let has_pupil=pupil>0. && (p.eyes.w>0. || p.eyes.z>0.);
     if strength<=0. || (!has_pupil && (p.eyes.y<=0. || pupil>=1.)) {return rgb;}
-    let white=curve(rgb,0u);let other=curve(rgb,1u);let highlight=curve(rgb,2u);
-    let dims=vec2i(textureDimensions(source));
-    let du=length(geometry_uv(xy+select(vec2i(1,0),vec2i(-1,0),xy.x+1>=dims.x))-uv);
-    let dv=length(geometry_uv(xy+select(vec2i(0,1),vec2i(0,-1),xy.y+1>=dims.y))-uv);
-    let canvas_min=select(f32(min(dims.x,dims.y)),min(1./du,1./dv),du>1e-6 && dv>1e-6);
-    let radius=clamp(canvas_min/360.,1.5,8.);
-    let offsets=array<vec2f,8>(vec2f(-1,0),vec2f(1,0),vec2f(0,-1),vec2f(0,1),vec2f(1,1),vec2f(-1,-1),vec2f(-1,1),vec2f(1,-1));
-    var blur=0.25*rgb;
-    for(var i=0u;i<8u;i++) {blur+=select(0.0625,0.125,i<4u)*pixel_bilinear(vec2f(xy)+offsets[i]*radius);}
-    let d=rgb-blur;let sharp=clamp(other+2.11*(max(d-13./255.,vec3f(0.))-max(-d-13./255.,vec3f(0.))),vec3f(0.),vec3f(1.));
-    var other_color=rgb;
-    if p.eyes.w>0. {other_color=mix_rgb(rgb,mix_rgb(other,sharp,0.66*p.eyes.w),p.eyes.w);}
+    var white_color=rgb;
+    if p.eyes.y>0. && pupil<1. {white_color=mix_rgb(rgb,curve(rgb,0u),p.eyes.y);}
     var pupil_color=rgb;
     if has_pupil {
+        var other_color=rgb;
+        if p.eyes.w>0. {
+            let other=curve(rgb,1u);
+            let dims=vec2i(textureDimensions(source));
+            let du=length(geometry_uv(xy+select(vec2i(1,0),vec2i(-1,0),xy.x+1>=dims.x))-uv);
+            let dv=length(geometry_uv(xy+select(vec2i(0,1),vec2i(0,-1),xy.y+1>=dims.y))-uv);
+            let canvas_min=select(f32(min(dims.x,dims.y)),min(1./du,1./dv),du>1e-6 && dv>1e-6);
+            let radius=clamp(canvas_min/360.,1.5,8.);
+            let offsets=array<vec2f,8>(vec2f(-1,0),vec2f(1,0),vec2f(0,-1),vec2f(0,1),vec2f(1,1),vec2f(-1,-1),vec2f(-1,1),vec2f(1,-1));
+            var blur=0.25*rgb;
+            for(var i=0u;i<8u;i++) {blur+=select(0.0625,0.125,i<4u)*pixel_bilinear(vec2f(xy)+offsets[i]*radius);}
+            let d=rgb-blur;let sharp=clamp(other+2.11*(max(d-13./255.,vec3f(0.))-max(-d-13./255.,vec3f(0.))),vec3f(0.),vec3f(1.));
+            other_color=mix_rgb(rgb,mix_rgb(other,sharp,0.66*p.eyes.w),p.eyes.w);
+        }
         var high_color=rgb;
-        if hi>0. {high_color=clamp(mix_rgb(rgb,highlight,min(1.79*p.eyes.z,1.)),vec3f(0.),vec3f(1.));}
+        if hi>0. && p.eyes.z>0. {
+            // The upper slider range exceeds unity. Clamp after mixing.
+            high_color=clamp(mix_rgb(rgb,curve(rgb,2u),1.79*p.eyes.z),vec3f(0.),vec3f(1.));
+        }
         let before=mix_rgb(other_color,high_color,hi);let sat=sample_lut(before,pupil_sat);
         pupil_color=mix_rgb(before,sat,0.51);
     }
-    return mix_rgb(rgb,mix_rgb(mix_rgb(rgb,white,p.eyes.y),pupil_color,pupil),strength);
+    return mix_rgb(rgb,mix_rgb(white_color,pupil_color,pupil),strength);
 }
 fn sclera_prob(uv:vec2f)->f32 {
     let iris=semantic(uv,PM_SEM_IRIS);
@@ -84,7 +93,8 @@ fn remove_red(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     if iris>=0.35 {return rgb;}
     let sclera=sclera_prob(uv);
     if sclera<=0.001 {return rgb;}
-    let size=textureDimensions(source);let rad=i32(clamp(round(f32(min(size.x,size.y))/240.),2.,12.));
+    let size=textureDimensions(source);
+    let rad=select(i32(clamp(round(f32(min(size.x,size.y))/240.),2.,12.)),i32(p.face_mask.w),p.face_mask.w>1u);
     let r1=max(1,rad/2);
     var offsets=array<vec2i,8>(vec2i(-1,0),vec2i(1,0),vec2i(0,-1),vec2i(0,1),vec2i(-1,-1),vec2i(1,-1),vec2i(-1,1),vec2i(1,1));
     var clean_rgb=vec3f(0.);var clean_rg=0.;var clean_w=0.;

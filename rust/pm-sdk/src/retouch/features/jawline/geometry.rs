@@ -1,5 +1,5 @@
 //! LM194 f32 similarity fits and zero-border native/canonical projection.
-use super::super::resize::axis;
+use super::super::{affine, resize::axis};
 use anyhow::{ensure, Result};
 use rayon::prelude::*;
 
@@ -10,17 +10,21 @@ pub(super) const N: usize = 1536;
 struct Fit {
     a: f32,
     b: f32,
+    y_sign: f32,
     tx: f32,
     ty: f32,
 }
 
 impl Fit {
-    fn new(src: &Points, dst: &Points) -> Result<Self> {
+    fn new(src: &Points, dst: &Points, mirrored: bool) -> Result<Self> {
+        // Fit a rotation and scale after restoring landmark handedness.
+        // The same reflection must be present in both image warps.
+        let y_sign = if mirrored { -1. } else { 1. };
         let mean = |p: &Points, c: usize| p.iter().map(|q| q[c]).sum::<f32>() * (1. / 194.);
         let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
         let (mut xx, mut yy, mut xy, mut dot, mut cross) = (0., 0., 0., 0., 0.);
         for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (s[0] - sx, s[1] - sy);
+            let (x, y) = (s[0] - sx, y_sign * (s[1] - sy));
             let (u, v) = (t[0] - dx, t[1] - dy);
             xx += x * x;
             yy += y * y;
@@ -30,8 +34,8 @@ impl Fit {
         }
         ensure!(xx * yy > xy * xy, "Jawline degenerate native landmarks");
         let (a, b) = (dot / (xx + yy), cross / (xx + yy));
-        let tx = dx - (a * sx - b * sy);
-        let ty = dy - (b * sx + a * sy);
+        let tx = dx - (a * sx - b * y_sign * sy);
+        let ty = dy - (b * sx + a * y_sign * sy);
         let det = a * a + b * b;
         ensure!(
             det > 0.
@@ -41,10 +45,17 @@ impl Fit {
                 && ty.is_finite(),
             "Jawline invalid similarity fit"
         );
-        Ok(Self { a, b, tx, ty })
+        Ok(Self {
+            a,
+            b,
+            y_sign,
+            tx,
+            ty,
+        })
     }
 
     fn project(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let y = self.y_sign * y;
         [
             self.a * x + (-self.b * y + self.tx),
             self.b * x + (self.a * y + self.ty),
@@ -53,20 +64,29 @@ impl Fit {
 
     fn inverse(self) -> Self {
         let scale = (self.a * self.a + self.b * self.b).recip();
-        let (a, b) = (self.a * scale, -self.b * scale);
+        let (a, b) = (self.a * scale, -self.y_sign * self.b * scale);
         Self {
             a,
             b,
-            tx: -a * self.tx + b * self.ty,
-            ty: -b * self.tx - a * self.ty,
+            y_sign: self.y_sign,
+            tx: -a * self.tx + b * self.y_sign * self.ty,
+            ty: -b * self.tx - a * self.y_sign * self.ty,
         }
     }
 
-    fn inverse64(self) -> [f64; 4] {
-        let [a, b, tx, ty] = [self.a, self.b, self.tx, self.ty].map(f64::from);
-        let scale = (a * a + b * b).recip();
-        let (a, b) = (a * scale, -b * scale);
-        [a, b, -a * tx + b * ty, -b * tx - a * ty]
+    fn matrix(self) -> [f32; 6] {
+        let Self {
+            a,
+            b,
+            y_sign,
+            tx,
+            ty,
+        } = self;
+        [a, -b * y_sign, tx, b, a * y_sign, ty]
+    }
+
+    fn inverse64(self) -> affine::Affine {
+        affine::inverse(self.matrix().map(f64::from))
     }
 
     fn bounds(self) -> Result<[i64; 4]> {
@@ -95,9 +115,9 @@ struct Grid {
 }
 
 impl Grid {
-    fn new([a, b, tx, ty]: [f64; 4], w: usize, h: usize) -> Result<Self> {
+    fn new([a, b, tx, c, d, ty]: affine::Affine, w: usize, h: usize) -> Result<Self> {
         let fixed = |v: f64| (v * 1024.).round_ties_even() as i64;
-        for (p, q, t) in [(a, -b, tx), (b, a, ty)] {
+        for (p, q, t) in [(a, b, tx), (c, d, ty)] {
             let dx = fixed(p * (w - 1) as f64).unsigned_abs();
             for y in [0, h - 1] {
                 let row = fixed(q * y as f64 + t).saturating_add(16);
@@ -109,15 +129,10 @@ impl Grid {
         }
         Ok(Self {
             cols: (0..w)
-                .map(|x| (fixed(a * x as f64), fixed(b * x as f64)))
+                .map(|x| (fixed(a * x as f64), fixed(c * x as f64)))
                 .collect(),
             rows: (0..h)
-                .map(|y| {
-                    (
-                        fixed(-b * y as f64 + tx) + 16,
-                        fixed(a * y as f64 + ty) + 16,
-                    )
-                })
+                .map(|y| (fixed(b * y as f64 + tx) + 16, fixed(d * y as f64 + ty) + 16))
                 .collect(),
         })
     }
@@ -147,9 +162,14 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
-    pub(super) fn new(points: &Points, target: &Points, full: (u32, u32)) -> Result<Option<Self>> {
+    pub(super) fn new(
+        points: &Points,
+        target: &Points,
+        full: (u32, u32),
+        mirrored: bool,
+    ) -> Result<Option<Self>> {
         ensure!(full.0 > 0 && full.1 > 0, "Jawline empty native image");
-        let bounds = Fit::new(points, target)?.inverse().bounds()?;
+        let bounds = Fit::new(points, target, mirrored)?.inverse().bounds()?;
         let rect = std::array::from_fn(|i| {
             bounds[i].clamp(0, i64::from([full.0, full.1][i % 2] - 1)) as u32
         });
@@ -158,7 +178,7 @@ impl Geometry {
             return Ok(None);
         }
         let local = points.map(|[x, y]| [x - l as f32, y - t as f32]);
-        let fit = Fit::new(&local, target)?;
+        let fit = Fit::new(&local, target, mirrored)?;
         let aligned = local.map(|p| fit.project(p));
         ensure!(
             aligned.iter().flatten().all(|v| v.is_finite()),
@@ -185,13 +205,12 @@ impl Geometry {
     // Full output pixel coordinates to the canonical 1536 canvas, for independent evaluation.
     pub(super) fn matrix(&self) -> [f32; 6] {
         let [l, t, _, _] = self.rect.map(|v| v as f32);
-        let Fit { a, b, tx, ty } = self.fit;
-        [a, -b, tx - a * l + b * t, b, a, ty - b * l - a * t]
+        let [a, b, tx, c, d, ty] = self.local_matrix();
+        [a, b, tx - a * l - b * t, c, d, ty - c * l - d * t]
     }
 
     pub(super) fn local_matrix(&self) -> [f32; 6] {
-        let Fit { a, b, tx, ty } = self.fit;
-        [a, -b, tx, b, a, ty]
+        self.fit.matrix()
     }
 
     pub(super) fn allowed(&self, x: usize, y: usize) -> bool {
@@ -250,8 +269,8 @@ impl Geometry {
         let [l, t, r, b] = self.rect;
         let (w, h) = ((r - l) as usize, (b - t) as usize);
         // Match the reference's f32 stored inverse followed by double-precision warp inversion.
-        let [a, b, tx, ty] = self.fit.inverse64().map(|v| v as f32);
-        let grid = Grid::new(Fit { a, b, tx, ty }.inverse64(), w, h)?;
+        let inv = self.fit.inverse64().map(|v| f64::from(v as f32));
+        let grid = Grid::new(affine::inverse(inv), w, h)?;
         let mut out = vec![0.; w * h * 3];
         out.par_chunks_exact_mut(w * 3)
             .enumerate()

@@ -1,7 +1,6 @@
-//! Native Textured material using optional FP17 or installed SegNeXt22 pure FaceSkin (never NeckSkin).
+//! Native textured smoothing using optional FP17 or the installed FaceSkin plane.
 use super::*;
 use anyhow::ensure;
-use pm_render_contract::semantics::LocalToneSemantic;
 use sha2::{Digest, Sha256};
 
 mod parser;
@@ -45,18 +44,20 @@ fn template(model: &mut RetouchEndpointModel) -> Result<Points> {
 struct Fit {
     a: f64,
     b: f64,
+    y_sign: f64,
     tx: f64,
     ty: f64,
 }
 
 impl Fit {
-    // Closed-form, orientation-preserving 2D Umeyama solution.
-    fn new(src: &Points, dst: &Points) -> Result<Self> {
+    // A single reflected canvas axis reverses the winding of the ordered
+    // landmarks. Restore it before fitting, and include it in both warps.
+    fn new(src: &Points, dst: &Points, y_sign: f64) -> Result<Self> {
         let mean = |p: &Points, c: usize| p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 142.;
         let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
         let (mut xx, mut yy, mut xy, mut dot, mut cross) = (0., 0., 0., 0., 0.);
         for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (s[0] as f64 - sx, s[1] as f64 - sy);
+            let (x, y) = (s[0] as f64 - sx, y_sign * (s[1] as f64 - sy));
             let (u, v) = (t[0] as f64 - dx, t[1] as f64 - dy);
             xx += x * x;
             yy += y * y;
@@ -73,18 +74,27 @@ impl Fit {
         Ok(Self {
             a,
             b,
-            tx: dx - a * sx + b * sy,
-            ty: dy - b * sx - a * sy,
+            y_sign,
+            tx: dx - a * sx + b * y_sign * sy,
+            ty: dy - b * sx - a * y_sign * sy,
         })
+    }
+    fn project(self, x: f64, y: f64) -> [f64; 2] {
+        let y = self.y_sign * y;
+        [
+            self.a * x - self.b * y + self.tx,
+            self.b * x + self.a * y + self.ty,
+        ]
     }
     fn inverse(self) -> Self {
         let det = self.a * self.a + self.b * self.b;
-        let (a, b) = (self.a / det, -self.b / det);
+        let (a, b) = (self.a / det, -self.y_sign * self.b / det);
         Self {
             a,
             b,
-            tx: -a * self.tx + b * self.ty,
-            ty: -b * self.tx - a * self.ty,
+            y_sign: self.y_sign,
+            tx: -a * self.tx + b * self.y_sign * self.ty,
+            ty: -b * self.tx - a * self.y_sign * self.ty,
         }
     }
     fn roi(self, full: (u32, u32)) -> [u32; 4] {
@@ -92,10 +102,7 @@ impl Fit {
         let mut rect = [full.0 - 1, full.1 - 1, 0, 0];
         for x in [0., W as f64] {
             for y in [0., H as f64] {
-                let p = [
-                    inv.a * x - inv.b * y + inv.tx,
-                    inv.b * x + inv.a * y + inv.ty,
-                ];
+                let p = inv.project(x, y);
                 for (i, n) in [full.0, full.1].into_iter().enumerate() {
                     let q = (p[i] as f32).floor();
                     rect[i] = rect[i].min(q as u32);
@@ -113,8 +120,9 @@ impl Fit {
         out.par_chunks_exact_mut(dw * 3)
             .enumerate()
             .for_each(|(y, row)| {
-                let ox = fixed(self.tx - self.b * y as f64) + 16;
-                let oy = fixed(self.ty + self.a * y as f64) + 16;
+                let y = self.y_sign * y as f64;
+                let ox = fixed(self.tx - self.b * y) + 16;
+                let oy = fixed(self.ty + self.a * y) + 16;
                 for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
                     let fx = (ox + fixed(self.a * x as f64)) >> 5;
                     let fy = (oy + fixed(self.b * x as f64)) >> 5;
@@ -148,6 +156,7 @@ impl Fit {
         let m = Self {
             a: self.a * scale,
             b: self.b * scale,
+            y_sign: self.y_sign,
             tx: self.tx * scale,
             ty: self.ty * scale,
         };
@@ -245,6 +254,8 @@ impl Textured {
     ) -> Result<Self> {
         let mut parser = pm_ai::parser::TexturedParser::open(models).ok();
         let target = template(model)?;
+        let (_, flip_h, flip_v) = ctx.crop_orientation;
+        let y_sign = if flip_h ^ flip_v { -1. } else { 1. };
         let mut faces = Vec::new();
         for (index, face) in ctx.analysis.context.faces.iter().enumerate() {
             if !ctx.face_selected(index as i32) {
@@ -267,7 +278,7 @@ impl Textured {
                     *p = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
                 }
             }
-            let rect = Fit::new(&points, &target)?.roi(full);
+            let rect = Fit::new(&points, &target, y_sign)?.roi(full);
             let [x, y, r, b] = rect;
             if r <= x || b <= y {
                 pm_ai::portrait_trace::event(
@@ -278,33 +289,26 @@ impl Textured {
             }
             let (w, h) = ((r - x) as usize, (b - y) as usize);
             let local = points.map(|[px, py]| [px - x as f32, py - y as f32]);
-            let fit = Fit::new(&local, &target)?;
+            let fit = Fit::new(&local, &target, y_sign)?;
             let k = (-(fit.a.hypot(fit.b) as f32).log2()).clamp(0., 2.) as usize;
             let slot = ctx.slot_faces[..ctx.slot_count()]
                 .iter()
                 .position(|&id| id == index as i32)
                 .context("Textured face has no semantic owner")?;
-            let protection = if let Some(parser) = parser.as_mut() {
-                parser::protection(parser, &points, full, rect, &mut fetch)
-                    .with_context(|| format!("Textured face {index} parsing"))?
-            } else {
-                // FaceSkin is the parser's {1,2,8,9} aggregate. Never use the combined face/neck channel.
-                let mut protection = vec![255u8; 512 * 512];
-                for (i, a) in protection.iter_mut().enumerate() {
-                    let px = x as f64 + (i % 512) as f64 * w as f64 / 512.;
-                    let py = y as f64 + (i / 512) as f64 * h as f64 / 512.;
-                    let cx = (px + 0.5) * ctx.canvas.0 as f64 / full.0 as f64 - 0.5;
-                    let cy = (py + 0.5) * ctx.canvas.1 as f64 / full.1 as f64 - 0.5;
-                    *a = 255
-                        - (ctx.mask(cx, cy, slot, LocalToneSemantic::FaceSkin.as_usize()) * 255.)
-                            .round() as u8;
-                }
-                protection
-            };
-            ensure!(
-                protection.iter().any(|&a| a < 255),
-                "Textured face {index} has no parser support"
-            );
+            let parsed = parser
+                .as_mut()
+                .map(|p| parser::protection(p, &points, y_sign, full, rect, &mut fetch))
+                .transpose()
+                .with_context(|| format!("Textured face {index} parsing"))?;
+            let protection = parser::visible_skin(ctx, slot, full, rect, parsed, cancel)
+                .with_context(|| format!("Textured face {index}"))?;
+            if protection.iter().all(|&a| a == 255) {
+                pm_ai::portrait_trace::event(
+                    "textured_protected_roi",
+                    || serde_json::json!({"face":index,"slot":slot,"roi":rect}),
+                );
+                continue;
+            }
             let src = fetch(rect)?;
             ensure!(
                 src.len() == w * h * 3,
@@ -348,8 +352,8 @@ impl Textured {
             }
             pm_ai::portrait_trace::event("textured_aligned142", || {
                 serde_json::json!({
-                    "face":index,"slot":slot,"full":full,"roi":rect,"k":k,"fit":[fit.a,fit.b,fit.tx,fit.ty],
-                    "model_sha256":model.identity().model_sha256,"template_sha256":TEMPLATE_SHA,"parser":if parser.is_some() { "FP17" } else { "SegNeXt22 FaceSkin" },
+                    "face":index,"slot":slot,"full":full,"roi":rect,"k":k,"fit":[fit.a,fit.b,fit.tx,fit.ty],"y_sign":y_sign,
+                    "model_sha256":model.identity().model_sha256,"template_sha256":TEMPLATE_SHA,"parser":if parser.is_some() { "FP17" } else { "FaceSkin" },
                     "rgb_sha256":digest(&aligned),"after_sha256":digest(&after),"mask_sha256":digest(&opacity),"a512_sha256":digest(&protection)
                 })
             });
@@ -457,8 +461,14 @@ impl Textured {
         cancel: &CancellationToken,
     ) -> Result<()> {
         ensure!(self.applied.is_some(), "Textured apply incomplete");
-        super::project_native(self.full, self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
-            frame, canvas, origin, cancel)?;
+        super::project_native(
+            self.full,
+            self.faces.iter().map(|f| (f.rect, f.delta.as_slice())),
+            frame,
+            canvas,
+            origin,
+            cancel,
+        )?;
         pm_ai::portrait_trace::event(
             "textured_project",
             || serde_json::json!({"canvas":canvas,"origin":origin,"extent":[frame.width,frame.height]}),

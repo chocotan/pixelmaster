@@ -405,6 +405,18 @@ impl std::ops::Deref for FineMaskSlots {
     fn deref(&self) -> &Self::Target { &self.masks }
 }
 
+impl FineMaskSlots {
+    /// Resolve once per owner. Face-only and historical slots have no
+    /// independent hair evidence and must keep their existing fused mask.
+    pub fn body_hair_owner(&self, slot: usize) -> Option<&FineMasks> {
+        let mask = self.masks.get(slot)?.as_deref()?;
+        let stride = mask.pixel_stride()?;
+        let hair = FineSemantic::BodyHairOwner as usize;
+        (stride > hair && mask.data.chunks_exact(stride).any(|p| p[hair] != 0))
+            .then_some(mask)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FineMasks {
     /// Half-open image coordinates [x0, y0, x1, y1].
@@ -414,17 +426,35 @@ pub struct FineMasks {
 }
 
 impl FineMasks {
-    /// Sample image coordinates, returning zero outside the ROI.
+    /// SDK callers can supply a pre-BodyHairOwner ROI. Cache entries are
+    /// revisioned and require the current layout on both read and write.
+    #[inline]
+    pub fn pixel_stride(&self) -> Option<usize> {
+        let [x0, y0, x1, y1] = self.rect;
+        let pixels = (x1.checked_sub(x0)? as usize).checked_mul(y1.checked_sub(y0)? as usize)?;
+        let previous = FineSemantic::BodyHairOwner as usize;
+        if pixels != 0 && pixels.checked_mul(FineSemantic::COUNT)? == self.data.len() {
+            Some(FineSemantic::COUNT)
+        } else if pixels != 0 && pixels.checked_mul(previous)? == self.data.len() {
+            Some(previous)
+        } else {
+            None
+        }
+    }
+
+    /// Sample image coordinates, returning zero outside the ROI or for a missing channel.
+    #[inline]
     pub fn sample(&self, x: u32, y: u32, semantic: FineSemantic) -> u8 {
         let [x0, y0, x1, y1] = self.rect;
         if x < x0 || x >= x1 || y < y0 || y >= y1 {
             return 0;
         }
-        let pixel = (y - y0) as u64 * (x1 - x0) as u64 + (x - x0) as u64;
-        if pixel >= (self.data.len() / FineSemantic::COUNT) as u64 {
+        let Some(stride) = self.pixel_stride() else { return 0 };
+        if semantic as usize >= stride {
             return 0;
         }
-        self.data[pixel as usize * FineSemantic::COUNT + semantic as usize]
+        let pixel = (y - y0) as usize * (x1 - x0) as usize + (x - x0) as usize;
+        self.data[pixel * stride + semantic as usize]
     }
 }
 
@@ -644,6 +674,12 @@ impl ParsedPersons {
                                     values = c.sample(x, y, &mut fine);
                                 }
                             }
+                            // The subsequent face merge can raise both Hair and
+                            // WholePerson from one prediction. Preserve the
+                            // independent body evidence for hair dye.
+                            let owner = values[LocalToneSemantic::WholePerson as usize];
+                            let hair = values[LocalToneSemantic::Hair as usize];
+                            fine[FineSemantic::BodyHairOwner as usize] = hair.min(owner) * owner;
                             let mut hat_q = 0u8;
                             if let Some(f) = face {
                                 if x >= f.rect[0]
@@ -684,8 +720,14 @@ impl ParsedPersons {
                                 }
                             }
                             finalize_pixel(&mut values)?;
-                            row_fine.extend_from_slice(&fine.map(quantize));
-                            row_slots.push(values.map(quantize));
+                            let fine = fine.map(quantize);
+                            let mut channels = values.map(quantize);
+                            let neck = &mut channels[LocalToneSemantic::NeckSkin as usize];
+                            if *neck != 0 {
+                                *neck = (*neck).min(neck_visibility(&fine));
+                            }
+                            row_fine.extend_from_slice(&fine);
+                            row_slots.push(channels);
                             row_hat.push(hat_q);
                             row_bg.push(1.0 - values[LocalToneSemantic::WholePerson as usize]);
                         }
@@ -717,7 +759,7 @@ impl ParsedPersons {
             }
             if self.neck_owned[slot] {
                 if let Some(f) = face {
-                    extend_lower_neck_from_body_skin(&mut bank, self.width, slot, rect, f.rect);
+                    extend_lower_neck_from_body_skin(&mut bank, self.width, slot, rect, f.rect, &data);
                 }
             }
             *fine_mask = Some(FineMasks { rect, data }.into());
@@ -862,7 +904,9 @@ fn sample_crop(
     let probs = logits.map(|v| (v - maximum).exp());
     let total: f32 = probs.iter().sum();
     let person = result[LocalToneSemantic::WholePerson as usize];
-    *fine = goliath29::FINE_CLASSES.map(|class| (probs[class] / total).min(person));
+    for (channel, class) in fine.iter_mut().zip(goliath29::FINE_CLASSES) {
+        *channel = (probs[class] / total).min(person);
+    }
     let cloth = result[LocalToneSemantic::Clothes as usize];
     for (part, class) in [(FineSemantic::UpperCloth, goliath29::UPPER_CLOTH),
                           (FineSemantic::LowerCloth, goliath29::LOWER_CLOTH)] {
@@ -933,6 +977,17 @@ fn merge_face(
         .max(parts[SOFT_CLOTH]);
 }
 
+/// The face parser has no hand class. Taper only NeckSkin to zero as the owner's
+/// mutually exclusive hand and forearm probabilities reach a combined 50%.
+/// Missing fine limb channels are zero and leave the mask unchanged.
+fn neck_visibility(fine: &[u8]) -> u8 {
+    use FineSemantic::{LeftHand, LeftLowArm, RightHand, RightLowArm};
+    let arm = [LeftHand, LeftLowArm, RightHand, RightLowArm]
+        .into_iter()
+        .fold(0u8, |total, part| total.saturating_add(fine[part as usize]));
+    255 - arm.saturating_mul(2)
+}
+
 /// Extend `NeckSkin` seamlessly below `face_rect` when `FaceParser`'s `1.6x` crop clips the lower
 /// neck, using the 4-connected `BodySkin` component anchored at the cut edge (bounded to the
 /// anatomical lower-neck / collarbone zone and excluding `Hair`, `Clothes`, and `AllFace`).
@@ -942,6 +997,7 @@ fn extend_lower_neck_from_body_skin(
     slot: usize,
     slot_rect: [u32; 4],
     face_rect: [u32; 3],
+    fine: &[u8],
 ) {
     let [x0, y0, x1, y1] = slot_rect;
     let y_bot = face_rect[1].saturating_add(face_rect[2]).min(y1);
@@ -994,9 +1050,16 @@ fn extend_lower_neck_from_body_skin(
     let mut visited = vec![false; bw * bh];
     let mut queue = std::collections::VecDeque::new();
 
+    // Stop flood fill at an occluding hand or forearm even though both count
+    // as BodySkin. The fine channels use owner-local coordinates.
+    let visibility = |x: u32, y: u32| {
+        let i = ((y - y0) * (x1 - x0) + x - x0) as usize;
+        neck_visibility(&fine[i * FineSemantic::COUNT..])
+    };
     let is_eligible = |bank: &mut BankWriter, x: u32, y: u32| -> bool {
         let px = bank.slot_mut((y * width + x) as usize, slot);
         px[body_ch] >= 48 && px[cloth_ch] < 128 && px[hair_ch] < 128 && px[face_ch] < 64
+            && visibility(x, y) > 0
     };
 
     for x in seed_xs {
@@ -1022,7 +1085,7 @@ fn extend_lower_neck_from_body_skin(
             * (1.0 - px[cloth_ch] as f32 / 255.0)
             * (1.0 - px[face_ch] as f32 / 255.0);
         let ext = ((px[body_ch] as f32 * taper * keep).round() as u8).min(px[person_ch]);
-        px[neck_ch] = px[neck_ch].max(ext);
+        px[neck_ch] = px[neck_ch].max(ext.min(visibility(x, y)));
 
         for (nx, ny) in [
             (x.wrapping_sub(1), y),

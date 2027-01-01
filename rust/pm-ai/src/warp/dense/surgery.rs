@@ -130,6 +130,7 @@ pub fn prepare_face_surgery(
         face3d_pitch,
         face3d_yaw,
         face3d_roll,
+        smile,
         smile_3d,
         body_slim,
         body_slim_inc,
@@ -293,7 +294,10 @@ fn draw_with_guard(
                     let fx = x as f32;
                     let fy = y as f32;
                     let dst_occ = (1.0 - g.solid_occ_at(fx, fy)).min(g.hand_occ_keep_at(fx, fy));
-                    let dst_allow = g.small_face_at(fx, fy) * dst_occ;
+                    // The destination tapers into rigid contacts. Keep the
+                    // source hand check, without applying the skin/hair mask
+                    // a second time as the moving jaw crosses that boundary.
+                    let dst_allow = g.head_narrow_keep_at(fx, fy) * dst_occ;
                     let sfx = (q[0] + (ck[0] - q[0]) * k * dst_allow) * w as f32 - 0.5;
                     let sfy = (q[1] + (ck[1] - q[1]) * k * dst_allow) * h as f32 - 0.5;
                     let src_allow =
@@ -372,6 +376,72 @@ fn scaled_mesh(mesh: &FaceSurgeryMesh, scale: f32) -> FaceSurgeryMesh {
     }
 }
 
+// A rigid contact can make a single triangle lose the area margin and force
+// the whole face to a weaker setting. Limit the gradient of the added motion
+// in lattice pixels, preserving direction and all existing zero displacements.
+// Each component of grad(length) gets an equal share of the 1 - 0.31 budget.
+// The full Jacobian checks still decide whether the composed field is usable.
+fn taper_contact_motion(old: &[f32], next: &mut [f32], w: usize, h: usize, mesh: &FaceSurgeryMesh) {
+    // Outside the draw bounds next == old. One fixed border cell is enough
+    // to constrain the two passes, even for a small face in a group photo.
+    let bounds = |axis: usize, n: usize| {
+        let (lo, hi) = mesh
+            .destination
+            .iter()
+            .fold((1.0_f32, 0.0_f32), |(a, b), p| {
+                (a.min(p[axis]), b.max(p[axis]))
+            });
+        let start = ((lo.clamp(0.0, 1.0) * n as f32) as usize).saturating_sub(1);
+        let end = ((hi.clamp(0.0, 1.0) * n as f32).ceil() as usize + 1).min(n);
+        start..end
+    };
+    let xs = bounds(0, w);
+    let ys = bounds(1, h);
+    let stride = xs.len();
+    let step = (1.0_f32 - 0.31) * std::f32::consts::FRAC_1_SQRT_2;
+    let length = |a: &[f32], b: &[f32]| {
+        let x = (a[0] - b[0]) * w as f32;
+        let y = (a[1] - b[1]) * h as f32;
+        (x * x + y * y).sqrt()
+    };
+    let mut limit = vec![0.0_f32; stride * ys.len()];
+    for y in ys.clone() {
+        for x in xs.clone() {
+            let i = (y - ys.start) * stride + (x - xs.start);
+            let j = 2 * (y * w + x);
+            let mut cap = length(&next[j..], &old[j..]);
+            if x > xs.start {
+                cap = cap.min(limit[i - 1] + step);
+            }
+            if y > ys.start {
+                cap = cap.min(limit[i - stride] + step);
+            }
+            limit[i] = cap;
+        }
+    }
+    for y in ys.clone().rev() {
+        for x in xs.clone().rev() {
+            let i = (y - ys.start) * stride + (x - xs.start);
+            if limit[i] == 0.0 {
+                continue;
+            }
+            if x + 1 < xs.end {
+                limit[i] = limit[i].min(limit[i + 1] + step);
+            }
+            if y + 1 < ys.end {
+                limit[i] = limit[i].min(limit[i + stride] + step);
+            }
+            let j = 2 * (y * w + x);
+            let len = length(&next[j..], &old[j..]);
+            if len > limit[i] {
+                let t = limit[i] / len;
+                next[j] = old[j] + t * (next[j] - old[j]);
+                next[j + 1] = old[j + 1] + t * (next[j + 1] - old[j + 1]);
+            }
+        }
+    }
+}
+
 fn compose_guarded_meshes_into_before(plan: &mut FaceSurgeryPlan, guard: &SemanticWarpGuard) {
     let [w, h] = plan.field_size();
     let (wu, hu) = (w as usize, h as usize);
@@ -389,6 +459,7 @@ fn compose_guarded_meshes_into_before(plan: &mut FaceSurgeryPlan, guard: &Semant
                 scaled_mesh(&mesh, scale)
             };
             let mut next = draw_with_guard(&xy, &candidate_mesh, w, h, Some(guard));
+            taper_contact_motion(&xy, &mut next, wu, hu, &candidate_mesh);
             if field_passes_margin(&next, wu, hu, 0.21, 0.31) {
                 accepted = Some(next);
                 break;

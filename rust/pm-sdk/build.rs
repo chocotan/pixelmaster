@@ -39,5 +39,10 @@ fn main() {
         "../pm-gpu-engine/build.rs",
         &mut hash,
     );
+    source_file(
+        &root.join("../pm-ai/src/warp/assets/face_uv_atlas.bin"),
+        "face_uv_atlas.bin",
+        &mut hash,
+    );
     println!("cargo:rustc-env=PM_EFFECT_PRODUCER_SHA256={:x}", hash.finalize());
 }

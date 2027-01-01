@@ -494,6 +494,7 @@ impl RetouchPreprocessCache {
             &job.params,
             job.access.scope.canvas,
             job.optical.clone(),
+            None,
         )?;
         if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
             eprintln!("[retouch_prepare] phase=context background=true wall_ms={:.6}",
@@ -759,7 +760,12 @@ impl Session {
                     context
                 }))
             })?;
-            if let Some(context) = context {
+            if let Some(mut context) = context {
+                // Background preparation has no decoded image. Bind the same
+                // source-dependent protection field as a cold foreground render.
+                if context.makeup_protect && self.doc.decoded.is_some() {
+                    context.makeup_proxy = makeup_field(analysis, params.active_face, self.doc.decoded.as_deref());
+                }
                 if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
                     eprintln!("[retouch_prepare] phase=context foreground_hit=true wall_ms={:.6}",
                         started.elapsed().as_secs_f64() * 1000.0);
@@ -767,7 +773,9 @@ impl Session {
                 return Ok(context);
             }
         }
-        let context = Context::new_with_optical(Arc::clone(analysis), params, canvas, optical)?;
+        let context = Context::new_with_optical(
+            Arc::clone(analysis), params, canvas, optical, self.doc.decoded.as_deref(),
+        )?;
         if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
             eprintln!("[retouch_prepare] phase=context foreground_hit=false wall_ms={:.6}",
                 started.elapsed().as_secs_f64() * 1000.0);
@@ -830,6 +838,7 @@ impl Session {
                     params,
                     canvas,
                     optical,
+                    self.doc.decoded.as_deref(),
                 )?;
                 cache.roi_masks.clear();
                 cache.skin_masks = [None, None];

@@ -42,10 +42,27 @@ pub fn shader_source_from_components_with_arithmetic(format: wgpu::TextureFormat
         ),
     }
 }
+/// Only the composition kernels have an atlas. Keep the standalone byte
+/// interface and unguarded export path free of additional texture bindings.
+pub(crate) fn with_face_guard_entries(source: &str) -> String {
+    const ENTRIES: &str = r#"
+@compute @workgroup_size(8,8)
+fn unify_guarded(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);
+    write_guarded(xy,body_delta(xy));
+}
+@compute @workgroup_size(8,8)
+fn unify_face_guarded(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);
+    write_guarded(xy,vec3f(0.));
+}
+"#;
+    [source, ENTRIES].concat()
+}
 /// Preferred factory emits F32, keeping HDR and alpha in their original precision.
 pub struct UnificationPass {
     surface: SurfacePass,
-    pipelines: [wgpu::ComputePipeline; 5],
+    pipelines: [wgpu::ComputePipeline; 7],
     output_format: wgpu::TextureFormat,
 }
 impl UnificationPass {
@@ -76,7 +93,7 @@ impl UnificationPass {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native S3 unification"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
+            source: wgpu::ShaderSource::Wgsl(with_face_guard_entries(&source).into()),
         });
         let pipelines = [
             "dominant_rows",
@@ -84,6 +101,8 @@ impl UnificationPass {
             "unify",
             "unify_face",
             "finish",
+            "unify_guarded",
+            "unify_face_guarded",
         ]
         .map(|entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -233,7 +252,7 @@ impl UnificationPass {
                 && bytes != masks,
             "S3 unification final exit output aliases live input"
         );
-        let u = uniform(device, size, p, inputs);
+        let u = uniform(device, size, p, inputs, 0);
         self.dispatch(
             device,
             encoder,
@@ -331,7 +350,7 @@ impl UnificationPass {
                 .all(|t| *t != state.dominant),
             "S3 dominant scratch aliases a live external image"
         );
-        let u = uniform(device, size, p, inputs);
+        let u = uniform(device, size, p, inputs, 0);
         self.dispatch(
             device,
             encoder,
@@ -362,6 +381,20 @@ impl UnificationPass {
         p: &UnificationParams,
         inputs: &UnificationInputs<'_>,
     ) -> Result<BeautyDispatch> {
+        self.encode_byte_with_guard(device, encoder, state, output, p, inputs, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_byte_with_guard(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        state: &UnificationByteState<'_>,
+        output: &wgpu::Texture,
+        p: &UnificationParams,
+        inputs: &UnificationInputs<'_>,
+        guard: Option<(&wgpu::Texture, u32)>,
+    ) -> Result<BeautyDispatch> {
         p.validate()?;
         if p.is_identity()
             || inputs.beauty.coverage == super::super::resource_plan::MaskCoverage::Empty
@@ -371,6 +404,7 @@ impl UnificationPass {
         let size = [state.water_rgb.width(), state.water_rgb.height()];
         inputs.validate(device, size, p)?;
         state.validate(device, size, inputs, output)?;
+        let face = inputs.beauty.face_mask.unwrap();
         let mut textures = vec![
             (0, state.water_rgb),
             (1, state.masks),
@@ -382,19 +416,31 @@ impl UnificationPass {
             (10, output),
         ];
         let body = p.body > 0.;
-        if body {
+        if body || guard.is_some() {
             textures.push((7, inputs.beauty.source_fields.unwrap()));
+        }
+        if let Some((g, planes)) = guard {
+            ensure!(
+                g.width() == face.width() && g.height() == face.height() * planes,
+                "S3 face unification guard extent mismatch"
+            );
+            textures.push((11, g));
         }
         let bank = if body {
             Some(inputs.semantic_packed_mask.unwrap().buffer)
         } else {
             None
         };
-        let u = uniform(device, size, p, inputs);
+        let u = uniform(device, size, p, inputs, guard.map_or(0, |(_, planes)| planes));
         self.dispatch(
             device,
             encoder,
-            if body { 2 } else { 3 },
+            match (body, guard.is_some()) {
+                (true, false) => 2,
+                (false, false) => 3,
+                (true, true) => 5,
+                (false, true) => 6,
+            },
             &textures,
             Some(&u),
             bank,
@@ -455,11 +501,14 @@ fn uniform(
     size: [u32; 2],
     p: &UnificationParams,
     inputs: &UnificationInputs<'_>,
+    guard_planes: u32,
 ) -> wgpu::Buffer {
     let extent = inputs.semantic_packed_mask.map_or([0, 0], |m| m.extent);
+    let mut controls = p.controls();
+    controls[2] = guard_planes as f32;
     let u = Uniform {
         size: [size[0], size[1], 0, 0],
-        controls: p.controls(),
+        controls,
         deltas: *inputs.statistics.unwrap().body_deltas(),
         bank: [extent[0], extent[1], 0, inputs.statistics.unwrap().semantic_slots()],
     };

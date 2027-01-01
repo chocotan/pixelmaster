@@ -21,7 +21,9 @@ use std::sync::{Arc, Condvar, Mutex};
 pub const PMRAW_MAGIC: [u8; 8] = *b"PMRAW01\0";
 pub const PMRAW02_MAGIC: [u8; 8] = *b"PMRAW02\0";
 pub const LIBRAW_COMPAT_REVISION: u32 = 1;
-pub const FIXED_DECODE_PARAMS_REVISION: u32 = 1;
+// Old PMRAW01 entries may lack embedded Sony tables (before revision 2)
+// or contain overlapping GPU CFA encode rows on large sensors (before 3).
+pub const FIXED_DECODE_PARAMS_REVISION: u32 = 3;
 pub const F16_LAYOUT_REVISION: u32 = 1;
 pub const ORIGINAL_PYRAMID_EDGES: [u32; 4] = [256, 512, 1024, 2048];
 pub const RAW_PREDECODE_WINDOW_RADIUS: usize = 15;

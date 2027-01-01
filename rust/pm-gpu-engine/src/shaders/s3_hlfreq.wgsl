@@ -18,6 +18,10 @@ const INV255:f32=0x1.010102p-8f;
 // Runtime zero keeps the driver from folding the rounded multiply into a later add.
 fn mul(a:f32,b:f32)->f32 {return fma(a,b,p.controls.w);}
 fn add(a:f32,b:f32)->f32 {return fma(1.,a,b);}
+fn degree(amount:f32)->f32 {
+    if amount<=0.3 {return mul(amount/0.3,0.5);}
+    return add(0.5,mul((amount-0.3)/(1.-0.3),0.5));
+}
 fn load(xy:vec2i)->vec3u {return textureLoad(source,clamp(xy,vec2i(0),vec2i(p.size.zw)-1),0).rgb;}
 @compute @workgroup_size(8,8)
 fn resize_byte(@builtin(global_invocation_id) id:vec3u) {
@@ -42,7 +46,7 @@ fn triangular(@builtin(global_invocation_id) id:vec3u) {
     var sum=vec3u(0u);
     for(var k=-r;k<=r;k++) {sum+=u32(r+1-abs(k))*load(xy+axis*k);}
     let denom=u32((r+1)*(r+1));
-    textureStore(byte_out,xy,vec4u((sum+(denom>>1u))/denom,0u));
+    textureStore(byte_out,xy,vec4u(sum/denom,0u));
 }
 // Each invocation owns an exact 32-pixel row segment; integer histogram restart is lossless.
 @compute @workgroup_size(32,1)
@@ -114,9 +118,8 @@ fn mean_finish(@builtin(global_invocation_id) id:vec3u) {
     for(var c=0u;c<3u;c++) {
         let a=mean64(lo0[c],hi0[c],count);let b=mean64(lo1[c],hi1[c],count);
         before[c]=a.x;after[c]=b.x;
-        // Retain exact fractional low-minus-surface difference for both Face and Body ROIs
-        // so preview and 45MP export never suffer +-1 u8 integer-truncation DC jumps.
-        if count>0u {
+        // Only the Body ROI needs a fractional luma shift.
+        if count>0u && p.flags.w!=0u {
             delta[c]=(f32(a.x)-f32(b.x))+(f32(a.y)-f32(b.y))/f32(count);
         }
     }
@@ -137,19 +140,44 @@ fn reconstruct_byte(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);let src=textureLoad(source,xy,0).rgb;
     let low=textureLoad(low_image,xy,0).rgb;var filtered=textureLoad(surface_image,xy,0).rgb;
     let before=textureLoad(statistics,vec2i(0,0),0).rgb;let after=textureLoad(statistics,vec2i(1,0),0);
+    let surface=filtered;
     if after.a!=0u && p.region.z>0u {for(var c=0u;c<3u;c++) {filtered[c]=lut(after[c],before[c],filtered[c]);}}
-    // No genuine state318 producer exists in this project; permission is omitted, never fabricated from skin.
-    let scale=bitcast<f32>(textureLoad(statistics,vec2i(2,0),0).r);
-    let gain=add(mul(add(add(p.controls.y,p.controls.y),-1.),scale),1.);
-    let amount=p.controls.x;var d=0.;
-    if amount<=0.3 {d=mul(amount/0.3,0.5);} else {d=add(0.5,mul((amount-0.3)/(1.-0.3),0.5));}
+    // Only the projected Face atlas has a separate state318 low-frequency
+    // permission. The legacy full-canvas path applies coverage in combine_byte.
+    let face=p.flags.y!=0u;
+    var permission=1.;
+    var scale=bitcast<f32>(textureLoad(statistics,vec2i(2,0),0).r);
+    if face {
+        let rm=textureLoad(masks,xy,0).rg;
+        if rm.r==0u {textureStore(byte_out,xy,textureLoad(source,xy,0));return;}
+        permission=mul(f32(rm.r),INV255);
+        // Apply the LUT's brightness correction without painting a different
+        // per-channel DC offset onto a face when integer means straddle a bin.
+        let lift=dot(vec3f(filtered)-vec3f(surface),vec3f(0.299,0.587,0.114));
+        filtered=vec3u(round(clamp(vec3f(surface)+lift,vec3f(0.),vec3f(255.))));
+        filtered=(filtered*rm.g+low*(255u-rm.g))/255u;
+        scale=bitcast<f32>(p.flags.z);
+    }
+    var gain=add(mul(add(add(p.controls.y,p.controls.y),-1.),scale),1.);
+    if face && gain>1. {
+        let delta=abs(vec3f(src)-vec3f(low));
+        let h=max(delta.r,max(delta.g,delta.b));
+        // A full-strength boost must not sharpen a dark nostril into a bright halo.
+        let rel=h/18.;
+        gain=1.+(gain-1.)/(1.+rel*rel);
+    }
+    let d=degree(p.controls.x);
     var out=src;
     for(var c=0u;c<3u;c++) {
         let high=u32(clamp(add(mul(f32(src[c])-f32(low[c]),0.5),128.),0.,255.));
         let residual=f32(i32(high)-128);let reconstructed=trunc(clamp(add(mul(residual+residual,gain),f32(filtered[c])),0.,255.));
-        out[c]=u32(add(mul(f32(src[c]),1.-d),mul(reconstructed,d)));
+        let blend=add(mul(f32(src[c]),1.-d),mul(reconstructed,d));
+        // Round once at the final ROI write. Two floors at partial strength
+        // shift the measured 30/65 response and darken feathered boundaries.
+        let result=add(mul(f32(src[c]),1.-permission),mul(blend,permission));
+        out[c]=u32(select(blend,round(result),face));
     }
-    textureStore(byte_out,xy,vec4u(out,0u));
+    textureStore(byte_out,xy,vec4u(out,select(0u,255u,face)));
 }
 @compute @workgroup_size(8,8)
 fn combine_byte(@builtin(global_invocation_id) id:vec3u) {
@@ -205,7 +233,8 @@ fn extract_face_roi(@builtin(global_invocation_id) id:vec3u) {
     textureStore(byte_out,xy,rgba);
     textureStore(mask_out,xy,vec4u(rm.x,rm.y,0u,0u));
 }
-// 2-Pass separable Joint-RGB RMS-L2 edge-preserving surface filter: O(r) with zero color fringing.
+// Keep the separable entry available to prepared-pass consumers. Per-person
+// Face and Body schedules both select the two-dimensional surface histogram.
 @compute @workgroup_size(8,8)
 fn surface_joint_rgb_1d(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=p.size.xy) {return;}
@@ -234,8 +263,26 @@ fn surface_joint_rgb_1d(@builtin(global_invocation_id) id:vec3u) {
     if den>0. {out=vec3u(clamp(round(num/den),vec3f(0.),vec3f(255.)));}
     textureStore(byte_out,xy,vec4u(out,0u));
 }
-// Per-person ROI reconstruction (Face and Body share it): neutral luminance restoration + state318 low-frequency
-// permission (Face: nose/eyes; Body: eroded+blurred body mask) + unquantized float high residual.
+// Quantizing the two low planes independently can imprint one-level steps
+// on smooth skin. Filter only their difference, keeping the high band intact.
+fn body_low_correction(xy:vec2i,dy:f32)->vec3f {
+    var taps=array<f32,5>(1.,4.,6.,4.,1.);
+    var delta=vec3f(0.);
+    var weight=0.;
+    for(var j=-2;j<=2;j++){
+        for(var i=-2;i<=2;i++){
+            let q=clamp(xy+vec2i(i,j)*i32(p.flags.x),vec2i(0),vec2i(p.size.xy)-1);
+            let skin=textureLoad(masks,q,0).rg;
+            let w=taps[i+2]*taps[j+2]*f32(min(skin.r,skin.g));
+            let filtered=vec3f(textureLoad(surface_image,q,0).rgb);
+            let low=vec3f(textureLoad(low_image,q,0).rgb);
+            delta+=w*(clamp(filtered+dy,vec3f(0.),vec3f(255.))-low);
+            weight+=w;
+        }
+    }
+    return delta/max(1.,weight);
+}
+// Body ROI reconstruction keeps its eroded/blurred permission and float high residual.
 @compute @workgroup_size(8,8)
 fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=p.size.xy) {return;}
@@ -247,41 +294,43 @@ fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
     if rm.r==0u || amount<=0. {textureStore(byte_out,xy,src_rgba);return;}
     let src_f=vec3f(src_u);
     let low_f=vec3f(textureLoad(low_image,xy,0).rgb);
-    let surf_f=vec3f(textureLoad(surface_image,xy,0).rgb);
     let before_stat=textureLoad(statistics,vec2i(0,0),0);
     var dy_mean=0.;
     if before_stat.a>0u && p.region.z>0u {
         let dy=bitcast<f32>(textureLoad(statistics,vec2i(2,0),0).g);
         dy_mean=clamp(dy,-6.,6.);
     }
-    let surf_restored=clamp(surf_f+vec3f(dy_mean),vec3f(0.),vec3f(255.));
     let state318_perm=f32(rm.g)*INV255;
-    let restored_low=mix(low_f,surf_restored,state318_perm);
-    let face_area_pct=bitcast<f32>(p.flags.z);
-    // Body regions without a detected face (`face_area_pct < 0`) keep detailScale = 1.0.
-    let scale=select(0.55+clamp((face_area_pct-1.)*0.25,0.,1.)*0.35,1.,face_area_pct<0.);
-    var gain=(2.*p.controls.y-1.)*scale+1.;
-    if p.flags.w!=0u && gain>1. {
-        gain=1.+(gain-1.)*smoothstep(0.,0.5,state318_perm);
+    var low_delta=vec3f(0.);
+    if rm.g!=0u {
+        low_delta=body_low_correction(xy,dy_mean)*state318_perm;
     }
+    let scale=bitcast<f32>(p.flags.z);
+    // The same border permission protects necklaces and fabric at both ends
+    // of the detail slider. Full skin keeps the person's calibrated gain.
     let high=src_f-low_f;
     let h_mag=max(abs(high.r),max(abs(high.g),abs(high.b)));
-    var eff_gain=gain;
-    if gain>1. {
-        let h_rel=max(0.,h_mag-6.)*(1./28.);
-        let damp=1./(1.+h_rel*h_rel);
-        eff_gain=1.+(gain-1.)*damp;
-    }
-    let low_delta=restored_low-low_f;
+    // Use the nominal Body range and its 2.5x falloff width independently
+    // of the low slider, so medium texture keeps the calibrated gain.
+    let rel=max(0.,h_mag-10.)/25.;
+    // Erosion is for the low band. A narrow forearm can have little low
+    // permission while its surface coverage is still reliable.
+    let core=smoothstep(11.,128.,f32(rm.r));
+    let support=max(core,smoothstep(0.,0.5,state318_perm));
+    let eff_gain=1.+(2.*p.controls.y-1.)*scale*support/(1.+rel*rel);
     let ring_excess=max(0.,h_mag-7.)*(1./12.);
     let ring_keep=select(1.,1./(1.+ring_excess*ring_excess),dot(high,low_delta)>0.);
     let safe_low=low_f+low_delta*ring_keep;
-    let d=clamp(amount,0.,1.);
+    let d=degree(clamp(amount,0.,1.));
     let rec=clamp(high*eff_gain+safe_low,vec3f(0.),vec3f(255.));
     let blend=mix(src_f,rec,d);
     let pure_mask=f32(rm.r)*INV255;
     let out=mix(src_f,blend,pure_mask);
-    textureStore(byte_out,xy,vec4u(vec3u(clamp(round(out),vec3f(0.),vec3f(255.))),255u));
+    // A nonzero mask can still produce the same RGB byte. Preserve the
+    // incoming marker in that case so a linear source avoids a quantized
+    // round trip, including pixels already changed by an earlier ROI.
+    let rgb=vec3u(clamp(round(out),vec3f(0.),vec3f(255.)));
+    textureStore(byte_out,xy,vec4u(rgb,select(src_rgba.a,255u,any(rgb!=src_u))));
 }
 @compute @workgroup_size(8,8)
 fn composite_face_roi(@builtin(global_invocation_id) id:vec3u) {

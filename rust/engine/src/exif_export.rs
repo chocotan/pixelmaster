@@ -8,7 +8,7 @@
 //! - Universal fallback synthesis from decoded [`crate::ExifInfo`] metadata.
 //! - Always forces `Orientation = 1` (Normal) since exported pixels are already upright.
 
-use crate::ExifInfo;
+use crate::{ExifInfo, ExportColorSpace};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -180,7 +180,7 @@ impl TiffExifBuilder {
         ifd0_useful || !self.exif.is_empty() || self.gps.len() > 1
     }
 
-    fn build(mut self) -> Option<Vec<u8>> {
+    fn build(mut self, color_space: ExportColorSpace) -> Option<Vec<u8>> {
         if !self.has_meaningful_tags() {
             return None;
         }
@@ -193,7 +193,14 @@ impl TiffExifBuilder {
             self.exif
                 .entry(0x9000)
                 .or_insert_with(|| TiffEntry::undefined(b"0232"));
-            self.exif.insert(0xa001, TiffEntry::short(1)); // sRGB
+            // EXIF 2.32 names sRGB explicitly. For other gamuts the ICC
+            // profile or JPEG XL colour encoding is authoritative.
+            let code = if color_space == ExportColorSpace::Srgb {
+                1
+            } else {
+                0xffff
+            };
+            self.exif.insert(0xa001, TiffEntry::short(code));
         }
         let include_gps = self.gps.len() > 1;
         if include_gps {
@@ -497,6 +504,7 @@ fn convert_kamadak_value(value: &exif::Value) -> Option<TiffEntry> {
 fn build_exif_tiff_from_parsed(
     parsed: &exif::Exif,
     options: ExifExportOptions,
+    color_space: ExportColorSpace,
 ) -> Option<Vec<u8>> {
     let mut builder = TiffExifBuilder::default();
     for field in parsed.fields() {
@@ -529,7 +537,7 @@ fn build_exif_tiff_from_parsed(
             _ => {}
         }
     }
-    builder.build()
+    builder.build(color_space)
 }
 
 /// Streaming ISO BMFF parser for Canon CR3 (`ftyp crx `).
@@ -537,6 +545,7 @@ fn build_exif_tiff_from_parsed(
 fn extract_cr3_exif_tiff_bytes(
     source_path: &Path,
     options: ExifExportOptions,
+    color_space: ExportColorSpace,
 ) -> Option<Vec<u8>> {
     let mut file = std::fs::File::open(source_path).ok()?;
     let file_len = file.metadata().ok()?.len();
@@ -632,7 +641,7 @@ fn extract_cr3_exif_tiff_bytes(
             }
         }
     }
-    builder.build()
+    builder.build(color_space)
 }
 
 fn find_cr3_canon_meta_uuid(moov: &[u8]) -> Option<&[u8]> {
@@ -702,7 +711,11 @@ pub(crate) fn read_source_exif(source_path: &Path) -> Option<exif::Exif> {
             return Some(parsed);
         }
     }
-    let cr3_tiff = extract_cr3_exif_tiff_bytes(source_path, ExifExportOptions::default())?;
+    let cr3_tiff = extract_cr3_exif_tiff_bytes(
+        source_path,
+        ExifExportOptions::default(),
+        ExportColorSpace::Srgb,
+    )?;
     exif::Reader::new().read_raw(cr3_tiff).ok()
 }
 
@@ -718,15 +731,25 @@ pub fn read_source_exif_tiff_bytes_with_options(
     source_path: &Path,
     options: ExifExportOptions,
 ) -> Option<Vec<u8>> {
-    if let Ok(file) = std::fs::File::open(source_path) {
-        let mut reader = std::io::BufReader::new(file);
-        if let Ok(parsed) = exif::Reader::new().read_from_container(&mut reader) {
-            if let Some(repacked) = build_exif_tiff_from_parsed(&parsed, options) {
-                return Some(repacked);
-            }
-        }
-    }
-    extract_cr3_exif_tiff_bytes(source_path, options)
+    export_exif_tiff_bytes(Some(source_path), None, options, ExportColorSpace::Srgb)
+}
+
+/// Prepare EXIF for the actual output gamut, including the decoded-info fallback.
+pub fn export_exif_tiff_bytes(
+    source_path: Option<&Path>,
+    fallback: Option<&ExifInfo>,
+    options: ExifExportOptions,
+    color_space: ExportColorSpace,
+) -> Option<Vec<u8>> {
+    let from_file = |path: &Path| {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+        let parsed = exif::Reader::new().read_from_container(&mut reader).ok()?;
+        build_exif_tiff_from_parsed(&parsed, options, color_space)
+    };
+    source_path
+        .and_then(from_file)
+        .or_else(|| extract_cr3_exif_tiff_bytes(source_path?, options, color_space))
+        .or_else(|| exif_builder_from_info(fallback?).build(color_space))
 }
 
 /// Backward-compatible wrapper preserving camera/EXIF/GPS while always stripping stale `IFD1`
@@ -738,6 +761,10 @@ pub fn read_source_exif_tiff_bytes(source_path: &Path) -> Option<Vec<u8>> {
 /// Universal fallback: synthesize a compact, valid TIFF-header EXIF block directly from
 /// decoded [`ExifInfo`] metadata when container EXIF extraction returns `None`.
 pub fn build_exif_tiff_from_info(info: &ExifInfo) -> Option<Vec<u8>> {
+    exif_builder_from_info(info).build(ExportColorSpace::Srgb)
+}
+
+fn exif_builder_from_info(info: &ExifInfo) -> TiffExifBuilder {
     let mut builder = TiffExifBuilder::default();
     let cam = info.camera.trim().trim_matches('"');
     if !cam.is_empty() {
@@ -769,7 +796,7 @@ pub fn build_exif_tiff_from_info(info: &ExifInfo) -> Option<Vec<u8>> {
         let num = (info.exposure_bias * 100.0).round() as i32;
         builder.exif.insert(0x9204, TiffEntry::srational(num, 100));
     }
-    builder.build()
+    builder
 }
 
 fn parse_positive_u16(raw: &str) -> Option<u16> {
@@ -891,7 +918,9 @@ pub(crate) fn build_tiff_exif_subifd(exif_tiff: &[u8], subifd_offset: u32) -> Op
     exif_entries
         .entry(0x9000)
         .or_insert_with(|| TiffEntry::undefined(b"0232"));
-    exif_entries.insert(0xa001, TiffEntry::short(1));
+    exif_entries
+        .entry(0xa001)
+        .or_insert_with(|| TiffEntry::short(1));
     let mut out = Vec::with_capacity(ifd_serialized_size(&exif_entries) as usize);
     write_ifd(&mut out, &exif_entries, subifd_offset);
     Some(out)

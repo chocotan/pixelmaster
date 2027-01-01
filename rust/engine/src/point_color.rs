@@ -15,6 +15,7 @@ pub struct PointColor {
     pub hue_shift: f32,
     pub sat_shift: f32,
     pub lum_shift: f32,
+    /// Stored spread from the sample. Keep this sign for existing projects and GPU uniforms.
     pub variance: f32,
     pub range: f32,
     pub hue_range: f32,
@@ -39,6 +40,16 @@ impl Default for PointColor {
     }
 }
 impl PointColor {
+    /// Desktop Color Uniformity. Positive amounts bring nearby colors closer to the sample.
+    pub fn uniformity(&self) -> f32 {
+        0.0 - self.variance
+    }
+
+    /// Convert the user-facing slider value to the existing signed variance parameter.
+    pub fn set_uniformity(&mut self, value: f32) {
+        self.variance = 0.0 - value.clamp(-100.0, 100.0);
+    }
+
     pub fn is_neutral(self) -> bool {
         self.hue_shift == 0.0
             && self.sat_shift == 0.0

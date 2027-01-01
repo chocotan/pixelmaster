@@ -19,10 +19,10 @@ pub(super) fn gamma_to_linear(value: f32) -> f32 {
     odd = odd*r2-0.50000106292873236491;
     even = even*r2+1.0;
     odd *= r2;
-    let logarithm = (odd+exponent as f32*0.6931471805599453)+even*r;
+    let logarithm = (odd+exponent as f32*std::f32::consts::LN_2)+even*r;
     let full = logarithm*2.4;
-    let k = (logarithm*(2.4f32*1.4426950408889634f32)).floor();
-    let x = full-k*0.6931471805599453;
+    let k = (logarithm*(2.4f32*std::f32::consts::LOG2_E)).floor();
+    let x = full-k*std::f32::consts::LN_2;
     let x2 = x*x;
     even = 0.00031965933071842413;
     odd = 0.00119156835564003744;

@@ -37,83 +37,99 @@ pub fn encode_jpeg_with_options(
     color_space: ExportColorSpace,
     max_file_size_kb: Option<u32>,
 ) -> Result<(Vec<u8>, f64)> {
+    encode_jpeg_with_metadata(frame, quality, color_space, max_file_size_kb, None)
+}
+
+/// Include the sanitized EXIF segment in every trial so the budget applies to
+/// the published file, including ICC, rather than only the compressed pixels.
+pub fn encode_jpeg_with_metadata(
+    frame: &Frame,
+    quality: u8,
+    color_space: ExportColorSpace,
+    max_file_size_kb: Option<u32>,
+    exif_tiff: Option<&[u8]>,
+) -> Result<(Vec<u8>, f64)> {
     let t0 = std::time::Instant::now();
     let max_q = quality.clamp(1, 100);
+    let width = u16::try_from(frame.width).context("JPEG width exceeds 65535 px")?;
+    let height = u16::try_from(frame.height).context("JPEG height exceeds 65535 px")?;
     let converted = convert_srgb_rgba8(frame, color_space);
     let pixels = converted.as_deref().unwrap_or(&frame.rgba);
     let icc = icc_profile_for_color_space(color_space);
+    let app1 = exif_tiff.map(|tiff| [b"Exif\0\0".as_slice(), tiff].concat());
 
     let encode_at = |q: u8| -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         let mut encoder = jpeg_encoder::Encoder::new(&mut buf, q);
-        encoder.set_optimized_huffman_tables(true);
-        let _ = encoder.add_icc_profile(icc);
-        encoder.encode(
-            pixels,
-            frame.width as u16,
-            frame.height as u16,
-            jpeg_encoder::ColorType::Rgba,
-        )?;
+        // Use the same baseline interleaved path as the bounded JPEG writer.
+        // Some readers, including the desktop decoder, misread optimized scans.
+        encoder.set_optimized_huffman_tables(false);
+        if let Some(exif) = &app1 {
+            encoder.add_app_segment(1, exif)?;
+        }
+        encoder.add_icc_profile(icc)?;
+        encoder.encode(pixels, width, height, jpeg_encoder::ColorType::Rgba)?;
         Ok(buf)
     };
 
-    let buf = if let Some(max_kb) = max_file_size_kb.filter(|&kb| kb > 0) {
-        let budget = usize::try_from(u64::from(max_kb) * 1024).unwrap_or(usize::MAX);
-        let first = encode_at(max_q)?;
-        if first.len() <= budget || max_q <= 15 {
-            first
-        } else {
-            let mut lo = 15u8;
-            let mut hi = max_q - 1;
-            let mut best: Option<Vec<u8>> = None;
-            for _ in 0..6 {
-                if lo > hi {
-                    break;
-                }
-                let mid = lo + (hi - lo) / 2;
-                let candidate = encode_at(mid)?;
-                if candidate.len() <= budget {
-                    best = Some(candidate);
-                    if mid == u8::MAX {
-                        break;
-                    }
-                    lo = mid + 1;
-                } else {
-                    if mid == 0 {
-                        break;
-                    }
-                    hi = mid - 1;
-                }
-            }
-            match best {
-                Some(b) => b,
-                None => encode_at(15)?,
-            }
-        }
-    } else {
-        encode_at(max_q)?
+    let first = encode_at(max_q)?;
+    let Some(max_kb) = max_file_size_kb.filter(|&kb| kb > 0) else {
+        return Ok((first, t0.elapsed().as_secs_f64() * 1000.0));
     };
-
+    let budget = u64::from(max_kb) * 1024;
+    if first.len() as u64 <= budget {
+        return Ok((first, t0.elapsed().as_secs_f64() * 1000.0));
+    }
+    drop(first);
+    // Keep the existing Q15 floor. If the caller explicitly requested an even
+    // lower quality, the first attempt was already the lowest permitted one.
+    let (mut lo, mut hi) = (15, max_q - 1);
+    let mut best = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = encode_at(mid)?;
+        if candidate.len() as u64 <= budget {
+            best = Some(candidate);
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let buf = best.with_context(|| {
+        format!("JPEG cannot fit within {max_kb} KB at {width}×{height} px with the selected metadata")
+    })?;
     Ok((buf, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
 /// Encode RGBA8 frame to lossless JPEG XL (`.jxl`) using pure-Rust `zune-jpegxl`.
 pub fn encode_jxl(frame: &Frame, color_space: ExportColorSpace) -> Result<Vec<u8>> {
+    encode_jxl_with_metadata(frame, color_space, None)
+}
+
+/// JPEG XL can carry EXIF only in a container. Keep bare codestreams when
+/// metadata is disabled, with the colour encoding signalled in either case.
+pub fn encode_jxl_with_metadata(
+    frame: &Frame,
+    color_space: ExportColorSpace,
+    exif_tiff: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     use zune_core::{
-        bit_depth::BitDepth, colorspace::ColorSpace as ZuneColorSpace, options::EncoderOptions,
+        bit_depth::BitDepth,
+        colorspace::{ColorCharacteristics, ColorPrimaries, ColorSpace, SingleColorPrimary},
+        options::EncoderOptions,
     };
     let converted = convert_srgb_rgba8(frame, color_space);
     let rgba = converted.as_deref().unwrap_or(&frame.rgba);
     // Strip alpha when opaque to produce compact 3-channel RGB `.jxl`.
     let opaque = rgba.chunks_exact(4).all(|px| px[3] == 255);
-    let (payload, cs, comps) = if opaque {
+    let (payload, cs) = if opaque {
         let mut rgb = Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 3);
         for px in rgba.chunks_exact(4) {
             rgb.extend_from_slice(&px[..3]);
         }
-        (std::borrow::Cow::Owned(rgb), ZuneColorSpace::RGB, 3usize)
+        (std::borrow::Cow::Owned(rgb), ColorSpace::RGB)
     } else {
-        (std::borrow::Cow::Borrowed(rgba), ZuneColorSpace::RGBA, 4usize)
+        (std::borrow::Cow::Borrowed(rgba), ColorSpace::RGBA)
     };
     let options = EncoderOptions::new(
         frame.width as usize,
@@ -121,12 +137,42 @@ pub fn encode_jxl(frame: &Frame, color_space: ExportColorSpace) -> Result<Vec<u8
         cs,
         BitDepth::Eight,
     );
-    let encoder = zune_jpegxl::JxlSimpleEncoder::new(payload.as_ref(), options);
+    let mut encoder = zune_jpegxl::JxlSimpleEncoder::new(payload.as_ref(), options);
+    let xy = |x, y| SingleColorPrimary { x, y, z: 1.0 - x - y };
+    let primaries = |red, green| ColorPrimaries {
+        red,
+        green,
+        blue: xy(0.150, 0.060),
+        white_point: xy(0.3127, 0.3290),
+    };
+    match color_space {
+        ExportColorSpace::Srgb => {}
+        ExportColorSpace::DisplayP3 => {
+            encoder.set_color_primaries(primaries(xy(0.680, 0.320), xy(0.265, 0.690)));
+        }
+        ExportColorSpace::AdobeRgb => {
+            // JXL's named gamma 2.2 approximates 563/256 within 0.04 code values at 8 bits.
+            encoder.set_color_characteristics(ColorCharacteristics::Gamma2p2);
+            encoder.set_color_primaries(primaries(xy(0.640, 0.330), xy(0.210, 0.710)));
+        }
+    }
     let mut out = Vec::new();
+    if let Some(tiff) = exif_tiff {
+        // ISO/IEC 18181-2 signature, file type and Exif box. The TIFF header
+        // starts immediately after the offset. The final jxlc box runs to EOF.
+        let size = u32::try_from(tiff.len())?
+            .checked_add(12)
+            .context("JXL EXIF too large")?;
+        out.extend_from_slice(b"\0\0\0\x0cJXL \r\n\x87\n");
+        out.extend_from_slice(b"\0\0\0\x14ftypjxl \0\0\0\0jxl ");
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0\0\0");
+        out.extend_from_slice(tiff);
+        out.extend_from_slice(b"\0\0\0\0jxlc");
+    }
     encoder
         .encode(&mut out)
         .map_err(|e| anyhow::anyhow!("JXL encode failed: {e:?}"))?;
-    let _ = comps;
     Ok(out)
 }
 

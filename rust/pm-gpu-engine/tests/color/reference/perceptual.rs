@@ -104,7 +104,7 @@ pub(super) fn vignette(v: V, xy: [f32; 2], p: &ColorParams, luts: &[f32]) -> V {
         0.5 * (f[0] * f[0] + f[1] * f[1])
     }
     .clamp(0., 1.);
-    let v15 = (mid * 0.25 + 0.75) * (2. * mid - 1.) * 0.25989318568658965 + 0.7071067811865476;
+    let v15 = (mid * 0.25 + 0.75) * (2. * mid - 1.) * 0.25989318568658965 + std::f32::consts::FRAC_1_SQRT_2;
     let tau = (1. - v15 * v15) / (v15 * v15).max(1e-9);
     let vf = 1.5 * feather / (0.5 * feather + 1.);
     let alpha = (1. - vf) / 8. + vf;

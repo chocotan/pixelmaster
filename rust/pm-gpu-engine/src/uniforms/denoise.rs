@@ -14,6 +14,7 @@ pub struct DenoiseParams {
     pub tone_high_ev: f32,
     /// Top-left of the output inside the sampled input, including its S1 halo.
     pub input_origin: [u32; 2],
+    /// x is populated at dispatch for local controls. y is defringe strength in hundredths.
     pub padding: [u32; 2],
 }
 
@@ -22,6 +23,14 @@ unsafe impl bytemuck::Zeroable for DenoiseParams {}
 unsafe impl bytemuck::Pod for DenoiseParams {}
 
 impl DenoiseParams {
+    /// Keep preview, bounded export and export precision planning in sync.
+    pub(crate) fn global_active(&self) -> bool {
+        self.luminance_amount != 0.
+            || self.chroma_amount != 0.
+            || self.dehaze != 0.
+            || self.padding[1] != 0
+    }
+
     /// Mirrors finite_or_zero(params(index)) at the Halide boundary.
     pub fn from_halide(values: &[f32; 1920], input_origin: [u32; 2]) -> Self {
         let p = |i: usize| {

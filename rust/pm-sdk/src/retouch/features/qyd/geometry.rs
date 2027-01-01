@@ -11,19 +11,20 @@ pub(super) type Window = [usize; 4];
 struct Fit {
     a: f64,
     b: f64,
+    y_sign: f64,
     tx: f64,
     ty: f64,
 }
 
 impl Fit {
-    fn new(src: &Points, dst: &Points) -> Result<Self> {
+    fn new(src: &Points, dst: &Points, y_sign: f64) -> Result<Self> {
         let mean = |p: &Points, c: usize| p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.;
         let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
         let (mut var, mut dot, mut cross) = (0., 0., 0.);
         for (s, t) in src.iter().zip(dst) {
             let (x, y, u, v) = (
                 f64::from(s[0]) - sx,
-                f64::from(s[1]) - sy,
+                y_sign * (f64::from(s[1]) - sy),
                 f64::from(t[0]) - dx,
                 f64::from(t[1]) - dy,
             );
@@ -36,8 +37,9 @@ impl Fit {
         let fit = Self {
             a,
             b,
-            tx: dx - a * sx + b * sy,
-            ty: dy - b * sx - a * sy,
+            y_sign,
+            tx: dx - a * sx + b * y_sign * sy,
+            ty: dy - b * sx - a * y_sign * sy,
         };
         ensure!(
             fit.det() > 1e-20 && [a, b, fit.tx, fit.ty].iter().all(|v| v.is_finite()),
@@ -49,18 +51,20 @@ impl Fit {
         self.a * self.a + self.b * self.b
     }
     fn at(self, x: f64, y: f64) -> [f64; 2] {
+        let y = self.y_sign * y;
         [
             self.a * x - self.b * y + self.tx,
             self.b * x + self.a * y + self.ty,
         ]
     }
     fn inverse(self) -> Self {
-        let (a, b) = (self.a / self.det(), -self.b / self.det());
+        let (a, b) = (self.a / self.det(), -self.y_sign * self.b / self.det());
         Self {
             a,
             b,
-            tx: -a * self.tx + b * self.ty,
-            ty: -b * self.tx - a * self.ty,
+            y_sign: self.y_sign,
+            tx: -a * self.tx + b * self.y_sign * self.ty,
+            ty: -b * self.tx - a * self.y_sign * self.ty,
         }
     }
     // Match OpenCV's affine INTER_LINEAR coordinate table (5 fractional bits).
@@ -69,8 +73,9 @@ impl Fit {
         let fixed = |v: f64| (v * 1024.).round_ties_even() as i64;
         let mut out = Vec::with_capacity(w * h);
         for y in 0..h {
-            let ox = fixed(-inv.b * y as f64 + inv.tx) + 16;
-            let oy = fixed(inv.a * y as f64 + inv.ty) + 16;
+            let [u, v] = inv.at(0., y as f64);
+            let ox = fixed(u) + 16;
+            let oy = fixed(v) + 16;
             for x in 0..w {
                 let fx = ox.saturating_add(fixed(inv.a * x as f64));
                 let fy = oy.saturating_add(fixed(inv.b * x as f64));
@@ -132,6 +137,7 @@ impl Geometry {
         target: &Points,
         visibility: &[f32],
         full: (u32, u32),
+        y_sign: f64,
     ) -> Result<Option<Self>> {
         ensure!(
             full.0 > 0
@@ -142,7 +148,7 @@ impl Geometry {
                     .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
             "Qyd requires valid PM142 visibility"
         );
-        let inv = Fit::new(points, target)?.inverse();
+        let inv = Fit::new(points, target, y_sign)?.inverse();
         let corners = [
             inv.at(0., 0.),
             inv.at(0., N as f64),
@@ -179,7 +185,7 @@ impl Geometry {
             return Ok(None);
         }
         let local = points.map(|[x, y]| [x - l as f32, y - t as f32]);
-        let fit = Fit::new(&local, target)?;
+        let fit = Fit::new(&local, target, y_sign)?;
         let aligned = local.map(|[x, y]| fit.at(f64::from(x), f64::from(y)).map(|v| v as f32));
         let x = |i: usize| aligned[i][0];
         let y = |i: usize| aligned[i][1];
@@ -261,10 +267,10 @@ impl Geometry {
     pub(super) fn matrix64(&self) -> [f64; 6] {
         [
             self.fit.a,
-            -self.fit.b,
+            -self.fit.b * self.fit.y_sign,
             self.fit.tx,
             self.fit.b,
-            self.fit.a,
+            self.fit.a * self.fit.y_sign,
             self.fit.ty,
         ]
     }
@@ -287,6 +293,17 @@ impl Geometry {
             .into_iter()
             .map(|v| (v + 0.5) as u8)
             .collect())
+    }
+    /// Map a pixel center on the aligned semantic grid into the full image.
+    pub(super) fn semantic_sampler(&self, side: usize) -> impl Fn(usize, usize) -> [f64; 2] {
+        let inv = self.fit.inverse();
+        let [l, t, _, _] = self.rect;
+        let scale = N as f64 / side as f64;
+        move |x, y| {
+            let pos = |i: usize| (i as f64 + 0.5) * scale - 0.5;
+            let [u, v] = inv.at(pos(x), pos(y));
+            [u + l as f64, v + t as f64]
+        }
     }
     pub(super) fn back<const C: usize>(&self, src: &[f32]) -> Result<Vec<f32>> {
         let [l, t, r, b] = self.rect;
@@ -380,15 +397,15 @@ pub(super) fn blur(src: &[f32], size: usize) -> Vec<f32> {
         });
     out
 }
-pub(super) fn dilate(src: &[u8], size: usize) -> Vec<u8> {
+pub(super) fn dilate<const SIDE: usize>(src: &[u8], size: usize) -> Vec<u8> {
     let a = size as isize / 2;
-    let mut tmp = vec![0u8; N * N];
-    tmp.par_chunks_exact_mut(N)
-        .zip(src.par_chunks_exact(N))
+    let mut tmp = vec![0u8; SIDE * SIDE];
+    tmp.par_chunks_exact_mut(SIDE)
+        .zip(src.par_chunks_exact(SIDE))
         .for_each(|(d, s)| {
-            for x in 0..N {
+            for x in 0..SIDE {
                 let lo = (x as isize - a).max(0) as usize;
-                let hi = (x as isize - a + size as isize).min(N as isize) as usize;
+                let hi = (x as isize - a + size as isize).min(SIDE as isize) as usize;
                 let mut m = 0u8;
                 for &v in &s[lo..hi] {
                     if v > m {
@@ -398,15 +415,15 @@ pub(super) fn dilate(src: &[u8], size: usize) -> Vec<u8> {
                 d[x] = m;
             }
         });
-    let mut out = vec![0u8; N * N];
-    out.par_chunks_exact_mut(N)
+    let mut out = vec![0u8; SIDE * SIDE];
+    out.par_chunks_exact_mut(SIDE)
         .enumerate()
         .for_each(|(y, row)| {
             let lo = (y as isize - a).max(0) as usize;
-            let hi = (y as isize - a + size as isize).min(N as isize) as usize;
+            let hi = (y as isize - a + size as isize).min(SIDE as isize) as usize;
             for py in lo..hi {
-                let srow = &tmp[py * N..(py + 1) * N];
-                for x in 0..N {
+                let srow = &tmp[py * SIDE..(py + 1) * SIDE];
+                for x in 0..SIDE {
                     if srow[x] > row[x] {
                         row[x] = srow[x];
                     }

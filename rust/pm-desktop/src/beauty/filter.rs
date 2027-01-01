@@ -312,6 +312,10 @@ impl FilterState {
                     )
                     .font(FontId::proportional(12.)),
             );
+            if search_resp.changed() {
+                crate::trace::qa_filter_changed();
+            }
+            crate::trace::qa_rect(ui, search_id, "beauty-search", input_rect);
             if search_resp.has_focus() {
                 ui.painter().rect_stroke(
                     search_rect,

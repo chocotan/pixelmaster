@@ -29,6 +29,7 @@ impl PersonHost {
                 rgba[i*4] = rgba[i*4].max(bank.slot(i,slot)[0]);
             }}
         }
+        mark_enclosed_gaps(&mut rgba, width, height);
         let rgba = rgba.into();
         Ok(Self {
             key: (source, revision),
@@ -81,6 +82,44 @@ impl PersonHost {
         Ok(candidate)
     }
 }
+/// Keep enclosed objects such as a microphone or a card with the moving body.
+/// B is reserved for gaps. The person and background channels used by the lens
+/// pipeline keep their original soft coverage. Flood from the outside only.
+fn mark_enclosed_gaps(pixels: &mut [u8], w: usize, h: usize) {
+    use std::collections::VecDeque;
+    if !pixels.chunks_exact(4).any(|p| p[0] >= 96) {
+        // Pose estimates can exist on a photograph with no usable union.
+        // Preserve the inverse field in that case, as with an absent mask.
+        for p in pixels.chunks_exact_mut(4) {
+            p[2] = 255;
+        }
+        return;
+    }
+    let mut queue = VecDeque::new();
+    for (i, rgba) in pixels.chunks_exact_mut(4).enumerate() {
+        if rgba[0] < 96 {
+            let (x, y) = (i % w, i / w);
+            if x == 0 || x + 1 == w || y == 0 || y + 1 == h {
+                queue.push_back(i);
+            } else {
+                rgba[2] = 255;
+            }
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        let (x, y) = (i % w, i / w);
+        for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+            for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                let j = ny * w + nx;
+                if pixels[4 * j + 2] != 0 {
+                    pixels[4 * j + 2] = 0;
+                    queue.push_back(j);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PersonMask {
     host: Option<PersonHost>,

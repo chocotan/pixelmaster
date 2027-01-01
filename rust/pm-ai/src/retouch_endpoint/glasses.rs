@@ -259,12 +259,28 @@ impl RetouchEndpointModel {
                         && aux.iter().chain(pred).all(|v| v.is_finite()),
                     "invalid glasses head shapes or values"
                 );
+                let byte = |v: f32| ((v + 1.) * 127.5).round_ties_even() as u8;
                 let mut delta = Vec::with_capacity(rgb.len());
                 for (i, src) in rgb.chunks_exact(3).enumerate() {
-                    let alpha = ((aux[i] + 1.0) * 0.5).clamp(0.0, 1.0);
+                    // Keep the trained weak-signal range continuous until
+                    // projection. Integer division would push even a tiny
+                    // negative correction down by one full code.
+                    let coverage = ((aux[i] + 1.) * 0.5).clamp(0., 1.);
+                    let raw = [0, 1, 2].map(|c| {
+                        let y = ((pred[c * pixels + i] + 1.) * 127.5).clamp(0., 255.);
+                        (y - f32::from(src[c])) * coverage
+                    });
+                    if raw.iter().all(|d| d.abs() < 3.) {
+                        delta.extend(raw);
+                        continue;
+                    }
+                    // Blend signed RGB/alpha heads on the byte grid before
+                    // computing the signed difference for inverse projection.
+                    let alpha = u32::from(byte(aux[i]));
                     for c in 0..3 {
-                        let color = ((pred[c * pixels + i] + 1.0) * 127.5).clamp(0.0, 255.0);
-                        delta.push((color - f32::from(src[c])) * alpha);
+                        let color = u32::from(byte(pred[c * pixels + i]));
+                        let mixed = (color * alpha + u32::from(src[c]) * (255 - alpha)) / 255;
+                        delta.push(mixed as f32 - f32::from(src[c]));
                     }
                 }
                 Ok(delta)

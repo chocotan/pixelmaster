@@ -9,12 +9,13 @@ use crate::{
 use egui::{vec2, Align2, FontId, Rect, Ui, UiBuilder};
 use pm_engine::crop::{CropAspect, CropRect, CropSettings};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Draft {
     crop: CropSettings,
     unrotated: CropRect,
     custom_subcrop: bool,
     lens: [f32; 3],
+    guided_lines: Vec<pm_engine::auto_geometry::GuidedLine>,
 }
 
 pub(super) struct PanelState {
@@ -175,7 +176,9 @@ impl Composition {
             crop.aspect = CropAspect::Original;
         }
         self.params.crop != crop
-            || self.lens() != [params.keystone_v, params.keystone_h, params.distortion]
+            || self.params.keystone_v != params.keystone_v
+            || self.params.keystone_h != params.keystone_h
+            || self.params.distortion != params.distortion
     }
 
     // The pointer may be dragging a canvas handle or a slider. Store one step per gesture.
@@ -201,7 +204,14 @@ impl Composition {
             crop: self.params.crop,
             unrotated: self.unrotated_rect,
             custom_subcrop: self.custom_subcrop,
-            lens: self.lens(),
+            // Undo writes slider values back into the recipe. Store screen axes;
+            // lens() would apply the turn and flips again on the next preview.
+            lens: [
+                self.params.keystone_v,
+                self.params.keystone_h,
+                self.params.distortion,
+            ],
+            guided_lines: self.guided_lines.clone(),
         };
         let state = &mut self.panel;
         if state.history.get(state.cursor) != Some(&draft) {
@@ -224,10 +234,11 @@ impl Composition {
                 self.params.keystone_h,
                 self.params.distortion,
             ] = draft.lens;
+            self.guided_lines.clone_from(&draft.guided_lines);
             self.error = None;
         }
         self.ruler = false;
-        self.guided_mode = false;
+        self.guided_mode = !self.guided_lines.is_empty();
         self.panel.geometry_dragging = false;
         self.overlay = Default::default();
     }

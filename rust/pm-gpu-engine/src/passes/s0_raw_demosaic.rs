@@ -134,6 +134,7 @@ impl RawDemosaicPass {
         samples: &[u16],
         p: &RawDemosaicParams,
     ) -> Result<(u32, u32, Vec<u8>)> {
+        ctx.check()?;
         let total = usize::try_from(p.width)
             .ok()
             .and_then(|w| w.checked_mul(usize::try_from(p.height).ok()?))
@@ -201,8 +202,24 @@ impl RawDemosaicPass {
         let device = &ctx.device;
         let queue = &ctx.queue;
 
-        // Pack u16 samples tightly into u32 words
+        // All four storage buffers are bound whole. A successful allocation
+        // alone does not mean the adapter can bind the buffer for compute.
         let word_len = total.div_ceil(2);
+        let out_bytes = u64::from(ow) * u64::from(oh) * 8;
+        let limits = device.limits();
+        let capacity = limits.max_buffer_size.min(u64::from(limits.max_storage_buffer_binding_size));
+        for (name, size) in [
+            ("CFA", word_len as u64 * 4),
+            ("differences", u64::from(cells_x) * u64::from(cells_y) * 4),
+            ("gains", gain_data.len() as u64 * 16),
+            ("RGBA-f16", out_bytes),
+        ] {
+            ensure!(
+                size.max(16) <= capacity,
+                "S0 {name} needs {size} bytes for {ow}x{oh}, device binding limit is {capacity} bytes"
+            );
+        }
+
         let mut packed_words = vec![0u32; word_len];
         for (i, &s) in samples.iter().enumerate() {
             packed_words[i >> 1] |= u32::from(s) << ((i & 1) * 16);
@@ -239,7 +256,6 @@ impl RawDemosaicPass {
         });
         queue.write_buffer(&gain_buf, 0, bytemuck::cast_slice(&gain_data));
 
-        let out_bytes = ow as u64 * oh as u64 * 8;
         let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("s0_demosaic_out"),
             size: out_bytes.max(16),
@@ -274,7 +290,8 @@ impl RawDemosaicPass {
             pass.set_pipeline(&self.encode);
             pass.set_bind_group(0, &bg, &[]);
             let groups = (word_len as u32).div_ceil(256);
-            pass.dispatch_workgroups(groups.min(65535), groups.div_ceil(65535).max(1), 1);
+            let rows = groups.div_ceil(limits.max_compute_workgroups_per_dimension);
+            pass.dispatch_workgroups(groups.div_ceil(rows), rows, 1);
         }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -304,6 +321,9 @@ impl RawDemosaicPass {
         });
         device.poll(wgpu::Maintain::Wait);
         rx.recv()??;
+        // Mapping can succeed after a rejected dispatch. Do not publish or
+        // cache the cleared readback buffer as a transparent RAW photograph.
+        ctx.check()?;
         let data = slice.get_mapped_range().to_vec();
         readback.unmap();
         Ok((ow, oh, data))

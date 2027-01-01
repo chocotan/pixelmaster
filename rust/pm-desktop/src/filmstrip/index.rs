@@ -1,5 +1,6 @@
-use super::{Action, Document, Filmstrip, Palette};
+use super::{culling::CullingState, Action, Document, Filmstrip, Palette};
 use crate::i18n::tr;
+use pm_engine::project::PhotoEntry;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Flag {
@@ -144,6 +145,8 @@ pub(super) struct View {
     pub(super) search: String,
     pub(super) stack_raw_jpeg: bool,
     pub(super) visible: Vec<usize>,
+    // Cover photo index -> (group id, matching frame count, expanded).
+    pub(super) burst_stacks: HashMap<usize, (u32, usize, bool)>,
     cached: Option<(Filter, Sort, u64, String, bool)>,
     positions: Vec<usize>,
     has_raw_companion: Vec<bool>,
@@ -161,6 +164,7 @@ impl Default for View {
             search: String::new(),
             stack_raw_jpeg: true,
             visible: Vec::new(),
+            burst_stacks: HashMap::new(),
             cached: None,
             positions: Vec::new(),
             has_raw_companion: Vec::new(),
@@ -188,7 +192,7 @@ impl View {
             .filter(|&pos| pos != usize::MAX)
     }
 
-    pub(super) fn refresh(&mut self, doc: &Document, culling: &super::culling::CullingState) {
+    pub(super) fn refresh(&mut self, doc: &Document, culling: &CullingState) {
         let query = self.search.trim().to_lowercase();
         let key = (
             self.filter,
@@ -245,10 +249,7 @@ impl View {
                     .to_string_lossy()
                     .to_lowercase()
                     .contains(&query);
-            base_ok
-                && query_ok
-                && culling.matches_photo(&photos[i].path)
-                && !culling.is_burst_hidden(&photos[i].path)
+            base_ok && query_ok && culling.matches_photo(&photos[i].path)
         }));
         if culling.group_bursts {
             match self.sort {
@@ -289,6 +290,7 @@ impl View {
                 Sort::Order => (),
             }
         }
+        self.collapse_matching_bursts(photos, culling);
         self.positions.clear();
         self.positions.resize(photos.len(), usize::MAX);
         for (pos, &index) in self.visible.iter().enumerate() {
@@ -296,6 +298,35 @@ impl View {
         }
         self.hidden_selected = None;
         self.cached = Some(key);
+    }
+
+    // Grouped photos are already ordered by group and rank. Pick the best remaining
+    // frame, even when the original rank 1 was filtered out or removed.
+    pub(super) fn collapse_matching_bursts(&mut self, photos: &[PhotoEntry], culling: &CullingState) {
+        self.burst_stacks.clear();
+        if !culling.collapse_bursts {
+            return;
+        }
+        let mut cover = None;
+        self.visible.retain(|&i| {
+            let Some(gid) = culling.get(&photos[i].path).and_then(|r| r.group_id) else {
+                return true;
+            };
+            match cover {
+                Some((previous, first)) if previous == gid => {
+                    // A singleton has nothing to expand, so add its badge only on the second match.
+                    let stack = self.burst_stacks.entry(first).or_insert_with(|| {
+                        (gid, 1, culling.expanded_bursts.contains(&gid))
+                    });
+                    stack.1 += 1;
+                    stack.2
+                }
+                _ => {
+                    cover = Some((gid, i));
+                    true
+                }
+            }
+        });
     }
 }
 

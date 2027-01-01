@@ -17,6 +17,18 @@ pub struct LensfunMatch<'a> {
     pub crop_factor: f32,
 }
 
+impl LensfunMatch<'_> {
+    /// A fixed-focal profile is usable even if the image has no EXIF.
+    /// The wide end of a zoom is not the focal length of the exposure.
+    pub fn focal_mm(&self, shot_mm: f32) -> Option<f32> {
+        if shot_mm.is_finite() && shot_mm > 0.0 {
+            return Some(shot_mm);
+        }
+        let focal = self.lens.focal_min;
+        (focal.is_finite() && focal > 0.0 && focal == self.lens.focal_max).then_some(focal)
+    }
+}
+
 /// Nominal (100% strength) 256-tap radial optical curves sampled from `lensfun::Modifier`.
 #[derive(Clone, Debug)]
 pub struct LensfunSampledProfile {
@@ -153,10 +165,10 @@ fn normalize_maker(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn infer_crop_factor(meta: &RawOpticalMeta, camera: Option<&Camera>) -> f32 {
+fn infer_crop_factor(meta: &RawOpticalMeta, camera: Option<&Camera>) -> Option<f32> {
     if let Some(cam) = camera {
         if cam.crop_factor.is_finite() && cam.crop_factor > 0.0 {
-            return cam.crop_factor;
+            return Some(cam.crop_factor);
         }
     }
     if meta.focal_35mm.is_finite()
@@ -166,10 +178,10 @@ fn infer_crop_factor(meta: &RawOpticalMeta, camera: Option<&Camera>) -> f32 {
     {
         let ratio = meta.focal_35mm / meta.focal_mm;
         if (0.5..=10.0).contains(&ratio) {
-            return ratio;
+            return Some(ratio);
         }
     }
-    1.0
+    None
 }
 
 fn find_best_camera<'a>(db: &'a Database, make: &str, model: &str) -> Option<&'a Camera> {
@@ -544,6 +556,12 @@ pub fn find_best_camera_and_lens(
 
     if let Some(name) = override_name.map(str::trim).filter(|s| !s.is_empty()) {
         let lens = match_override_lens(db, camera, name)?;
+        // For an explicit profile with no sensor data, use its native
+        // calibration frame instead of assuming every lens is full-frame.
+        let crop_factor = crop_factor.unwrap_or(lens.crop_factor);
+        if !crop_factor.is_finite() || crop_factor <= 0.0 {
+            return None;
+        }
         return Some(LensfunMatch {
             camera,
             lens,
@@ -551,6 +569,7 @@ pub fn find_best_camera_and_lens(
         });
     }
 
+    let crop_factor = crop_factor.unwrap_or(1.0);
     let candidates = build_lens_query_candidates(meta);
     if candidates.is_empty() {
         return None;
@@ -659,22 +678,7 @@ pub fn sample_lensfun_profile(
     let matched = find_best_camera_and_lens(meta, override_name)?;
     let lens = matched.lens;
 
-    let focal = if meta.focal_mm.is_finite() && meta.focal_mm > 0.0 {
-        meta.focal_mm
-    } else if lens.focal_min > 0.0 {
-        lens.focal_min
-    } else {
-        return None;
-    };
-    let aperture = if meta.aperture.is_finite() && meta.aperture > 0.0 {
-        meta.aperture
-    } else if meta.max_aperture.is_finite() && meta.max_aperture > 0.0 {
-        meta.max_aperture
-    } else if lens.aperture_min > 0.0 {
-        lens.aperture_min
-    } else {
-        4.0
-    };
+    let focal = matched.focal_mm(meta.focal_mm)?;
     let distance = if meta.focus_distance_m.is_finite() && meta.focus_distance_m > 0.0 {
         meta.focus_distance_m
     } else {
@@ -692,7 +696,10 @@ pub fn sample_lensfun_profile(
     let mut modifier = Modifier::new(lens, focal, matched.crop_factor, full_w, full_h, false);
     let has_distortion = modifier.enable_distortion_correction(lens);
     let has_tca = modifier.enable_tca_correction(lens);
-    let has_vignette = modifier.enable_vignetting_correction(lens, aperture, distance);
+    // Neither the maximum aperture nor a nominal f-stop describes the shot.
+    let has_vignette = meta.aperture.is_finite()
+        && meta.aperture > 0.0
+        && modifier.enable_vignetting_correction(lens, meta.aperture, distance);
 
     if !has_distortion && !has_tca && !has_vignette {
         return None;

@@ -2,7 +2,7 @@
 use super::super::affine::{self, bounds, inverse, nearest_valid, warp_rgb, with_halo, Affine};
 use anyhow::{ensure, Result};
 
-const WIDTH: usize = 768;
+pub(super) const WIDTH: usize = 768;
 const HEIGHT: usize = 384;
 const GATE: usize = 256;
 
@@ -15,13 +15,20 @@ fn landmarks(points: &[[f32; 2]], full: (u32, u32)) -> Option<&[[f32; 2]]> {
     .then_some(points)
 }
 
-// Orientation-preserving 2D Umeyama fit. Keep even the crop-origin subtraction in f64.
-fn fit(points: &[[f32; 2]], target: &[[f32; 2]], origin: [u32; 2]) -> Option<Affine> {
+// Restore handedness before fitting the similarity. Its rotation handles all
+// quarter turns, including a double flip. Include the reflection in both warps.
+fn fit(
+    points: &[[f32; 2]],
+    target: &[[f32; 2]],
+    origin: [u32; 2],
+    mirrored: bool,
+) -> Option<Affine> {
     let [ox, oy] = origin.map(f64::from);
+    let sign = if mirrored { -1. } else { 1. };
     let pairs = points.iter().zip(target).map(|(&[x, y], &[u, v])| {
         (
             f64::from(x) - ox,
-            f64::from(y) - oy,
+            (f64::from(y) - oy) * sign,
             f64::from(u),
             f64::from(v),
         )
@@ -50,7 +57,14 @@ fn fit(points: &[[f32; 2]], target: &[[f32; 2]], origin: [u32; 2]) -> Option<Aff
     if !det.is_finite() || det <= 1e-12 {
         return None;
     }
-    Some([a, -b, dx - (a * sx - b * sy), b, a, dy - (b * sx + a * sy)])
+    Some([
+        a,
+        -b * sign,
+        dx - (a * sx - b * sy),
+        b,
+        a * sign,
+        dy - (b * sx + a * sy),
+    ])
 }
 
 fn crop(rect: [u32; 4], fetch: &mut impl FnMut([u32; 4]) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
@@ -66,9 +80,12 @@ fn crop(rect: [u32; 4], fetch: &mut impl FnMut([u32; 4]) -> Result<Vec<u8>>) -> 
 pub(super) fn gate(
     points: &[[f32; 2]],
     full: (u32, u32),
+    mirrored: bool,
     fetch: &mut impl FnMut([u32; 4]) -> Result<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(to_gate) = landmarks(points, full).and_then(|p| fit(p, &TPL_GATE_142, [0, 0])) else {
+    let Some(to_gate) =
+        landmarks(points, full).and_then(|p| fit(p, &TPL_GATE_142, [0, 0], mirrored))
+    else {
         return Ok(None);
     };
     let to_frame = inverse(to_gate);
@@ -88,9 +105,9 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
-    pub(super) fn new(points: &[[f32; 2]], full: (u32, u32)) -> Option<Self> {
+    pub(super) fn new(points: &[[f32; 2]], full: (u32, u32), mirrored: bool) -> Option<Self> {
         let points = &landmarks(points, full)?[..53];
-        let to_frame = inverse(fit(points, &TPL_BAND_53, [0, 0])?);
+        let to_frame = inverse(fit(points, &TPL_BAND_53, [0, 0], mirrored)?);
         let rect = bounds(
             to_frame,
             [0., 0., WIDTH as f64, HEIGHT as f64],
@@ -100,7 +117,7 @@ impl Geometry {
         if r - l <= 8 || b - t <= 8 {
             return None;
         }
-        let to_band = fit(points, &TPL_BAND_53, [l, t])?;
+        let to_band = fit(points, &TPL_BAND_53, [l, t], mirrored)?;
         Some(Self { rect, to_band })
     }
 
@@ -115,6 +132,17 @@ impl Geometry {
         let rgb = warp_rgb(&src, [0, 0, w, h], to_crop, WIDTH, HEIGHT);
         let valid = nearest_valid(to_crop, w, h, WIDTH, HEIGHT);
         Ok((rgb, valid))
+    }
+
+    // A partial bilinear footprint may mix a zero border into the back-warped
+    // source. It must never replace the original high-frequency component.
+    pub(super) fn interior(&self, x: f64, y: f64) -> bool {
+        let [l, t, r, b] = self.rect;
+        let (u, v) = affine::apply(self.to_band, x - f64::from(l), y - f64::from(t));
+        (0.0..(WIDTH - 1) as f64).contains(&u)
+            && (0.0..(HEIGHT - 1) as f64).contains(&v)
+            && (f64::from(l) + 1.0..f64::from(r) - 2.0).contains(&x)
+            && (f64::from(t) + 1.0..f64::from(b) - 2.0).contains(&y)
     }
 
     pub(super) fn sample_delta(&self, delta: &[f32], x: f64, y: f64) -> [f32; 3] {

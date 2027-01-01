@@ -22,7 +22,7 @@ impl Session {
     ) -> retouch::sync_prebake::SyncExecutionPlan {
         retouch::sync_prebake::derive_sync_execution_plan(
             recipe,
-            has_custom_masks,
+            has_custom_masks || (recipe.color_match_uses_skin_masks() && self.config.has_base_analysis_models()),
             has_manual_tools,
             self.config.retouch_models_dir.as_deref(),
         )

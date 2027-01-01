@@ -343,6 +343,7 @@ fn build_material_mask(
                     let Some(fine) = fine_opt else {
                         continue;
                     };
+                    let Some(stride) = fine.pixel_stride() else { continue };
                     let [rx0, ry0, rw, rh] = fine.rect;
                     if rw == 0 || rh == 0 {
                         continue;
@@ -353,7 +354,7 @@ fn build_material_mask(
                         for fx in 0..rw as usize {
                             let px = ((((rx0 as f32 + fx as f32 + 0.5) / sw) * pw as f32).floor() as usize)
                                 .min(pw - 1);
-                            let idx = (fy * rw as usize + fx) * FineSemantic::COUNT
+                            let idx = (fy * rw as usize + fx) * stride
                                 + FineSemantic::EyeGlasses as usize;
                             if idx < fine.data.len() {
                                 let p_idx = py * pw + px;

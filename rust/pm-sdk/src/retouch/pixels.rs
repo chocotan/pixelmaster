@@ -12,9 +12,7 @@ use super::features;
 use super::keys::{compose_sub_key, StageQuality};
 use super::makeup_protect;
 use super::params::SparseSubParams;
-use super::registry::{
-    is_makeup_protected_stage, COUNT, EXEC_ORDER, MAKEUP_PROTECT_ANCHOR,
-};
+use super::registry::{COUNT, EXEC_ORDER};
 use super::stages::{apply_single_stage_mem_at, compose_sized_with_view};
 use super::{
     next_gpu_tag, next_retouch_buffer_id, Cache, View, DELTA_MEMORY_BYTES,
@@ -227,7 +225,7 @@ impl Cache {
             + self
                 .composed_l2_prefix
                 .as_deref()
-                .map_or(0, |(_, _, _, _, _, v)| (v.len() * 4) as u64)
+                .map_or(0, |(_, _, _, v)| (v.len() * 4) as u64)
             + self.base_rgb_f32.as_ref().map_or(0, |v| (v.len() * 4) as u64);
         for p in self.skin_masks.iter().flatten() {
             sum = sum.saturating_add(pixels_resident_bytes(p));
@@ -310,39 +308,38 @@ pub(crate) fn ensure_composed_l2_arc(
             })?
         });
         let hit_prefix = cache.composed_l2_prefix.as_deref().and_then(
-            |(p_s, p_sub, p_pos, p_face_mod, p_makeup_restored, p_rgb)| {
+            |(p_s, p_sub, p_pos, p_rgb)| {
                 (*p_sub == sub_key
                     && *p_pos <= EXEC_ORDER.len()
                     && p_rgb.len() == expected_len
                     && EXEC_ORDER[..*p_pos]
                         .iter()
                         .all(|&idx| strengths[idx] == p_s[idx]))
-                .then(|| (*p_pos, *p_face_mod, *p_makeup_restored, p_rgb.clone()))
+                .then(|| (*p_pos, p_rgb.clone()))
             },
         );
-        let (start_pos, mut face_skin_modified, mut makeup_restored, mut rgb) =
+        let (start_pos, mut rgb) =
             if let Some(hit) = hit_prefix {
                 hit
             } else {
-                (0, false, false, cache.base_rgb_f32.as_ref().unwrap().clone())
+                (0, cache.base_rgb_f32.as_ref().unwrap().clone())
             };
         let cw = cache.base.width as usize;
-        let ch = cache.base.height as usize;
-        let anchor_idx = MAKEUP_PROTECT_ANCHOR.index();
+        let mut restore = makeup_protect::GroupRestore::default();
 
         for (pos, &stage_idx) in EXEC_ORDER.iter().enumerate().skip(start_pos) {
-            if Some(pos) == save_pos && pos > start_pos {
+            // A prefix inside a protected group would lose its entry snapshot.
+            if Some(pos) == save_pos && pos > start_pos && !restore.pending() {
                 cache.composed_l2_prefix = Some(Box::new((
                     strengths,
                     sub_key,
                     pos,
-                    face_skin_modified,
-                    makeup_restored,
                     rgb.clone(),
                 )));
             }
             let degree = strengths[stage_idx];
             if degree != 0.0 {
+                restore.begin(stage_idx, &strengths, cache.features.as_ref(), &rgb);
                 apply_single_stage_mem_at(
                     &mut rgb,
                     cw,
@@ -357,22 +354,8 @@ pub(crate) fn ensure_composed_l2_arc(
                     strict_upstream,
                     &crate::CancellationToken::default(),
                 )?;
-                if is_makeup_protected_stage(stage_idx) {
-                    face_skin_modified = true;
-                }
             }
-            if stage_idx == anchor_idx && face_skin_modified && !makeup_restored {
-                if let Some(ctx) = cache.features.as_ref() {
-                    makeup_protect::apply_global_makeup_restore(
-                        &mut rgb,
-                        &cache.base.rgba,
-                        cw,
-                        ch,
-                        ctx,
-                    );
-                }
-                makeup_restored = true;
-            }
+            restore.finish(stage_idx, cache.features.as_ref(), &mut rgb, &cache.base.rgba, cw, [0, 0]);
         }
         let mut out = cache.base.rgba.clone();
         const CHUNK_PX: usize = 8192;

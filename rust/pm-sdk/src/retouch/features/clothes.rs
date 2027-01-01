@@ -7,9 +7,71 @@ use pm_ai::clothes_wrinkle::ClothesWrinkleModelOutput;
 use pm_render_contract::semantics::{FineSemantic as Fine, LocalToneSemantic as Sem};
 use rayon::prelude::*;
 
-/// Cached degree-independent neural outputs from `clothes_wrinkle` (`guide` + `repair`),
-/// re-blending the 4 coarse/detail top/bottom slider weights in `< 15ms` without re-running ONNX.
+/// The guide, repair and pyramid must all see the original fabric direction.
+/// Undo only quarter turns and output flips. Cropping, straightening and warps
+/// remain in the canvas and its projected person masks.
+#[derive(Clone, Copy)]
+struct GarmentLayout {
+    canvas: (usize, usize),
+    transpose: bool,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+impl GarmentLayout {
+    fn new(ctx: &Context) -> Self {
+        let (turns, h, v) = ctx.crop_orientation;
+        Self {
+            canvas: (ctx.canvas.0 as usize, ctx.canvas.1 as usize),
+            transpose: turns % 2 == 1,
+            flip_x: h ^ matches!(turns, 1 | 2),
+            flip_y: v ^ matches!(turns, 2 | 3),
+        }
+    }
+
+    fn axes(self, x: usize, y: usize) -> (usize, usize) {
+        if self.transpose {
+            (y, x)
+        } else {
+            (x, y)
+        }
+    }
+
+    fn flip(self, x: usize, y: usize) -> (usize, usize) {
+        let (w, h) = self.canvas;
+        (
+            if self.flip_x { w - 1 - x } else { x },
+            if self.flip_y { h - 1 - y } else { y },
+        )
+    }
+
+    fn canvas_pixel(self, x: usize, y: usize) -> (usize, usize) {
+        let (x, y) = self.axes(x, y);
+        self.flip(x, y)
+    }
+
+    fn restore(self, upright: Vec<u8>, dst: &mut Vec<u8>) {
+        if !self.transpose && !self.flip_x && !self.flip_y {
+            *dst = upright;
+            return;
+        }
+        let (w, h) = self.canvas;
+        let stride = self.axes(w, h).0;
+        dst.resize(upright.len(), 0);
+        dst.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+            for (x, rgb) in row.chunks_exact_mut(3).enumerate() {
+                let (u, v) = self.flip(x, y);
+                let (u, v) = self.axes(u, v);
+                let i = (v * stride + u) * 3;
+                rgb.copy_from_slice(&upright[i..i + 3]);
+            }
+        });
+    }
+}
+
+/// Cache the shared guide and repair candidate. Slider changes only reweight its bands.
 pub(in crate::retouch) struct ClothesWrinkleStage {
+    layout: GarmentLayout,
     model_out: ClothesWrinkleModelOutput,
     applied_sub: Option<[u32; 4]>,
     blended_rgb: Vec<u8>,
@@ -33,35 +95,42 @@ impl ClothesWrinkleStage {
         cancel: &CancellationToken,
         target: &mut pm_ai::session::standalone::StandaloneTarget,
     ) -> Result<Self> {
-        let (w, h) = (ctx.canvas.0 as usize, ctx.canvas.1 as usize);
+        let layout = GarmentLayout::new(ctx);
+        let (cw, ch) = layout.canvas;
+        let (w, h) = layout.axes(cw, ch);
         anyhow::ensure!(
             rgba.len() == w * h * 4
                 && ctx.analysis.proxy_width > 0
                 && ctx.analysis.proxy_height > 0,
             "invalid clothing canvas or analysis"
         );
-        // `cloth` mask (`planes[i][0]`) is independent of the 4 slider weights.
-        let planes = ctx.garment_planes(SparseSubParams::default());
+        // Localize once using all garments. Person selection belongs to the
+        // blend, otherwise selecting a person rescales the network inputs.
+        let planes = ctx.garment_planes(None);
         let mut cloth = vec![0u8; w * h];
+        let mut rgb = vec![0u8; w * h * 3];
         cloth
             .par_chunks_mut(w)
+            .zip(rgb.par_chunks_mut(w * 3))
             .enumerate()
-            .try_for_each(|(y, mask)| -> Result<()> {
+            .try_for_each(|(y, (mask, pixels))| -> Result<()> {
                 cancel.check()?;
-                for (x, dst) in mask.iter_mut().enumerate() {
+                for (x, (dst, pixel)) in mask.iter_mut().zip(pixels.chunks_exact_mut(3)).enumerate()
+                {
+                    let (x, y) = layout.canvas_pixel(x, y);
+                    let i = (y * cw + x) * 4;
+                    pixel.copy_from_slice(&rgba[i..i + 3]);
                     let [g, _, _] = ctx.semantic_point(x as f64, y as f64).garment(&planes);
                     *dst = g;
                 }
                 Ok(())
             })?;
-        let rgb: Vec<u8> = rgba
-            .chunks_exact(4)
-            .flat_map(|p| p[..3].iter().copied())
-            .collect();
         let model_out = pm_ai::clothes_wrinkle::infer_on(dir, &rgb, w, h, &cloth, target)?;
         cancel.check()?;
-        let blended_rgb = model_out.source_rgb().to_vec();
+        let mut blended_rgb = Vec::new();
+        layout.restore(rgb, &mut blended_rgb);
         Ok(Self {
+            layout,
             model_out,
             applied_sub: None,
             blended_rgb,
@@ -79,7 +148,7 @@ impl ClothesWrinkleStage {
             return Ok(());
         }
         let (w, h) = (self.model_out.width(), self.model_out.height());
-        let planes = ctx.garment_planes(sub);
+        let planes = ctx.garment_planes(Some(sub));
         let mut weights = vec![[0u8; 2]; w * h];
         weights
             .par_chunks_mut(w)
@@ -87,6 +156,7 @@ impl ClothesWrinkleStage {
             .try_for_each(|(y, degrees)| -> Result<()> {
                 cancel.check()?;
                 for (x, dst) in degrees.iter_mut().enumerate() {
+                    let (x, y) = self.layout.canvas_pixel(x, y);
                     let [g, c, d] = ctx.semantic_point(x as f64, y as f64).garment(&planes);
                     if g != 0 {
                         *dst = [c, d];
@@ -94,7 +164,10 @@ impl ClothesWrinkleStage {
                 }
                 Ok(())
             })?;
-        self.blended_rgb = self.model_out.compose_weights(&weights)?;
+        self.layout.restore(
+            self.model_out.compose_weights(&weights)?,
+            &mut self.blended_rgb,
+        );
         self.applied_sub = Some(key);
         Ok(())
     }
@@ -151,7 +224,7 @@ impl ClothesWrinkleStage {
         cancel: &CancellationToken,
     ) -> Result<()> {
         cancel.check()?;
-        let (w, h) = (self.model_out.width(), self.model_out.height());
+        let (w, h) = self.layout.canvas;
         anyhow::ensure!(
             frame.width as usize == w && frame.height as usize == h,
             "clothes wrinkle native projection requires matching canvas extent"
@@ -203,7 +276,7 @@ impl<'a> GarmentGuard<'a> {
         let ctx = cache.features.as_ref()?;
         Some(Self {
             ctx,
-            planes: ctx.garment_planes(sub),
+            planes: ctx.garment_planes(Some(sub)),
             base: &cache.base.rgba,
             endpoint,
         })
@@ -224,14 +297,19 @@ impl<'a> GarmentGuard<'a> {
 }
 
 impl Context {
-    fn garment_planes(&self, sub: SparseSubParams) -> Vec<[u8; 3]> {
+    fn garment_planes(&self, blend: Option<SparseSubParams>) -> Vec<[u8; 3]> {
         let a = &self.analysis;
         let w = a.proxy_width;
+        let sub = blend.unwrap_or_default();
+        // Keep localization at majority confidence. For final writes, include
+        // mixed hair/skin edges where the protection byte round(v/100) is nonzero.
+        let cutoff = if blend.is_some() { 51 } else { 128 };
         let owners: Vec<_> = (0..self.slot_count())
-            .filter_map(|s| {
-                let fine = a.fine_masks[s].as_deref()?;
-                let scale = self.slot_stage_scale(s, StageId::ClothesWrinkle);
-                Some((s, fine, scale))
+            .map(|s| {
+                let fine = a.fine_masks[s].as_deref();
+                let scale =
+                    blend.map_or(1.0, |_| self.slot_stage_scale(s, StageId::ClothesWrinkle));
+                (s, fine, scale)
             })
             .collect();
         (0..w as usize * a.proxy_height as usize)
@@ -243,7 +321,7 @@ impl Context {
                 let mut out = [0u8; 3];
                 for &(slot, fine, scale) in &owners {
                     let pixel = self.slot_pixel(i, slot);
-                    // An occluding person's protected pixels veto every contributor.
+                    // Even a face-only slot can occlude another person's clothes.
                     if [
                         Sem::AllSkin,
                         Sem::BodySkin,
@@ -252,7 +330,22 @@ impl Context {
                         Sem::NeckSkin,
                     ]
                     .iter()
-                    .any(|&s| pixel[s as usize] >= 128)
+                    .any(|&s| pixel[s as usize] >= cutoff)
+                    {
+                        return [0; 3];
+                    }
+                    let Some(fine) = fine else { continue };
+                    let sample = |part| fine.sample(i as u32 % w, i as u32 / w, part);
+                    if blend.is_some()
+                        && [
+                            Fine::LeftHand,
+                            Fine::RightHand,
+                            Fine::LeftLowArm,
+                            Fine::RightLowArm,
+                            Fine::EyeGlasses,
+                        ]
+                        .into_iter()
+                        .any(|part| sample(part) >= cutoff)
                     {
                         return [0; 3];
                     }
@@ -271,7 +364,7 @@ impl Context {
                             sub.clothes_detail_bottom,
                         ),
                     ] {
-                        let m = fine.sample(i as u32 % w, i as u32 / w, part);
+                        let m = sample(part);
                         if m <= 30 {
                             continue;
                         }

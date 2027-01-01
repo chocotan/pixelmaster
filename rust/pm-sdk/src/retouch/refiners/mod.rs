@@ -7,11 +7,6 @@ mod face_undereye;
 mod face_wrinkles;
 mod hair;
 
-use pm_render_contract::semantics::LocalToneSemantic;
-use rayon::prelude::*;
-
-use crate::retouch::dsp::blur::{box_blur_gray_2d, morph_extrema_2d};
-use crate::retouch::dsp::smoothstep;
 use crate::retouch::features::{Context, Roi};
 use crate::retouch::registry::StageId;
 
@@ -41,55 +36,14 @@ impl DeltaRefiner for NoopRefiner {
     }
 }
 
-/// Eroded solid hair-core guard for person-surface stray-hair removal (`StageId::HairStrand`).
-///
-/// Morphological erosion of `LocalToneSemantic::Hair` (radius `edge / 128`, clamped to `2..=4`)
-/// eliminates isolated 1-7px stray strands crossing skin or clothing (keeping them at 100%
-/// strength) while preserving solid bangs and main hair volume (`>= 9px` thick) so solid hair
-/// cores never blur or lose strand crispness.
+/// Both flyaway controls share a region split and apply protection once.
 struct HairStrandRefiner;
 
 impl DeltaRefiner for HairStrandRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
-        let edge = ctx.edge;
-        if edge < 32 || !delta_512.iter().any(|&v| v.abs() > 1e-4) {
-            return None;
-        }
         let [l, t, r, b] = ctx.rect;
-        let rw = r.saturating_sub(l) as f64;
-        let rh = b.saturating_sub(t) as f64;
-        if rw <= 0.0 || rh <= 0.0 {
-            return None;
-        }
-        let ox = (l + ctx.context.origin[0]) as f64;
-        let oy = (t + ctx.context.origin[1]) as f64;
-        let edge_f = edge as f64;
-        let slot = ctx.roi.slot;
-        let hair_sem = LocalToneSemantic::Hair.as_usize();
-
-        let mut hair = vec![0.0f32; edge * edge];
-        hair.par_chunks_exact_mut(edge)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let py = oy + (y as f64 + 0.5) * rh / edge_f - 0.5;
-                for (x, dst) in row.iter_mut().enumerate() {
-                    let px = ox + (x as f64 + 0.5) * rw / edge_f - 0.5;
-                    *dst = ctx.context.mask(px, py, slot, hair_sem);
-                }
-            });
-
-        let erode_r = (edge / 128).clamp(2, 4);
-        let core_eroded = morph_extrema_2d(&hair, edge, erode_r, false);
-        let core_soft = box_blur_gray_2d(&core_eroded, edge, 2);
-
-        for (i, &c) in core_soft.iter().enumerate() {
-            let keep = 1.0 - smoothstep(0.25, 0.75, c);
-            if keep < 0.999 {
-                let p = i * 3;
-                delta_512[p] *= keep;
-                delta_512[p + 1] *= keep;
-                delta_512[p + 2] *= keep;
-            }
+        if ctx.edge > 0 && r > l && b > t {
+            ctx.context.split_flyaway_delta(ctx.roi, ctx.rect, ctx.edge, ctx.input_px, delta_512);
         }
         None
     }
@@ -127,7 +81,7 @@ pub(crate) fn refiner_for(stage: StageId) -> &'static dyn DeltaRefiner {
         StageId::FaceDeoil => &DEOIL_SPECULAR_GUARD,
         StageId::ArmpitFold => &BODY_FURU,
         StageId::HairGray => &HAIR_GRAY,
-        StageId::HairStrand => &HAIR_STRAND,
+        StageId::HairFlyaway | StageId::HairStrand => &HAIR_STRAND,
         StageId::BodyNeutralGray => &BODY_NG,
         StageId::NasolabialFolds => &FACE_NASOLABIAL,
         StageId::BeardShadow | StageId::BeardStubble => &FACE_BEARD,

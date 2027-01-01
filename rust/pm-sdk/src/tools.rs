@@ -78,6 +78,24 @@ impl Session {
         crate::overlays::lens_blur::sample_depth_at_uv(self, uv_x, uv_y)
     }
 
+    /// Commit a focus pick in display coordinates. The desktop stores this
+    /// depth in the recipe, so a temporary preview estimate cannot be used.
+    pub fn pick_lens_blur_depth(&self, x: f64, y: f64, recipe: &Recipe) -> Result<f32> {
+        let (w, h) = self.doc.source_dimensions()?;
+        let analysis = self.doc.analysis.as_deref();
+        let optical = self.resolve_optical_lut_for_recipe_params(
+            &recipe.params, recipe.lens_profile_override.as_deref(),
+        );
+        let mapper = masks::OutputToSourceMapper::for_source(analysis, &recipe.params, w, h)?
+            .with_optical(optical);
+        let (u, v) = mapper.map_display_norm(x as f32, y as f32, Some(&self.tools.liquify))
+            .context("focus point outside valid source")?;
+        let dm = crate::overlays::lens_blur::acquire_depth_map(
+            Some(self), analysis, &[], w, h, false,
+        );
+        Ok(crate::overlays::lens_blur::sample_depth_median(&dm, u.into(), v.into()))
+    }
+
     pub fn local_overlay(&self, mask: u32, semantic: u32) -> Result<Option<OverlayFrame>> {
         self.local_overlay_impl(mask, semantic, self.sync.last_params.as_ref(), None)
     }

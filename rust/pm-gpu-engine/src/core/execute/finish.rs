@@ -37,6 +37,7 @@ pub(super) struct PostS3StageInputs<'a> {
     pub guide: Option<&'a wgpu::Texture>,
     pub tone: &'a ToneParams,
     pub portrait_params: &'a PortraitParams,
+    pub skin_input_format: Option<wgpu::TextureFormat>,
     pub portrait: Option<&'a PortraitFrame>,
     pub relight: &'a RelightParams,
     pub local: Option<&'a LocalFrame>,
@@ -202,6 +203,7 @@ impl CorePipeline {
         stats: &mut GraphStats, working: &wgpu::Texture, working_key: NodeKey,
         inputs: PostS3StageInputs<'_>,
     ) -> Result<(wgpu::Texture, NodeKey, Option<wgpu::Texture>, NodeKey)> {
+        let pre_skin_key = working_key;
         let (working, working_key) = pm_render_contract::span_timing::measure(
             "wgpu.skinFrame", "backend.wgpu", || self.portrait.skin_frame(
                 ctx, pool, graph, batch, encoder, pending, stats, &inputs.portrait_params.skin,
@@ -209,6 +211,8 @@ impl CorePipeline {
                 inputs.roi,
             ),
         )?;
+        let tone_format = inputs.skin_input_format.filter(|_| working_key == pre_skin_key)
+            .unwrap_or_else(|| working.format());
         let (working, working_key) = pm_render_contract::span_timing::measure(
             "wgpu.relightFrame", "backend.wgpu", || self.portrait_relight_frame(
                 ctx, pool, graph, batch, encoder.as_mut().unwrap(), pending, stats,
@@ -220,7 +224,7 @@ impl CorePipeline {
             "wgpu.toneFrame", "backend.wgpu", || self.tone_frame(
                 ctx, pool, graph, batch, encoder.as_mut().unwrap(), pending, stats, inputs.frame,
                 inputs.guide, inputs.tone, inputs.roi, inputs.halo, &working, working_key,
-                inputs.need_tone, inputs.local, inputs.native,
+                inputs.need_tone, inputs.local, inputs.native, tone_format,
             ),
         )?;
         let headroom_key = tone_key;

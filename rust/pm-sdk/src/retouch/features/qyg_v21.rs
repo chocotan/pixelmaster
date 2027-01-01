@@ -1,5 +1,5 @@
 //! Native QYG V2.1 (`rgb_skin [1,4,640,512] -> signed_residual [1,3,640,512]`) 142-pt aligned de-oil.
-//! Opted in when `retouch/qyg.template.bin` sits beside `retouch/qyg_v21.onnx` (or `retouch/qyg.onnx`).
+//! Requires the matching `face_deoil.onnx` and `face_deoil.template.bin` pair.
 use super::*;
 use anyhow::ensure;
 use pm_ai::qyg_v21::{self, QYG_V21_HEIGHT, QYG_V21_PIXELS, QYG_V21_WIDTH};
@@ -7,6 +7,9 @@ use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
 use sha2::{Digest, Sha256};
 
 const TEMPLATE_SHA: &str = "91425d08e72dcac1f6ca3e6f5436e88869583d920826358723ae9f98060dc5e9";
+pub(super) const HAND_CUTOFF: u8 = 64;
+pub(super) const GLASSES_CUTOFF: u8 = 25; // First included byte is 26 (> 0.10).
+const SKIN_FLOOR: u8 = 16;
 type Points142 = [[f32; 2]; 142];
 
 fn digest(data: &[u8]) -> String {
@@ -36,19 +39,18 @@ fn load_template(dir: &Path) -> Result<Points142> {
 struct Fit142 {
     a: f64,
     b: f64,
+    y_sign: f64,
     tx: f64,
     ty: f64,
 }
 
 impl Fit142 {
-    fn new(src: &Points142, dst: &Points142) -> Result<Self> {
-        let mean = |p: &Points142, c: usize| {
-            p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 142.0
-        };
+    fn new(src: &Points142, dst: &Points142, y_sign: f64) -> Result<Self> {
+        let mean = |p: &Points142, c: usize| p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 142.0;
         let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
         let (mut xx, mut yy, mut xy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (f64::from(s[0]) - sx, f64::from(s[1]) - sy);
+            let (x, y) = (f64::from(s[0]) - sx, y_sign * (f64::from(s[1]) - sy));
             let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
             xx += x * x;
             yy += y * y;
@@ -56,26 +58,34 @@ impl Fit142 {
             dot += x * u + y * v;
             cross += x * v - y * u;
         }
-        ensure!(xx * yy - xy * xy > 1e-8, "QYG V2.1 degenerate 142 landmarks");
+        ensure!(
+            xx * yy - xy * xy > 1e-8,
+            "QYG V2.1 degenerate 142 landmarks"
+        );
         let (a, b) = (dot / (xx + yy), cross / (xx + yy));
         let det = a * a + b * b;
-        ensure!(det.is_finite() && det > 1e-12, "QYG V2.1 singular similarity");
+        ensure!(
+            det.is_finite() && det > 1e-12,
+            "QYG V2.1 singular similarity"
+        );
         Ok(Self {
             a,
             b,
-            tx: dx - a * sx + b * sy,
-            ty: dy - b * sx - a * sy,
+            y_sign,
+            tx: dx - a * sx + b * y_sign * sy,
+            ty: dy - b * sx - a * y_sign * sy,
         })
     }
 
     fn inverse(self) -> Self {
         let det = self.a * self.a + self.b * self.b;
-        let (a, b) = (self.a / det, -self.b / det);
+        let (a, b) = (self.a / det, -self.y_sign * self.b / det);
         Self {
             a,
             b,
-            tx: -a * self.tx + b * self.ty,
-            ty: -b * self.tx - a * self.ty,
+            y_sign: self.y_sign,
+            tx: -a * self.tx + b * self.y_sign * self.ty,
+            ty: -b * self.tx - a * self.y_sign * self.ty,
         }
     }
 
@@ -83,8 +93,8 @@ impl Fit142 {
         let inv = self.inverse();
         let (mut x0, mut y0, mut x1, mut y1) = (full.0 as i64 - 1, full.1 as i64 - 1, 0_i64, 0_i64);
         for (cx, cy) in [(0.0, 0.0), (0.0, 1280.0), (1024.0, 0.0), (1024.0, 1280.0)] {
-            let px = (inv.a * cx - inv.b * cy + inv.tx).floor() as i64;
-            let py = (inv.b * cx + inv.a * cy + inv.ty).floor() as i64;
+            let px = (inv.a * cx - inv.b * inv.y_sign * cy + inv.tx).floor() as i64;
+            let py = (inv.b * cx + inv.a * inv.y_sign * cy + inv.ty).floor() as i64;
             x0 = x0.min(px);
             y0 = y0.min(py);
             x1 = x1.max(px + 1);
@@ -106,8 +116,8 @@ impl Fit142 {
         out.par_chunks_exact_mut(dw * ch)
             .enumerate()
             .for_each(|(y, row)| {
-                let ox = fixed(inv.tx - inv.b * y as f64) + 16;
-                let oy = fixed(inv.ty + inv.a * y as f64) + 16;
+                let ox = fixed(inv.tx - inv.b * inv.y_sign * y as f64) + 16;
+                let oy = fixed(inv.ty + inv.a * inv.y_sign * y as f64) + 16;
                 for x in 0..dw {
                     let fx = (ox + fixed(inv.a * x as f64)) >> 5;
                     let fy = (oy + fixed(inv.b * x as f64)) >> 5;
@@ -143,7 +153,7 @@ impl Fit142 {
         out.par_chunks_exact_mut(dw * 3)
             .enumerate()
             .for_each(|(y, row)| {
-                let yf = y as f64;
+                let yf = inv.y_sign * y as f64;
                 for x in 0..dw {
                     let xf = x as f64;
                     let sx = inv.a * xf - inv.b * yf + inv.tx;
@@ -234,6 +244,81 @@ fn upsample_2x_f32_rgb(src: &[f32], sw: usize, sh: usize) -> Vec<f32> {
     out
 }
 
+/// Project occluders from all owners onto the face's proxy rectangle. Protect
+/// the margin in parser cells so preview and export use the same boundary.
+fn face_part_guard(
+    ctx: &Context,
+    slot: usize,
+    checkpoint: &(dyn Fn() -> Result<()> + Sync),
+    parts: &[FineSemantic],
+    cutoff: u8,
+    margin: usize,
+) -> Result<Option<impl Fn(usize) -> f32 + Sync>> {
+    let [l, t, r, b] = ctx.raw_bounds[slot][1];
+    let pw = ctx.analysis.proxy_width as usize;
+    let ph = ctx.analysis.proxy_height as usize;
+    if l >= r || t >= b {
+        return Ok(None);
+    }
+    let radius = (margin * pw.max(ph)).div_ceil(512);
+    let (l, t) = (l.saturating_sub(radius), t.saturating_sub(radius));
+    let (r, b) = ((r + radius).min(pw), (b + radius).min(ph));
+    let (w, h) = (r - l, b - t);
+    let mut plane = vec![0u8; w * h];
+    for fine in ctx.analysis.fine_masks.iter().flatten() {
+        let [x0, y0, x1, y1] = fine.rect.map(|v| v as usize);
+        for y in t.max(y0)..b.min(y1) {
+            if y & 63 == 0 {
+                checkpoint()?;
+            }
+            for x in l.max(x0)..r.min(x1) {
+                let p = &mut plane[(y - t) * w + x - l];
+                for &part in parts {
+                    *p = p.saturating_add(fine.sample(x as u32, y as u32, part));
+                }
+            }
+        }
+    }
+    if !plane.iter().any(|&v| v > cutoff) {
+        return Ok(None);
+    }
+    let expanded = pm_ai::matting::dilate_max(&plane, w, h, radius);
+    Ok(Some(move |p: usize| {
+        let (x, y) = (p % pw, p / pw);
+        if x < l || x >= r || y < t || y >= b {
+            return 0.0;
+        }
+        f32::from(expanded[(y - t) * w + x - l]) / 255.0
+    }))
+}
+
+pub(super) fn hand_guard(
+    ctx: &Context,
+    slot: usize,
+    checkpoint: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<Option<impl Fn(usize) -> f32 + Sync>> {
+    hand_guard_with_margin(ctx, slot, checkpoint, 0)
+}
+
+pub(super) fn hand_guard_with_margin(
+    ctx: &Context,
+    slot: usize,
+    checkpoint: &(dyn Fn() -> Result<()> + Sync),
+    extra_cells: usize,
+) -> Result<Option<impl Fn(usize) -> f32 + Sync>> {
+    // A fingertip can extend two parser cells beyond its high-confidence core.
+    face_part_guard(ctx, slot, checkpoint, &[FineSemantic::LeftHand, FineSemantic::RightHand], HAND_CUTOFF, 2 + extra_cells)
+}
+
+pub(super) fn glasses_guard(
+    ctx: &Context,
+    slot: usize,
+    checkpoint: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<Option<impl Fn(usize) -> f32 + Sync>> {
+    // Cover the interpolation footprint of thin rims and bridges.
+    face_part_guard(ctx, slot, checkpoint, &[FineSemantic::EyeGlasses], GLASSES_CUTOFF, 1)
+}
+
 fn build_skin_support(
     ctx: &Context,
     slot: usize,
@@ -244,6 +329,7 @@ fn build_skin_support(
     let [l, t, r, b] = rect;
     let (w, h) = ((r - l) as usize, (b - t) as usize);
     let mut mask = vec![0u8; w * h];
+    let hands = hand_guard(ctx, slot, &|| cancel.check())?;
     let scale_x = ctx.canvas.0 as f64 / full.0 as f64;
     let scale_y = ctx.canvas.1 as f64 / full.1 as f64;
     mask.par_chunks_exact_mut(w)
@@ -257,11 +343,24 @@ fn build_skin_support(
                 let cx = (l as f64 + x as f64 + 0.5) * scale_x - 0.5;
                 let point = ctx.semantic_point(cx, cy);
                 let skin = point.mask(slot, Sem::FaceSkin.as_usize());
-                if skin <= 0.05 {
+                if skin <= f32::from(SKIN_FLOOR) / 255.0 {
                     continue;
+                }
+                if let Some(coverage) = &hands {
+                    let hand = point.face_occlusion(coverage, [0.0; 2]);
+                    if (hand * 255.0).round() as u8 > HAND_CUTOFF {
+                        continue;
+                    }
                 }
                 let mut veto = 0.0_f32;
                 for owner in 0..ctx.slot_count() {
+                    // Match the glasses stage's own support threshold at thin rims.
+                    let glasses = point.fine_mask(owner, FineSemantic::EyeGlasses);
+                    if glasses > 0.1 {
+                        veto = 1.0;
+                        break;
+                    }
+                    veto = veto.max(glasses);
                     for sem in [
                         Sem::Eyes,
                         Sem::Brows,
@@ -280,14 +379,14 @@ fn build_skin_support(
                         FineSemantic::RightHand,
                         FineSemantic::LeftLowArm,
                         FineSemantic::RightLowArm,
-                        FineSemantic::EyeGlasses,
                     ] {
                         veto = veto.max(point.fine_mask(owner, fine));
                     }
                 }
-                let allow = (skin * (1.0 - veto)).clamp(0.0, 1.0);
-                if allow > 0.02 {
-                    *out = (allow * 255.0).round() as u8;
+                // Apply the cutoff to coverage, never to signed highlight intensity.
+                let allow = (skin * (1.0 - veto) * 255.0).round() as u8;
+                if allow > SKIN_FLOOR {
+                    *out = allow;
                 }
             }
             Ok(())
@@ -369,10 +468,17 @@ impl QygV21 {
         F: FnMut([u32; 4]) -> Result<Vec<u8>>,
     {
         let tpl = load_template(dir)?;
-        let sx = full.0 as f32 / ctx.analysis.source_width.max(1) as f32;
-        let sy = full.1 as f32 / ctx.analysis.source_height.max(1) as f32;
+        // The pixels and support already live in output space. Keep the model's
+        // anatomical order even if a single crop flip reverses the canvas.
+        let [[x, y], [u, v], [p, q]] =
+            [[0., 0.], [1., 0.], [0., 1.]].map(|uv| ctx.geometry.output_to_source_boundary(uv));
+        let y_sign = if (u - x) * (q - y) < (p - x) * (v - y) {
+            -1.0
+        } else {
+            1.0
+        };
         let mut faces = Vec::new();
-        for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
+        for fi in 0..ctx.analysis.context.faces.len() {
             cancel.check()?;
             if !ctx.face_selected(fi as i32) {
                 continue;
@@ -381,7 +487,7 @@ impl QygV21 {
             if role_scale <= 1e-4 {
                 continue;
             }
-            let Some(lm194) = face.landmarks_194.as_deref().filter(|p| p.len() >= 142) else {
+            let Some(points) = ctx.strip_landmarks(fi as i32, full)? else {
                 continue;
             };
             let Some(slot) = ctx
@@ -392,11 +498,13 @@ impl QygV21 {
             else {
                 continue;
             };
-            let pts: Points142 = std::array::from_fn(|i| [lm194[i][0] * sx, lm194[i][1] * sy]);
+            let pts: Points142 = points
+                .try_into()
+                .map_err(|_| anyhow!("QYG V2.1 requires 142 projected landmarks"))?;
             if !pts.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
-            let Ok(fit_full) = Fit142::new(&pts, &tpl) else {
+            let Ok(fit_full) = Fit142::new(&pts, &tpl, y_sign) else {
                 continue;
             };
             let Ok(rect) = fit_full.roi(full) else {
@@ -409,8 +517,12 @@ impl QygV21 {
             if !mask.iter().any(|&v| v > 0) {
                 continue;
             }
-            let (mut min_x, mut max_x, mut min_y, mut max_y) =
-                (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            );
             for &[x, y] in &pts {
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
@@ -425,7 +537,7 @@ impl QygV21 {
             } else {
                 std::array::from_fn(|i| [tpl[i][0] * 0.5, tpl[i][1] * 0.5])
             };
-            let fit_local = Fit142::new(&local_pts, &local_tpl)?;
+            let fit_local = Fit142::new(&local_pts, &local_tpl, y_sign)?;
             let (gw, gh) = if big {
                 (QYG_V21_WIDTH * 2, QYG_V21_HEIGHT * 2)
             } else {
@@ -446,7 +558,10 @@ impl QygV21 {
                 nchw[i] = f32::from(rgb_640[i * 3]) * (1.0 / 255.0);
                 nchw[QYG_V21_PIXELS + i] = f32::from(rgb_640[i * 3 + 1]) * (1.0 / 255.0);
                 nchw[2 * QYG_V21_PIXELS + i] = f32::from(rgb_640[i * 3 + 2]) * (1.0 / 255.0);
-                nchw[3 * QYG_V21_PIXELS + i] = f32::from(mask_640[i]) * (1.0 / 255.0);
+                // A partial interpolation footprint can reintroduce sub-floor support.
+                if mask_640[i] >= SKIN_FLOOR {
+                    nchw[3 * QYG_V21_PIXELS + i] = f32::from(mask_640[i]) * (1.0 / 255.0);
+                }
             }
             let res_640 = qyg_v21::infer_on(dir, &nchw, target)?;
             let res_grid = if big {

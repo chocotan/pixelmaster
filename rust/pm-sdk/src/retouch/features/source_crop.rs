@@ -70,6 +70,7 @@ pub(in crate::retouch) fn resized_source_for_stage(
         let row_y1 = (row_y0 + 2).min(b);
         let rows_rgb = stage_input_ordered(
             &cache.base,
+            cache.features.as_ref(),
             &mut cache.stages,
             &mut cache.skin_masks,
             strengths,

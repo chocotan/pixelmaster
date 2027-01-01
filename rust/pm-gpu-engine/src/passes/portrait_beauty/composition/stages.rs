@@ -76,13 +76,19 @@ pub(super) fn build(plan:&mut CompositionPlan,force_references:bool,skin:&[super
         plan.operations.push(Operation::Unification {current,output:out,dominant});current=out;
     }
     super::late::build(plan,&mut current)?;
-    super::skin_texture::append_skin_texture(plan,&mut current,skin);
+    let mut other=super::skin_texture::without_skin(p);
+    let skin_only=!skin.is_empty() && !super::native_enabled(&other);
+    let gloss_only=skin_only && super::skin_texture::only_curves(skin);
+    super::skin_texture::append_skin_texture(plan,&mut current,skin,gloss_only);
     plan.final_byte=current;
-    // ROI composites tag every touched pixel with alpha 255; legacy Body (no atlas) never does.
-    let other=super::skin_texture::without_skin(p);
+    // Face unification, moisturizing and skin material carry changes in
+    // the byte alpha lane. Legacy full-canvas HLF without an atlas does not.
+    other.unify[0]=0.;
+    other.moisturize[0]=0.;
+    other.moisturize[1]=0.;
     let strict_alpha_exit=!super::native_enabled(&other) || super::is_hlf_only_params(&other)
         && matches!(&plan.face_hlf,super::super::hlf_math::FaceHlfPlan::PerFaceRoi {body_planned,..} if *body_planned || p.body_hl[0]<=0.);
-    plan.compute("exit","finish",vec![(0,Original),(1,Mask),(2,Fields),(3,Image(current)),(4,Output)],5,uniform(size,[p.repair[1].max(0.),if strict_alpha_exit {1.} else {0.},if skin.is_empty() {0.} else {1.},0.],&[]),false,groups);
+    plan.compute("exit","finish",vec![(0,Original),(1,Mask),(2,Fields),(3,Image(current)),(4,Output)],5,uniform(size,[p.repair[1].max(0.),if strict_alpha_exit {1.} else {0.},if skin.is_empty() {0.} else {1.},if gloss_only {1.} else {0.}],&[]),false,groups);
     Ok(())
 }
 

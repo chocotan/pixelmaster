@@ -4,8 +4,9 @@ mod brow;
 mod contour_push;
 mod encode;
 mod eyes;
-mod mouth;
-mod nose;
+pub(super) mod mouth;
+pub(super) mod nose;
+pub(super) mod smile;
 
 use crate::warp::dense::EyeSymSemanticStats;
 use crate::warp::{
@@ -15,7 +16,7 @@ use crate::warp::{
 };
 use crate::Face;
 pub(super) use encode::encode_native_ops_table;
-pub(super) use eyes::{WIDTH_NEGATIVE_X, WIDTH_POSITIVE_X};
+pub(super) use eyes::{EyeField, HEIGHT_Y, WIDTH_NEGATIVE_X, WIDTH_POSITIVE_X};
 use encode::FaceMetrics;
 
 /// Collect Mode B (`EyeRefine_Liquid` / `Local_Warp`) analytic ops for inner organs
@@ -65,7 +66,7 @@ fn collect_native_ops(
     // projection on the 125-vertex Delaunay mesh (`SmallFaceField` in `dense.rs`).
     let _ = (p.face3d_pitch, p.face3d_yaw, p.face3d_roll);
 
-    mouth::collect_smile_3d_ops(&m, p, &mut ops);
+    smile::collect_ops(&m, p, &mut ops);
 
     ops
 }
@@ -100,6 +101,7 @@ pub(crate) fn build_organ_geometry_tables_with_eye_sym(
     source_width: u32,
     source_height: u32,
     eye_sym_stats: Option<EyeSymSemanticStats>,
+    eye_centers: Option<[[f32; 2]; 2]>,
 ) -> Vec<[[f32; 4]; 64]> {
     if !p.organ_active() || source_width == 0 || source_height == 0 {
         return Vec::new();
@@ -107,14 +109,8 @@ pub(crate) fn build_organ_geometry_tables_with_eye_sym(
     let Some(frame) = FaceFrame::from_face(face) else {
         return Vec::new();
     };
-    // X is the final EyeRefine draw, so invert both halves before Y and pupil.
     let mut remaining = *p;
-    let mut ops = eyes::width_ops(face, &frame, p, source_width, source_height).unwrap_or_default();
-    if !ops.is_empty() {
-        remaining.eye_width = 0.0;
-        remaining.eye_width_left = 0.0;
-        remaining.eye_width_right = 0.0;
-    }
+    let mut ops = eyes::take_liquid_ops(face, &frame, &mut remaining, source_width, source_height, eye_centers);
     if remaining.organ_active() {
         let other = collect_native_ops(face, &frame, &remaining, source_width, source_height, eye_sym_stats);
         if ops.is_empty() {
@@ -157,7 +153,7 @@ pub(crate) fn build_organ_geometry_tables(
     source_width: u32,
     source_height: u32,
 ) -> Vec<[[f32; 4]; 64]> {
-    build_organ_geometry_tables_with_eye_sym(face, p, source_width, source_height, None)
+    build_organ_geometry_tables_with_eye_sym(face, p, source_width, source_height, None, None)
 }
 
 /// Build all 64-row Halide geometry sidecar blocks for one face using Mode B

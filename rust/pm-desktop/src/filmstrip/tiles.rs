@@ -319,7 +319,7 @@ impl Filmstrip {
             .to_string_lossy()
             .into_owned();
         let stacked_raw_jpeg = self.view.is_stacked_raw(index);
-        let burst_stack = self.culling.burst_stack_info(&photo_path);
+        let burst_stack = self.view.burst_stacks.get(&index).copied();
         let edited = is_photo_edited(photo);
         let is_exported = exported.contains(&photo_path);
         let flag = Flag::get(doc, index);

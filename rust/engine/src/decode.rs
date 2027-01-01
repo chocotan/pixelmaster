@@ -659,6 +659,7 @@ fn try_gpu_lmmse_decode_raw(
     let (ctx, pass) = guard.as_mut()?;
     let (ow, oh, rgba_full) = pass
         .run_bayer_to_rgba_f16(ctx, &mosaic.samples, &params)
+        .inspect_err(|error| eprintln!("[pm-engine] GPU RAW demosaic failed, using CPU decode: {error:#}"))
         .ok()?;
     drop(guard);
 
@@ -1353,7 +1354,7 @@ mod tests {
         let decoded = decode_file(&path).unwrap();
         // 16x8 rotated 90 deg CW becomes 8x16, and original top-left (red) moves to top-right.
         assert_eq!((decoded.width, decoded.height), (8, 16));
-        let top_right = ((0 * decoded.width + (decoded.width - 1)) * 8) as usize;
+        let top_right = ((decoded.width - 1) * 8) as usize;
         let r = half::f16::from_le_bytes([decoded.pixels_f16[top_right], decoded.pixels_f16[top_right + 1]]).to_f32();
         let g = half::f16::from_le_bytes([decoded.pixels_f16[top_right + 2], decoded.pixels_f16[top_right + 3]]).to_f32();
         assert!(r > 0.8 && g < 0.2, "expected rotated red at top-right, got r={r} g={g}");

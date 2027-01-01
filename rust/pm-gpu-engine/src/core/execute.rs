@@ -42,9 +42,11 @@ fn validate_direct_target(
             params.geometry.portrait_blur == 0. && params.geometry.long_legs == 0.,
             "display texture does not support blur/long-legs portrait stages"
         );
-        if s3_active && [roi.width, roi.height] != [roi.canvas_width, roi.canvas_height] {
+        if (s3_active || portrait_params.makeup.eye_red > 0.)
+            && [roi.width, roi.height] != [roi.canvas_width, roi.canvas_height]
+        {
             return Err(crate::DisplayRoiNotResident(
-                "display texture cannot crop an expanded S3 ROI",
+                "display texture cannot crop an expanded portrait ROI",
             )
             .into());
         }
@@ -107,7 +109,23 @@ fn resolve_s3_roi_window(
     skin_halo: u32,
     face_hlf_regions: Option<&[pm_render_contract::semantics::FaceHlfRegion]>,
 ) -> Result<(Option<RenderParams>, NodeRoi)> {
-    if !s3_active { return Ok((None, roi)); }
+    if !s3_active {
+        // SDR export and zoom render separate graph windows. The two sampling
+        // rings need real neighbours across tile edges, clamped only at the canvas.
+        let canvas = [roi.canvas_width, roi.canvas_height];
+        let radius = portrait_params.makeup.eye_red_radius(canvas);
+        if radius == 0 || [roi.width, roi.height] == canvas {
+            return Ok((None, roi));
+        }
+        let x = roi.origin_x.saturating_sub(radius);
+        let y = roi.origin_y.saturating_sub(radius);
+        let width = (roi.origin_x + roi.width).saturating_add(radius).min(canvas[0]) - x;
+        let height = (roi.origin_y + roi.height).saturating_add(radius).min(canvas[1]) - y;
+        pm_render_contract::RenderExtent::preview(width, height)?;
+        let mut local = params.clone();
+        local.geometry.tile_origin = [x, y];
+        return Ok((Some(local), NodeRoi { origin_x: x, origin_y: y, width, height, ..roi }));
+    }
     if pm_render_contract::RenderExtent::preview(roi.canvas_width, roi.canvas_height).is_ok() {
         let mut full = params.clone();
         full.geometry.tile_origin = [0, 0];
@@ -332,6 +350,14 @@ impl CorePipeline {
         keep_texture: Option<&RetouchKeepTextureStage<'_>>,
         target_mode: Option<(&wgpu::Texture, bool)>,
     ) -> Result<CoreOutput> {
+        let mut resolved;
+        let params = if store.as_deref().is_some_and(SidecarStore::has_subject_warp) {
+            resolved = params.clone();
+            resolved.geometry.protect_body_background = true;
+            &resolved
+        } else {
+            params
+        };
         let target = target_mode.map(|(t, _)| t);
         let allow_portrait = target_mode.is_some_and(|(_, allow)| allow);
         let direct = target.is_some();
@@ -372,8 +398,10 @@ impl CorePipeline {
             resolve_s3_roi_window(params, portrait_params, roi, s3_active, skin_halo, face_hlf_regions)?;
         let params = full_params.as_ref().unwrap_or(params);
         curves.validate()?;
-        let wide_portrait = s3_active || !portrait_params.skin.is_identity() || portrait_params.makeup.needs_wide_input();
-        let need_portrait = wide_portrait || !portrait_params.makeup.is_identity();
+        let s3_wide = crate::passes::portrait_beauty::composition::needs_wide_input(&portrait_params.beauty);
+        // S6 edits are local. Changing S1 precision for them would round untouched pixels differently.
+        let wide_portrait = s3_wide || !portrait_params.skin.is_identity();
+        let need_portrait = s3_active || wide_portrait || !portrait_params.makeup.is_identity();
         let mut portrait = if need_portrait {
             let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.portraitStore", "backend.wgpu");
             store.as_deref_mut().map(|s| s.portrait(ctx, pool, source, portrait_params.skin.active_face)).transpose()?.flatten()
@@ -391,12 +419,15 @@ impl CorePipeline {
         } else { None };
         // Bind resident AI semantic masks for Color Match skin-tone protection when no local color records exist.
         if local_color.is_none()
-            && !direct
             && params.color.vignette_extra[3] > 1e-4
             && params.color.calibration_sat[3] > 1e-4
         {
             if let Some(store) = store.as_deref_mut() {
-                local_color = store.ai_skin_mask_bindings(ctx, pool, source.identity)?;
+                local_color = if direct {
+                    store.resident_ai_skin_mask_bindings(source.identity)?
+                } else {
+                    store.ai_skin_mask_bindings(ctx, pool, source.identity)?
+                };
             }
         }
         let local_pro_grading = if let Some(store) = store.as_deref_mut() {
@@ -409,22 +440,28 @@ impl CorePipeline {
             store.ensure_warp(ctx, pool, source.identity, [source.width, source.height])?;
             store.warp_texture().map(|r| (r.texture.clone(), r.revision))
         } else { None };
-        let person = if params.geometry.portrait_blur > 0.1 {
+        let person = if params.geometry.needs_person_mask() {
             store.as_deref_mut().map(|s| s.person_mask(ctx, pool, source.identity)).transpose()?.flatten()
                 .map(|view| (view.texture.clone(), view.revision))
         } else { None };
         let beauty_sidecars = if s3_active && portrait.as_ref().is_some_and(|p| p.has_beauty_coverage()) {
             let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.beautySidecars", "backend.wgpu");
-            let need_hlf = portrait_params.beauty.face_hl[0] > 0. || portrait_params.beauty.body_hl[0] > 0.;
+            let need_hlf = portrait_params.beauty.face_hl[0] > 0. || portrait_params.beauty.body_hl[0] > 0.
+                || portrait_params.beauty.moisturize[..2].iter().any(|&v| v > 0.01)
+                || portrait_params.beauty.unify[0] > 0.;
             store.as_deref_mut().map(|s| s.beauty_frame_with_hlf(ctx, pool, source, need_hlf)).transpose()?
         } else { None };
         let repair_revision = store.as_deref().map(|s| s.repair_epoch().map(|e| e.inpaint_revision)).transpose()?.unwrap_or(0);
         let repair = store.as_deref_mut().map(|s| s.repair_frame(ctx, pool)).transpose()?.flatten();
+        // S0 selects a whole-image mip. Both an initial upload and a retry need
+        // the uncropped sampling density, while later stages keep the real ROI.
+        let [canvas_width, canvas_height] = params.geometry.source_sampling_size();
+        let source_roi = NodeRoi { canvas_width, canvas_height, ..roi };
         let local = if let Some(store) = store.as_deref_mut() {
             let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.localPrepare", "backend.wgpu");
             // Local controls live in unrotated source space; preserve source aspect ratio under crops/rotations.
             let source_long = source.width.max(source.height).max(1);
-            let target_long = roi.canvas_width.max(roi.canvas_height).max(1).min(source_long);
+            let target_long = canvas_width.max(canvas_height).max(1).min(source_long);
             let local_target = if target_long == source_long {
                 (source.width, source.height)
             } else {
@@ -447,10 +484,8 @@ impl CorePipeline {
         let mut denoise = params.denoise;
         denoise.tone_high_ev = statistics[2];
         denoise.input_origin = [4, 4];
-        denoise.padding = [0; 2];
         denoise.validate()?;
-        let s2_active = denoise.luminance_amount != 0. || denoise.chroma_amount != 0.
-            || denoise.dehaze != 0. || local.as_ref().is_some_and(|l| l.dehaze_active);
+        let s2_active = denoise.global_active() || local.as_ref().is_some_and(|l| l.dehaze_active);
         // Conservative local guide dependency also covers local highlights/clarity at global zero.
         let need_tone = tone.needs_guide() || local.is_some() || repair.is_some();
         let halo = if s2_active || need_tone { 4 } else { 0 };
@@ -469,7 +504,7 @@ impl CorePipeline {
                     || (wide_portrait && portrait.as_ref().is_some_and(|p| p.has_beauty_coverage()))
                     || repair.is_some() || self.resources.alpha_wide();
                 let (input, key, hit) =
-                    self.resources.source_for_output(ctx, pool, graph, source, roi, wide, direct)?;
+                    self.resources.source_for_output(ctx, pool, graph, source, source_roi, wide, direct)?;
                 // S0 upload and offscreen readback are sequential. Keep existing ring
                 // capacity charged, but reserve its growth only after the upload retires.
                 if !direct {
@@ -501,7 +536,7 @@ impl CorePipeline {
         let wide = native.is_some() || source.is_f32() || portrait_has_coverage
             || repair.is_some() || self.resources.alpha_wide();
         let s1_wide = native.is_some() || source.is_f32()
-            || (portrait_has_coverage && (!s2_active || s3_active))
+            || (portrait_has_coverage && (!s2_active || s3_wide))
             || repair.is_some() || self.resources.alpha_wide();
         let need_guide = s2_active || need_tone || color.controls[3] != 0.;
         let mut batch = Batch::with_buffer_budget(native.is_some() || direct);
@@ -548,7 +583,7 @@ impl CorePipeline {
                         store_ref.release_mask_banks(pool)?;
                         pool.trim(true);
                         let (retry_input, retry_key, retry_hit) =
-                            self.resources.source(ctx, pool, graph, source, roi, wide)?;
+                            self.resources.source(ctx, pool, graph, source, source_roi, wide)?;
                         let projected_retry = staging.projected_bytes_for_format(
                             read_size[0], read_size[1], texture_format,
                         )?;
@@ -577,7 +612,7 @@ impl CorePipeline {
                 "wgpu.denoiseFrame", "backend.wgpu", || self.denoise_frame(
                     ctx, pool, graph, &mut batch, encoder.as_mut().unwrap(), &mut pending,
                     &mut stats, &frame, guide.as_ref(), &denoise, source, roi, s2_active,
-                    native.is_some() || s3_active, local.as_ref(),
+                    native.is_some() || s3_wide, local.as_ref(),
                 ),
             )?;
             ctx.check_cancellation()?;
@@ -587,6 +622,9 @@ impl CorePipeline {
                     &working, working_key, roi, retouch, keep_texture,
                 ),
             )?;
+            // S3's F32 output is an internal surface. A local skin-material edit
+            // alone must not change the precision used for the whole S5 image.
+            let skin_input_format = (s3_active && !s3_wide).then(|| working.format());
             let (working, working_key) = pm_render_contract::span_timing::measure(
                 "wgpu.beautyFrame", "backend.wgpu", || self.portrait.beauty.frame(
                     ctx, pool, graph, &mut batch, &mut encoder, &mut pending, &mut stats,
@@ -600,7 +638,7 @@ impl CorePipeline {
                 ctx, pool, graph, &mut batch, &mut encoder, &mut pending, &mut stats,
                 &working, working_key,
                 PostS3StageInputs {
-                    frame: &frame, guide: guide.as_ref(), tone: &tone, portrait_params,
+                    frame: &frame, guide: guide.as_ref(), tone: &tone, portrait_params, skin_input_format,
                     portrait: portrait.as_ref(), relight: &params.relight, local: local.as_ref(),
                     roi, halo, need_tone, native: native.map(|(_, hdr)| hdr),
                 },

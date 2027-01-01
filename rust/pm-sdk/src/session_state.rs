@@ -311,7 +311,7 @@ pub(crate) struct RendererSyncState {
     pub last_makeup_protect: bool,
     pub skin_texture: Option<crate::masks::skin_texture::Published>,
     pub last_geometry_sig: Vec<f32>,
-    pub gingiva_key: Option<(u64, u32, [u32; 2])>,
+    pub gingiva_key: Option<(u64, u32, [u32; 2], u64)>,
     pub body_support_sig: Vec<f32>,
     pub gpu_warp_deferred: bool,
     pub geometry_body_support: Option<pm_ai::warp::BodySupportReport>,

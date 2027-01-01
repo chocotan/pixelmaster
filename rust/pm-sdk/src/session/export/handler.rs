@@ -69,6 +69,14 @@ impl ExportHandler {
         let mut frame = if (tw, th) != (full_w, full_h)
             && pm_render_contract::RenderExtent::preview(tw, th).is_ok()
         {
+            // Unlike the desktop's first preview, delivery cannot be repainted
+            // when depth becomes ready. Populate the source cache synchronously.
+            if recipe.params.lens_blur_amount > 0.1 {
+                overlays::lens_blur::acquire_raw_depth_map(
+                    Some(session), session.doc.analysis.as_deref(), &[], full_w, full_h, false,
+                );
+                session.cancel.check()?;
+            }
             let rendered = session.render_preview(
                 recipe,
                 PreviewOptions {
@@ -165,27 +173,22 @@ impl ExportHandler {
             let exif_opts = pm_engine::ExifExportOptions {
                 strip_gps: options.strip_gps,
             };
-            session
-                .doc
-                .path
-                .as_deref()
-                .and_then(|p| pm_engine::read_source_exif_tiff_bytes_with_options(p, exif_opts))
-                .or_else(|| {
-                    session
-                        .doc
-                        .decoded
-                        .as_ref()
-                        .and_then(|d| pm_engine::build_exif_tiff_from_info(&d.exif))
-                })
+            pm_engine::export_exif_tiff_bytes(
+                session.doc.path.as_deref(),
+                session.doc.decoded.as_ref().map(|d| &d.exif),
+                exif_opts,
+                delivery.color_space,
+            )
         } else {
             None
         };
-        let mut bytes = if format == "jpg" || format == "jpeg" {
-            pm_engine::encode_jpeg_with_options(
+        let bytes = if format == "jpg" || format == "jpeg" {
+            pm_engine::encode_jpeg_with_metadata(
                 &frame,
                 options.quality.clamp(1, 100) as u8,
                 delivery.color_space,
                 delivery.max_file_size_kb,
+                source_exif.as_deref(),
             )?
             .0
         } else if format == "png" {
@@ -195,7 +198,7 @@ impl ExportHandler {
                 source_exif.as_deref(),
             )?
         } else if format == "jxl" {
-            pm_engine::encode_jxl(&frame, delivery.color_space)?
+            pm_engine::encode_jxl_with_metadata(&frame, delivery.color_space, source_exif.as_deref())?
         } else {
             pm_engine::encode_tiff_with_metadata(
                 &frame,
@@ -203,19 +206,6 @@ impl ExportHandler {
                 source_exif.as_deref(),
             )?
         };
-        if (format == "jpg" || format == "jpeg") && bytes.starts_with(&[0xFF, 0xD8]) {
-            if let Some(exif_tiff) = source_exif.as_deref() {
-                if let Some(seg_len) = (exif_tiff.len() + 8).try_into().ok().map(|v: u16| v) {
-                    let mut out = Vec::with_capacity(bytes.len() + exif_tiff.len() + 10);
-                    out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
-                    out.extend_from_slice(&seg_len.to_be_bytes());
-                    out.extend_from_slice(b"Exif\0\0");
-                    out.extend_from_slice(exif_tiff);
-                    out.extend_from_slice(&bytes[2..]);
-                    bytes = out;
-                }
-            }
-        }
         session.cancel.check()?;
         let operation = session.cancel.operation_stamp();
         let source_path = session.doc.path.clone();

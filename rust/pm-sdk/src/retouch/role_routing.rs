@@ -15,18 +15,15 @@ use super::registry::StageId;
 /// Build a [`RoleBeautyPolicy`] from the current photo's [`AdjustParams`].
 #[inline]
 pub(crate) fn policy_from_params(p: &AdjustParams) -> RoleBeautyPolicy {
-    RoleBeautyPolicy::new(
-        p.role_beauty_enabled > 0.5,
-        p.active_role_filter,
-        p.face_role_overrides,
-    )
+    let (enabled, filter, overrides) = p.role_selection();
+    RoleBeautyPolicy::new(enabled, filter, overrides)
 }
 
 /// Fast deterministic 64-bit digest of the role-routing settings for render/retouch cache keys.
 #[inline]
 pub(crate) fn role_policy_key(p: &AdjustParams) -> u64 {
-    let enabled = u64::from(p.role_beauty_enabled > 0.5);
-    let filter = u64::from(p.active_role_filter);
+    let (enabled, filter, overrides) = p.role_selection();
+    let (enabled, filter) = (u64::from(enabled), u64::from(filter));
     if enabled == 0 && filter == 0 {
         return 0;
     }
@@ -37,7 +34,7 @@ pub(crate) fn role_policy_key(p: &AdjustParams) -> u64 {
     };
     mix(enabled);
     mix(filter);
-    for &ov in &p.face_role_overrides {
+    for ov in overrides {
         mix(u64::from(ov));
     }
     h

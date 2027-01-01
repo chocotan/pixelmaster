@@ -22,6 +22,10 @@ pub enum RetouchBlendMode {
     LerpEndpoint = RetouchBlendModeCode::LerpEndpoint as u32,
     /// Model RGB endpoint owns soft-mask magnitude; retain support and optional wocan protection.
     MaskSupportOnly = RetouchBlendModeCode::MaskSupportOnly as u32,
+    /// Sequence-only copy of an intermediate group entry, without changing the working image.
+    MakeupSnapshot = RetouchBlendModeCode::MakeupSnapshot as u32,
+    /// Byte-domain restore from the saved entry or the original base for the first group.
+    MakeupRestore = RetouchBlendModeCode::MakeupRestore as u32,
 }
 
 #[repr(C, align(16))]
@@ -167,6 +171,11 @@ impl RetouchCompositePass {
         roi_dispatch: bool,
     ) -> Result<()> {
         ensure!(src != dst, "RetouchCompositePass src and dst must not alias");
+        ensure!(desc.mode != RetouchBlendMode::MakeupSnapshot, "makeup snapshot requires an ordered sequence");
+        if desc.mode == RetouchBlendMode::MakeupRestore {
+            ensure!(atlas.mask.is_some() && color_space == RetouchColorSpace::CanonicalSrgb,
+                "makeup restore requires an sRGB image and a protection mask");
+        }
         let [w, h] = [src.width(), src.height()];
         ensure!(w > 0 && h > 0, "RetouchCompositePass empty working image");
         ensure!(
@@ -422,9 +431,52 @@ impl RetouchCompositePass {
             && pong.sample_count() == 1
             && ping.usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST)
             && pong.usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
+        let mut makeup_entry = if active_kt.is_none() {
+            pre_ng_snapshot.cloned()
+        } else {
+            None
+        };
+        let mut makeup_pending = false;
         for (idx, op) in ops.iter().enumerate() {
             let (src, dst) = if in_ping { (ping, pong) } else { (pong, ping) };
             let kt_here = active_kt.filter(|k| k.after_op_index == idx);
+            if op.desc.mode == RetouchBlendMode::MakeupSnapshot {
+                ensure!(!makeup_pending && kt_here.is_none(), "invalid nested makeup snapshot");
+                ensure!(src.usage().contains(wgpu::TextureUsages::COPY_SRC), "makeup source is not copyable");
+                let entry = makeup_entry.get_or_insert_with(|| device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("RetouchCompositePass::makeup_entry"),
+                    size: src.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.format,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }));
+                ensure!(*entry != *src && *entry != *dst && entry.size() == src.size()
+                    && entry.format() == self.format
+                    && entry.usage().contains(wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING),
+                    "invalid makeup snapshot texture");
+                encoder.copy_texture_to_texture(src.as_image_copy(), entry.as_image_copy(), src.size());
+                makeup_pending = true;
+                continue;
+            }
+            if op.desc.mode == RetouchBlendMode::MakeupRestore && makeup_pending {
+                ensure!(kt_here.is_none(), "makeup restore and texture stages must be separate");
+                let entry = RetouchDeltaAtlas {
+                    extent: op.atlas.extent,
+                    delta: makeup_entry.as_ref().unwrap().clone(),
+                    mask: op.atlas.mask.clone(),
+                    body_mask: None,
+                    wocan_mask: None,
+                    multihead_masks: None,
+                    high_freq: None,
+                };
+                self.encode_patch(device, encoder, src, dst, &op.desc, &entry, color_space)?;
+                in_ping = !in_ping;
+                makeup_pending = false;
+                continue;
+            }
             if can_copy_roi && kt_here.is_none() {
                 let [w, h] = [src.width(), src.height()];
                 let [rl, rt, rr, rb] = op.desc.roi_rect;
@@ -530,6 +582,7 @@ impl RetouchCompositePass {
                 in_ping = !in_ping;
             }
         }
+        ensure!(!makeup_pending, "unmatched makeup snapshot");
         Ok(in_ping)
     }
 }

@@ -1,19 +1,72 @@
+mod moisture_axes;
+use moisture_axes::MoistureAxes;
+use crate::passes::portrait_beauty::moisture::{MoistureParams, MoisturePlan};
 use super::{
     compute::State,
     spool::{ByteBoundary, Spool},
     *,
 };
 use crate::export::{
-    moisture_consumer::{ConsumerInputs, ConsumerPlan},
+    moisture_consumer::{ConsumerInputs, ConsumerPlan, VerifiedReader},
     moisture_pyramid::{PreMoistureWorking, PyramidPlan},
     portrait_checkpoint::{
         CheckpointPlan, MaskCanvasSourceReader, OriginalReference, PreparedCanvas,
     },
     portrait_dominant::{DominantInputs, DominantPlan},
-    SourceReader,
+    SourceDescriptor, SourceReader, SourceWindow,
 };
 use crate::passes::portrait_beauty::resource_plan::MaskCoverage;
 use anyhow::{Context, Result};
+/// Mirror the resident pass when gathering the four skin samples from the
+/// source grid. Only the requested row of the atlas is read into scratch.
+struct MoistureMask<'a> {
+    face: &'a mut dyn VerifiedReader,
+    guard: Option<&'a mut dyn VerifiedReader>,
+    row: Vec<u8>,
+    guard_body: bool,
+}
+impl VerifiedReader for MoistureMask<'_> {
+    fn verify(&self) -> Result<()> {
+        self.face.verify()?;
+        if let Some(guard) = &self.guard {
+            guard.verify()?;
+            let a = guard.descriptor().extent;
+            let b = self.face.descriptor().extent;
+            anyhow::ensure!(a.width == b.width && (a.height == b.height || a.height == 2*b.height),
+                "stream moisture guard extent mismatch");
+        }
+        Ok(())
+    }
+}
+impl SourceReader for MoistureMask<'_> {
+    fn descriptor(&self) -> SourceDescriptor { self.face.descriptor() }
+    fn read_window(&mut self, window: SourceWindow, dst: &mut [u8]) -> Result<()> {
+        self.face.read_window(window, dst)?;
+        for skin in dst.chunks_exact_mut(4) {
+            skin[3] = skin[2]; // separate face veto from body fringe protection
+        }
+        if let Some(guard) = &mut self.guard {
+            self.row.resize(dst.len(), 0);
+            guard.read_window(window, &mut self.row)?;
+            for (skin, limit) in dst.chunks_exact_mut(4).zip(self.row.chunks_exact(4)) {
+                // Integer equivalent of guarded_mask in s3_moisture_up.
+                let allowed = skin[0].min(limit[0]);
+                let margin = (skin[0] - allowed).min(200u8.saturating_sub(allowed));
+                skin[0] = allowed.saturating_sub((margin + 2) / 5);
+            }
+            let h = self.face.descriptor().extent.height;
+            if self.guard_body && guard.descriptor().extent.height == 2*h {
+                let mut body = window;
+                body.origin[1] += h;
+                guard.read_window(body, &mut self.row)?;
+                for (skin, limit) in dst.chunks_exact_mut(4).zip(self.row.chunks_exact(4)) {
+                    skin[2] = skin[2].min(limit[0].saturating_mul(2));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 impl PortraitStreamPlan {
     pub(super) fn checkpoint(
         &self,
@@ -133,14 +186,32 @@ impl PortraitStreamPlan {
             .moisture
             .as_ref()
             .context("complete moisture consumer epoch missing")?;
-        let mut working = ByteBoundary {
+        let axes = self.native.moisture.orientation;
+        let mut display_bytes = ByteBoundary {
             spool: state.images[current]
                 .as_mut()
                 .context("missing PRE-MOISTURE working bytes")?,
             descriptor: epoch.pyramid.working_descriptor(),
         };
+        // Only the window layout changes. Keep the original provenance pins,
+        // mask coordinates and outer stream epoch through every verification.
+        let mut working = MoistureAxes::source(&mut display_bytes, axes);
+        let mut epoch = epoch.clone();
+        let transposed;
+        let native = if axes & 4 != 0 {
+            epoch.pyramid.prepared.key.canvas.swap(0, 1);
+            let [w, h] = epoch.pyramid.prepared.key.canvas;
+            let fields = epoch.fields.as_mut().context("missing moisture source fields")?;
+            std::mem::swap(&mut fields.extent.width, &mut fields.extent.height);
+            let [face_amount, body_amount] = epoch.amount_bits.map(f32::from_bits);
+            let params = MoistureParams { face_amount, body_amount, ..Default::default() };
+            transposed = MoisturePlan::new(w, h, &params, MaskCoverage::Present)?;
+            &transposed
+        } else {
+            &self.native.moisture
+        };
         let mut prepared = PreMoistureWorking::new(&mut working, epoch.pyramid.clone())?;
-        let pyramid = PyramidPlan::new(epoch.pyramid.clone(), self.edge, &self.native.moisture)?
+        let pyramid = PyramidPlan::new(epoch.pyramid.clone(), self.edge, native)?
             .run(ctx, pool, &mut prepared, directory, ledger.clone(), |_| {
                 inputs.verify(&self.epoch)?;
                 guard(
@@ -148,12 +219,21 @@ impl PortraitStreamPlan {
                     StreamEvent::at(ordinal, "moisture pyramid", StreamPoint::GpuProgress, None),
                 )
             })?;
+        let mut mask = MoistureMask {
+            face: inputs.face_body,
+            guard_body: self.native.params().moisturize[1] > 0.,
+            row: Vec::new(),
+            guard: if self.native.uses_moisture_guard() {
+                Some(&mut **inputs.hlf_mask.as_mut().context("missing moisture guard")?)
+            } else { None },
+        };
+        let mut source_fields = MoistureAxes::source(inputs.fields, axes);
         let mut source = ConsumerInputs {
             working: &mut working,
-            mask: inputs.face_body,
-            fields: Some(inputs.fields),
+            mask: &mut mask,
+            fields: Some(&mut source_fields),
         };
-        let mut consumer = ConsumerPlan::new(epoch.clone(), self.edge)?.run(
+        let mut consumer = ConsumerPlan::new(epoch, self.edge)?.for_composition().run(
             ctx,
             pool,
             pyramid,
@@ -172,12 +252,13 @@ impl PortraitStreamPlan {
             PlaneDescriptor {
                 image: output,
                 extent: self.epoch.source.extent,
-                kind: PlaneKind::RgbBytes,
+                kind: PlaneKind::SkinRgba,
             },
             self.edge,
             ledger,
         )?;
-        let mut reader = consumer.working()?;
+        let mut canonical = consumer.working()?;
+        let mut reader = MoistureAxes::display(&mut canonical, axes);
         for core in self.windows() {
             let mut bytes = vec![0; core.extent.pixels() as usize * 4];
             reader.read_window(core, &mut bytes)?;

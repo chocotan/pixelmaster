@@ -450,8 +450,14 @@ pub fn bake_optical_lut_with_source(
     if req.mode == 0 {
         return ResolvedOpticalProfile::identity([dec_w, dec_h], meta);
     }
-    let Some(meta) = meta else {
-        return ResolvedOpticalProfile::identity([dec_w, dec_h], None);
+    // Metadata-free raster files can still use an explicitly selected
+    // Lensfun profile. The provider checks which corrections are supported.
+    let raster = RawOpticalMeta::default();
+    let meta = match meta {
+        Some(meta) => meta,
+        None if matches!(req.mode, 1 | 3)
+            && req.lens_override.as_deref().is_some_and(|s| !s.trim().is_empty()) => &raster,
+        None => return ResolvedOpticalProfile::identity([dec_w, dec_h], None),
     };
     let mut curves = select_provider(meta, [dec_w, dec_h], req);
     // Automatic unprofiled lateral CA fallback when enabled (`mode == 1`) and TCA missing.

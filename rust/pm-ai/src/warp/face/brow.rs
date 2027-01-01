@@ -1,4 +1,6 @@
-//! Eyebrow and brow-distance Mode B warp op builders.
+//! Brow compatibility operations for 106-point faces and the legacy geometry
+//! table / anchor APIs. The dense renderer consumes the seven native 194-point
+//! controls together in `dense::brow` before constructing these tables.
 
 use super::encode::{
     feature_rotate, lr_signed, op_aniso_scale, op_push, signed_gain, FaceMetrics,

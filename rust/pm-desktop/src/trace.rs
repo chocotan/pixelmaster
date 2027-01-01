@@ -303,7 +303,7 @@ fn writer_loop(rx: mpsc::Receiver<TraceEvent>, stderr_enabled: bool, log_path: O
                     } else if pending_flush >= 8
                         || matches!(
                             event.phase,
-                            "frame_presented" | "sdk_exec" | "analysis_done" | "ai_remove_done"
+                            "frame_presented" | "qa_rect" | "qa_filter" | "qa_value" | "sdk_exec" | "analysis_done" | "ai_remove_done"
                         )
                     {
                         let _ = writer.flush();
@@ -375,4 +375,66 @@ fn format_json_line(ev: &TraceEvent) -> String {
         map.insert((*k).into(), val);
     }
     Value::Object(map).to_string()
+}
+
+pub(crate) fn qa_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env::var("PM_QA_LAYOUT").as_deref() == Ok("1"))
+}
+
+// A filter change can replace controls without moving a single rectangle.
+// Track its revision, never the text typed by the user.
+static QA_VIEW: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn qa_filter_changed() {
+    if qa_enabled() {
+        let view = QA_VIEW.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(next_id(), "qa_filter", vec![("view", (view as i64).into())]);
+    }
+}
+
+/// Report the bound value after a control writes to the active recipe.
+pub(crate) fn qa_value(ui: &egui::Ui, id: egui::Id, field: &'static str, amount: f32) {
+    if !qa_enabled() { return; }
+    let view = QA_VIEW.load(Ordering::Relaxed);
+    let state = (view, amount.to_bits());
+    let key = id.with(("qa-value", field));
+    if ui.data_mut(|d| {
+        if d.get_temp(key) == Some(state) { return false; }
+        d.insert_temp(key, state);
+        true
+    }) {
+        emit(next_id(), "qa_value", vec![
+            ("view", view.into()), ("field", field.into()), ("amount", amount.into()),
+        ]);
+    }
+}
+
+/// Opt-in observation for the X11 acceptance driver. It still has to operate
+/// the real window through OS input. No commands or image data are accepted.
+pub(crate) fn qa_rect(ui: &egui::Ui, id: egui::Id, label: &str, rect: egui::Rect) {
+    if !qa_enabled()
+        || !ui.clip_rect().contains(rect.center())
+    {
+        return;
+    }
+    let scale = ui.ctx().pixels_per_point();
+    let bounds = [rect.left(), rect.top(), rect.right(), rect.bottom()]
+        .map(|v| (v * scale).round() as i64);
+    let view = QA_VIEW.load(Ordering::Relaxed);
+    let state = (view, bounds);
+    let key = id.with(("qa-rect", label));
+    if ui.data_mut(|d| {
+        if d.get_temp(key) == Some(state) {
+            return false;
+        }
+        d.insert_temp(key, state);
+        true
+    }) {
+        let [x0, y0, x1, y1] = bounds;
+        emit(next_id(), "qa_rect", vec![
+            ("view", (view as i64).into()),
+            ("label", label.to_owned().into()), ("x0", x0.into()), ("y0", y0.into()),
+            ("x1", x1.into()), ("y1", y1.into()),
+        ]);
+    }
 }

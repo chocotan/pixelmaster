@@ -602,7 +602,11 @@ fn parametric(
                     1 => (p.parametric_splits[0] + 8.0, p.parametric_splits[2] - 8.0),
                     _ => (p.parametric_splits[1] + 8.0, 90.0),
                 };
-                p.parametric_splits[s] = pct.clamp(lo, hi);
+                // Valid imported splits may be less than eight points apart.
+                // Let the user widen such gaps without crossing a neighbour or
+                // passing inverted bounds to clamp.
+                let current = p.parametric_splits[s];
+                p.parametric_splits[s] = pct.clamp(lo.min(current), hi.max(current));
             }
         }
         let apex = pos2(sx, split_track.top() + 1.5);

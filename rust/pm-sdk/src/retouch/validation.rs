@@ -22,6 +22,7 @@ pub(crate) fn validate_strengths(p: &AdjustParams) -> Result<()> {
         p.retouch_body_hlsmooth,
         p.retouch_body_neutral_gray,
         p.retouch_eye_redness,
+        p.eye_red,
         p.retouch_body_blemish,
         p.retouch_body_blemish_deep,
         p.retouch_mole,

@@ -415,3 +415,64 @@ pub fn ledger() -> (Arc<Ledger>, Arc<dyn CheckpointLedger>) {
     let l = Arc::new(Ledger::default());
     (l.clone(), l)
 }
+
+/// A full moisture epoch for the resource and stale-input checks. Neither
+/// check reads image pixels, so the fixture needs only valid descriptors.
+pub fn moisture_plan() -> PortraitStreamPlan {
+    use crate::export::{
+        moisture_consumer::{ConsumerEpoch, MaskProjection},
+        moisture_pyramid::PyramidEpoch,
+    };
+    use crate::passes::portrait_beauty::resource_plan::MaskCoverage;
+
+    let extent = RenderExtent { width: 640, height: 480 };
+    let mask_extent = RenderExtent { width: 320, height: 240 };
+    let prepared = CheckpointEpoch {
+        key: CorrectionKey {
+            source_id: 101, source_revision: 3, mask_revision: 7, geometry_revision: 9,
+            repair_revision: 0, canvas: [extent.width, extent.height],
+        },
+        analysis_revision: 13, prepared_revision: 17,
+        mip_level: 0, mip_revision: 19, mip_extent: extent,
+    };
+    let linear = |revision| SourceDescriptor {
+        extent, identity: (101, revision), encoding: SourceEncoding::LinearSrgb, element_type: ElementType::F32,
+    };
+    let mask = SourceDescriptor {
+        extent: mask_extent, identity: (101, 7), encoding: SourceEncoding::GammaSrgb, element_type: ElementType::U8,
+    };
+    let pins = StreamPins {
+        source: [1;32], provider: [2;32], model: [3;32], executable: [4;32], assets: [5;32],
+        shader: [6;32], ai_aux: [7;32], tensor: [8;32], upstream_params: [9;32],
+        rules8_current: [10;32], device_revision: 1,
+    };
+    let p = BeautyParams {
+        unify: [0., 0., 40., 0.],
+        moisturize: [65., 35., 0., 0.],
+        ..Default::default()
+    };
+    let plan = CompositionPlan::new(extent.width, extent.height, &p, MaskCoverage::Present).unwrap();
+    let moisture = ConsumerEpoch {
+        pyramid: PyramidEpoch {
+            prepared: prepared.clone(), working_revision: 20,
+            upstream_params: pins.upstream_params, upstream_arithmetic: [11;32],
+        },
+        mask, fields: Some(linear(9)), projection: MaskProjection::SourceFields,
+        amount_bits: [p.moisturize[0].to_bits(), p.moisturize[1].to_bits()],
+        output_revision: 21, device_revision: pins.device_revision,
+        source_hash: pins.source, rules8_current: pins.rules8_current,
+        provider_hash: pins.provider, model_hash: pins.model, shader_hash: pins.shader,
+    };
+    let epoch = StreamEpoch {
+        prepared, source: linear(3), fields: linear(9), face_body: mask,
+        hlf_mask: plan.uses_hlf_mask().then_some(mask),
+        occupancy: SourceDescriptor {
+            extent: RenderExtent { width: 1, height: 1 }, identity: (101,1), ..mask
+        },
+        semantics: Some(SemanticDescriptor { extent: mask_extent, source_id: 101, revision: 1 }),
+        statistics: StatisticsKey::new([101,3], 13, 7, 1, ActiveFace::All, StatisticsOrigin::Original).unwrap(),
+        pins, params_bits: StreamEpoch::parameter_bits(&p), output_revision: 23,
+        moisture: Some(moisture),
+    };
+    PortraitStreamPlan::new(plan, epoch, 512).unwrap()
+}

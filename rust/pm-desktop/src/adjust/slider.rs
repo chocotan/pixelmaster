@@ -168,6 +168,9 @@ impl ResetSlider<'_> {
             .split_once(" · ")
             .map_or((display_label.as_ref(), None), |(base, hint)| (base, Some(hint)));
         let bar = ui.interact(track, id.with("bar"), sense);
+        if !self.read_only && ui.is_enabled() {
+            crate::trace::qa_rect(ui, bar.id, label, track.shrink2(vec2(5., 0.)));
+        }
         let bar = if self.read_only {
             bar.on_hover_text(tr("正在应用工具更改，请稍候"))
         } else {
@@ -791,15 +794,10 @@ mod tests {
                                 Sense::click(),
                             );
                         }
-                        let before_top = ui.cursor().top();
                         let bar_id = ui.make_persistent_id("曝光").with("bar");
                         captured_ids.push(bar_id);
                         slider(ui, "曝光", value, -5.0..=5.0, 0.0, 2);
-                        let rect = Rect::from_min_size(
-                            pos2(ui.min_rect().left(), before_top + 21.),
-                            vec2(ui.min_rect().width(), 17.),
-                        );
-                        *track_center = rect.center();
+                        *track_center = ui.ctx().read_response(bar_id).unwrap().rect.center();
                     });
                 });
             });
@@ -897,7 +895,6 @@ mod tests {
                          track_center: &mut egui::Pos2| {
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let before_top = ui.cursor().top();
                     let label = if *kelvin > 0. {
                         "色温 (RAW)"
                     } else {
@@ -912,11 +909,7 @@ mod tests {
                         ..Default::default()
                     }
                     .show(ui, label, kelvin, 2000.0..=12500.0, 0., 0);
-                    let rect = Rect::from_min_size(
-                        pos2(ui.min_rect().left(), before_top + 21.),
-                        vec2(ui.min_rect().width(), 17.),
-                    );
-                    *track_center = rect.center();
+                    *track_center = ui.ctx().read_response(*bar_id).unwrap().rect.center();
                 });
             });
         };
@@ -985,15 +978,10 @@ mod tests {
             raw.time = Some(t);
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let before_top = ui.cursor().top();
                     if beauty_slider(ui, "磨皮", value, 0.0..=100.0, 0.0, false, None) {
                         history.push(*value);
                     }
-                    let rect = Rect::from_min_size(
-                        pos2(ui.min_rect().left(), before_top + 21.),
-                        vec2(ui.min_rect().width(), 17.),
-                    );
-                    *track_center = rect.center();
+                    *track_center = ui.ctx().read_response(ui.make_persistent_id("磨皮").with("bar")).unwrap().rect.center();
                 });
             });
         };

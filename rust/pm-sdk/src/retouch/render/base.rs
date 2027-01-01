@@ -138,7 +138,7 @@ impl Session {
                             view,
                             plan.exact_stage(i),
                         );
-                        let footprint = stage_warp_footprint(i);
+                        let footprint = crate::retouch::registry::material_warp_footprint(i);
                         let cov_ok = self.retouch.stage_coverage_valid(
                             &old,
                             i,

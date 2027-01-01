@@ -2,7 +2,7 @@ use super::{CheckpointMemory, SourceWindow, StreamEpoch};
 use crate::passes::portrait_beauty::composition::{
     CompositionPlan, Compute, Operation, TextureRef,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use pm_render_contract::RenderExtent;
 #[derive(Clone, Debug)]
 pub struct PipelineReadout {
@@ -70,6 +70,15 @@ impl PortraitStreamPlan {
             !native.uses_hlf_mask() || epoch.hlf_mask.is_some(),
             "stream per-face ROI HLF requires an uploaded face HLF mask"
         );
+        let planes = native.unification_guard_planes();
+        if planes > 0 {
+            let face = epoch.face_body.extent;
+            let atlas = epoch.hlf_mask.context("missing face unification guard")?.extent;
+            ensure!(
+                atlas.width == face.width && atlas.height == face.height * planes,
+                "stream face unification guard extent mismatch"
+            );
+        }
         let plan = Self {
             native,
             epoch,
@@ -225,6 +234,7 @@ impl PortraitStreamPlan {
                 output,
                 dominant,
             } => {
+                let planes = self.native.unification_guard_planes();
                 let mut bindings = vec![
                     (0, Image(*current)),
                     (1, Image(masks)),
@@ -235,16 +245,21 @@ impl PortraitStreamPlan {
                     (6, Image(*dominant)),
                     (10, Write(*output)),
                 ];
-                if p.unify[1] > 0. {
+                let body = p.unify[1] > 0.;
+                if body || planes > 0 {
                     bindings.push((7, TextureRef::Fields));
+                }
+                if planes > 0 {
+                    bindings.push((11, TextureRef::HlfMask));
                 }
                 // Deltas are appended by the runner from the original verified statistics.
                 (
                     "unification",
-                    if p.unify[1] > 0. {
-                        "unify"
-                    } else {
-                        "unify_face"
+                    match (body, planes > 0) {
+                        (true, false) => "unify",
+                        (false, false) => "unify_face",
+                        (true, true) => "unify_guarded",
+                        (false, true) => "unify_face_guarded",
                     },
                     bindings,
                     9,
@@ -252,7 +267,7 @@ impl PortraitStreamPlan {
                         [
                             p.unify[0].max(0.) * 0.01,
                             p.unify[1].max(0.) * 0.01,
-                            0.,
+                            planes as f32,
                             p.repair[2].max(0.) * 0.01,
                         ],
                         &[0; crate::passes::portrait_beauty::unification::UNIFORM_BYTES - 32],
@@ -386,18 +401,18 @@ impl PortraitStreamPlan {
             ("frequency", "triangular") => axis(integer(20)?,integer(48)?!=0),
             ("frequency", "surface_joint_rgb_1d") => axis(integer(24)?, integer(48)? != 0),
             ("frequency", "surface") => [integer(24)?; 2],
+            ("frequency", "reconstruct_face_roi") => [2 * integer(48)?; 2],
             ("surface", "triangular" | "skin_reference" | "skin_wide") => [0; 2], // Task89 owns these exact per-kernel footprints.
             ("prepare", "prepare" | "blemish" | "pouch")
             | ("surface", "finish_byte")
             | ("glow", "dominant_rows" | "dominant_finish")
-            | ("unification", "unify" | "unify_face")
+            | ("unification", "unify" | "unify_face" | "unify_guarded" | "unify_face_guarded")
             | (
                 "frequency",
                 "resize_byte"
                     | "mean_rows"
                     | "mean_finish"
                     | "reconstruct_byte"
-                    | "reconstruct_face_roi"
                     | "combine_byte"
                     | "extract_face_roi"
                     | "composite_face_roi",
@@ -421,7 +436,15 @@ impl PortraitStreamPlan {
         let window = u64::from((self.edge + 2 * max_halo).min(w))
             * u64::from((self.edge + 2 * max_halo).min(h));
         let core = u64::from(self.edge.min(w)) * u64::from(self.edge.min(h));
+        // The source-axis adapter reorders one RGBA8 or RGBA32F tile at a time.
+        let moisture_scratch = if self.native.moisture.orientation != 0 { core * 16 } else { 0 };
         let taps = if self.epoch.semantics.is_some() {4 * super::input::TAP_BYTES as u64} else {0};
+        // Warped fields can span the full top plane even on a small tile.
+        // Reserve its maximum padded upload, never the unused body plane.
+        let guard = if self.native.unification_guard_planes() > 0 {
+            let face = self.epoch.face_body.extent;
+            (u64::from(face.width) * 4).next_multiple_of(256) * u64::from(face.height)
+        } else { 0 };
         // Real inputs, compact semantic taps, coordinate requests, padded readbacks,
         // queue staging, uniforms and LUTs all enter the caller's single ledger.
         let (hlf_texture,hlf_buffer,hlf_host)=super::hlf::working_memory(&self.native,self.edge)?;
@@ -449,9 +472,9 @@ impl PortraitStreamPlan {
             skin_peak = skin_peak.max(bytes + tile * 40 + scratch + 131072);
         }
         Ok(CheckpointMemory {
-            texture_bytes: (window * 8 * 16 + core * 32).max(hlf_texture).max(skin_peak),
-            buffer_bytes: (window * 8 * 16 + core * (taps + 80 + 32) + 131072).max(hlf_buffer).max(skin_peak)+lut,
-            host_bytes: (window * 8 * 16 + core * (taps + 80 + 128) + 131072).max(hlf_host).max(skin_peak)+lut,
+            texture_bytes: (window * 8 * 16 + core * 32 + guard).max(hlf_texture).max(skin_peak),
+            buffer_bytes: (window * 8 * 16 + core * (taps + 80 + 32) + 131072 + guard).max(hlf_buffer).max(skin_peak)+lut,
+            host_bytes: (window * 8 * 16 + core * (taps + 80 + 128) + 131072 + guard).max(hlf_host).max(skin_peak)+lut+moisture_scratch,
             spool_bytes: 0,
         })
     }

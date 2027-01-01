@@ -66,6 +66,9 @@ fn endpoint_alpha(stage: StageId, mask: f32) -> f32 {
             | StageId::EyeBag
             | StageId::EyelidEnhance
             | StageId::HairGloss
+            | StageId::HairGray
+            | StageId::HairColPos
+            | StageId::HairColNeg
             | StageId::TeethRepair
             | StageId::EyelidTape
             | StageId::JawlineEnhance
@@ -74,6 +77,8 @@ fn endpoint_alpha(stage: StageId, mask: f32) -> f32 {
             | StageId::LipWrinkles
             | StageId::NeckWrinkles
             | StageId::BodyBlemish
+            | StageId::ArmpitFold
+            | StageId::ClavicleEnhance
     ) {
         if mask > 0.0 {
             1.0

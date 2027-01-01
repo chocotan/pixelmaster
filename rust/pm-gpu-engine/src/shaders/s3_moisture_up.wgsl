@@ -10,6 +10,7 @@ struct Tables {luma:array<vec4i,14>,chroma:array<vec4i,14>,levels:array<vec4i,5>
 @group(0) @binding(7) var<uniform> u:U;
 @group(0) @binding(8) var original:texture_2d<f32>;
 @group(0) @binding(9) var face_mask:texture_2d<f32>;
+@group(0) @binding(13) var face_guard:texture_2d<f32>;
 @group(0) @binding(10) var source_fields:texture_2d<f32>;
 @group(0) @binding(11) var linear_out:texture_storage_2d<rgba16float,write>;
 fn unpack(v:vec2u)->vec3i {return vec3i(bitcast<i32>(v.x<<16u)>>16,bitcast<i32>(v.x)>>16,bitcast<i32>(v.y<<16u)>>16);}
@@ -54,34 +55,70 @@ fn decode(v:vec3f)->vec3f {return select(pow((v+0.055)/1.055,vec3f(2.4)),v/12.92
 fn final_blend(bin:u32)->i32 {if bin==0u {return 64;}if bin==1u {return 80;}if bin==2u {return 96;}if bin==3u {return 112;}return 128;}
 fn round17(v:i32)->i32 {return (v>>17)+((v>>16)&1);}
 fn native_divide(n:vec2f,d:vec2f)->vec2f {let q=n/d;return q+fma(-q,d,n)/d;}
+// The face and body planes use the same proxy coordinates as the mask.
+// Apply it before interpolation so a protected texel contributes no skin.
+fn guarded_mask(q:vec2i)->vec4f {
+    var m=textureLoad(face_mask,q,0);
+    // Keep the atlas's trusted interior (R >= 200) unchanged. Where the
+    // atlas rejects skin, extend the parser's 1.2 exclusion into the soft
+    // edge only. With no atlas both bindings alias and the margin is zero.
+    let allowed=min(m.r,textureLoad(face_guard,q,0).r);
+    let margin=min(m.r-allowed,max(200./255.-allowed,0.));
+    m.r=max(allowed-0.2*margin,0.);
+    // A secondary body plane removes hair, clothes and the traced face
+    // outline. Cap only the uncertain fringe, preserving core strength.
+    // The unused fourth lane retains the uncapped neck for face exclusion.
+    // Raising the body slider must never enlarge the face mask.
+    m.a=m.b;
+    let h=textureDimensions(face_mask,0).y;
+    if u.controls.y>0. && textureDimensions(face_guard).y==2u*h {
+        let body=textureLoad(face_guard,q+vec2i(0,i32(h)),0);
+        m.b=min(m.b,2.*body.r);
+    }
+    return m;
+}
 fn mask_at(xy:vec2i)->vec2f {
     var position=fma(textureLoad(source_fields,xy,0).rg,vec2f(textureDimensions(face_mask)),vec2f(0.))-0.5;
     let size=vec2i(textureDimensions(face_mask));
     // Only explicit OriginalCanvas projection (controls.z > 1.5) overrides source_fields.
     if u.controls.z>1.5 {position=native_divide(fma(vec2f(xy)+0.5,vec2f(size),vec2f(0.)),vec2f(u.canvas.xy))-0.5;}
-    let base=clamp(vec2i(floor(position)),vec2i(0),size-1);let next=min(base+1,size-1);let f=clamp(fract(position),vec2f(0.),vec2f(1.));
-    let p00=round(textureLoad(face_mask,base,0)*255.);let p10=round(textureLoad(face_mask,vec2i(next.x,base.y),0)*255.);let p01=round(textureLoad(face_mask,vec2i(base.x,next.y),0)*255.);let p11=round(textureLoad(face_mask,next,0)*255.);
-    let m=((p00*(1.-f.x)+p10*f.x)*(1.-f.y)+(p01*(1.-f.x)+p11*f.x)*f.y)*(1./255.);return vec2f(m.r,m.b)*(1.-m.g);
+    let cell=vec2i(floor(position));let base=clamp(cell,vec2i(0),size-1);let next=clamp(cell+1,vec2i(0),size-1);let f=fract(position);
+    let p00=round(guarded_mask(base)*255.);let p10=round(guarded_mask(vec2i(next.x,base.y))*255.);let p01=round(guarded_mask(vec2i(base.x,next.y))*255.);let p11=round(guarded_mask(next)*255.);
+    let m=((p00*(1.-f.x)+p10*f.x)*(1.-f.y)+(p01*(1.-f.x)+p11*f.x)*f.y)*(1./255.);
+    // Red includes the neck. Blue is the separately feathered body/neck mask.
+    let face=max(m.r-max(1.2*m.g,m.a),0.);
+    return vec2f(face,m.b*(1.-m.g));
+}
+fn moisture_rgb(original:vec3i,processed:vec3i,blend:i32)->vec3f {
+    // Apply the shadow roll-off to all three signed planes before converting to RGB.
+    let v=original+(((processed-original)*blend)>>vec3u(7));
+    let y=0x5f6*v.x;
+    let rgb=vec3i(round17(y+0x82c*v.y),round17(y-0x42a*v.y-0x204*v.z),round17(y+0xa54*v.z));
+    return vec3f(clamp(rgb,vec3i(0),vec3i(255)));
 }
 @compute @workgroup_size(8,8)
 fn finish(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=u.size.xy) {return;}let xy=vec2i(id.xy);let source=textureLoad(original,xy,0);let coverage=mask_at(xy);let degrees=u.controls.xy;
+    if any(id.xy>=u.size.xy) {return;}
+    // Masks and output remain in display coordinates. Only the signed
+    // pyramid and its guide are indexed in the canonical source order.
+    let transpose_grid=(u.size.w&4u)!=0u;
+    let p=select(id.xy,id.yx,transpose_grid);
+    let xy=vec2i(select(p,u.canvas.xy-1u-p,(vec2u(u.size.w)&vec2u(1,2))!=vec2u(0)));
+    let phase=select(vec2u(0),u.canvas.zw,u.size.w!=0u);
+    let grid=vec2i(id.xy+select(phase,phase.yx,transpose_grid));
+    let source=textureLoad(original,xy,0);let coverage=mask_at(xy);let degrees=u.controls.xy;
     let effective_mask=clamp(max(select(0.,coverage.x,degrees.x>0.),select(0.,coverage.y,degrees.y>0.)),0.,1.);
     var degree=0.;if effective_mask>1e-4 {let numerator=max(coverage.x*degrees.x,coverage.y*degrees.y);degree=clamp(native_divide(vec2f(numerator),vec2f(effective_mask)).x,0.,1.);}
     let mask_byte=i32(floor(effective_mask*255.+0.5));
     if degree<=0.0001||mask_byte<=0 {textureStore(linear_out,xy,source);return;}
-    let original_ycc=at(0u,xy);let processed=reconstruct(original_ycc,original_ycc,interpolate(1u,xy),interpolate(2u,xy),vec3i(0),0u);
-    let guide=at(1u,vec2i(xy.x>>1,xy.y>>1)).x;let bin=u32(clamp((guide&65535)>>11,0,10));
-    let blend=final_blend(bin);var value=processed;
-    if blend!=128 {value=original_ycc+(((processed-original_ycc)*blend+vec3i(64))>>vec3u(7));}
+    let original_ycc=at(0u,grid);let processed=reconstruct(original_ycc,original_ycc,interpolate(1u,grid),interpolate(2u,grid),vec3i(0),0u);
+    let guide=at(1u,vec2i(grid.x>>1,grid.y>>1)).x;let bin=u32(clamp((guide&65535)>>11,0,10));
+    let blend=final_blend(bin);
     let original_byte=vec3i(round(clamp(encode(source.rgb),vec3f(0.),vec3f(1.))*255.));
-    // Preserve skin hue & chroma by applying the smoothed luminance delta proportionally to RGB.
-    let dy=f32(value.x-original_ycc.x)*(1526./131072.);
     let orig_f=vec3f(original_byte);
-    let y0=max(dot(orig_f,vec3f(0.299,0.587,0.114)),8.);
-    let raw_r=clamp(orig_f/y0,vec3f(0.78),vec3f(1.26));
-    let norm_r=max(dot(raw_r,vec3f(0.299,0.587,0.114)),1e-6);
-    let rgb_f=clamp(orig_f+dy*(raw_r/norm_r),vec3f(0.),vec3f(255.));
+    // Both sliders use the same filtered Y/C1/C2 target. Their independent
+    // coverages and strengths above keep the neck from being processed twice.
+    let rgb_f=moisture_rgb(original_ycc,processed,blend);
     let inter=vec3i(clamp(round(mix(orig_f,rgb_f,degree)),vec3f(0.),vec3f(255.)));
     let mixed=((inter*mask_byte+original_byte*(255-mask_byte)+vec3i(127))/vec3i(255))&vec3i(255);
     textureStore(linear_out,xy,vec4f(decode(vec3f(mixed)*(1./255.))+max(source.rgb-1.,vec3f(0.)),source.a));

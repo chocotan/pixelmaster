@@ -103,6 +103,14 @@ pub(crate) fn compute_full_warp_analysis_identity(analysis: &PhotoAnalysis) -> [
         } else {
             h.mix(0);
         }
+        // Nasal mesh attenuation depends on landmark visibility independently
+        // of the point coordinates and Euler angles.
+        if let Some(visibility) = f.visibility_142.as_deref() {
+            h.mix(1);
+            h.mix_f32_slice(visibility);
+        } else {
+            h.mix(0);
+        }
         if let Some(r) = f.regions {
             h.mix(1);
             for v in r.eye_l.into_iter().chain(r.eye_r).chain(r.mouth) {
@@ -197,6 +205,19 @@ pub(crate) fn compute_full_warp_analysis_identity(analysis: &PhotoAnalysis) -> [
         h.mix_bytes(bank);
     } else {
         h.mix(0);
+    }
+    // Fine ROIs can change independently of the coarse bank. Both hand
+    // occlusion and the explicit eyewear plane affect the dense field.
+    for mask in analysis.fine_masks.iter() {
+        if let Some(mask) = mask {
+            h.mix(1);
+            for v in mask.rect {
+                h.mix(v as u64);
+            }
+            h.mix_bytes(&mask.data);
+        } else {
+            h.mix(0);
+        }
     }
     if let Some(hat) = &analysis.hat_mask {
         h.mix(1);

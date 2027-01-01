@@ -15,7 +15,13 @@ fn round_q(q:vec3i)->vec3i {return (q+vec3i(2))>>vec3u(2);}
 fn encode(v0:vec3f)->vec3f {let v=max(v0,vec3f(0.));return select(1.055*pow(v,vec3f(1./2.4))-0.055,v*12.92,v<=vec3f(0.0031308));}
 @compute @workgroup_size(8,8)
 fn build(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=u.size.xy) {return;}let q=min(id.xy,u.canvas.xy-1u);let c=vec3i(round(clamp(encode(textureLoad(original,vec2i(q),0).rgb),vec3f(0.),vec3f(1.))*255.));
+    if any(id.xy>=u.size.xy) {return;}
+    // Sample display bytes on a source-oriented pyramid, extending the
+    // window edge over its leading phase and trailing 64px alignment.
+    let p=select(id.xy,id.yx,(u.size.w&4u)!=0u);
+    let within=min(max(p,u.canvas.zw)-u.canvas.zw,u.canvas.xy-1u);
+    let q=select(within,u.canvas.xy-1u-within,(vec2u(u.size.w)&vec2u(1,2))!=vec2u(0));
+    let c=vec3i(round(clamp(encode(textureLoad(original,vec2i(q),0).rgb),vec3f(0.),vec3f(1.))*255.));
     store(id.xy,vec3i((0x66d*c.r+0xc9a*c.g+0x273*c.b)>>6,(0xafa*c.r-0x933*c.g-0x1c6*c.b)>>6,(-0x3b3*c.r-0x746*c.g+0xafa*c.b)>>6));
 }
 @compute @workgroup_size(8,8)

@@ -6,6 +6,7 @@ pub(crate) struct SwatchPreset {
     pub id: u8,
     pub label: &'static str,
     pub swatch: Option<u32>,
+    pub default_amount: Option<f32>,
 }
 
 macro_rules! swatch {
@@ -14,6 +15,7 @@ macro_rules! swatch {
             id: $id,
             label: $label,
             swatch: None,
+            default_amount: None,
         }
     };
     ($id:literal, $label:literal, $rgb:literal) => {
@@ -21,20 +23,28 @@ macro_rules! swatch {
             id: $id,
             label: $label,
             swatch: Some($rgb),
+            default_amount: None,
+        }
+    };
+    ($id:literal, $label:literal, $rgb:literal, $amount:literal) => {
+        SwatchPreset {
+            default_amount: Some($amount),
+            ..swatch!($id, $label, $rgb)
         }
     };
 }
 
 pub(crate) const SKIN_TONE_PRESETS: &[SwatchPreset] = &[
     swatch!(0, "原色"),
-    swatch!(1, "粉白皮", 0xFADCD6),
-    swatch!(2, "暖白皮", 0xF7E0C8),
-    swatch!(3, "红润", 0xF0BFB4),
-    swatch!(4, "冷白皮", 0xEFE0E8),
-    swatch!(5, "浅古铜黄", 0xD6A474),
-    swatch!(6, "浅古铜红", 0xCE9276),
-    swatch!(7, "深古铜", 0xA66F48),
-    swatch!(8, "冷棕古铜", 0x9E7B6A),
+    swatch!(1, "粉白皮", 0xFFFFFF, 60.),
+    swatch!(2, "暖白皮", 0xECD8DA, 60.),
+    swatch!(3, "红润", 0xEAF6FB, 60.),
+    swatch!(4, "冷白皮", 0xF2E3CE, 60.),
+    // Display order is independent of the stable IDs stored in recipes.
+    swatch!(6, "浅古铜红", 0xAB8077, 50.),
+    swatch!(5, "浅古铜黄", 0xAE8068, 50.),
+    swatch!(7, "深古铜", 0x6E544D, 70.),
+    swatch!(8, "冷棕古铜", 0x6D463A, 50.),
 ];
 
 pub(super) const LEGACY_HAIR_COLOR_PRESETS: &[SwatchPreset] = &[
@@ -259,7 +269,7 @@ pub(crate) const FACIAL_PRESETS: &[FacialPreset] = &[
             fp!(eye_tilt, -12),
             fp!(eye_pos, -26),
             fp!(nose_size, -42),
-            fp!(nose_len, -8),
+            fp!(nose_len, 8),
             fp!(nose_bridge, -6),
             fp!(nose_wing, -40),
             fp!(mouth_size, -22),
@@ -275,7 +285,7 @@ pub(crate) const FACIAL_PRESETS: &[FacialPreset] = &[
             fp!(face_slim, 50),
             fp!(temple, -39),
             fp!(quangu, -18),
-            fp!(hegu, 25),
+            fp!(hegu, 55),
             fp!(face_small, 18),
             fp!(short_face, 60),
             fp!(face_width, -48),
@@ -306,10 +316,10 @@ pub(crate) const FACIAL_PRESETS: &[FacialPreset] = &[
         values: &[
             fp!(temple, 10),
             fp!(quangu, -20),
-            fp!(hegu, 18),
+            fp!(hegu, 43),
             fp!(face_fluency, 70, nonneg),
             fp!(short_face, -13),
-            fp!(philtrum, 2),
+            fp!(philtrum, -2),
             fp!(mid_face, -5),
             fp!(lower_face, -11),
             fp!(chin_len, -10),
@@ -327,7 +337,7 @@ pub(crate) const FACIAL_PRESETS: &[FacialPreset] = &[
             fp!(eye_tilt, 8),
             fp!(eye_pos, 12),
             fp!(nose_size, -27),
-            fp!(nose_len, -5),
+            fp!(nose_len, 5),
             fp!(nose_bridge, -8),
             fp!(nose_wing, -18),
             fp!(nose_tip, -6),
@@ -386,7 +396,7 @@ pub(crate) const FACIAL_PRESETS: &[FacialPreset] = &[
             fp!(pupil_size, 8),
             fp!(eye_height, 4),
             fp!(nose_size, -42),
-            fp!(nose_len, -15),
+            fp!(nose_len, 15),
             fp!(nose_bridge, -25),
             fp!(nose_wing, -14),
             fp!(nose_tip, -6),

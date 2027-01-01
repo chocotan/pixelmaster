@@ -19,17 +19,20 @@ pub(in crate::retouch) struct Teeth {
     strips: Vec<Strip>,
 }
 
-fn allowed(ctx: &Context, slot: usize, full: (u32, u32), x: f64, y: f64) -> bool {
+// None protects the pixel. Some(0) can be inside the mouth but does not
+// establish that the person has any visible teeth.
+fn support(ctx: &Context, slot: usize, full: (u32, u32), x: f64, y: f64) -> Option<f32> {
     if !(0.0..full.0 as f64).contains(&x) || !(0.0..full.1 as f64).contains(&y) {
-        return false;
+        return None;
     }
     let p = ctx.semantic_point(
         (x + 0.5) * ctx.canvas.0 as f64 / full.0 as f64 - 0.5,
         (y + 0.5) * ctx.canvas.1 as f64 / full.1 as f64 - 0.5,
     );
     // Mouth includes both lips. Use the partitioned interior, not the aggregate.
-    let interior = p.mask(slot, Sem::Teeth.as_usize()) + p.mask(slot, Sem::OralCavity.as_usize());
-    interior >= 0.5
+    let teeth = p.mask(slot, Sem::Teeth.as_usize());
+    let interior = teeth + p.mask(slot, Sem::OralCavity.as_usize());
+    (interior >= 0.5
         && (0..ctx.slot_count()).all(|owner| {
             [
                 Sem::Lips,
@@ -40,7 +43,29 @@ fn allowed(ctx: &Context, slot: usize, full: (u32, u32), x: f64, y: f64) -> bool
             ]
             .into_iter()
             .all(|s| p.mask(owner, s.as_usize()) < 0.5)
-        })
+        }))
+    .then_some(teeth)
+}
+
+// One uncertain proxy texel can produce dozens of samples in a magnified
+// strip. Count the supported area in the parser's grid, retaining thin teeth
+// without requiring an eroded core or a minimum bounding-box width.
+fn proxy_pixel_area(ctx: &Context, full: (u32, u32), geo: &Geometry) -> f64 {
+    let (cx, cy) = (geo.width / 2, geo.height / 2);
+    let at = |x, y| {
+        let (u, v) = geo.source(x, y);
+        ctx.geometry.output_to_source_boundary([
+            (u + 0.5) / f64::from(full.0),
+            (v + 0.5) / f64::from(full.1),
+        ])
+    };
+    let [x, y] = at(cx, cy);
+    let [u, v] = at(cx + 1, cy);
+    let [p, q] = at(cx, cy + 1);
+    let a = &ctx.analysis;
+    ((u - x) * (q - y) - (v - y) * (p - x)).abs()
+        * (f64::from(a.proxy_width) / f64::from(a.source_width))
+        * (f64::from(a.proxy_height) / f64::from(a.source_height))
 }
 
 impl Teeth {
@@ -63,7 +88,7 @@ impl Teeth {
             let Some(points) = ctx.strip_landmarks(id, full)? else {
                 continue;
             };
-            let Some(geo) = Geometry::new(&points, full) else {
+            let Some(geo) = Geometry::new(&points, full, &ctx.geometry) else {
                 continue;
             };
             let previous = prior.and_then(|(data, degree)| {
@@ -72,6 +97,31 @@ impl Teeth {
                     .find(|s| s.slot == slot)
                     .map(|s| (s, degree))
             });
+            if prior.is_some() && previous.is_none() {
+                // A gated parent did not prepare a source strip for this face.
+                continue;
+            }
+            let mut keep = Vec::with_capacity(geo.width * geo.height);
+            let mut tooth_samples = 0u32;
+            for y in 0..geo.height {
+                if y % 32 == 0 {
+                    cancel.check()?;
+                }
+                for x in 0..geo.width {
+                    let (sx, sy) = geo.source(x, y);
+                    let tooth = support(ctx, slot, full, sx, sy);
+                    tooth_samples += u32::from(tooth.is_some_and(|v| v >= 0.5));
+                    keep.push(tooth.is_some());
+                }
+            }
+            let tooth_area = f64::from(tooth_samples) * proxy_pixel_area(ctx, full, &geo);
+            if !tooth_area.is_finite() || tooth_area < 1.0 {
+                pm_ai::portrait_trace::event("teeth_strip_skip", || {
+                    serde_json::json!({"face":id, "preset":stage.spec().preset.key(),
+                        "reason":"no_visible_teeth", "teeth_proxy_px":tooth_area})
+                });
+                continue;
+            }
             let source = if let Some((first, degree)) = previous {
                 anyhow::ensure!(
                     (first.geo.width, first.geo.height) == (geo.width, geo.height)
@@ -90,21 +140,15 @@ impl Teeth {
             };
             cancel.check()?;
             let mut delta = model.infer_teeth_strip(&source, geo.width, geo.height)?;
-            for (y, row) in delta.chunks_exact_mut(geo.width * 3).enumerate() {
-                if y % 32 == 0 {
-                    cancel.check()?;
-                }
-                for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
-                    let (sx, sy) = geo.source(x, y);
-                    if !allowed(ctx, slot, full, sx, sy) {
-                        pixel.fill(0.0);
-                    }
+            for (pixel, apply) in delta.chunks_exact_mut(3).zip(keep) {
+                if !apply {
+                    pixel.fill(0.0);
                 }
             }
             pm_ai::portrait_trace::event("teeth_strip", || {
                 serde_json::json!({
                     "face":id, "preset":stage.spec().preset.key(), "chained":previous.is_some(),
-                    "strip_wh":[geo.width,geo.height], "roi":geo.rect,
+                    "strip_wh":[geo.width,geo.height], "roi":geo.rect, "teeth_proxy_px":tooth_area,
                 })
             });
             strips.push(Strip {
@@ -178,7 +222,7 @@ impl Teeth {
                 for x in left..right {
                     let px = (x as f64 + 0.5) * sx - 0.5;
                     // Bilinear taps can straddle the semantic boundary. Veto again at destination.
-                    if !allowed(ctx, strip.slot, self.full, px, py) {
+                    if support(ctx, strip.slot, self.full, px, py).is_none() {
                         continue;
                     }
                     let d = strip.geo.sample_delta(&strip.delta, px, py);

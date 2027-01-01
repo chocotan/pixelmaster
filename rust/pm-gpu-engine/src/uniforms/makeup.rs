@@ -81,13 +81,21 @@ impl MakeupParams {
             || self.eye_red > 0.
             || v[8..].iter().any(|x| x.abs() > 0.))
     }
-    // Eye bright is local to S6. Switching the input representation also changes untouched pixels.
-    pub(crate) fn needs_wide_input(&self) -> bool {
-        !(Self { eye_bright: 0., ..*self }).is_identity()
+    /// The two sclera sampling rings are defined on the full output, including
+    /// when an SDR region is rendered as a separate graph.
+    pub(crate) fn eye_red_radius(&self, canvas: [u32; 2]) -> u32 {
+        if self.eye_red <= 0. {
+            return 0;
+        }
+        (canvas[0].min(canvas[1]) as f32 / 240.).round_ties_even().clamp(2., 12.) as u32
     }
     pub fn needs_semantics(&self) -> bool {
-        self.values()[..8].iter().any(|x| *x > 0.)
-            || self.values()[9..].iter().any(|x| x.abs() > 0.)
+        // A landmark-only iris mesh can render without parsing. Passive eye-bright
+        // and tooth-whitening defaults inherit their parent's activation.
+        !(Self {
+            eyelight: Default::default(),
+            ..*self
+        }).is_identity()
     }
     pub fn needs_contour(&self) -> bool {
         self.stereo_highlight > 0.1

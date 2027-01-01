@@ -166,7 +166,8 @@ impl SidecarStore {
         if !self.ai.metadata.is_semantic() {
             return Ok(None);
         }
-        self.ensure_resident(ctx, pool, source)?;
+        ensure!(self.source == Some(source), "skin mask belongs to another source");
+        self.ensure_ai(ctx, pool)?;
         if self.color.curves.is_none() {
             let host = self
                 .color
@@ -187,25 +188,38 @@ impl SidecarStore {
             self.color.data_key = Some(key);
             pool.reserve_sidecars(self.gpu_bytes())?;
         }
-        let (ai, custom) = self.masks();
-        let fallback = custom.unwrap_or(ai);
+        self.resident_ai_skin_mask_bindings(source)
+    }
+
+    /// Direct grading may clone live handles, but must never rebuild or upload
+    /// masks on the UI thread. A cold bank is prepared by the existing worker.
+    pub(crate) fn resident_ai_skin_mask_bindings(
+        &self,
+        source: (u64, u64),
+    ) -> Result<Option<LocalColorBindings>> {
+        if !self.ai.metadata.is_semantic() {
+            return Ok(None);
+        }
+        ensure!(self.source == Some(source), "skin mask belongs to another source");
+        let (Some(ai), Some(curves), Some(data)) =
+            (self.resident_ai(), &self.color.curves, &self.color.data)
+        else {
+            return Err(crate::DisplayRoiNotResident("color match needs resident skin masks").into());
+        };
         let ai_metadata = [
             ai.metadata.width,
             ai.metadata.height,
             ai.metadata.channels,
             u32::from(ai.metadata.is_semantic()),
         ];
-        let custom_metadata = custom
-            .map(|m| [m.metadata.width, m.metadata.height, m.metadata.channels, 1])
-            .unwrap_or([1, 1, 1, 0]);
         let version = fingerprint(&(source, self.revision(), "s7-skin-protect"));
         Ok(Some(LocalColorBindings {
-            curves: self.color.curves.as_ref().unwrap().clone(),
-            data: self.color.data.as_ref().unwrap().clone(),
+            curves: curves.clone(),
+            data: data.clone(),
             ai: ai.buffer.clone(),
-            custom: fallback.buffer.clone(),
+            custom: ai.buffer.clone(),
             ai_metadata,
-            custom_metadata,
+            custom_metadata: [1, 1, 1, 0],
             record_count: 0,
             version,
         }))

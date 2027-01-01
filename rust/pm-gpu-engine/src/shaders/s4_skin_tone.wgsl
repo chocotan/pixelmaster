@@ -1,6 +1,6 @@
 struct Params {
     amounts: vec4f, finishing: vec4f, face_mask: vec4u, local_mask: vec4u,
-    translucency_hsl: vec4f, preset_hsl: array<vec4f,8>, curve_rows: vec4u,
+    curve_rows: vec4u, light_palette: array<vec4f,74>, skin_palette: array<vec4f,74>,
 }
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var output: texture_storage_2d<rgba16float,write>;
@@ -43,78 +43,105 @@ fn mask(uv: vec2f, channel: u32, local: bool) -> f32 {
     let bottom=mix(byte_at(base+vec2i(0,1),channel,local),byte_at(base+vec2i(1,1),channel,local),f.x);
     return clamp(mix(top,bottom,f.y)/255.,0.,1.);
 }
+// Sub-texel rounding on a filtered UNORM cube can move the following
+// nearest-sampled palette several bins. Keep both bilinear planes in f32.
+fn lut_plane(table: texture_3d<f32>, lo: vec2i, hi: vec2i, z: i32, f: vec2f) -> vec3f {
+    let a=mix(textureLoad(table,vec3i(lo,z),0).rgb,
+              textureLoad(table,vec3i(hi.x,lo.y,z),0).rgb,f.x);
+    let b=mix(textureLoad(table,vec3i(lo.x,hi.y,z),0).rgb,
+              textureLoad(table,vec3i(hi,z),0).rgb,f.x);
+    return mix(a,b,f.y);
+}
 fn apply_lut(rgb: vec3f, table: texture_3d<f32>, coverage: f32, amount: f32) -> vec3f {
     let alpha=coverage*amount;
     if alpha<=0.001 { return rgb; }
     let edge=f32(textureDimensions(table).x);
-    let uvw=(rgb*(edge-1.)+0.5)/edge;
+    let pos=rgb*(edge-1.);
+    if (p.curve_rows.w & 16u)!=0u {
+        let lo=vec3i(floor(pos));
+        let hi=min(lo+1,vec3i(i32(edge)-1));
+        let f=fract(pos);
+        let a=lut_plane(table,lo.xy,hi.xy,lo.z,f.xy);
+        let b=lut_plane(table,lo.xy,hi.xy,hi.z,f.xy);
+        return mix(rgb,mix(a,b,f.z),alpha);
+    }
+    let uvw=(pos+0.5)/edge;
     let mapped=textureSampleLevel(table,lut_sampler,uvw,0.).rgb;
     return mix(rgb,mapped,alpha);
 }
+// The palette works on a nearest-filtered 4096-step grid. Transfer decode
+// uses the left edge of each bin, while the other three curves span [0, 1].
+fn palette_index(v: vec3f) -> vec3f {
+    return min(floor(clamp(v,vec3f(0.),vec3f(1.))*4096.),vec3f(4095.));
+}
 fn scalar_curve(value: f32, channel: u32) -> f32 {
     let last=select(256.,255.,channel>=2u);
-    let pos=clamp(value,0.,1.)*last; let lo=min(u32(floor(pos)),u32(last)-1u);
+    var pos=clamp(value,0.,1.)*last;
     var offset=channel*257u;
-    if channel>=2u {offset=514u+p.curve_rows[channel-2u]*256u;}
+    if channel>=2u {
+        offset=514u+p.curve_rows[channel-2u]*256u;
+    } else {
+        // Reuse the project's measured inverse/forward contrast curves.
+        pos=min(floor(pos*16.),4095.)*(256./4095.);
+    }
+    let lo=min(u32(floor(pos)),u32(last)-1u);
     let sampled=mix(curves[offset+lo],curves[offset+lo+1u],pos-f32(lo));
     return select(sampled,sampled*(1./255.),channel>=2u);
 }
 fn preserve(v: vec3f, channel: u32) -> vec3f {
-    let hi=max(v.r,max(v.g,v.b)); let lo=min(v.r,min(v.g,v.b)); let span=hi-lo;
+    let hi=max(v.r,max(v.g,v.b)); let lo=min(v.r,min(v.g,v.b));
     let nh=scalar_curve(hi,channel); let nl=scalar_curve(lo,channel);
-    let scale=(nh-nl)/max(span,1e-6);
-    return clamp(select(vec3f(nh),vec3f(nl)+(v-lo)*scale,span>1e-6),vec3f(0.),vec3f(1.));
+    if hi==lo {return vec3f(nh);}
+    return clamp(vec3f(nl)+(v-lo)*((nh-nl)/(hi-lo)),vec3f(0.),vec3f(1.));
+}
+fn palette_sample(index: u32, is_preset: bool) -> vec3f {
+    if is_preset {return p.skin_palette[index].xyz;}
+    return p.light_palette[index].xyz;
 }
 fn hsl(v: vec3f, is_preset: bool) -> vec3f {
     let hi=max(v.r,max(v.g,v.b)); let lo=min(v.r,min(v.g,v.b)); let chroma=hi-lo;
-    var hn=0.;
-    if chroma>1e-6 {
-        if hi==v.r {hn=(v.g-v.b)/chroma;} else if hi==v.g {hn=2.+(v.b-v.r)/chroma;} else {hn=4.+(v.r-v.g)/chroma;}
-    }
-    let hue=hn/6.-floor(hn/6.);
-    let centers=array<f32,8>(0.,30.,55.,95.,160.,230.,275.,330.);
-    let left=array<f32,8>(30.,30.,25.,40.,65.,70.,45.,55.);
-    let right=array<f32,8>(30.,25.,40.,65.,70.,45.,55.,30.);
-    let neg=array<f32,8>(30.,30.,30.,36.,58.5,63.,40.5,49.5);
-    let pos=array<f32,8>(30.,30.,36.,58.5,63.,40.5,49.5,30.);
-    var shift=vec3f(0.);
-    for(var i=0u;i<8u;i++) {
-        let raw=hue-centers[i]/360.; let deg=(raw-round(raw))*360.;
-        let weight=max(0.,1.-abs(deg)/select(right[i],left[i],deg<0.));
-        let control=select(p.translucency_hsl.xyz,p.preset_hsl[i].xyz,is_preset);
-        let adj=clamp(control,vec3f(-100.),vec3f(100.))/100.;
-        shift+=weight*vec3f(adj.x*select(pos[i],neg[i],adj.x<0.),adj.y,adj.z);
-    }
-    let c2=chroma*(2.-chroma); let c4=c2*(2.-c2); let c8=c4*(2.-c4); let le=shift.z*c8;
+    if chroma==0. {return v;}
+    var hue=0.;
+    if hi==v.r {hue=(v.g-v.b)/chroma;}
+    else if hi==v.g {hue=2.+(v.b-v.r)/chroma;}
+    else {hue=4.+(v.r-v.g)/chroma;}
+    if hue<0. {hue+=6.;}
+    let f=hue*12.; let j=u32(f);
+    let a=palette_sample(j,is_preset);
+    let shift=a+fract(f)*(palette_sample(j+1u,is_preset)-a);
+    let c2=chroma*(2.-chroma); let c4=c2*(2.-c2); let le=shift.z*c4*(2.-c4);
     let lo1=lo*(1.+le*(1.-lo)); let hi1=hi*(1.+le*(1.-hi));
-    let lol=select(lo,clamp(lo1*(1.+le*(1.-lo1)),0.,1.),abs(le)>1e-6);
-    let hil=select(hi,clamp(hi1*(1.+le*(1.-hi1)),0.,1.),abs(le)>1e-6);
-    let chl=hil-lol; let sat=select(0.,chl/max(hil,1e-6),hil>1e-6);
-    let th=clamp(hil*16.,0.,1.); let fade=th*(2.-th);
-    let sk=0.8333333*shift.y*fade*(1.-sat); let den=max(1.-(1.-lol)*sk,1e-4);
+    let lol=lo1*(1.+le*(1.-lo1)); let hil=hi1*(1.+le*(1.-hi1));
     let mid=0.5*(lol+hil);
-    let outlo=clamp(select(lol-(mid-lol)*shift.y,hil-chl/den,shift.y>0.),0.,1.);
-    let outhi=clamp(select(hil+(hil-mid)*shift.y,hil,shift.y>0.),0.,1.);
-    let hh=hue+shift.x/360.; let h6=(hh-floor(hh))*6.;
-    let raw=vec3f(h6)+vec3f(5.,3.,1.); let k=raw-floor(raw/6.)*6.;
-    let ramp=vec3f(1.)-clamp(min(k,4.-k),vec3f(0.),vec3f(1.));
-    let result=clamp(vec3f(outlo)+(outhi-outlo)*ramp,vec3f(0.),vec3f(1.));
-    return select(result,v,chroma<=1e-6);
+    var outlo=lol+(lol-mid)*shift.y;
+    var outhi=hil+(hil-mid)*shift.y;
+    if shift.y>0. {
+        let sat=(hil-lol)/hil;
+        let th=min(hil*16.,1.);
+        let den=1.-(1.-lol)*(shift.y*0.83333331)*((2.-th)*th)*(1.-sat);
+        outlo=hil-sat/den*hil;
+        outhi=hil;
+    }
+    let h6=shift.x-6.*floor(shift.x/6.);
+    let ramp=clamp(vec3f(abs(h6-3.)-1.,2.-abs(h6-2.),2.-abs(h6-4.)),vec3f(0.),vec3f(1.));
+    return clamp(vec3f(outlo)+(outhi-outlo)*ramp,vec3f(0.),vec3f(1.));
 }
 fn prophoto(rgb: vec3f, coverage: f32, is_preset: bool) -> vec3f {
     let sr=clamp(rgb,vec3f(0.),vec3f(1.));
-    let lin=decode(sr);
+    let lin=decode(palette_index(sr)/4096.);
+    // D50-adapted sRGB/ProPhoto transforms generated in double precision.
     let pp=clamp(vec3f(
-        lin.r*0.5290189743+lin.g*0.3302165866+lin.b*0.1407644302,
-        lin.r*0.0982636809+lin.g*0.8732445240+lin.b*0.0284917951,
-        lin.r*0.0168586187+lin.g*0.1177721843+lin.b*0.8653692007),vec3f(0.),vec3f(1.));
+        dot(lin,vec3f(0.5293599963,0.3301033080,0.1406610608)),
+        dot(lin,vec3f(0.0983882993,0.8734632134,0.0280981120)),
+        dot(lin,vec3f(0.0168505274,0.1177112386,0.8656806946))),vec3f(0.),vec3f(1.));
     let tuned=hsl(preserve(pp,0u),is_preset);
     let ek=preserve(tuned,1u);
-    let outlin=clamp(vec3f(
-        2.0342894559*ek.r-0.7273081487*ek.g-0.3069813072*ek.b,
-        -0.2289247533*ek.r+1.2317165835*ek.g-0.0027918302*ek.b,
-        -0.0084694439*ek.r-0.1533260005*ek.g+1.1617954445*ek.b),vec3f(0.),vec3f(1.));
-    return select(sr,mix(sr,clamp(encode(outlin),vec3f(0.),vec3f(1.)),clamp(coverage,0.,1.)),coverage>0.001);
+    let outlin=vec3f(
+        dot(ek,vec3f(2.0340301991,-0.7273520827,-0.3068933189)),
+        dot(ek,vec3f(-0.2288437933,1.2317303419,-0.0027953559)),
+        dot(ek,vec3f(-0.0084754070,-0.1533270180,1.1615141630)));
+    let mapped=clamp(encode(palette_index(outlin)/4095.),vec3f(0.),vec3f(1.));
+    return mix(sr,mapped,coverage);
 }
 fn translucency(rgb: vec3f, coverage: f32) -> vec3f {
     if p.finishing.y<=0.05 || coverage<=0.001 { return rgb; }
@@ -221,14 +248,18 @@ fn skin_grey_l(src: vec3f, dst: vec3f) -> vec3f {
     let d_hi=max(dst.r,max(dst.g,dst.b)); let d_lo=min(dst.r,min(dst.g,dst.b));
     let l_dst=0.5*(d_hi+d_lo);
     let span=s_hi-s_lo;
-    if span<=1e-6 { return vec3f(l_dst); }
-    var hn=0.;
-    if s_hi==src.r { hn=(src.g-src.b)/span; }
-    else if s_hi==src.g { hn=2.+(src.b-src.r)/span; }
-    else { hn=4.+(src.r-src.g)/span; }
-    let h=hn/6.-floor(hn/6.);
+    let den=6.*span+0.001;
+    var h=0.;
+    if s_hi==src.r {
+        h=(src.g-src.b)/den;
+        if h<0. {h+=1.;}
+    } else if s_hi==src.g {
+        h=1./3.+(src.b-src.r)/den;
+    } else {
+        h=2./3.+(src.r-src.g)/den;
+    }
     let l_src=0.5*(s_hi+s_lo);
-    let sat=span/max(1.-abs(2.*l_src-1.),1e-4);
+    let sat=span/(1.-abs(2.*l_src-1.)+0.001);
     let f=h*6.;
     let m=clamp(vec3f(abs(f-3.)-1.,2.-abs(f-2.),2.-abs(f-4.)),vec3f(0.),vec3f(1.));
     let scale=(1.-abs(2.*l_dst-1.))*sat;
@@ -241,29 +272,32 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let uv=textureLoad(geometry,xy,0).xy;
     let protection=mask(uv,1u,false);
     let coverage=max(mask(uv,0u,false),mask(uv,2u,false))*(1.-protection);
-    let enabled=any(coverage*p.amounts>vec4f(0.001)) || coverage*abs(p.finishing.x)>0.001 ||
+    let has_palette=(p.curve_rows.w & 16u)!=0u && coverage>0.001;
+    let enabled=has_palette || any(coverage*p.amounts>vec4f(0.001)) || coverage*abs(p.finishing.x)>0.001 ||
         (p.finishing.y>0.05 && coverage>0.001) || coverage*p.finishing.z>0.001;
     if !enabled {textureStore(output,xy,vec4f(max(clean(original.rgb),vec3f(0.)),original.a));return;}
     var rgb=clamp(encode(original.rgb),vec3f(0.),vec3f(1.));
+    rgb=translucency(rgb,coverage);
     let src_srgb=rgb;
     rgb=apply_lut(rgb,whiten,coverage,p.amounts.x);
     rgb=apply_lut(rgb,ruddy,coverage,p.amounts.y);
     rgb=apply_lut(rgb,temperature,coverage,p.amounts.z);
     rgb=apply_lut(rgb,tint,coverage,p.amounts.w);
-    rgb=translucency(rgb,coverage);
     let pid=u32(p.finishing.w); var preset_mask=coverage;
-    if pid>=1u && pid<=4u {
+    if p.finishing.z>0.001 && pid>=1u && pid<=4u {
         var teeth=0.;var count=4u;
         if p.local_mask.z==69u {count=local_bytes[1u];}
         for(var i=0u;i<count;i++) {teeth=max(teeth,mask(uv,i*17u+9u,true));}
         preset_mask=clamp(coverage*(1.-clamp(teeth*protection,0.,1.)),0.,1.);
     }
-    if p.finishing.z>0.001 {
-        rgb=apply_lut(rgb,preset,preset_mask,p.finishing.z);
-        if preset_mask>0.001 {rgb=prophoto(rgb,preset_mask,true);}
-    }
+    rgb=apply_lut(rgb,preset,preset_mask,p.finishing.z);
+    let grey=(p.curve_rows.w & 4u)!=0u;
+    if grey {rgb=skin_grey_l(src_srgb,rgb);}
+    // The second pass uses the original skin mask. Strength is already in
+    // the palette, independent of the preceding LUT's alpha threshold.
+    if has_palette {rgb=prophoto(rgb,coverage,true);}
     rgb=apply_skin_lightness(rgb,coverage,p.finishing.x);
-    if (p.curve_rows.w & 4u)!=0u { rgb=skin_grey_l(src_srgb,rgb); }
+    if grey && (has_palette || abs(p.finishing.x)>0.001) {rgb=skin_grey_l(src_srgb,rgb);}
     let linear=decode(rgb)+max(original.rgb-1.,vec3f(0.));
     textureStore(output,xy,vec4f(max(clean(linear),vec3f(0.)),original.a));
 }

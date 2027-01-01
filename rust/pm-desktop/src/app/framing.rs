@@ -148,14 +148,7 @@ impl Desktop {
         }
         let canvas_rewound = draft.canvas_rewound;
         let rendered_lens = draft.rendered_lens;
-        let target_lens = source.map_or(
-            [
-                photo.params.keystone_v,
-                photo.params.keystone_h,
-                photo.params.distortion,
-            ],
-            |src| Composition::oriented_lens_for(&photo.params, src),
-        );
+        let target_lens = Composition::oriented_lens_for(&photo.params);
         let lens_matches_canvas = rendered_lens == target_lens;
         e.activity = Activity::Adjust;
         self.workspace.tool_exit = false;

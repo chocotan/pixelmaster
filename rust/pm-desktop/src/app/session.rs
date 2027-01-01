@@ -108,7 +108,7 @@ pub(super) struct PhotoSession {
     pub(super) overlay_requested: Option<render::OverlayKey>,
     pub(super) overlay_shown: Option<crate::masks::OverlayTarget>,
     pub(super) picking_color: bool,
-    pub(super) color_sample: Option<(u64, render::Sample)>,
+    pub(super) color_sample: Option<crate::adjust::PendingColorSample>,
     pub(super) depth_sample: Option<(u64, mpsc::Receiver<Result<f32>>)>,
     pub(super) tools: Tools,
     pub(super) ai_remove: crate::ai_remove::AiRemove,

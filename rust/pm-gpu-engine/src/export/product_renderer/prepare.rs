@@ -81,8 +81,8 @@ impl<'ctx> S1S2Factory<'ctx> {
         let mut scene = TypedRaster::create(directory,output,plan,ledger.clone())?;
         let fields_revision=super::source_fields_producer_with_optical(snapshot,geometry,mip,optical_lut)?;
         let mut fields = TypedRaster::create(directory, SourceDescriptor { identity: (descriptor.identity.0,fields_revision), ..output },plan,ledger.clone())?;
-        denoise.tone_high_ev = statistics.ev[2]; denoise.input_origin = [4,4]; denoise.padding = [0;2]; denoise.validate()?;
-        let active = denoise.luminance_amount != 0. || denoise.chroma_amount != 0. || denoise.dehaze != 0. || local_controls.is_some();
+        denoise.tone_high_ev = statistics.ev[2]; denoise.input_origin = [4,4]; denoise.validate()?;
+        let active = denoise.global_active() || local_controls.is_some();
         let ctx = self.ctx;
         for tile in plan.tiles() {
             current.check(snapshot,ExportPoint::BeforeTile)?;

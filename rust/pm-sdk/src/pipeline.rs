@@ -461,11 +461,13 @@ pub(crate) fn apply_global_lut_path_if_changed(
     Ok(())
 }
 
+/// Return true for a content-identical reference on both cold and cached calls.
+/// The caller must bypass the statistics fallback as well as the AI sidecar.
 pub(crate) fn apply_ai_color_match_if_changed(
     state: &mut Session,
     ref_path: Option<&Path>,
     strength: f32,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let target_ref = (strength > 1e-4)
         .then_some(ref_path)
         .flatten()
@@ -475,17 +477,24 @@ pub(crate) fn apply_ai_color_match_if_changed(
         .filter(|p| p.is_file())
         .and_then(|p| state.cache_hub.source_sha256(p).ok());
     let key = (ref_sha.and(state.doc.source_sha256), ref_sha);
+    let self_reference = ref_sha.is_some() && key.0 == ref_sha;
     if state.sync.last_ai_color_match_key.as_ref() == Some(&key) {
-        return Ok(());
+        return Ok(self_reference);
     }
     state.sync.base_preview_cache = None;
+    // L3 grading keys include slider values and saved statistics, but a reference
+    // file can change behind the same recipe. Keep the ungraded L1/L2 material.
+    state.retouch.cached_live_l3 = None;
+    state.retouch.cached_display_source = None;
+    state.retouch.interactive_warp_base = None;
+    state.retouch.clear_zoom_material();
     let sidecar = match (
         state.doc.source_sha256,
         ref_sha,
         target_ref.as_ref(),
         state.doc.decoded.as_deref(),
     ) {
-        (Some(src_sha), Some(r_sha), Some(ref_p), Some(decoded)) if ref_p.is_file() => {
+        (Some(src_sha), Some(r_sha), Some(ref_p), Some(decoded)) if !self_reference => {
             let cache_key = (src_sha, r_sha);
             if let Some(hit) = state.sync.ai_color_match_cache.get(&cache_key) {
                 Some(hit.clone())
@@ -505,14 +514,16 @@ pub(crate) fn apply_ai_color_match_if_changed(
                     }
                     if let Some(matcher) = state.tools.ai_color_matcher.as_mut() {
                         match matcher.match_decoded_and_file(decoded, ref_p) {
-                            Ok(data) => {
+                            // Never cache pixels decoded after a reference replacement
+                            // under the digest of the previous file.
+                            Ok(data) if state.cache_hub.source_sha256(ref_p).ok() == Some(r_sha) => {
                                 if state.sync.ai_color_match_cache.len() >= 16 {
                                     state.sync.ai_color_match_cache.clear();
                                 }
                                 state.sync.ai_color_match_cache.insert(cache_key, data.clone());
                                 Some(data)
                             }
-                            Err(_) => None,
+                            _ => None,
                         }
                     } else {
                         None
@@ -530,7 +541,7 @@ pub(crate) fn apply_ai_color_match_if_changed(
         .ok_or_else(|| anyhow!("renderer missing"))?;
     engine.set_ai_color_match_sidecar(sidecar)?;
     state.sync.last_ai_color_match_key = Some(key);
-    Ok(())
+    Ok(self_reference)
 }
 
 fn restore_skin_texture(guard: &Session) -> anyhow::Result<()> {
@@ -927,6 +938,10 @@ pub(crate) fn apply_dcp_to_session_with_wb(
     guard.sync.last_optical_request = None;
     guard.sync.active_optical_lut = None;
     guard.sync.last_curves_sig.clear();
+    // load_source resets both curve banks. Invalidate the per-channel cache too,
+    // or unchanged user curves are skipped on the newly developed DCP source.
+    guard.sync.last_global_curves = None;
+    guard.sync.last_local_curves.clear();
     guard.sync.last_local_pro_grading_sig = None;
     guard.sync.last_global_lut_path = None;
     guard.sync.last_ai_color_match_key = None;

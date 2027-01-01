@@ -253,6 +253,66 @@ pub struct AiRemoveWorker {
     runtime: AiRemoveRuntime,
     cached_rgb_key: Option<AiRemoveRgbKey>,
     cached_rgb: Option<RgbImage>,
+    passerby_hits: Option<PasserbyHitMap>,
+}
+
+/// Visible person IDs in display space, sampled at the same resolution as the
+/// selection overlay. Overlapping detection boxes alone do not identify a person.
+pub struct PasserbyHitMap(GrayImage);
+
+impl PasserbyHitMap {
+    fn build(people: &[(ScoredPerson, GrayImage)], liquify: Option<&LiquifyState>) -> Option<Self> {
+        let (w, h) = people.first()?.1.dimensions();
+        let (ow, oh, _) = crop::overlay_scaled_dimensions(w, h);
+        let mut hits = GrayImage::new(ow, oh);
+        // Paint the nearest person last where two silhouettes overlap.
+        let mut layers: Vec<_> = people.iter().collect();
+        layers.sort_by(|(a, _), (b, _)| a.depth_score.total_cmp(&b.depth_score));
+        for (person, mask) in layers {
+            let id = u8::try_from(person.id + 1).ok()?;
+            let [l, t, r, b] = person.bbox_norm;
+            for y in (t * oh as f32) as u32..((b * oh as f32).ceil() as u32).min(oh) {
+                let sy = (2 * y + 1) * h / (2 * oh);
+                for x in (l * ow as f32) as u32..((r * ow as f32).ceil() as u32).min(ow) {
+                    let sx = (2 * x + 1) * w / (2 * ow);
+                    if mask.get_pixel(sx, sy)[0] > mask::MASK_BINARY_THRESHOLD {
+                        hits.put_pixel(x, y, image::Luma([id]));
+                    }
+                }
+            }
+        }
+        if let Some(warp) = liquify {
+            hits = GrayImage::from_fn(ow, oh, |x, y| {
+                let [u, v] = warp.map_display_to_repair([
+                    (x as f32 + 0.5) / ow as f32, (y as f32 + 0.5) / oh as f32,
+                ]);
+                *hits.get_pixel(((u * ow as f32) as u32).min(ow - 1), ((v * oh as f32) as u32).min(oh - 1))
+            });
+        }
+        Some(Self(hits))
+    }
+
+    /// Prefer the visible silhouette. Preserve the original smallest-box
+    /// behavior for clicks on unmasked areas inside the displayed rectangles.
+    pub fn pick(map: Option<&Self>, people: &[ScoredPerson], [x, y]: [f32; 2]) -> Option<usize> {
+        let visible = map.and_then(|map| {
+            let (w, h) = map.0.dimensions();
+            let px = ((x * w as f32) as u32).min(w - 1);
+            let py = ((y * h as f32) as u32).min(h - 1);
+            (map.0.get_pixel(px, py)[0] as usize).checked_sub(1)
+        });
+        people.iter().filter(|p| {
+            let [l, t, r, b] = p.bbox_norm;
+            (l..=r).contains(&x) && (t..=b).contains(&y)
+        }).min_by(|a, b| {
+            let area = |p: &ScoredPerson| {
+                let [l, t, r, b] = p.bbox_norm;
+                (r - l) * (b - t)
+            };
+            (Some(b.id) == visible).cmp(&(Some(a.id) == visible))
+                .then_with(|| area(a).total_cmp(&area(b)))
+        }).map(|p| p.id)
+    }
 }
 
 impl AiRemoveWorker {
@@ -262,6 +322,10 @@ impl AiRemoveWorker {
 
     pub fn cached_rgb_key(&self) -> Option<&AiRemoveRgbKey> {
         self.cached_rgb_key.as_ref()
+    }
+
+    pub fn take_passerby_hit_map(&mut self) -> Option<PasserbyHitMap> {
+        self.passerby_hits.take()
     }
 
     pub fn plan_hd_rois_for_request(
@@ -280,6 +344,7 @@ impl AiRemoveWorker {
 
     pub fn reset_photo(&mut self) {
         self.runtime.reset_photo();
+        self.passerby_hits = None;
         self.cached_rgb_key = None;
         self.cached_rgb = None;
     }
@@ -290,6 +355,7 @@ impl AiRemoveWorker {
 
     pub fn reset_all(&mut self) {
         self.runtime.reset_all();
+        self.passerby_hits = None;
         self.cached_rgb_key = None;
         self.cached_rgb = None;
     }
@@ -302,6 +368,7 @@ impl AiRemoveWorker {
     ) -> Result<AiRemoveOutcome> {
         let check = || -> Result<()> { cancel.check() };
         check()?;
+        self.passerby_hits = None;
 
         // Update or reuse the cached reference RGB frame strictly keyed by (photo, recipe, repair_rev, dims).
         if let Some(rgb) = prepared.reference_rgb {
@@ -512,7 +579,8 @@ impl AiRemoveWorker {
                 dilate_px,
                 feather_px,
                 engine,
-                ..
+                outer_edge_optimize,
+                subject_protect,
             } => {
                 let models_dir = prepared.models_dir.as_deref();
                 let rgb = self
@@ -540,6 +608,7 @@ impl AiRemoveWorker {
                     effective_protect,
                     Some(dilate_px),
                     feather_px,
+                    subject_protect == SubjectProtectMode::None || outer_edge_optimize,
                     engine.into(),
                     Some(prepared.source_crop),
                     &prepared.hd_rois,
@@ -577,6 +646,7 @@ impl AiRemoveWorker {
                 )?;
                 // Project candidate bounding boxes into display space when manual Liquify is active
                 // so the clickable boxes align with the displayed people on screen.
+                self.passerby_hits = PasserbyHitMap::build(&self.runtime.last_passersby, liq);
                 if let Some(l) = liq {
                     for c in &mut candidates {
                         c.bbox_norm = l.map_repair_box_to_display(c.bbox_norm);

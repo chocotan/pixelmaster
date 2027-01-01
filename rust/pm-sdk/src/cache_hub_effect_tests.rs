@@ -41,7 +41,7 @@ fn effect_dependencies_track_only_active_presets_dcp_and_native_hlf_ignores_mode
     let dir = fixture();
     let models = dir.path().join("models");
     fs::create_dir_all(&models).unwrap();
-    let model = pm_ai::model_paths::resolve_retouch_paths(&models, "textured").model;
+    let model = pm_ai::model_paths::resolve_retouch_paths(&models, "face_textured_smooth").model;
     fs::create_dir_all(model.parent().unwrap()).unwrap();
     fs::write(&model, b"model-a").unwrap();
     let dcp = dir.path().join("fixture.dcp");

@@ -24,7 +24,7 @@ pub struct AssetMetadata {
     pub name: &'static str,
     pub sha256: &'static str,
     pub source_bytes: usize,
-    /// Runtime cube edge; zero for 1D curves. Presets retain legacy 33³ quantization.
+    /// Runtime cube edge; zero for 1D curves. All 512² RGB atlases preserve the complete 64³ lattice.
     pub edge: u32,
 }
 
@@ -222,6 +222,8 @@ impl LutRegistry {
 
     pub fn clear(&mut self, pool: &mut TexturePool) -> Result<()> {
         self.trim(pool, 0)?;
+        // A cleared registry may be prepared in a new pool after a budget failure.
+        self.reservation = None;
         self.sampler = None;
         Ok(())
     }

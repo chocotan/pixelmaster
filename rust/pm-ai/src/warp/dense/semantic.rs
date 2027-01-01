@@ -65,6 +65,14 @@ pub(in crate::warp) struct SemanticWarpGuard {
     /// Face-slimming allow map: keeps face, neck and cheek-hugging hair deforming together while
     /// damping pure background outside the silhouette, real hand occluders and inner facial organs.
     face_slim_allow: Vec<f32>,
+    /// Rigid occluder cores, including the bilinear footprint at a contact edge.
+    face_slim_pin: Vec<u8>,
+    jaw_keep: Vec<u8>,
+    /// Distance to a verified hand contact, normalized to a small band near the jaw.
+    lift_contact: Vec<u8>,
+    /// Quarter-resolution HeadNarrow support, with hand and neck-contact
+    /// clearance but without the jaw's organ and eyewear locks.
+    head_narrow_keep: Vec<f32>,
     /// Unblurred foreground person/face coverage (`max(whole_person, face_skin)`) for face-level
     /// foreground filtering of non-subject background detections.
     person_fg: Vec<f32>,
@@ -91,6 +99,9 @@ pub(in crate::warp) struct SemanticWarpGuard {
     glasses_bin: Vec<f32>,
     /// Smooth feathered eyewear lock (`[0, 1]`) protecting frames and lenses from bending.
     glasses_lock: Vec<f32>,
+    /// Eye geometry uses the explicit eyewear plane when available. The
+    /// AllFace residual also contains lashes deliberately removed from FaceSkin.
+    eye_glasses_lock: Option<Vec<f32>>,
     /// Lightly dilated & feathered eyebrow lock (`[0, 1]`) keeping brow arches stationary under eye ops.
     brow_lock: Vec<f32>,
     /// Gentle pure-background damping (`[0, 0.85]`) without hair-gate cliffs near bangs.
@@ -101,6 +112,8 @@ pub(in crate::warp) struct SemanticWarpGuard {
     solid_occ: Vec<f32>,
     /// Chin-only protection, excluding the hand dilation halo on confident face skin.
     chin_occ: Vec<f32>,
+    /// Rigid surfaces only, before hands are combined into the general occlusion map.
+    chin_material: Vec<f32>,
     /// Smooth, face-width-proportional unobstructed cheek zone mask for legacy 256² `face_smooth_flow`.
     cheek_zone_allow: Vec<f32>,
     /// Source-side occluder/organ lock for legacy 256² `face_smooth_flow`.
@@ -218,6 +231,7 @@ impl SemanticWarpGuard {
             .iter()
             .filter_map(|&(slot, _)| analysis.fine_masks.get(slot).and_then(|o| o.as_deref()))
             .collect();
+        let mut p_eye_glasses = (!fine_rois.is_empty()).then(|| vec![0.0f32; pn]);
         let has_local_hand = analysis
             .body_shaping_materials
             .iter()
@@ -238,6 +252,7 @@ impl SemanticWarpGuard {
             let mut brows_only = 0u8;
             let mut glasses_only = 0u8;
             let mut fine_glasses = 0u8;
+            let mut legacy_glasses = 0u8;
             let mut true_hand = 0u8;
             let mut teeth_only = 0u8;
             let mut face_feat = 0u8;
@@ -303,6 +318,16 @@ impl SemanticWarpGuard {
                     + s_teeth as u16;
                 let slot_glasses = (s_all_face as u16).saturating_sub(non_glass).min(255) as u8;
                 glasses_only = glasses_only.max(slot_glasses);
+                if slot_glasses != 0 && p_eye_glasses.is_some() {
+                    let covered = analysis.fine_masks[slot].as_ref().is_some_and(|fm| {
+                        let [l, t, r, b] = fm.rect;
+                        (l..r).contains(&xu) && (t..b).contains(&yu)
+                            && fm.pixel_stride().is_some()
+                    });
+                    if !covered {
+                        legacy_glasses = legacy_glasses.max(slot_glasses);
+                    }
+                }
                 teeth_only = teeth_only.max(s_teeth).max(s_oral);
                 organs = organs.max(s_brows).max(s_eyes).max(s_lips).max(s_teeth);
                 for &ch in &SEM_FACE_FEATURES {
@@ -333,6 +358,9 @@ impl SemanticWarpGuard {
             p_eyes_area[idx] = eyes_area as f32 * inv255;
             p_brows[idx] = brows_only as f32 * inv255;
             p_glasses[idx] = glasses_only as f32 * inv255;
+            if let Some(plane) = p_eye_glasses.as_mut() {
+                plane[idx] = legacy_glasses.max(fine_glasses) as f32 * inv255;
+            }
             p_teeth[idx] = teeth_only as f32 * inv255;
             p_feat[idx] = face_feat as f32 * inv255;
             p_all_face[idx] = all_face as f32 * inv255;
@@ -357,6 +385,7 @@ impl SemanticWarpGuard {
             .map_or_else(|| vec![0.0f32; n], |m| resample_area_or_bilerp(m, pw, ph, field_w, field_h));
         let mut solid_guard_map = vec![0.0f32; n];
         let mut clothes_map = vec![0.0f32; n];
+        let mut chin_material = vec![0.0f32; n];
         let mut bg_map = vec![0.0f32; n];
         let mut organ_lock = vec![0.0f32; n];
         let mut eye_lock = vec![0.0f32; n];
@@ -404,6 +433,7 @@ impl SemanticWarpGuard {
                 neck_map[idx] = neck_f;
                 solid_guard_map[idx] = (non_neck_body_f * 0.95).max(true_hand_map[idx]);
                 clothes_map[idx] = clothes_f;
+                chin_material[idx] = smoothstep(0.08, 0.20, bg_f.max(clothes_f));
                 bg_map[idx] = bg_f
                     .max(clothes_f * 0.90)
                     .max(non_neck_body_f * 0.85)
@@ -652,6 +682,66 @@ impl SemanticWarpGuard {
         box_blur_f32(&mut face_slim_bg_keep, field_w, field_h, bg_blur_r);
         box_blur_f32(&mut face_slim_bg_keep, field_w, field_h, bg_blur_r);
 
+        // A fingertip touching the jaw may be classified as a sleeve, and an object
+        // in front of the neck as background. Keep the unblurred evidence near neck
+        // skin, without freezing the bare cheek/background silhouette or adjacent hair.
+        let neck_reach = (slim_ref_px * 0.035).round().clamp(2.0, 6.0) as usize;
+        let neck_neighbor = dilate_max_f32(&neck_map, field_w, field_h, neck_reach);
+        let mut neck_bg = image::GrayImage::new(field_w as u32, field_h as u32);
+        // A bare cheek meeting the neck in profile is not a foreground
+        // object. Background locks belong under the central chin, not at the
+        // outer jaw angle. Restrict them to that neighborhood in face space.
+        let chin_zones: Vec<_> = analysis.context.faces.iter().enumerate().filter_map(|(slot, face)| {
+            if active_face.is_some_and(|selected| selected != slot) { return None; }
+            let chin = face.landmarks_194.as_ref().and_then(|p| p.get(lm194::CHIN_TIP))
+                .or_else(|| face.landmarks.get(crate::anatomy::lm106::CHIN_TIP))?;
+            let r = (face.bbox[2] - face.bbox[0]) * fscale_from_src * 0.23;
+            Some((chin[0]*fscale_from_src,chin[1]*field_h as f32/analysis.source_height.max(1) as f32,r*r))
+        }).collect();
+        let rigid = image::GrayImage::from_fn(field_w as u32, field_h as u32, |x, y| {
+            let i = y as usize * field_w + x as usize;
+            let contact = neck_neighbor[i] > 0.25 && face_skin_map[i] < 0.40 && hair_map[i] < 0.30;
+            // Clothing and neck often overlap at a collar or beside the hair.
+            // Only use that ambiguous class to extend an observed hand, not
+            // to introduce a new pin in the middle of an exposed cheek.
+            let object = contact && true_hand_blur[i] > 0.02
+                && (clothes_map[i] > 0.3 || solid_guard_map[i] > 0.3);
+            if contact && true_hand_blur[i] < 0.02 && bg_map[i] > 0.30 && chin_zones.iter().any(|&(cx,cy,r2)|
+                (x as f32-cx).powi(2)+(y as f32-cy).powi(2)<=r2) {
+                neck_bg.put_pixel(x, y, image::Luma([255]));
+            }
+            image::Luma([if true_hand_map[i] > 0.15 || object { 255 } else { 0 }])
+        });
+        // Smooth decay before the contact is important. A hard cut in the middle of
+        // a full-strength jaw vector can fold the field or produce a visible notch.
+        let clearance = crate::inpaint::edt_sq_2d(&rigid);
+        let bg_clearance = crate::inpaint::edt_sq_2d(&neck_bg);
+        let pin_radius = (slim_ref_px * 0.025).clamp(1.5, 3.0);
+        // A fingertip has a narrow convex tip. Give it twice the transition width
+        // of the neck silhouette so a tapered cheek does not reverse direction.
+        let taper = (slim_ref_px * 0.22).clamp(2.0, 36.0);
+        let mut face_slim_pin = vec![0u8; n];
+        let mut jaw_keep = vec![0u8; n];
+        let mut lift_contact = vec![0u8; n];
+        let fcore_ref_px = if face_bw_cnt > 0 {
+            face_bw_sum / face_bw_cnt as f32
+        } else {
+            max_dim * 0.25
+        };
+        let mut head_narrow_keep = if field_w == (analysis.source_width / 4) as usize
+            && field_h == (analysis.source_height / 4) as usize
+        {
+            // The 222 radius can change by 10%. Use the width-relative
+            // face feather here, without the frame-relative lower bound
+            // that would also damp the eyes of small, distant subjects.
+            let radius = sf_r.min((fcore_ref_px * 0.048).round().max(1.0) as usize);
+            let mut allowed = small_face_allow.clone();
+            box_blur_f32(&mut allowed, field_w, field_h, radius);
+            box_blur_f32(&mut allowed, field_w, field_h, radius);
+            allowed
+        } else {
+            Vec::new()
+        };
         let mut face_slim_allow = vec![0.0f32; n];
         for i in 0..n {
             let clothes_shield =
@@ -660,10 +750,35 @@ impl SemanticWarpGuard {
                 - 0.94
                     * smoothstep(0.45, 0.88, bg_smooth[i])
                     * (1.0 - (face_skin_map[i] * 2.0).clamp(0.0, 1.0));
-            // Keep macro face slimming C²-continuous and bilaterally symmetric across cheek-touching
-            // fingertips (zero unilateral cheek freeze, zero cheek-lump cliff) while strictly locking
-            // pure background outside the silhouette, clothes/collars, and inner facial organs.
-            face_slim_allow[i] = (clothes_shield
+            let distance = clearance[i].sqrt();
+            let background_distance = bg_clearance[i].sqrt();
+            face_slim_pin[i] = u8::from(background_distance <= pin_radius);
+            lift_contact[i] = (255. * (1. - smoothstep(0., pin_radius + 0.055 * slim_ref_px, distance))).round() as u8;
+            let keep = smoothstep(pin_radius, pin_radius + taper, distance)
+                .min(smoothstep(pin_radius, pin_radius + taper * 0.5, background_distance));
+            let jaw_clear = smoothstep(pin_radius, pin_radius + 0.30*slim_ref_px, distance)
+                .min(smoothstep(pin_radius, pin_radius + 0.23*slim_ref_px, background_distance));
+            if let Some(k) = head_narrow_keep.get_mut(i) {
+                // Limit the softened halo to the existing footprint, so
+                // pure background and previously pinned cells stay fixed.
+                // A gridded foreground object can be labelled as background
+                // at its rim and neck through the holes. Carry the contact
+                // across the non-face interior without pinning exposed skin.
+                let clear = smoothstep(
+                    pin_radius + 0.23 * slim_ref_px,
+                    pin_radius + 0.30 * slim_ref_px,
+                    background_distance,
+                );
+                let head = smoothstep(0.05, 0.40, face_tight_env[i].max(hair_smooth[i]));
+                *k = k
+                    .min(jaw_clear)
+                    .min(2.0 * small_face_allow[i])
+                    .min(head.max(clear));
+            }
+            let lift_clear = smoothstep(pin_radius, pin_radius + 0.23 * slim_ref_px, background_distance);
+            jaw_keep[i] = (255. * lift_clear * (1. - organ_slim[i]) * (1. - glasses_map[i])).round() as u8;
+            face_slim_allow[i] = (keep
+                * clothes_shield
                 * (1.0 - organ_slim[i])
                 * face_slim_bg_keep[i]
                 * pure_bg_damp)
@@ -673,11 +788,6 @@ impl SemanticWarpGuard {
         // Compute C1-smooth forehead/face-core lock (including ears and eyeglasses via `AllFace`)
         // with continuous resolution-proportional Gaussian blur so preview drag grids (192px) and
         // full-quality dense fields (768px) stay tightly aligned with zero ear-edge shear cliffs.
-        let fcore_ref_px = if face_bw_cnt > 0 {
-            face_bw_sum / face_bw_cnt as f32
-        } else {
-            max_dim * 0.25
-        };
         let fcore_sigma = (fcore_ref_px * 0.056).clamp(max_dim * 0.003, max_dim * 0.028);
         let mut face_core_lock = face_core_map.clone();
         gaussian_blur_f32(&mut face_core_lock, field_w, field_h, fcore_sigma);
@@ -717,27 +827,29 @@ impl SemanticWarpGuard {
 
         // Resolution-proportional feathered eyewear lock (`> 20/255` core + smooth Gaussian halo)
         // so eyeglasses rims and lenses stay rigid across both interactive drag and full-res fields.
-        let mut has_glasses = false;
-        let mut glasses_bin = vec![0.0f32; n];
-        for i in 0..n {
-            if glasses_map[i] > GLASSES_BIN_THRESH {
-                glasses_bin[i] = 1.0;
-                has_glasses = true;
+        let eyewear = |map: &[f32]| {
+            let bin: Vec<f32> = map.iter().map(|&v| f32::from(v > GLASSES_BIN_THRESH)).collect();
+            if !bin.contains(&1.0) {
+                return (bin, Vec::new());
             }
-        }
-        let glasses_lock = if has_glasses {
-            // Dilate thin metal eyewear rims by ~2px before feathering so wire frames stay rigid.
-            let glass_dil_r = ((max_dim * 0.004).round() as usize).clamp(1, 3);
-            let mut glass_blur = dilate_max_f32(&glasses_bin, field_w, field_h, glass_dil_r);
-            gaussian_blur_f32(&mut glass_blur, field_w, field_h, max_dim * 0.0085);
-            let mut lock = vec![0.0f32; n];
-            for i in 0..n {
-                lock[i] = (glasses_bin[i] * 0.99).max(glass_blur[i] * 1.25).clamp(0.0, 1.0);
+            let radius = ((max_dim * 0.004).round() as usize).clamp(1, 3);
+            let mut blur = dilate_max_f32(&bin, field_w, field_h, radius);
+            gaussian_blur_f32(&mut blur, field_w, field_h, max_dim * 0.0085);
+            for (v, &core) in blur.iter_mut().zip(&bin) {
+                *v = (core * 0.99).max(*v * 1.25).clamp(0.0, 1.0);
             }
-            lock
-        } else {
-            Vec::new()
+            (bin, blur)
         };
+        let (mut glasses_bin, glasses_lock) = eyewear(&glasses_map);
+        let has_glasses = !glasses_lock.is_empty();
+        // Preserve the conservative residual for non-eye consumers and old
+        // analyses. Avoid suppressing a makeup edge as a spectacle frame.
+        let eye_glasses_lock = p_eye_glasses.map(|plane| {
+            let map = resample_area_or_bilerp(&plane, pw, ph, field_w, field_h);
+            let (bin, lock) = eyewear(&map);
+            glasses_bin = bin;
+            lock
+        });
 
         // Lightly dilated and feathered eyebrow lock so eye-symmetry ops never drag brow arches.
         let brow_dil_r = ((max_dim * 0.0026).round() as usize).clamp(1, 3);
@@ -917,8 +1029,9 @@ impl SemanticWarpGuard {
             } else {
                 1.0
             };
+            let source_clear = smoothstep(0.0, pin_radius, clearance[i].min(bg_clearance[i]).sqrt());
             face_slim_src_keep[i] =
-                (clothes_src_k * organ_src_k * glass_src_k).clamp(0.0, 1.0);
+                (source_clear * clothes_src_k * organ_src_k * glass_src_k).clamp(0.0, 1.0);
         }
 
         let face_skin_r = ((max_dim * 0.004).round() as usize).clamp(1, 3);
@@ -929,6 +1042,10 @@ impl SemanticWarpGuard {
             h: field_h,
             contour_allow,
             face_slim_allow,
+            face_slim_pin,
+            jaw_keep,
+            lift_contact,
+            head_narrow_keep,
             person_fg,
             small_face_allow,
             organ_lock,
@@ -941,11 +1058,13 @@ impl SemanticWarpGuard {
             has_glasses,
             glasses_bin,
             glasses_lock,
+            eye_glasses_lock,
             brow_lock,
             bg_lock,
             face_skin_map,
             solid_occ,
             chin_occ,
+            chin_material,
             cheek_zone_allow,
             cheek_src_keep,
             fluency_512_allow,
@@ -996,6 +1115,11 @@ impl SemanticWarpGuard {
     }
 
     #[inline]
+    pub(super) fn head_narrow_keep_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.head_narrow_keep, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
     pub(in crate::warp) fn organ_lock_at(&self, fx: f32, fy: f32) -> f32 {
         Self::sample_chan(&self.organ_lock, self.w, self.h, fx, fy)
     }
@@ -1016,6 +1140,15 @@ impl SemanticWarpGuard {
             return 0.0;
         }
         Self::sample_chan(&self.glasses_lock, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(in crate::warp) fn eye_glasses_lock_at(&self, fx: f32, fy: f32) -> f32 {
+        match self.eye_glasses_lock.as_deref() {
+            Some([]) => 0.0,
+            Some(plane) => Self::sample_chan(plane, self.w, self.h, fx, fy),
+            None => self.glasses_lock_at(fx, fy),
+        }
     }
 
     #[inline]
@@ -1064,7 +1197,7 @@ impl SemanticWarpGuard {
             });
             let sum_l = self.integrate_poly(&self.eyes_raw, &poly_l);
             let sum_r = self.integrate_poly(&self.eyes_raw, &poly_r);
-            (s768, sum_l, sum_r, p194[lm194::LEFT_PUPIL], p194[lm194::RIGHT_PUPIL])
+            (s768, sum_l, sum_r, p194[lm194::LEFT_EYE_ANCHOR], p194[lm194::RIGHT_EYE_ANCHOR])
         } else {
             if face.landmarks.len() != 106 {
                 return None;
@@ -1090,7 +1223,8 @@ impl SemanticWarpGuard {
         let sum_l_768 = sum_l_raw * scale_to_768;
         let sum_r_768 = sum_r_raw * scale_to_768;
 
-        let glass_overlap = if self.has_glasses {
+        let has_eyewear = self.eye_glasses_lock.as_ref().map_or(self.has_glasses, |m| !m.is_empty());
+        let glass_overlap = if has_eyewear {
             let half_roi_src = 175.0 / s768;
             let cov_l = self.roi_glasses_fraction(eye_l_c, half_roi_src, fscale_x, fscale_y);
             let cov_r = self.roi_glasses_fraction(eye_r_c, half_roi_src, fscale_x, fscale_y);
@@ -1239,6 +1373,11 @@ impl SemanticWarpGuard {
     }
 
     #[inline]
+    pub(super) fn chin_material_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.chin_material, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
     pub(super) fn chin_occ_at(&self, fx: f32, fy: f32) -> f32 {
         Self::sample_chan(&self.chin_occ, self.w, self.h, fx, fy)
     }
@@ -1291,6 +1430,23 @@ impl SemanticWarpGuard {
     #[inline]
     pub(super) fn hand_pin_mask(&self) -> Option<&[u8]> {
         self.has_hand_pin.then_some(self.hand_pin_mask.as_slice())
+    }
+
+    pub(in crate::warp) fn lift_contact_at(&self, x:f32, y:f32)->f32 {
+        let (i,j)=((x.round() as usize).min(self.w-1),(y.round() as usize).min(self.h-1));
+        self.lift_contact[j*self.w+i] as f32 / 255.
+    }
+
+    pub(in crate::warp) fn jaw_keep_at(&self, x:f32, y:f32)->f32 {
+        self.jaw_keep((x.round() as usize).min(self.w-1), (y.round() as usize).min(self.h-1))
+    }
+
+    pub(in crate::warp) fn jaw_keep(&self, x: usize, y: usize) -> f32 {
+        self.jaw_keep[y*self.w+x] as f32 / 255.
+    }
+
+    pub(super) fn face_slim_pin_mask(&self) -> &[u8] {
+        &self.face_slim_pin
     }
 }
 

@@ -3,6 +3,7 @@ use anyhow::{bail, Result};
 use wgpu::util::DeviceExt;
 #[path = "s5_tone_local/luts.rs"]
 mod luts;
+pub use luts::white_balance_matrix_input;
 mod pipeline;
 mod encode;
 pub mod hdr;

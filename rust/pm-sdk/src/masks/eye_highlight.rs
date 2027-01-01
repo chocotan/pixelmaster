@@ -24,7 +24,7 @@ use pm_render_contract::SourceEncoding;
 /// Legacy 106-point fallback eye contours (only used when synthetic test fixtures omit `landmarks_194`).
 const LM106_LEFT_EYE_CONTOUR: [usize; 8] = [35, 41, 40, 42, 39, 37, 33, 36];
 const LM106_RIGHT_EYE_CONTOUR: [usize; 8] = [89, 95, 94, 96, 93, 91, 87, 90];
-/// ROI margins around the contour box.
+/// Margins for the legacy 106-point compatibility crop.
 const MARGIN_X: f32 = 0.25;
 const MARGIN_Y: f32 = 0.65;
 const MASK_THRESHOLD: i32 = 8;
@@ -226,7 +226,7 @@ pub(crate) fn build_eye_highlight_bank(
             if let Some(curve) = fit_silkworm_curve(&anchors, width, height, slot as u8) {
                 silkworm_curves.push(curve);
             }
-            let Some(eye) = eye_box(&anchors.contour, width, height) else {
+            let Some(eye) = highlight_box(face, &anchors, side, width, height) else {
                 continue;
             };
             let gray = gray_roi(decoded, eye);
@@ -261,7 +261,59 @@ pub(crate) fn build_eye_highlight_bank(
         .ok()
 }
 
-fn eye_box(contour: &[[f32; 2]; 8], width: usize, height: usize) -> Option<EyeBox> {
+/// Reconstruction is seeded from the crop boundary. Include the lower brow,
+/// bridge and cheek supports so a bright pixel at the lash line can be enclosed.
+fn highlight_box(
+    face: &Face,
+    anchors: &EyeAnchors,
+    side: usize,
+    width: usize,
+    height: usize,
+) -> Option<EyeBox> {
+    let Some(lm) = face.landmarks_194.as_deref().filter(|p| p.len() >= lm194::BASE_142) else {
+        return compatibility_eye_box(&anchors.contour, width, height);
+    };
+    let (brow, temple, nose) = if side == 0 {
+        (&lm[lm194::LEFT_BROW], [109, 110, 111, 112], lm[60])
+    } else {
+        (&lm[lm194::RIGHT_BROW], [141, 140, 139, 138], lm[67])
+    };
+    let mid = |a: [f32; 2], b: [f32; 2]| [0, 1].map(|i| (a[i] + b[i]) * 0.5);
+    let a = mid(brow[4], brow[5]);
+    let center = mid(mid(brow[3], brow[6]), a);
+    let brow_tip = [0, 1].map(|i| a[i] + 0.5 * (a[i] - center[i]));
+    // Shift the temple supports one knot towards the cheek on foreshortened faces.
+    let distance = |i: usize| {
+        let x = lm[i][0] - anchors.outer[0];
+        let y = lm[i][1] - anchors.outer[1];
+        (x * x + y * y).sqrt()
+    };
+    let norm = distance(temple[1]);
+    let shift = usize::from(norm > 0. && distance(temple[0]) / norm >= 1.5);
+    let lateral = mid(anchors.outer, lm[temple[shift]]);
+    let cheek = lm[temple[shift + 2]];
+    // The five internal points lie on this chord. Its first point and the
+    // nasal endpoint bound the remainder.
+    let first = [0, 1].map(|i| cheek[i] + (nose[i] - cheek[i]) / 6.);
+    let supports = [brow[0], brow_tip, lm[lm194::NOSE_BRIDGE_TOP], nose, lateral, first];
+    let mut lo = [f32::INFINITY; 2];
+    let mut hi = [f32::NEG_INFINITY; 2];
+    for point in supports.iter().chain(&brow[5..]).chain(&anchors.contour) {
+        for i in 0..2 {
+            if !point[i].is_finite() {
+                return None;
+            }
+            lo[i] = lo[i].min(point[i]);
+            hi[i] = hi[i].max(point[i]);
+        }
+    }
+    let pixel = |v: f32, limit: usize| (v.round() as usize).min(limit - 1);
+    let (x0, x1) = (pixel(lo[0], width), pixel(hi[0], width));
+    let (y0, y1) = (pixel(lo[1], height), pixel(hi[1], height));
+    (x1 - x0 > 5 && y1 - y0 > 5).then_some(EyeBox { x0, y0, x1, y1 })
+}
+
+fn compatibility_eye_box(contour: &[[f32; 2]; 8], width: usize, height: usize) -> Option<EyeBox> {
     if !contour.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
         return None;
     }
@@ -399,19 +451,21 @@ fn reconstruct_by_dilation(marker: &mut [u8], mask: &[u8], side: usize) {
     }
 }
 
-/// Triangular `(1..r+1..1)/(r+1)^2` blur with replicated borders (1-channel StackBlur).
+/// Triangular blur with replicated borders. Each pass stores a truncated byte,
+/// so rounding a two-dimensional sum at the end biases the catchlight edge.
 fn stack_blur(plane: &[u8], side: usize) -> Vec<u8> {
     let kernel: Vec<u32> = (1..=BLUR_RADIUS as u32 + 1).chain((1..=BLUR_RADIUS as u32).rev()).collect();
     let divisor = (BLUR_RADIUS as u32 + 1).pow(2);
     let tap = |index: usize, delta: usize| (index + delta).saturating_sub(BLUR_RADIUS).min(side - 1);
-    let mut horizontal = vec![0u32; side * side];
+    let mut horizontal = vec![0u8; side * side];
     for y in 0..side {
         for x in 0..side {
-            horizontal[y * side + x] = kernel
+            let sum: u32 = kernel
                 .iter()
                 .enumerate()
                 .map(|(k, w)| w * u32::from(plane[y * side + tap(x, k)]))
                 .sum();
+            horizontal[y * side + x] = (sum / divisor) as u8;
         }
     }
     let mut out = vec![0u8; side * side];
@@ -420,9 +474,9 @@ fn stack_blur(plane: &[u8], side: usize) -> Vec<u8> {
             let sum: u32 = kernel
                 .iter()
                 .enumerate()
-                .map(|(k, w)| w * horizontal[tap(y, k) * side + x])
+                .map(|(k, w)| w * u32::from(horizontal[tap(y, k) * side + x]))
                 .sum();
-            out[y * side + x] = ((sum + divisor * divisor / 2) / (divisor * divisor)).min(255) as u8;
+            out[y * side + x] = (sum / divisor) as u8;
         }
     }
     out

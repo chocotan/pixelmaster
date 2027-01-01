@@ -105,6 +105,7 @@ jobs:
             assets/luts
             config
             ml/config/body_parsing
+            tests/visual
             docs/technical/licenses
             scripts
 
@@ -132,13 +133,11 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
         run: python -m pip install --quiet --upgrade "huggingface_hub>=0.26"
 
-      - name: Run CPU contract and WGSL shader checks (Linux)
+      - name: Run unified desktop checks (Linux)
         if: matrix.platform == 'linux'
         env:
           CARGO_PROFILE_TEST_DEBUG: 0
-        run: |
-          cargo test --locked -p pm-render-contract --lib
-          cargo test --locked -p pm-gpu-engine --test shaders
+        run: python scripts/qa.py fast
 
       - name: Synchronize macOS runner clock before codesign
         if: matrix.platform == 'macos'
@@ -168,6 +167,31 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $flag = if ($env:BUNDLE_MODELS -eq 'true') { '--bundle-models' } else { '--no-bundle-models' }
           python scripts/package-desktop.py $env:VERSION --platform windows $flag
+
+      - name: Verify bundled Linux AppImage with real input and visible pixels
+        if: matrix.platform == 'linux' && (github.event_name != 'workflow_dispatch' || inputs.bundle_models)
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool mesa-vulkan-drivers
+          python -m pip install --quiet pillow numpy
+          app=(dist/PixelMaster-*.AppImage)
+          test "${#app[@]}" = 1
+          python scripts/qa.py release --app "${app[0]}"
+
+      - name: Preserve Linux checks and generated chart evidence
+        if: always() && matrix.platform == 'linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-acceptance
+          path: |
+            ml/qa/desktop_acceptance/runs/*/report.*
+            ml/qa/desktop_acceptance/runs/*/*.log
+            ml/qa/desktop_acceptance/runs/*/coverage.json
+            ml/qa/desktop_acceptance/runs/*/controls.json
+            ml/qa/desktop_acceptance/runs/*/inventory.json
+            ml/qa/desktop_acceptance/runs/*/window/metrics.json
+            ml/qa/desktop_acceptance/runs/*/window/*.jpg
+          if-no-files-found: warn
 
       - name: Upload platform bundle to GitHub Release (Unix)
         if: matrix.platform != 'windows' && needs.prepare.outputs.is_tag == 'true'

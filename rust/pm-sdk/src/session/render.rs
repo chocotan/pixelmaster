@@ -95,6 +95,13 @@ impl Session {
             }
             return self.try_render_beauty_l3_display(recipe, target, interactive);
         }
+        // A cold Color Match session has to let the worker prepare the skin
+        // bank first. Never bind the analytic fallback for just one UI frame.
+        if recipe.color_match_uses_skin_masks() && self.config.models_dir.is_some()
+            && self.doc.analysis.is_none()
+        {
+            return Ok(false);
+        }
         let use_portrait_target = portrait_uses_analysis(&recipe.params);
         if use_portrait_target
             && (self.doc.decoded.is_none()
@@ -170,7 +177,7 @@ impl Session {
         retouch::validate_feature_geometry(p)?;
         if self.owns_renderer || self.tools.is_active() || p.hdr_enabled || p.ai_denoise_amount > 0.
             || !recipe.makeup_face_overrides.is_empty() || overlays::has_active_overlays(p) || self.sync.raw_owned.has_source()
-            || (self.doc.analysis.is_none() && p.eyelight_params()?.active())
+            || (self.doc.analysis.is_none() && (p.eyelight_params()?.active() || portrait_uses_analysis(p)))
         { return Ok(false); }
         let (w, h) = (target.width(), target.height());
         pm_render_contract::RenderExtent::preview(w, h)?;

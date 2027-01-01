@@ -164,6 +164,38 @@ pub(super) fn build_body_grid_cached(
                 }
                 Ok(())
             })?;
+        if body.has_local_boundary() {
+            let mut displacement = Vec::with_capacity(sources.len() * 2);
+            for (i, point) in sources.iter().enumerate() {
+                let x = (i as u32 % width) as f32;
+                let y = (i as u32 / width) as f32;
+                displacement.push(point[0] - ((x + 0.5) * sw as f32 / width as f32 - 0.5));
+                displacement.push(point[1] - ((y + 0.5) * sh as f32 / height as f32 - 0.5));
+            }
+            let (step_x, step_y) = (sw as f32 / width as f32, sh as f32 / height as f32);
+            constrain_compression(
+                &mut displacement,
+                width as usize,
+                height as usize,
+                step_x,
+                step_y,
+            );
+            super::body_field::enforce_fold_free(
+                &mut displacement,
+                width as usize,
+                height as usize,
+                step_x,
+                step_y,
+            );
+            for (i, point) in sources.iter_mut().enumerate() {
+                let x = (i as u32 % width) as f32;
+                let y = (i as u32 / width) as f32;
+                *point = [
+                    (x + 0.5) * sw as f32 / width as f32 - 0.5 + displacement[2 * i],
+                    (y + 0.5) * sh as f32 / height as f32 - 0.5 + displacement[2 * i + 1],
+                ];
+            }
+        }
         Arc::new(CachedBodyGrid {
             width,
             height,
@@ -173,4 +205,40 @@ pub(super) fn build_body_grid_cached(
         })
     };
     Ok(lru_insert_or_existing(cache, key, built))
+}
+
+/// Propagate room for the next output sample in each scan direction. This
+/// changes only compressive runs approaching a stationary boundary. A single
+/// shoulder near a background line must not attenuate the entire picture.
+fn constrain_compression(xy: &mut [f32], w: usize, h: usize, step_x: f32, step_y: f32) {
+    for (axis, step, stride, lines, samples) in [(0, step_x, 2, h, w), (1, step_y, 2 * w, w, h)] {
+        let limit = 0.64 * step;
+        for line in 0..lines {
+            let start = if axis == 0 {
+                line * 2 * w
+            } else {
+                line * 2 + 1
+            };
+            for s in 1..samples {
+                let i = start + s * stride;
+                let prev = xy[i - stride];
+                let bound = if prev <= 0. {
+                    prev - limit
+                } else {
+                    -limit * 0.5
+                };
+                xy[i] = xy[i].max(bound);
+            }
+            for s in (0..samples - 1).rev() {
+                let i = start + s * stride;
+                let next = xy[i + stride];
+                let bound = if next >= 0. {
+                    next + limit
+                } else {
+                    limit * 0.5
+                };
+                xy[i] = xy[i].min(bound);
+            }
+        }
+    }
 }

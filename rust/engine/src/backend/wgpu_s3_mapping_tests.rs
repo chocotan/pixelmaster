@@ -123,9 +123,9 @@ fn old_ui_defaults_and_selection_stay_compatible_without_s3_activation() {
             packed.makeup.eye_highlight,
             packed.makeup.eye_pupil
         ),
-        (80., 80., 100.)
+        (80., 40., 80.)
     );
-    for selected in [-1., 0., 1., 2., 3.] {
+    for selected in [-1., 0., 1., 2., 3., 4., 49.] {
         let p = AdjustParams {
             active_face: selected,
             ..p
@@ -330,7 +330,7 @@ fn every_raw_s3_input_is_validated_before_profiles_or_abs_gates_can_hide_errors(
         assert!(pack(&p).is_err());
         assert!(check_pack(&p).is_err());
     }
-    for invalid in [-2., 4., 0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    for invalid in [-2., 50., 0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let p = AdjustParams {
             active_face: invalid,
             ..Default::default()

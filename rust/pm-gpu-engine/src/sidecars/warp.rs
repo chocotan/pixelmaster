@@ -2,12 +2,14 @@
 use crate::{texture_pool::{PoolTexture, TextureKey, TexturePool}, GpuContext};
 use anyhow::{ensure, Result};
 use crate::passes::face_surgery::{encode_face_surgery, Field};
+use pm_render_contract::geometry::{WarpFieldView, WarpSampling};
 use pm_render_contract::{geometry::FaceSurgeryPlan, semantics::PERSON_SLOTS};
 use std::{hash::{Hash, Hasher}, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct DenseWarp {
     pub size: [u32; 2],
+    pub sampling: WarpSampling,
     /// Inverse displacement in full-source pixels, not UV or preview pixels.
     pub xy: Arc<[f32]>,
 }
@@ -16,7 +18,7 @@ impl DenseWarp {
     pub fn new(width: u32, height: u32, xy: &[f32]) -> Result<Self> {
         ensure!(width > 0 && height > 0 && width <= 4096 && height <= 4096, "dense warp field extent out of bounds");
         ensure!(xy.len() as u64 == u64::from(width) * u64::from(height) * 2, "dense warp field float count mismatch");
-        Ok(Self { size: [width, height], xy: xy.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect() })
+        Ok(Self { size: [width, height], sampling: WarpSampling::WholeImage, xy: xy.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect() })
     }
 
     pub fn required_bytes(&self) -> u64 { self.xy.len() as u64 * 4 }
@@ -167,9 +169,16 @@ impl WarpSlot {
     }
 
     pub fn set_dense(&mut self, ctx: &GpuContext, pool: &mut TexturePool, source_id: u64, width: u32, height: u32, xy: &[f32]) -> Result<()> {
+        self.set_field(ctx, pool, source_id, WarpFieldView {
+            size: [width, height], xy, sampling: WarpSampling::WholeImage,
+        })
+    }
+
+    pub(crate) fn set_field(&mut self, ctx: &GpuContext, pool: &mut TexturePool, source_id: u64, field: WarpFieldView<'_>) -> Result<()> {
         ensure!(self.source_id == Some(source_id), "warp source identity mismatch");
         let revision = self.revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("warp revision overflow"))?;
-        let host = DenseWarp::new(width, height, xy)?;
+        let mut host = DenseWarp::new(field.size[0], field.size[1], field.xy)?;
+        host.sampling = field.sampling;
         // Keep old and candidate charged concurrently; failed allocation leaves old usable.
         let candidate = host.upload(ctx, pool)?;
         self.trim(pool);

@@ -523,6 +523,7 @@ pub(crate) fn project_subject_mask(
     w: u32,
     h: u32,
     mode: SubjectProtectMode,
+    // Edge optimization controls the later inpaint seam, never the area under protection.
     _outer_edge_optimize: bool,
     mark_primary: bool,
 ) -> Option<GrayImage> {

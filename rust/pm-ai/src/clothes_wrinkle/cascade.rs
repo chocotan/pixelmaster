@@ -402,6 +402,11 @@ fn compose_with_lows(
     lows: Option<&(Vec<u8>, Vec<u8>)>,
 ) {
     const CHUNK_PX: usize = 8192;
+    // A neutral canvas must stay neutral after the RGB repair. Check all
+    // source pixels so a small colored trim cannot be missed by a thumbnail.
+    let monochrome = a.chunks_exact(3).all(|rgb| {
+        rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]) <= 1
+    });
     b.par_chunks_mut(CHUNK_PX * 3)
         .enumerate()
         .for_each(|(chunk_idx, dst)| {
@@ -424,6 +429,13 @@ fn compose_with_lows(
                         .map_or(0, |(la, lb)| i32::from(lb[j]) - i32::from(la[j]));
                     let n = 255 * src + i32::from(coarse) * low + i32::from(detail) * (full - low);
                     dst[j] = (n as f32 * (1.0 / 255.0)).round_ties_even() as u8;
+                }
+                // The coarse band controls this pass, after saturation. A zero
+                // weight or a detail-only edit must not normalize source color.
+                if monochrome && coarse != 0 {
+                    let p = &mut dst[i * 3..i * 3 + 3];
+                    let sum = u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]);
+                    p.fill((sum / 3) as u8);
                 }
             }
         });

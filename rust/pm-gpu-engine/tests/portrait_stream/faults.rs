@@ -18,8 +18,8 @@ fn output_bytes(candidate: &mut StreamCandidate<'_>) -> Vec<u8> {
 
 #[test]
 fn all_epoch_materials_are_current_guarded() {
-    let c = case("photo-moist-positive-clarity");
-    let base = &c.epoch;
+    let plan = moisture_plan();
+    let base = plan.epoch();
     let mut mutations = Vec::new();
     macro_rules! change {
         ($e:expr) => {{

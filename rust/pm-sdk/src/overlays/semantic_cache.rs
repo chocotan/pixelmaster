@@ -7,7 +7,7 @@ use pm_ai::body_parser::{LocalToneSemantic, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_
 use pm_cache::{ByteBudgetLru, SmallLru};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use pm_render_contract::semantics::Bank;
+use pm_render_contract::semantics::{Bank, FACE_PROTECTION};
 
 const OVL_TILE: usize = 16;
 const SKIN_UNION_CACHE_LIMIT: usize = 4;
@@ -27,6 +27,25 @@ pub(super) enum SlotSelection {
 struct PlaneKey {
     slot: usize,
     sem: usize,
+    skin_picker: bool,
+}
+
+// Reject spill from BodySkin/NeckSkin inside the same owner's facial features
+// and across foreground edges. Apply the soft mask before bilinear sampling.
+fn picker_coverage(bank: Bank<'_>, i: usize, slot: usize, sem: usize) -> u8 {
+    let pixel = bank.slot(i, slot);
+    let skin = pixel[sem];
+    if skin == 0 {
+        return 0;
+    }
+    let mut protect = bank
+        .background(i)
+        .max(pixel[LocalToneSemantic::Hair.as_usize()])
+        .max(pixel[LocalToneSemantic::Clothes.as_usize()]);
+    for feature in FACE_PROTECTION {
+        protect = protect.max(pixel[feature.as_usize()]);
+    }
+    ((u16::from(skin) * u16::from(255 - protect) + 127) / 255) as u8
 }
 
 /// Tight bounding-box crop of a single `(slot, semantic)` mask plane from `local_tone_bank`.
@@ -131,7 +150,7 @@ impl CachedSemanticBounds {
             while bits != 0 {
                 let slot = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                let plane = self.plane(bank, slot, sem);
+                let plane = self.plane(bank, slot, sem, true);
                 let bit = 1u16 << plane_idx;
                 plane_idx += 1;
                 for ly in 0..plane.h {
@@ -252,7 +271,13 @@ impl CachedSemanticBounds {
         (active_slots, Some([u0, v0, u1, v1]))
     }
 
-    fn plane(&self, bank: Bank<'_>, slot: usize, sem: usize) -> Arc<CroppedPlane> {
+    fn plane(
+        &self,
+        bank: Bank<'_>,
+        slot: usize,
+        sem: usize,
+        skin_picker: bool,
+    ) -> Arc<CroppedPlane> {
         let b = self.bounds[slot][sem];
         if b[0] > b[2] || b[1] > b[3] {
             return Arc::new(CroppedPlane {
@@ -263,7 +288,11 @@ impl CachedSemanticBounds {
                 data: Vec::new(),
             });
         }
-        let key = PlaneKey { slot, sem };
+        let key = PlaneKey {
+            slot,
+            sem,
+            skin_picker,
+        };
         ByteBudgetLru::get_or_insert_with(&self.planes, key, || {
             let x0 = b[0] as usize;
             let y0 = b[1] as usize;
@@ -275,7 +304,11 @@ impl CachedSemanticBounds {
             for y in y0..y0 + h {
                 let row_base = y * self.pw + x0;
                 for x in 0..w {
-                    data.push(bank.byte(row_base + x, ch));
+                    data.push(if skin_picker {
+                        picker_coverage(bank, row_base + x, slot, sem)
+                    } else {
+                        bank.byte(row_base + x, ch)
+                    });
                 }
             }
             (Arc::new(CroppedPlane { x0, y0, w, h, data }), n)
@@ -288,12 +321,31 @@ impl CachedSemanticBounds {
         sem: usize,
         active_slots: u64,
     ) -> Vec<Arc<CroppedPlane>> {
+        self.collect(bank, sem, active_slots, false)
+    }
+
+    pub(super) fn collect_picker_planes(
+        &self,
+        bank: Bank<'_>,
+        sem: usize,
+        active_slots: u64,
+    ) -> Vec<Arc<CroppedPlane>> {
+        self.collect(bank, sem, active_slots, true)
+    }
+
+    fn collect(
+        &self,
+        bank: Bank<'_>,
+        sem: usize,
+        active_slots: u64,
+        skin_picker: bool,
+    ) -> Vec<Arc<CroppedPlane>> {
         let mut out = Vec::with_capacity(active_slots.count_ones() as usize);
         let mut bits = active_slots;
         while bits != 0 {
             let slot = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            out.push(self.plane(bank, slot, sem));
+            out.push(self.plane(bank, slot, sem, skin_picker));
         }
         out
     }

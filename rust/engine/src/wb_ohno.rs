@@ -1302,6 +1302,55 @@ pub fn ohno_xy_for_shader(cct: f32, tint: f32) -> [f32; 2] {
     [xy[0] as f32, xy[1].max(1e-4) as f32]
 }
 
+/// Apply S5's CAT16 adaptation to a linear sRGB sample before the native WB
+/// matrix. The picker supplies the same CIE xy white points as the renderer.
+pub fn adapt_linear_sample(rgb: [f32; 3], source_xy: [f32; 2], target_xy: [f32; 2]) -> [f32; 3] {
+    let clean = |v: f32| if (0.0..=65504.0).contains(&v) { v } else { 0.0 };
+    if source_xy == target_xy {
+        return rgb.map(clean);
+    }
+    let mul = |m: [[f32; 3]; 3], [r, g, b]: [f32; 3]| m.map(|[x, y, z]| r * x + g * y + b * z);
+    let cone = |xyz| {
+        mul(
+            [
+                [0.401288, 0.650173, -0.051461],
+                [-0.250268, 1.204414, 0.045854],
+                [-0.002079, 0.048952, 0.953127],
+            ],
+            xyz,
+        )
+    };
+    let white = |[x, y]: [f32; 2]| cone([x / y, 1.0, (1.0 - x - y) / y]);
+    let src = white(source_xy);
+    let dst = white(target_xy);
+    let sample = cone(mul(
+        [
+            [0.4124564, 0.3575761, 0.1804375],
+            [0.2126729, 0.7151522, 0.0721750],
+            [0.0193339, 0.1191920, 0.9503041],
+        ],
+        rgb,
+    ));
+    let adapted = std::array::from_fn(|i| sample[i] * (dst[i] / src[i]));
+    let xyz = mul(
+        [
+            [1.8620679, -1.0112546, 0.1491868],
+            [0.3875265, 0.6214474, -0.0089740],
+            [-0.0158415, -0.0341229, 1.0499644],
+        ],
+        adapted,
+    );
+    mul(
+        [
+            [3.2404542, -1.5371385, -0.4985314],
+            [-0.9692660, 1.8760108, 0.0415560],
+            [0.0556434, -0.2040259, 1.0572252],
+        ],
+        xyz,
+    )
+    .map(clean)
+}
+
 pub fn xy_to_temperature_tint(xy: [f64; 2]) -> Option<(f64, f64)> {
     if !xy[0].is_finite() || !xy[1].is_finite() || xy[1] <= 0.0 {
         return None;

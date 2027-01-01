@@ -422,10 +422,17 @@ impl PreparedOrientedHeight {
     }
 }
 
+const HEIGHT_BOUNDARY_CONF: f32 = 0.5;
+
+fn has_boundary_ankle(pose: &HeightPose) -> bool {
+    pose[15][2] >= HEIGHT_BOUNDARY_CONF || pose[16][2] >= HEIGHT_BOUNDARY_CONF
+}
+
 fn pose_eligible_for_height(pose: &HeightPose) -> bool {
     const CONF: f32 = 0.35;
-    // Require visible ankles so half-body portraits and hidden-foot seated poses don't stretch.
-    if pose[15][2] < CONF && pose[16][2] < CONF {
+    // At least one ankle must survive all_person_boundary. Otherwise a low wrist
+    // or hip can become the floor of the stretch on a cropped portrait.
+    if !has_boundary_ankle(pose) {
         return false;
     }
     // Check skeleton bounding box aspect ratio (reject wide seated/reclining clumps).
@@ -812,9 +819,9 @@ fn all_person_boundary(poses: &[HeightPose], canvas: [i32; 2]) -> Result<Boundar
     let mut bottom_out_edge = false;
     for pose in poses {
         // getAllPersonBoundary@1a91bf2..c41 overwrites; it does NOT OR people.
-        bottom_out_edge = pose[15][2] < 0.5 && pose[16][2] < 0.5;
+        bottom_out_edge = !has_boundary_ankle(pose);
         for &[y, x, score] in pose {
-            if score < 0.5 {
+            if score < HEIGHT_BOUNDARY_CONF {
                 continue;
             }
             let (x, y) = (integer(x)? as f32, integer(y)? as f32);

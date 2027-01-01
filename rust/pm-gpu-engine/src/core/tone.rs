@@ -96,8 +96,8 @@ impl CorePipeline {
         need_tone: bool,
         local: Option<&LocalFrame>,
         native: Option<&NativeHdrParams>,
+        format: wgpu::TextureFormat,
     ) -> Result<(wgpu::Texture, NodeKey, Option<wgpu::Texture>)> {
-        let format = working.format();
         let tone_pass = if native.is_some() {
             ensure!(format == wgpu::TextureFormat::Rgba32Float, "native S5 requires scene-linear F32");
             if self.tone_native.is_none() {

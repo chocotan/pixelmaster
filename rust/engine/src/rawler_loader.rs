@@ -428,7 +428,13 @@ pub fn acquire_mosaic_via_rawler(path: &Path) -> Result<RawMosaic> {
             cam_xyz,
             withheld_exposure_ev: dng_baseline_ev.max(0.0),
             sensor_crop: SensorCropTransform::identity(cw as u32, ch as u32),
-            sony_embedded: None,
+            // Pinned sources need not have an .arw extension. Read the
+            // unencrypted SubIFD tables from the same raw bytes we decoded.
+            sony_embedded: if decoder.format_hint() == rawler::decoders::FormatHint::ARW {
+                crate::optical::parse_sony_embedded_from_reader(std::io::Cursor::new(source.buf()))
+            } else {
+                None
+            },
             dng_embedded,
         };
 

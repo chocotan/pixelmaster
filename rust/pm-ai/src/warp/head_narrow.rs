@@ -43,7 +43,7 @@ pub(super) fn build_meshes(
     if degree == 0.0 {
         return Ok(Vec::new());
     }
-    let [w, h] = size.map(|n| n as f32);
+    let [inv_w, inv_h] = size.map(|n| (n as f32).recip());
     let mut all = Vec::new();
     for (index, face) in faces.iter().enumerate() {
         // Never route a 106-only record through resolve_194_points.
@@ -66,8 +66,8 @@ pub(super) fn build_meshes(
             );
         }
         let [x, y, x2, y2] = face.bbox;
-        let (bw, bh) = ((x2 - x) / w, (y2 - y) / h);
-        let center = [x / w + 0.5 * bw, y / h + 0.5 * bh];
+        let (bw, bh) = ((x2 - x) * inv_w, (y2 - y) * inv_h);
+        let center = [x * inv_w + 0.5 * bw, y * inv_h + 0.5 * bh];
         ensure!(
             bw > 0.0 && bh > 0.0 && center.iter().all(|c| c.is_finite()),
             "222 face {index}: invalid bbox {:?}",
@@ -324,6 +324,9 @@ fn build_one(
     size: [u32; 2],
 ) -> Result<Option<FaceSurgeryMesh>> {
     let [w, h] = size.map(|n| n as f32);
+    // Match the single-precision reciprocal used for the face boxes. Rounding
+    // here also affects integer overlap probes and the Delaunay diagonals.
+    let (inv_w, inv_h) = (w.recip(), h.recip());
     let px = |[x, y]: Point| [x * w, y * h];
     let raw = face.pixels;
     let inverted = raw.len() == TOTAL && raw[153][1] != 0.0 && raw[125][1] < 0.95 * raw[153][1];
@@ -331,9 +334,9 @@ fn build_one(
         .iter()
         .map(|&[x, y]| {
             if inverted {
-                [(w - x) / w, (h - y) / h]
+                [(w - x) * inv_w, (h - y) * inv_h]
             } else {
-                [x / w, y / h]
+                [x * inv_w, y * inv_h]
             }
         })
         .collect();
@@ -371,7 +374,12 @@ fn build_one(
         expand(&tables[contour_class(raw)])
     };
     let polygon = ring.map(px);
-    validate_ring(&polygon)?;
+    // A partially occluded background face can have a crossed contour. Keep
+    // the same per-face rejection scope as the containment gate below.
+    if let Err(reason) = validate_ring(&polygon) {
+        eprintln!("[pm-ai] HeadNarrow: skipped face {}: {reason}", face.index);
+        return Ok(None);
+    }
     for i in GATE {
         if !inside_gate(&polygon, px(inner[i])) {
             eprintln!(
@@ -386,59 +394,61 @@ fn build_one(
         .fold(1.0_f32, |t, p| t.min(cy + 1.8 * (p[1] - cy)));
     let [sx, sy] = shifted_pivot(&l, face.scale, top);
     let g = (0.8 + 0.5 * sy).clamp(0.0, 1.0) * 0.10 * degree;
-    let mut source = Vec::with_capacity(INNER + RING);
-    source.extend(inner);
-    source.extend(ring);
-    let topology = triangulate_source_px(&source, size)?;
-    let mut best_destination = None;
-    for scale in [1.0_f32, 0.75, 0.50, 0.25] {
-        let g_eff = g * scale;
-        let mut destination = source.clone();
-        for [x, y] in &mut destination[..INNER] {
-            *x -= (*x - sx) * g_eff;
-            *y -= (*y - sy) * g_eff;
-        }
+    // Restore both UV sets before subdivision. In floating point a half turn
+    // after triangulation can collapse a tiny edge or choose another diagonal.
+    let restore = |[x, y]: Point| {
         if inverted {
-            for p in &mut destination {
-                *p = [1.0 - p[0], 1.0 - p[1]];
-            }
+            [1.0 - x, 1.0 - y]
+        } else {
+            [x, y]
+        }
+    };
+    let source: Vec<_> = inner.into_iter().chain(ring).map(restore).collect();
+    let topology = triangulate_source_px(&source, size)?;
+    let mut destination = source.clone();
+    let mut try_gain = |g_eff: f32| {
+        for (dst, &[x, y]) in destination.iter_mut().zip(&inner) {
+            *dst = restore([x - (x - sx) * g_eff, y - (y - sy) * g_eff]);
         }
         if !destination.iter().flatten().all(|v| v.is_finite()) {
-            continue;
+            return false;
         }
-        let mut src_eval = source.clone();
-        if inverted {
-            for p in &mut src_eval {
-                *p = [1.0 - p[0], 1.0 - p[1]];
-            }
-        }
-        let mut min_det = f64::INFINITY;
         for tri in topology.indices.chunks_exact(3) {
             let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-            let sa = area2(src_eval[a], src_eval[b], src_eval[c]);
+            let sa = area2(source[a], source[b], source[c]);
             let da = area2(destination[a], destination[b], destination[c]);
             if sa.abs() < 1e-10 {
                 continue;
             }
             let ratio = da / sa;
-            if !ratio.is_finite() {
-                min_det = -1.0;
-                break;
+            if !ratio.is_finite() || ratio < 0.28 {
+                return false;
             }
-            min_det = min_det.min(ratio);
         }
-        if min_det >= 0.28 {
-            best_destination = Some((src_eval, destination));
-            break;
+        true
+    };
+    if !try_gain(g) {
+        // A fraction of the requested gain can jump backwards as a slider
+        // crosses the safety limit. Search a fixed interval of absolute gains
+        // so the same contour reaches the same cap on each subsequent frame.
+        let (mut low, mut high) = (0.0_f32, 0.10_f32);
+        for _ in 0..16 {
+            let mid = (low + high) * 0.5;
+            if mid < g.abs() && try_gain(mid.copysign(g)) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        // Keep the original minimum usable strength and verify the final mesh.
+        if !try_gain(low.max(0.25 * g.abs()).copysign(g)) {
+            eprintln!(
+                "[pm-ai] HeadNarrow: skipped face {}: minimum triangle Jacobian below safety floor even after backoff",
+                face.index
+            );
+            return Ok(None);
         }
     }
-    let Some((source, destination)) = best_destination else {
-        eprintln!(
-            "[pm-ai] HeadNarrow: skipped face {}: minimum triangle Jacobian below safety floor even after backoff",
-            face.index
-        );
-        return Ok(None);
-    };
     for (dup, first) in topology.duplicates {
         ensure!(
             destination[dup as usize] == destination[first as usize],

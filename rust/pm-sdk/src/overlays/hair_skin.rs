@@ -1,15 +1,15 @@
 //! Hair color preparation and dye, followed by the skin tone eyedropper pass.
 
-use super::{hair_color, hair_color_catalog::HAIR_V3};
-use super::hair_color_mask::{self, Rect};
+use super::hair_color_mask::{self, Rect, OVERLAP_THRESHOLD};
 use super::palettes::{rgb_to_luma_rec601, HAIR_COLOR_TARGETS};
 use super::semantic_cache::{
     plane_bilinear_coords, sample_planes_at, sample_planes_masked_at, CachedSemanticBounds,
     CroppedPlane, FrameViewport, SlotSelection,
 };
+use super::{hair_color, hair_color_catalog::HAIR_V3};
 use crate::masks::{sample_bank_bilinear, semantic_bank};
 use pm_ai::analyzer::PhotoAnalysis;
-use pm_ai::body_parser::LocalToneSemantic;
+use pm_ai::body_parser::{FineSemantic, LocalToneSemantic};
 use pm_engine::AdjustParams;
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -32,6 +32,215 @@ pub(super) struct HairPlan {
 
 fn combine(instance: u8, hp: u8) -> u8 {
     (f64::from(instance) * f64::from(hp) * f64::from(1.0f32 / 255.)).round_ties_even() as u8
+}
+
+/// One-based tint target used by saved V1/V2 recipes. The current catalog
+/// develops its own looks and does not share the legacy swatch keys.
+pub fn legacy_hair_color_key(params: &AdjustParams) -> Option<u8> {
+    const V2_TARGETS: [u8; 13] = [13, 8, 6, 1, 4, 7, 2, 12, 11, 3, 5, 10, 9];
+    if !super::valid_hair_color(params) || params.hair_color_preset == 0. {
+        return None;
+    }
+    let key = params.hair_color_preset as u8;
+    match params.hair_color_catalog {
+        1 => Some(key),
+        2 => Some(V2_TARGETS[usize::from(key) - 1]),
+        _ => None,
+    }
+}
+
+fn neighbors(i: usize, w: usize, n: usize) -> impl Iterator<Item = usize> {
+    [
+        i.wrapping_sub(w),
+        i + w,
+        if i % w != 0 { i - 1 } else { n },
+        if i % w != w - 1 { i + 1 } else { n },
+    ]
+    .into_iter()
+    .filter(move |&j| j < n)
+}
+
+// When the body parser uses the full frame, a separate foreground head
+// without facial landmarks may end up in the only matched slot. Require
+// two distinct high-confidence cores before partitioning the soft support.
+fn exclude_unmatched_crown(mask: &mut [u8], analysis: &PhotoAnalysis) {
+    let ([face], [pose]) = (
+        analysis.context.faces.as_slice(),
+        analysis.context.poses.as_slice(),
+    ) else {
+        return;
+    };
+    if pose.face_index != Some(0) {
+        return;
+    }
+    let w = analysis.proxy_width as usize;
+    let sx = analysis.proxy_width as f32 / analysis.source_width as f32;
+    let sy = analysis.proxy_height as f32 / analysis.source_height as f32;
+    let [x0, y0, x1, y1] = face.bbox;
+    let top = ((pose.bbox[1] * sy) as usize).min(analysis.proxy_height as usize);
+    let left = (x0 * sx) as usize;
+    let right = (x1 * sx) as usize;
+    let middle = ((y0 + y1) * 0.5 * sy) as usize;
+    let above = |i: usize| i / w < top && !(left..right).contains(&(i % w));
+    let crown = |i: usize| (top..middle).contains(&(i / w)) && (left..right).contains(&(i % w));
+    // Core threshold is for finding separate owners only, never a cutoff
+    // on the opacity passed on to the color processor.
+    const CORE: u8 = 230;
+    const MATCHED: u8 = 1;
+    const OTHER: u8 = 2;
+    const UNCLAIMED: u8 = 3;
+    let outside = mask[..top * w]
+        .iter()
+        .enumerate()
+        .filter(|&(i, &v)| v >= CORE && above(i))
+        .count();
+    if outside == 0 {
+        return;
+    }
+    let anchor = mask
+        .iter()
+        .enumerate()
+        .filter(|&(i, &v)| v >= CORE && crown(i))
+        .count();
+    if anchor == 0 || outside < anchor {
+        return;
+    }
+    let mut labels = vec![0u8; mask.len()];
+    let mut cores = Vec::new();
+    let mut frontier = std::collections::VecDeque::new();
+    for seed in 0..mask.len() {
+        if mask[seed] < CORE || labels[seed] != 0 {
+            continue;
+        }
+        cores.clear();
+        cores.push(seed);
+        labels[seed] = UNCLAIMED;
+        let mut other = 0;
+        let mut matched = 0;
+        let mut k = 0;
+        while let Some(&i) = cores.get(k) {
+            k += 1;
+            other += usize::from(above(i));
+            matched += usize::from(crown(i));
+            for j in neighbors(i, w, mask.len()) {
+                if labels[j] == 0 && mask[j] >= CORE {
+                    labels[j] = UNCLAIMED;
+                    cores.push(j);
+                }
+            }
+        }
+        let label = if other * 2 > cores.len() && other >= anchor {
+            OTHER
+        } else if matched * 2 > cores.len() {
+            MATCHED
+        } else {
+            continue;
+        };
+        for &i in &cores {
+            labels[i] = label;
+            frontier.push_back(i);
+        }
+    }
+    if ![MATCHED, OTHER]
+        .into_iter()
+        .all(|label| frontier.iter().any(|&i| labels[i] == label))
+    {
+        return;
+    }
+    // Grow both seeds simultaneously along connected hair. Disjoint ends
+    // and weak flyaways retain their original soft values by default.
+    while let Some(i) = frontier.pop_front() {
+        for j in neighbors(i, w, mask.len()) {
+            if matches!(labels[j], 0 | UNCLAIMED) && mask[j] != 0 {
+                labels[j] = labels[i];
+                frontier.push_back(j);
+            }
+        }
+    }
+    for (m, owner) in mask.iter_mut().zip(labels) {
+        if owner == OTHER {
+            *m = 0;
+        }
+    }
+}
+
+fn confirmed_clothing(
+    analysis: &PhotoAnalysis,
+    fine: &pm_ai::body_parser::FineMasks,
+    i: usize,
+) -> u8 {
+    let w = analysis.proxy_width as usize;
+    let x = (i % w) as u32;
+    let y = (i / w) as u32;
+    let hat = analysis
+        .hat_mask
+        .as_ref()
+        .and_then(|p| p.get(i))
+        .copied()
+        .unwrap_or(0);
+    fine.sample(x, y, FineSemantic::UpperCloth)
+        .max(fine.sample(x, y, FineSemantic::LowerCloth))
+        .max(hat)
+}
+
+// Warm side light can turn a continuous lock into a Clothes component in
+// the body parser. Only recover a hair-dominated component at the silhouette.
+// A garment island inside the head can be a clip, even with high Hair.
+fn resolve_hair_clothing_overlap(
+    candidate: &mut [u8],
+    clothing: &mut [u8],
+    bank: Bank<'_>,
+    slot: usize,
+    fine: &pm_ai::body_parser::FineMasks,
+    analysis: &PhotoAnalysis,
+) {
+    let w = analysis.proxy_width as usize;
+    let hair = LocalToneSemantic::Hair as usize;
+    let person = LocalToneSemantic::WholePerson as usize;
+    let mut visited = vec![false; candidate.len()];
+    let mut component = Vec::new();
+    for seed in crate::masks::slot_pixels(bank, w, slot) {
+        if candidate[seed] == 0
+            || clothing[seed] <= OVERLAP_THRESHOLD
+            || visited[seed]
+            || bank.slot(seed, slot)[hair] <= clothing[seed]
+        {
+            continue;
+        }
+        component.clear();
+        component.push(seed);
+        visited[seed] = true;
+        let mut hits = 0;
+        let mut silhouette = false;
+        let mut cursor = 0;
+        while let Some(&i) = component.get(cursor) {
+            cursor += 1;
+            hits += usize::from(bank.slot(i, slot)[hair] > clothing[i]);
+            silhouette |= bank.background(i) > OVERLAP_THRESHOLD;
+            for j in neighbors(i, w, clothing.len()) {
+                if !visited[j] && clothing[j] > OVERLAP_THRESHOLD {
+                    visited[j] = true;
+                    component.push(j);
+                }
+            }
+        }
+        if !silhouette || hits * 2 <= component.len() {
+            continue;
+        }
+        for &i in &component {
+            let p = bank.slot(i, slot);
+            let h = combine(p[person], p[hair]);
+            if candidate[i] == 0 || h <= clothing[i] {
+                continue;
+            }
+            let confirmed = confirmed_clothing(analysis, fine, i);
+            // Reassign only excess coverage above 255. Do not borrow from
+            // the independent hat or upper/lower garment classifications.
+            let overlap = clothing[i].saturating_sub(confirmed.max(255 - h));
+            clothing[i] -= overlap;
+            candidate[i] = h.min(candidate[i].saturating_add(overlap));
+        }
+    }
 }
 
 // Keep the full owner grid until the background comparison has completed. The
@@ -77,18 +286,28 @@ fn build_plan(
     if !faces {
         let candidates = (0..bank.slots())
             .filter(|&s| (people | slots) & (1u64 << s) != 0)
-            .map(|s| {
+            .filter_map(|s| {
                 let channel = if people & (1u64 << s) != 0 {
                     person
                 } else {
                     hair
                 };
-                (s, plane(s, channel))
+                let candidate = plane(s, channel);
+                // The frame-wide parser still publishes probabilities when no
+                // person was detected. Require the parser's foreground evidence
+                // before treating that anonymous plane as a person instance.
+                let owner = analysis.person_count > 0
+                    || !analysis.context.poses.is_empty()
+                    || channel == hair
+                    || candidate.iter().any(|&p| p >= 128);
+                owner.then_some((s, candidate))
             });
         if let Some((slot, mut selected)) = hair_color_mask::select_no_face(&hp, candidates) {
             if people & (1u64 << slot) != 0 {
                 for (m, v) in selected.iter_mut().zip(hp) {
-                    *m = combine(*m, v);
+                    // RenderSingleNoFace truncates the f32 product. Only the
+                    // face-associated branch rounds to the nearest byte.
+                    *m = (f32::from(*m) * (f32::from(v) / 255.)) as u8;
                 }
             }
             let frame = Rect { x: 0, y: 0, w, h };
@@ -118,10 +337,35 @@ fn build_plan(
         // Legacy hair-only slots are already owner masks. No separate allNoFace
         // plane is published by this bank; never substitute unrelated semantics.
         let mut candidate = plane(slot, hair);
+        let independent = analysis.fine_masks.body_hair_owner(slot);
+        let mut clothing = plane(slot, LocalToneSemantic::Clothes as usize);
         if people & bit != 0 {
             for i in crate::masks::slot_pixels(bank, w, slot) {
                 candidate[i] = combine(bank.slot(i, slot)[person], candidate[i]);
+                if candidate[i] == 0 {
+                    continue;
+                }
+                if let Some(fine) = independent {
+                    let x = (i % w) as u32;
+                    let y = (i / w) as u32;
+                    let [l, t, r, b] = fine.rect;
+                    if (l..r).contains(&x) && (t..b).contains(&y) {
+                        let owner = fine.sample(x, y, FineSemantic::BodyHairOwner);
+                        candidate[i] = candidate[i].min(owner);
+                    }
+                }
             }
+        }
+        if let Some(fine) = independent {
+            resolve_hair_clothing_overlap(
+                &mut candidate,
+                &mut clothing,
+                bank,
+                slot,
+                fine,
+                analysis,
+            );
+            exclude_unmatched_crown(&mut candidate, analysis);
         }
         if aligned
             .as_deref()
@@ -130,7 +374,31 @@ fn build_plan(
             continue;
         }
         let mask = crop.indices(w).map(|i| candidate[i]).collect();
-        if let Some(layer) = hair_color_mask::prepare(&guide, crop, mask, true) {
+        if let Some(mut layer) = hair_color_mask::prepare(&guide, crop, mask, true) {
+            // Restore foreground occluders after the RGB-guided filter. It can
+            // otherwise spread dye onto a dark iris, fingers or a hair clip.
+            for (i, m) in layer.rect.indices(w).zip(&mut layer.bytes) {
+                if *m != 0 {
+                    let p = bank.slot(i, slot);
+                    // Only the new coverage introduced by edge refinement
+                    // needs owner support. The input already contains it once.
+                    if people & bit != 0 && *m > candidate[i] {
+                        *m = candidate[i] + combine(p[person], *m - candidate[i]);
+                    }
+                    // The face crop can promote Clothes across independently
+                    // confirmed shoulder hair. Do not introduce a cut on the
+                    // last row of that crop.
+                    let mut cloth = clothing[i];
+                    if let Some(fine) = independent.filter(|_| cloth > 255 - candidate[i]) {
+                        cloth = cloth
+                            .min((255 - candidate[i]).max(confirmed_clothing(analysis, fine, i)));
+                    }
+                    let protect = p[LocalToneSemantic::AllFace as usize]
+                        .max(p[LocalToneSemantic::AllSkin as usize])
+                        .max(cloth);
+                    *m = m.saturating_sub(protect);
+                }
+            }
             plan.layers.push((slot, layer));
         }
     }
@@ -225,15 +493,12 @@ pub(super) fn apply_hair_color(
     if layers.is_empty() {
         return Ok(());
     }
-    // Revisions 1 and 2 retain their original tint targets and key order.
-    const TARGETS: [usize; 13] = [13, 8, 6, 1, 4, 7, 2, 12, 11, 3, 5, 10, 9];
     let id = params.hair_color_preset as usize;
     let look = (params.hair_color_catalog == 3)
         .then(|| hair_color::compile(&HAIR_V3[id - 1]))
         .transpose()?;
-    let legacy = look.is_none().then(|| {
-        let target_id = if params.hair_color_catalog == 2 { TARGETS[id - 1] } else { id };
-        let target = HAIR_COLOR_TARGETS[target_id - 1];
+    let legacy = legacy_hair_color_key(params).map(|key| {
+        let target = HAIR_COLOR_TARGETS[usize::from(key) - 1];
         let [r, g, b] = target.rgb;
         (target, rgb_to_luma_rec601(r, g, b).max(0.06))
     });
@@ -295,11 +560,11 @@ pub(super) fn apply_hair_color(
                         px[c] = ((src[c] * (1. - weight) + dye * weight) * 255. + 0.5) as u8;
                     }
                 }
-                if (faces && support == 0) || (look.is_some() && !painted) {
+                if (faces && support == 0) || (!plan.mono && !painted) {
                     continue;
                 }
                 if plan.mono {
-                    px = [hair_color_mask::gray(px); 3];
+                    px = [hair_color_mask::monochrome_gray(px); 3];
                 }
                 dst[..3].copy_from_slice(&px);
             }
@@ -361,7 +626,7 @@ pub(super) fn apply_skin_overlay(
         ] {
             let sm = table.slot_mask[sem] & cfg.slots;
             if sm != 0 {
-                v.extend(table.collect_planes(bank, sem, sm));
+                v.extend(table.collect_picker_planes(bank, sem, sm));
             }
         }
         v

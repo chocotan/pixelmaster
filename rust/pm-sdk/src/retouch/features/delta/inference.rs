@@ -312,33 +312,6 @@ fn jw_neck_input(
     Ok(Some(pm_ai::retouch_endpoint::SourceMask::new(w, h, pixels)?))
 }
 
-/// Keep the solid halo used during training. Only attenuate the HD correction
-/// inside the main hair mass, before overlap normalization and caching.
-fn protect_hd_hair_core(
-    context: &Context,
-    roi: Roi,
-    [l, t, r, b]: [u32; 4],
-    edge: usize,
-    delta: &mut [f32],
-) {
-    let sx = (r - l) as f64 / edge as f64;
-    let sy = (b - t) as f64 / edge as f64;
-    delta.par_chunks_exact_mut(edge * 3).enumerate().for_each(|(y, row)| {
-        let py = (t + context.origin[1]) as f64 + (y as f64 + 0.5) * sy - 0.5;
-        for (x, rgb) in row.chunks_exact_mut(3).enumerate() {
-            if rgb.iter().all(|&d| d == 0.0) {
-                continue;
-            }
-            let px = (l + context.origin[0]) as f64 + (x as f64 + 0.5) * sx - 0.5;
-            let hair = context.mask(px, py, roi.slot, roi.semantic);
-            let keep = crate::retouch::dsp::smoothstep(0.80, 0.25, hair);
-            for channel in rgb {
-                *channel *= keep;
-            }
-        }
-    });
-}
-
 #[allow(clippy::too_many_arguments)]
 fn finalize_roi_entry_512(
     cache: &Cache,
@@ -372,11 +345,32 @@ fn finalize_roi_entry_512(
             cached_mask.mask_512.pixels(),
             &mut delta_512,
         );
-        if stage_id == StageId::HairFlyaway && cache.native_hd_roi_inputs.contains_key(&(rect, edge)) {
-            protect_hd_hair_core(context, roi, rect, edge, &mut delta_512);
-        }
         if stage_id == StageId::FaceMole {
+            use crate::retouch::guards::anatomy::{face_landmarks_in_roi, preserve_mole_contours};
+            if let Some(lm) = face_landmarks_in_roi(context, roi, rect, edge) {
+                preserve_mole_contours(&lm, input.pixels(), &mut delta_512, edge, rect);
+            }
             qyg_hd_glint::cap_quzhi_canonical_overshoot(input.pixels(), &mut delta_512, edge);
+        }
+        if stage_id == StageId::MakeupRemoval {
+            context.protect_makeup_removal(roi.slot, rect, edge, &mut delta_512);
+        }
+        if stage_id == StageId::StretchMarks {
+            super::super::stretch_marks::protect_cast_shadows(
+                input.pixels(), cached_mask.mask_512.pixels(), &mut delta_512, edge,
+            );
+        }
+        if stage_id == StageId::TattooRemove {
+            context.protect_tattoo(roi.slot, rect, cached_mask.mask_512.pixels(), &mut delta_512, edge);
+        }
+        if stage_id == StageId::HairGloss {
+            super::super::hair_gloss::restore_luma(&mut delta_512);
+        }
+        if stage_id == StageId::HairPart {
+            context.protect_hair_part(roi, rect, edge, &mut delta_512);
+        }
+        if matches!(stage_id, StageId::HairColPos | StageId::HairColNeg) {
+            context.protect_hair_color(roi, rect, edge, &mut delta_512);
         }
         context
             .check_projection()
@@ -421,17 +415,13 @@ fn flush_roi_batch_512(
     cancel.check()?;
     let items = std::mem::take(batch);
     let m = model.context("retouch model missing for endpoint inference")?;
-    let refs: Vec<(
-        &SourceRgb,
-        &pm_ai::retouch_endpoint::SourceMask,
-        Option<&pm_ai::retouch_endpoint::SourceMask>,
-    )> = items
+    let refs: Vec<MaskedInput<'_>> = items
         .iter()
         .map(|it| {
             (
                 it.input.as_ref(),
                 it.jw_input_mask.as_ref().unwrap_or(&it.mask_ref.mask_512),
-                it.mask_ref.preserved_512.as_ref(),
+                it.mask_ref.preserved_512.as_ref().filter(|_| stage_id != StageId::ClavicleEnhance),
             )
         })
         .collect();
@@ -487,7 +477,7 @@ fn flush_roi_batch_512(
                 check()?;
                 let started = Instant::now();
                 let ort_before = m.inference_ms();
-                let deltas = ordinary_batch_deltas(m, &refs);
+                let deltas = upright_batch_deltas(m, &refs, edge, context.crop_orientation);
                 if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
                     eprintln!("[retouch_model_producer] stage={stage_id:?} key={:?} wall_ms={:.6} ort_ms={:.6} ui_cancelled={} success={}",
                         request.key(), started.elapsed().as_secs_f64() * 1000.0,
@@ -516,7 +506,32 @@ fn flush_roi_batch_512(
     let deltas = if let Some(batch) = &raw_batch {
         batch.material.deltas.as_ref()
     } else {
-        uncached = ordinary_batch_deltas(m, &refs)?;
+        uncached = if matches!(
+            stage_id,
+            StageId::EyeRedness | StageId::EyeWhiten | StageId::FootVeins | StageId::FaceSkinUnify
+                | StageId::HandVeins
+                | StageId::BodyNeutralGray
+                | StageId::HandNeutral
+                | StageId::ArmpitFold
+                | StageId::ClavicleEnhance
+                | StageId::BeardStubble | StageId::BeardShadow
+                | StageId::FaceMole
+                | StageId::BodyBlemish
+                | StageId::StretchMarks
+                | StageId::TattooRemove
+                | StageId::MakeupRemoval
+                | StageId::Plump
+                | StageId::HairPart
+                | StageId::HairColPos | StageId::HairColNeg
+                | StageId::HairGray
+                | StageId::HairGloss
+                | StageId::HairFlyaway | StageId::HairStrand
+        ) {
+            let ctx = cache.features.as_ref().context("missing upright ROI geometry")?;
+            upright_batch_deltas(m, &refs, edge, ctx.crop_orientation)?
+        } else {
+            ordinary_batch_deltas(m, &refs)?
+        };
         uncached.as_slice()
     };
     trace_cpu_phase(
@@ -527,7 +542,27 @@ fn flush_roi_batch_512(
     );
     for (item, raw) in items.into_iter().zip(deltas) {
         // Each quality phase owns and refines its own working delta; raw material stays immutable.
-        let delta = raw.to_vec();
+        let mut delta = raw.to_vec();
+        if stage_id == StageId::HandVeins {
+            let ctx = cache.features.as_ref().context("missing hand geometry")?;
+            ctx.protect_hand_veins(item.roi.slot, item.rect, edge, &mut delta, &|| cancel.check())?;
+        }
+        if stage_id == StageId::HandNeutral {
+            let ctx = cache.features.as_ref().context("missing hand neutral geometry")?;
+            ctx.protect_hand_neutral(item.roi.slot, item.rect, edge, &mut delta, &|| cancel.check())?;
+        }
+        if stage_id == StageId::BodyNeutralGray {
+            let ctx = cache.features.as_ref().context("missing body neutral geometry")?;
+            ctx.protect_body_neutral_cuffs(item.roi.slot, item.rect, edge, &mut delta, &|| cancel.check())?;
+        }
+        if stage_id == StageId::ArmpitFold {
+            let ctx = cache.features.as_ref().context("missing armpit geometry")?;
+            ctx.protect_armpit(item.roi, item.rect, edge, &mut delta, &|| cancel.check())?;
+        }
+        if stage_id == StageId::FaceSkinUnify {
+            let ctx = cache.features.as_ref().context("missing face unification geometry")?;
+            ctx.feather_unify_hands(item.roi.slot, item.rect, edge, &mut delta, &|| cancel.check())?;
+        }
         if let Some((raw_map, prefix)) = raw_wrinkles.as_mut() {
             if raw_map.len() >= 32 {
                 raw_map.clear();
@@ -552,13 +587,107 @@ fn flush_roi_batch_512(
     Ok(())
 }
 
+type MaskedInput<'a> = (&'a SourceRgb, &'a SourceMask, Option<&'a SourceMask>);
+
+/// Pixel permutation from upright model coordinates to an already cropped
+/// square ROI. Undo quarter turns and mirrors for inference only. Straightening,
+/// lens geometry and the cached protection masks stay in canvas coordinates.
+struct UprightRoi {
+    edge: usize,
+    canvas: Vec<usize>,
+}
+
+impl UprightRoi {
+    fn new(edge: usize, (turns, flip_h, flip_v): (u8, bool, bool)) -> Result<Self> {
+        anyhow::ensure!(edge > 0, "empty portrait ROI");
+        let last = edge - 1;
+        let canvas = (0..edge * edge)
+            .map(|i| {
+                let (x, y) = (i % edge, i / edge);
+                let (x, y) = match turns {
+                    1 => (last - y, x),
+                    2 => (last - x, last - y),
+                    3 => (y, last - x),
+                    _ => (x, y),
+                };
+                let x = if flip_h { last - x } else { x };
+                let y = if flip_v { last - y } else { y };
+                y * edge + x
+            })
+            .collect();
+        Ok(Self { edge, canvas })
+    }
+
+    fn input(&self, (rgb, skin, preserved): MaskedInput<'_>) -> Result<(SourceRgb, SourceMask, Option<SourceMask>)> {
+        let edge = self.edge;
+        let square = |m: &SourceMask| m.width() == edge && m.height() == edge;
+        anyhow::ensure!(
+            rgb.width() == edge && rgb.height() == edge && square(skin) && preserved.is_none_or(square),
+            "portrait inference requires square, aligned RGB and masks"
+        );
+        let mask = |m: &SourceMask| {
+            SourceMask::new(edge, edge, self.canvas.iter().map(|&i| m.pixels()[i]).collect())
+        };
+        let mut pixels = Vec::with_capacity(rgb.pixels().len());
+        for &i in &self.canvas {
+            pixels.extend_from_slice(&rgb.pixels()[3 * i..3 * i + 3]);
+        }
+        Ok((SourceRgb::new(edge, edge, pixels)?, mask(skin)?, preserved.map(mask).transpose()?))
+    }
+
+    fn to_canvas(&self, triples: &[f32]) -> Vec<f32> {
+        let mut output = vec![0.0; triples.len()];
+        for (&i, rgb) in self.canvas.iter().zip(triples.chunks_exact(3)) {
+            output[3 * i..3 * i + 3].copy_from_slice(rgb);
+        }
+        output
+    }
+}
+
+/// Keep portrait crops in source orientation during inference. Return each
+/// delta to the same canvas as its protection mask.
+fn upright_batch_deltas(
+    model: &mut RetouchEndpointModel,
+    items: &[MaskedInput<'_>],
+    edge: usize,
+    orientation: (u8, bool, bool),
+) -> Result<Vec<Arc<[f32]>>> {
+    if orientation == (0, false, false) {
+        return ordinary_batch_deltas(model, items);
+    }
+    let upright = UprightRoi::new(edge, orientation)?;
+    let inputs = items.iter().map(|&item| upright.input(item)).collect::<Result<Vec<_>>>()?;
+    let refs: Vec<_> = inputs
+        .iter()
+        .map(|(rgb, m, p)| (rgb, m, p.as_ref()))
+        .collect();
+    let mut deltas = ordinary_batch_deltas(model, &refs)?;
+    for raw in &mut deltas {
+        *raw = upright.to_canvas(raw).into();
+    }
+    Ok(deltas)
+}
+
+fn blemish_prediction(
+    model: &mut RetouchEndpointModel,
+    (rgb, skin, preserved): MaskedInput<'_>,
+    edge: usize,
+    orientation: (u8, bool, bool),
+) -> Result<pm_ai::retouch_endpoint::PreparedMultiHead6Ch> {
+    if orientation == (0, false, false) {
+        return model.prepare_multihead_6ch(rgb, skin, preserved);
+    }
+    let upright = UprightRoi::new(edge, orientation)?;
+    let (rgb, skin, preserved) = upright.input((rgb, skin, preserved))?;
+    let mut result = model.prepare_multihead_6ch(&rgb, &skin, preserved.as_ref())?;
+    result.repair_rgb = upright.to_canvas(&result.repair_rgb);
+    result.tri_masks = upright.to_canvas(&result.tri_masks);
+    Ok(result)
+}
+
 fn ordinary_batch_deltas(
     model: &mut RetouchEndpointModel,
-    items: &[(
-        &SourceRgb,
-        &pm_ai::retouch_endpoint::SourceMask,
-        Option<&pm_ai::retouch_endpoint::SourceMask>,
-    )],
+    items: &[MaskedInput<'_>],
 ) -> Result<Vec<Arc<[f32]>>> {
     Ok(model
         .prepare_masked_batch(items)?
@@ -637,7 +766,37 @@ pub(super) fn collect_or_compute_rois_512(
         let source_started = Instant::now();
         let input =
             resized_source_for_stage(cache, stage, strengths, sub, running_rgb, rect, edge)?;
+        // Only the chest model sees the cutout. Its residual must be measured
+        // against the same blacked-out input without mutating the shared crop.
+        let input = if stage_id == StageId::ClavicleEnhance {
+            let cutout = cached_mask.preserved_512.as_ref().context("missing clavicle cutout")?;
+            let mut pixels = input.pixels().to_vec();
+            for (rgb, &exclude) in pixels.chunks_exact_mut(3).zip(cutout.pixels()) {
+                if exclude != 0.0 {
+                    rgb.fill(0.0);
+                }
+            }
+            Arc::new(SourceRgb::new(edge, edge, pixels)?)
+        } else {
+            input
+        };
         trace_cpu_phase(stage_id, "source_resize", source_started, 0.0);
+        if stage_id == StageId::HairGray {
+            // Sample the live image directly. Going through the model grid
+            // first changes the dark-tail decision on thin gray strands.
+            let sample = resized_source_for_stage(
+                cache, stage, strengths, sub, running_rgb, rect, super::super::hair_gray::HIST,
+            )?;
+            let ctx = cache.features.as_ref().context("missing gray hair geometry")?;
+            if ctx.hair_gray_bypass(roi.slot, rect, sample.pixels())? {
+                // Keep an explicit identity entry for warm previews and exports.
+                out.push(finalize_roi_entry_512(
+                    cache, stage_id, roi_idx, roi, rect, edge, &input, cached_mask,
+                    vec![0.; edge * edge * 3], None, None, completed,
+                )?);
+                continue;
+            }
+        }
         if stage_id == StageId::BodySkinUnify {
             flush_roi_batch_512(
                 model.as_deref_mut(),
@@ -678,12 +837,21 @@ pub(super) fn collect_or_compute_rois_512(
                 .context("retouch model missing for body_skin_unify stage")?;
             let prepare_started = Instant::now();
             let ort_before = m.inference_ms();
+            // The body and its reference face use independent crops but share
+            // the canvas transform. Keep both RGB/mask pairs aligned in the
+            // source orientation until the affine correction has been decoded.
+            let ctx = cache.features.as_ref().context("missing body unification geometry")?;
+            let upright = UprightRoi::new(edge, ctx.crop_orientation)?;
+            let (body, skin, preserved) = upright.input((
+                &input, &cached_mask.mask_512, cached_mask.preserved_512.as_ref(),
+            ))?;
+            let (face, face_mask, _) = upright.input((&ref_input, &ref_mask.mask_512, None))?;
             let prepared = m.prepare_masked_with_ref(
-                &input,
-                &cached_mask.mask_512,
-                &ref_input,
-                &ref_mask.mask_512,
-                cached_mask.preserved_512.as_ref(),
+                &body,
+                &skin,
+                &face,
+                &face_mask,
+                preserved.as_ref(),
             )?;
             trace_cpu_phase(
                 stage_id,
@@ -691,13 +859,11 @@ pub(super) fn collect_or_compute_rois_512(
                 prepare_started,
                 m.inference_ms() - ort_before,
             );
-            let delta: Vec<f32> = prepared
-                .endpoint()
-                .pixels()
-                .iter()
-                .zip(input.pixels())
-                .map(|(e, s)| e - s)
-                .collect();
+            let mut delta = upright.to_canvas(prepared.endpoint().pixels());
+            for (dst, src) in delta.iter_mut().zip(input.pixels()) {
+                *dst -= src;
+            }
+            ctx.protect_body_unify(roi.slot, rect, edge, &mut delta, &|| cancel.check())?;
             out.push(finalize_roi_entry_512(
                 cache,
                 stage_id,
@@ -730,10 +896,12 @@ pub(super) fn collect_or_compute_rois_512(
             let m = model
                 .as_deref_mut()
                 .context("retouch model missing for multihead stage")?;
-            let prepared = m.prepare_multihead_6ch(
-                &input,
-                &cached_mask.mask_512,
-                cached_mask.preserved_512.as_ref(),
+            let ctx = cache.features.as_ref().context("missing blemish geometry")?;
+            let prepared = blemish_prediction(
+                m,
+                (&input, &cached_mask.mask_512, cached_mask.preserved_512.as_ref()),
+                edge,
+                ctx.crop_orientation,
             )?;
             let delta: Vec<f32> = prepared
                 .repair_rgb

@@ -17,6 +17,11 @@ pub(super) use eyelid_v2::EyelidV2;
 mod flyaway;
 mod glasses;
 pub(super) use glasses::Glasses;
+mod hair_bounds;
+mod hair_gloss;
+mod hair_gray;
+mod hair_color_unify;
+mod hair_part;
 mod hair_smooth;
 pub(super) use hair_smooth::HairSmooth;
 mod jawline;
@@ -42,6 +47,8 @@ pub(crate) mod preprocess;
 mod resize;
 mod rois;
 mod source_crop;
+mod stretch_marks;
+mod tattoo;
 mod teeth;
 pub(super) use teeth::Teeth;
 mod textured;
@@ -56,8 +63,21 @@ pub(super) use delta::{
 #[allow(unused_imports)]
 pub(super) use source_crop::{resize_base_roi, resized_source_for_stage};
 pub(super) use textured::Textured;
-use crate::retouch::makeup_protect::build_makeup_protect_proxy;
 use crate::retouch::registry::{is_tiled_stage, StageId};
+
+fn makeup_field(
+    analysis: &PhotoAnalysis,
+    active_face: f32,
+    decoded: Option<&pm_engine::DecodedImage>,
+) -> Vec<f32> {
+    let field = crate::retouch::makeup_protect::makeup_field(analysis, active_face, decoded);
+    // Avoid a full CPU projection / GPU atlas for a certified empty plane.
+    if decoded.is_some() && !field.iter().any(|&m| m > 0.) {
+        Vec::new()
+    } else {
+        field
+    }
+}
 
 /// The producer omits zero masks. Missing material is safe only with the same proof.
 pub(super) fn empty_preview_roi(cache: &mut Cache, roi: Roi, edge: usize) -> Result<bool> {
@@ -97,41 +117,57 @@ pub(in crate::retouch) enum MaskMode {
     IncludeLips,
     TeethDilated(usize),
     HairDilated(usize),
+    HairGloss,
+    HairGray,
+    HairColorUnify,
     HairHalo,
     HairPersonHalo,
     UpperEyelidOnly,
     EyeSclera,
     EyelidCrease,
     BodySkinFillInkHoles,
+    BodyBlemish,
+    StretchMarks,
     FaceSkinNoMakeupProtect,
     MakeupRemoval,
     NeckSkinClean,
     BodySkinClean,
+    BodySkinUnify,
     FaceRefClean,
     FootLowerLegClean(FootSide),
+    ArmpitFold,
+    ClavicleChest,
 }
 
 impl MaskMode {
     pub(in crate::retouch) const fn encode_parts(self) -> (u8, u64) {
         match self {
             Self::Standard => (0, 0),
-            Self::StrictMole => (1, 1),
-            Self::BlemishVisibleEyeSafe => (14, 1),
+            Self::StrictMole => (1, 2), // Source-oriented mole inference.
+            Self::BlemishVisibleEyeSafe => (14, 2), // Source-oriented inference and split masks.
             Self::IncludeLips => (2, 1),
             Self::TeethDilated(r) => (3, r as u64),
             Self::HairDilated(r) => (4, r as u64),
-            Self::HairHalo => (5, 2),
-            Self::HairPersonHalo => (8, 2),
+            Self::HairGloss => (19, 1),
+            Self::HairGray => (20, 1),
+            Self::HairColorUnify => (21, 2),
+            Self::HairHalo => (5, 3), // Upright endpoints and complementary person split.
+            Self::HairPersonHalo => (8, 3),
             Self::UpperEyelidOnly => (6, 0),
             Self::EyeSclera => (7, 1),
             Self::EyelidCrease => (9, 1),
             Self::BodySkinFillInkHoles => (10, 1),
-            Self::FaceSkinNoMakeupProtect => (12, 0),
-            Self::MakeupRemoval => (13, 0),
+            Self::BodyBlemish => (22, 1),
+            Self::StretchMarks => (23, 1),
+            Self::FaceSkinNoMakeupProtect => (12, 6), // Upright plump/unify, pigment and hand-edge protection.
+            Self::MakeupRemoval => (13, 1), // Upright RGBM and protected occluders.
             Self::NeckSkinClean => (15, 0),
             Self::BodySkinClean => (16, 0),
+            Self::BodySkinUnify => (24, 1), // Includes exposed neck, distinct from body smoothing.
             Self::FaceRefClean => (17, 0),
             Self::FootLowerLegClean(side) => (18, side as u64),
+            Self::ArmpitFold => (26, 3),
+            Self::ClavicleChest => (27, 1),
         }
     }
 }
@@ -177,6 +213,8 @@ pub(crate) struct Context {
     background: Vec<u8>,
     #[cfg(test)]
     pub(crate) crop: CropFrame,
+    // Keep the exact discrete transform separate from straighten and lens geometry.
+    crop_orientation: (u8, bool, bool),
     pub(crate) canvas: (u32, u32),
     pub(crate) origin: [u32; 2],
     prepare_access: Option<preprocess::PrepareAccess>,
@@ -205,19 +243,22 @@ pub(crate) struct Context {
     body_macro_rois: std::sync::OnceLock<Vec<Roi>>,
     body_unify_rois: std::sync::OnceLock<Vec<Roi>>,
     body_blemish_rois: std::sync::OnceLock<Vec<Roi>>,
+    body_blemish_skin: std::sync::OnceLock<Vec<Roi>>,
     body_medium_tile_rois: std::sync::OnceLock<Vec<Roi>>,
     tattoo_bodies: std::sync::OnceLock<Vec<Roi>>,
+    tattoo_hands: std::sync::OnceLock<Vec<u8>>,
     upper_bodies: std::sync::OnceLock<Vec<Roi>>,
     hands: std::sync::OnceLock<Vec<Roi>>,
     feet: std::sync::OnceLock<Vec<Roi>>,
-    #[allow(dead_code)]
-    stretch_mark_rois: std::sync::OnceLock<Vec<Roi>>,
+    stretch_marks: std::sync::OnceLock<stretch_marks::StretchMarks>,
     eyes: Vec<Roi>,
     undereye_rois: std::sync::OnceLock<Vec<Roi>>,
     eyelid_eyes: std::sync::OnceLock<Vec<Roi>>,
     eye_hxs_rois: std::sync::OnceLock<Vec<Roi>>,
     hairs: Vec<Roi>,
-    hair_gloss_rois: std::sync::OnceLock<Vec<Roi>>,
+    hair_gloss: std::sync::OnceLock<hair_gloss::HairGloss>,
+    hair_gray: std::sync::OnceLock<hair_gray::HairGray>,
+    hair_color: std::sync::OnceLock<hair_color_unify::HairColor>,
     hair_parts: std::sync::OnceLock<Vec<Roi>>,
     hair_halos: std::sync::OnceLock<(Vec<Roi>, Vec<Roi>)>,
     raw_bounds: [[[usize; 4]; 4]; PERSON_SLOTS],
@@ -315,7 +356,7 @@ impl Context {
         p: &AdjustParams,
         canvas: (u32, u32),
     ) -> Result<Self> {
-        Self::new_with_optical(analysis, p, canvas, None)
+        Self::new_with_optical(analysis, p, canvas, None, None)
     }
 
     pub(super) fn new_with_optical(
@@ -323,6 +364,7 @@ impl Context {
         p: &AdjustParams,
         canvas: (u32, u32),
         optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
+        decoded: Option<&pm_engine::DecodedImage>,
     ) -> Result<Self> {
         validate_feature_geometry(p)?;
         let bank = analysis.bank().context("当前局部精修模型需要有效的人像语义蒙版，请重新执行AI分析")?;
@@ -349,7 +391,7 @@ impl Context {
         let _ = crop;
         let makeup_protect = p.makeup_protect > 0.5;
         let makeup_proxy = if makeup_protect {
-            build_makeup_protect_proxy(&analysis, p.active_face)
+            makeup_field(&analysis, p.active_face, decoded)
         } else {
             Vec::new()
         };
@@ -368,6 +410,7 @@ impl Context {
             analysis,
             #[cfg(test)]
             crop,
+            crop_orientation: (p.crop.quarter_turns, p.crop.flip_h, p.crop.flip_v),
             canvas,
             origin: [0, 0],
             prepare_access: None,
@@ -396,18 +439,22 @@ impl Context {
             body_macro_rois: std::sync::OnceLock::new(),
             body_unify_rois: std::sync::OnceLock::new(),
             body_blemish_rois: std::sync::OnceLock::new(),
+            body_blemish_skin: std::sync::OnceLock::new(),
             body_medium_tile_rois: std::sync::OnceLock::new(),
             tattoo_bodies: std::sync::OnceLock::new(),
+            tattoo_hands: std::sync::OnceLock::new(),
             upper_bodies: std::sync::OnceLock::new(),
             hands: std::sync::OnceLock::new(),
             feet: std::sync::OnceLock::new(),
-            stretch_mark_rois: std::sync::OnceLock::new(),
+            stretch_marks: std::sync::OnceLock::new(),
             eyes: vec![],
             undereye_rois: std::sync::OnceLock::new(),
             eyelid_eyes: std::sync::OnceLock::new(),
             eye_hxs_rois: std::sync::OnceLock::new(),
             hairs: vec![],
-            hair_gloss_rois: std::sync::OnceLock::new(),
+            hair_gloss: std::sync::OnceLock::new(),
+            hair_gray: std::sync::OnceLock::new(),
+            hair_color: std::sync::OnceLock::new(),
             hair_parts: std::sync::OnceLock::new(),
             hair_halos: std::sync::OnceLock::new(),
             raw_bounds,

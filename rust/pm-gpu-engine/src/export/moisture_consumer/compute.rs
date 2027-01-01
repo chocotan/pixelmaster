@@ -234,7 +234,14 @@ impl ConsumerPlan {
             &mut check,
         )?;
         drop(check);
-        let mask = mask_texels(inputs.mask, self.epoch.mask, &coordinates, self.edge)?;
+        let mut mask = mask_texels(inputs.mask, self.epoch.mask, &coordinates, self.edge)?;
+        // The compositor keeps the original body/neck value in A before
+        // applying its separate body guard. Standalone inputs have no guard.
+        if !self.ordered_s3 {
+            for tap in mask.chunks_exact_mut(4) {
+                tap[3] = tap[2];
+            }
+        }
         let working = gather(
             inputs.working,
             self.epoch.pyramid.working_descriptor(),
@@ -242,8 +249,8 @@ impl ConsumerPlan {
             4,
         )?;
         ensure!(
-            working.chunks_exact(4).all(|p| p[3] == 0),
-            "PRE-MOISTURE working alpha must be native reserved zero"
+            working.chunks_exact(4).all(|p| p[3] == 0 || (self.ordered_s3 && p[3] == 255)),
+            "invalid PRE-MOISTURE byte write marker"
         );
         let textures = [
             TextureUpload {
@@ -281,7 +288,18 @@ impl ConsumerPlan {
                 },
             )
         };
-        gpu.render(ctx, pool, "finish", u, uploads, &textures, 1, &mut check)
+        let mut result = gpu.render(ctx, pool, "finish", u, uploads, &textures, 1, &mut check)?;
+        // The shader marks a real RGB edit and preserves earlier S3 writes.
+        // Check that invariant before removing the marker at a standalone boundary.
+        ensure!(result.len() == working.len(), "moisture finish readback length");
+        for (src, dst) in working.chunks_exact(4).zip(result.chunks_exact_mut(4)) {
+            let marker = if src[..3] != dst[..3] { 255 } else { src[3] };
+            ensure!(dst[3] == marker, "moisture finish write marker mismatch");
+            if !self.ordered_s3 {
+                dst[3] = 0;
+            }
+        }
+        Ok(result)
     }
 }
 fn read_plane(

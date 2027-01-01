@@ -14,7 +14,7 @@
 //! Atlas layout (`height = 2 * plane_height`): top plane = Face (see `hlf.rs`), bottom plane = Body with
 //! `R` feathered/protected body mask, `G` `state318`, `B` 1-based owner, `A` reserved.
 
-use pm_ai::analyzer::PhotoAnalysis;
+use pm_ai::{analyzer::PhotoAnalysis, anatomy::lm194};
 use pm_render_contract::semantics::{
     Bank, FaceHlfRegion, HlfRegionKind, LocalToneSemantic, FACE_MASK_CHANNELS,
     HLF_NO_FACE_AREA_PCT,
@@ -95,26 +95,54 @@ fn build_body_plane(
     let mut plane = vec![0u8; pw * ph * FACE_MASK_CHANNELS];
     let mut regions = Vec::new();
     let slot_faces = analysis.slot_faces();
+    let headless = analysis.context.faces.is_empty();
+    // The no-face fallback also runs on charts. Keep a real cropped torso
+    // even without a pose, but reject a frame with no foreground evidence.
+    if headless && analysis.person_count == 0 && analysis.context.poses.is_empty()
+        && !(0..bank.slots()).any(|slot| {
+            super::slot_pixels(bank, pw, slot).any(|i| {
+                bank.slot(i, slot)[LocalToneSemantic::WholePerson.as_usize()] >= 128
+            })
+        })
+    {
+        return Some((plane, regions));
+    }
     let kernel = Kernel::for_proxy(pw, ph);
     // A duplicate pose crop can call another owner's hair or garment skin.
-    let face = super::union_mask(bank, pw, ph, &[LocalToneSemantic::FaceSkin, LocalToneSemantic::AllFace]);
+    let mut face = super::union_mask(bank, pw, ph, &[LocalToneSemantic::FaceSkin, LocalToneSemantic::AllFace]);
+    exclude_face_contours(analysis, &mut face, pw, ph);
     let occluder = super::union_mask(bank, pw, ph, &[LocalToneSemantic::Hair, LocalToneSemantic::Clothes]);
     let permission: Vec<_> = face.iter().zip(&occluder).map(|(&f, &o)| {
         let skin = 1.0 - f32::from(f) / 255.0;
         skin * skin * (1.0 - f32::from(o) / 255.0)
     }).collect();
     let min_active = 32usize.min((pw * ph / 64).max(1));
-    for slot in 0..bank.slots() {
+    // With no detected face, all skin shares one bounding box, one mean
+    // and unit detail gain. Face-indexed frames keep a separate owner per ROI.
+    let owner_count = if headless { 1 } else { bank.slots() };
+    for slot in 0..owner_count {
         let face = usize::try_from(slot_faces[slot]).ok().filter(|&i| i < analysis.context.faces.len());
-        if active_face >= 0.0 && face != Some(active_face as usize) {
+        // The headless fallback is a frame mode. Mixing an unmatched pose
+        // into a face-indexed frame also retouches figures on stage screens.
+        if (!headless && face.is_none())
+            || (active_face >= 0.0 && face != Some(active_face as usize))
+        {
             continue;
         }
         let person = Person { slot, face };
-        let source = Crop::new(bank.rect(slot));
+        let source = Crop::new(if headless { [0, 0, pw, ph] } else { bank.rect(slot) });
         if source.w == 0 || source.h == 0 {
             continue;
         }
-        let raw = person_raw_mask(bank, &permission, slot, pw);
+        let raw = if headless {
+            let mut skin = super::union_mask(bank, pw, ph, &[LocalToneSemantic::BodySkin, LocalToneSemantic::NeckSkin]);
+            for (v, &weight) in skin.iter_mut().zip(&permission) {
+                *v = (f32::from(*v) * weight).round() as u8;
+            }
+            skin
+        } else {
+            person_raw_mask(bank, &permission, slot, pw)
+        };
         let Some([l, t, r, b]) = gate_bounds(&raw, source.w, source.h, ROI_GATE) else {
             continue;
         };
@@ -136,7 +164,18 @@ fn build_body_plane(
         let state318 = tri_blur(&core, crop.w, crop.h, kernel.state);
         // Feather inward only: the soft mask never reaches past the segmented skin (zero leak).
         let mut mask: Vec<u8> = feathered.iter().zip(&clean).map(|(&f, &c)| f.min(c)).collect();
-        let collar = collar_band(analysis, &person, &crop, pw, ph);
+        let mut collar = collar_band(analysis, &person, &crop, pw, ph);
+        if headless {
+            // Merge measured shoulders before applying the protection once.
+            for i in 1..analysis.context.poses.len() {
+                let Some(slot) = analysis.owner_for_pose(i) else { continue };
+                let owner = Person { slot, face: None };
+                let band = collar_band(analysis, &owner, &crop, pw, ph);
+                for (v, other) in collar.iter_mut().zip(band) {
+                    *v = (*v).max(other);
+                }
+            }
+        }
         for (m, &cb) in mask.iter_mut().zip(&collar) {
             if cb > 0 {
                 let keep = 1.0 - f32::from(cb) * COLLAR_WEIGHT / 255.0;
@@ -168,6 +207,43 @@ fn build_body_plane(
         regions.push(region);
     }
     Some((plane, regions))
+}
+
+/// A neck prediction can cross the jaw, especially on a profile or a dark chin.
+/// Exclude every face before both the body bounding box and the skin gate.
+fn exclude_face_contours(analysis: &PhotoAnalysis, mask: &mut [u8], pw: usize, ph: usize) {
+    let source = [analysis.source_width as f32, analysis.source_height as f32];
+    let proxy = [pw as f32, ph as f32];
+    for face in &analysis.context.faces {
+        let Some(lm) = face.landmarks_194.as_deref()
+            .filter(|lm| lm.len() >= lm194::TOTAL && lm.iter().flatten().all(|v| v.is_finite()))
+        else { continue };
+        let mid = [(lm[21][0] + lm[39][0]) * 0.5, (lm[21][1] + lm[39][1]) * 0.5];
+        let dist = |i: usize| (mid[0] - lm[i][0]).hypot(mid[1] - lm[i][1]);
+        let ratio = dist(lm194::JAW.start) / (dist(lm194::JAW.end - 1) + 1e-6);
+        let pivot = if ratio >= 4.0 {
+            lm194::LEFT_EYE_OUTER
+        } else if ratio <= 0.25 {
+            lm194::RIGHT_EYE_OUTER
+        } else {
+            lm194::NOSE_BRIDGE_TOP
+        };
+        let point = |i: usize, scale: f32| {
+            std::array::from_fn(|axis| {
+                let center = lm[pivot][axis];
+                let coord = center + (lm[i][axis] - center) * scale;
+                coord.clamp(0., source[axis] - 1.) * proxy[axis] / source[axis]
+            })
+        };
+        let outline: Vec<_> = lm194::OUTER_CONTOUR
+            .map(|i| point(i, if lm194::JAW.contains(&i) { 1.01 } else { 1.2 }))
+            .collect();
+        super::hlf::fill_polygon_u8(mask, pw, ph, &outline, 255);
+        if pivot != lm194::NOSE_BRIDGE_TOP {
+            let nose = [54, 59, 62, 63, 64, 65, 58, 72, 71, 70, 69].map(|i| point(i, 1.0));
+            super::hlf::fill_polygon_u8(mask, pw, ph, &nose, 255);
+        }
+    }
 }
 
 fn face_area_pct(analysis: &PhotoAnalysis, face: usize) -> f32 {
@@ -290,9 +366,16 @@ fn collar_band(
     let Some(arc) = collar_arc(analysis, person, pw, ph) else {
         return band;
     };
-    let half_width = if arc.from_pose { 0.085 } else { 0.065 };
-    let width = (half_width * arc.span).max(1.0);
-    let slope = if arc.from_pose { 1.4 } else { 1.0 };
+    // Center the measured shoulder ribbon at 7.5% of the span and feather
+    // across the proxy's blur support. The estimated arc has no plateau.
+    let (width, feather) = if arc.from_pose {
+        let radius = (0.075 * arc.span).max(1.);
+        let fade = (0.0125 * pw.min(ph) as f32).clamp(1., radius);
+        (radius + fade, 2. * fade)
+    } else {
+        let radius = (0.065 * arc.span).max(1.);
+        (radius, radius)
+    };
     let (lo, hi) = arc.points.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| {
         ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
     });
@@ -306,7 +389,7 @@ fn collar_band(
                 .windows(2)
                 .map(|s| segment_distance(p, s[0], s[1]))
                 .fold(f32::MAX, f32::min);
-            let v = ((1.0 - dist / width) * slope).clamp(0.0, 1.0);
+            let v = ((width - dist) / feather).clamp(0.0, 1.0);
             band[(y - crop.y0) * crop.w + (x - crop.x0)] = (255.0 * v * v * (3.0 - 2.0 * v)).round() as u8;
         }
     }

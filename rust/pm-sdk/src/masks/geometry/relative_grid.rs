@@ -271,10 +271,21 @@ pub(crate) fn compute_relative_warp_grid_with_support_and_optical(
     grid_h: u32,
 ) -> Result<(Vec<f32>, pm_ai::warp::BodySupportReport)> {
     let (gw, gh) = clamp_grid_dims(grid_w, grid_h);
-    // Interactive WebGL2 drag grid only needs drag-field resolution (~9x faster than 768px) and
-    // caches `base_field` so repeated slider drag ticks skip rebuilding base completely!
+    // Hairline, crown and volume use narrow hair/occluder boundaries. Rebuilding those guards at
+    // drag resolution shifts the silhouette, including when undoing an edit.
+    // Sample the settled field at the requested grid nodes in both directions.
     let surgery = base_params.face_small != 0.0 || live_params.face_small != 0.0;
-    let drag_edge = if surgery { 768 } else {
+    let hair_shape = |p: &AdjustParams| {
+        p.hairline != 0.0
+            || p.hair_crown != 0.0
+            || p.hair_crown_top != 0.0
+            || p.hair_volume != 0.0
+            || p.hair_volume_left != 0.0
+            || p.hair_volume_right != 0.0
+    };
+    let drag_edge = if surgery || hair_shape(base_params) || hair_shape(live_params) {
+        crate::masks::constants::CACHED_WARP_FIELD_EDGE
+    } else {
         (gw.max(gh) as u32).clamp(DRAG_FIELD_EDGE_MIN, DRAG_FIELD_EDGE_MAX)
     };
     let base = OutputToSourceMapper::with_max_edge(analysis, base_params, drag_edge)?

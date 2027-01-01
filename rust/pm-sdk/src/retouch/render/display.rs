@@ -260,14 +260,14 @@ impl Session {
         };
         // The display base is always sampled once from source at the display size; only the sparse
         // canonical correction field (canonical minus reference, exactly zero outside every
-        // modified ROI) is projected onto it when enlarging beyond canonical or settling a shrunk
-        // preview, preventing whole-image double-resampling shifts relative to direct preview.
+        // modified ROI) is projected onto it. A smaller preview must use the same source
+        // sampling during a retouch drag and on release, or even the background jumps.
         let source_display = target_extent
             .filter(|_| matches!(view, View::Preview | View::Comparison))
             .filter(|&(w, h)| {
                 w > base_w
                     || h > base_h
-                    || (!interactive && matches!(view, View::Preview) && (w != base_w || h != base_h))
+                    || (matches!(view, View::Preview) && (w != base_w || h != base_h))
             });
         let display_params = if has_l3 { native_p } else { l1_p };
         let source_params =
@@ -523,7 +523,6 @@ impl Session {
         if !strengths.iter().any(|&s| s != 0.0) {
             return Ok(false);
         }
-        let native_p = native_params(&eff_p, dir);
         let l1_p = l1_params(&eff_p);
         let sub = SparseSubParams::from_params(&eff_p);
         let sub_key = compose_sub_key(sub);
@@ -652,7 +651,8 @@ impl Session {
         else {
             return Ok(false);
         };
-        let _ = self.prepare_materialized_recipe(recipe, false)?;
+        let prepared = self.prepare_materialized_recipe(recipe, false)?;
+        let native_p = strip_native_retouch_stages(prepared, &strengths);
         let l3_hp = backend_params(
             self,
             &crate::masks::strip_halide_vertical_stretch_if_pose(

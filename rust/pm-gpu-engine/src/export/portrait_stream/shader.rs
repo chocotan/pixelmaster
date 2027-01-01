@@ -23,11 +23,12 @@ pub fn shader_sources_from_components(
     unify: &str,
 ) -> Result<Vec<(&'static str, String)>> {
     let mut out = Vec::new();
+    let guarded = unification::with_face_guard_entries(unify);
     for (name, entries) in MODULES {
         let base = if *name == "copy" {
             COPY
         } else if *name == "unification" {
-            unify
+            guarded.as_str()
         } else {
             components
                 .iter()
@@ -102,7 +103,7 @@ pub const MODULES: &[(&str, &[&str])] = &[
         &["prepare", "hessian", "blemish", "pouch_box", "pouch"],
     ),
     ("surface", &["finish_byte"]),
-    ("unification", &["unify", "unify_face"]),
+    ("unification", &["unify", "unify_face", "unify_guarded", "unify_face_guarded"]),
     (
         "frequency",
         &[

@@ -1,3 +1,6 @@
+#[path = "face3d.rs"]
+mod face3d;
+
 use super::{smoothstep, SemanticWarpGuard};
 use crate::warp::{FaceFrame, LiquifyParams};
 use crate::Face;
@@ -145,19 +148,20 @@ fn delaunay_2d(pts: &[[f32; 2]]) -> Vec<[usize; 3]> {
     tris
 }
 
-/// Unified 125-vertex Delaunay mesh field for `face_small`, split `face_width` (forehead/cheeks/jaw),
-/// and true 3D perspective `FaceWarp3D` (`face3d_pitch`, `face3d_yaw`, `face3d_roll`).
-/// Inner 101 anatomical vertices use real 194-point landmarks (including 7 forehead points) +
-/// true 3D Euler pose when available; 24 outer contour anchors remain strictly pinned (`0` bg warp).
+/// A single triangulation supports the legacy 106-point small-face edit
+/// and individually projected pose controls. Outer anchors stay pinned.
 pub(super) struct SmallFaceField {
+    layers: Vec<WarpLayer>,
+    bounds: [f32; 4],
+}
+
+struct WarpLayer {
     fw: usize,
     fh: usize,
     ox: usize,
     oy: usize,
     rw: usize,
     rh: usize,
-    /// Conservative source-pixel bounding box `[x0, y0, x1, y1]`.
-    bounds: [f32; 4],
     /// Backward displacement `(dx, dy)` in full source pixels, tight sub-rect length `rw * rh * 2`.
     xy: Vec<f32>,
 }
@@ -168,22 +172,18 @@ impl SmallFaceField {
         frame: &FaceFrame,
         p: &LiquifyParams,
         guard: Option<&SemanticWarpGuard>,
+        neighbors: &[[[f32; 2]; 194]],
         sw: f32,
         sh: f32,
         fw: usize,
         fh_grid: usize,
     ) -> Option<Self> {
         let small_t = (p.face_small / 100.0).clamp(-1.0, 1.0);
-        let f3_pitch = (p.face3d_pitch / 100.0).clamp(-1.0, 1.0);
-        let f3_yaw = (p.face3d_yaw / 100.0).clamp(-1.0, 1.0);
-        let f3_roll = (p.face3d_roll / 100.0).clamp(-1.0, 1.0);
-        let f3_active = f3_pitch.abs() > 1e-4 || f3_yaw.abs() > 1e-4 || f3_roll.abs() > 1e-4;
+        let f3_active = p.face3d_pitch != 0.0 || p.face3d_yaw != 0.0 || p.face3d_roll != 0.0;
         if small_t == 0.0 && !f3_active {
             return None;
         }
         let pts = resolve_194_points(face, Some(frame))?;
-        let ex = frame.ex;
-        let ey = frame.ey;
         let bw = frame.bw.max(8.0);
         let fh_face = frame.fh.max(8.0);
         let sw_safe = sw.max(1.0);
@@ -218,6 +218,12 @@ impl SmallFaceField {
             let dr = (pts[54][0] - pts[141][0]).hypot(pts[54][1] - pts[141][1]);
             (0.0, ((dl - dr) / (dl + dr).max(1.0)).clamp(-0.9, 0.9) * 65.0)
         };
+        let pose_allowed = f3_active
+            && face.pose_euler.is_none_or(|angles| angles.into_iter().all(f32::is_finite))
+            && face3d::eligible(&pts, yaw_deg, face.bbox, neighbors);
+        if small_t == 0.0 && !pose_allowed {
+            return None;
+        }
         let w_x = (yaw_deg.clamp(-70.0, 70.0) + 80.0) / 160.0;
         let w_y = (pitch_deg.clamp(-70.0, 70.0) + 80.0) / 160.0;
         let c_pt = [
@@ -271,85 +277,47 @@ impl SmallFaceField {
             (sy_n * sh_safe).clamp(base_s[1] - 0.14 * fh_face, base_s[1] + 0.14 * fh_face),
         ];
 
-        // 3. Deform inner vertices 0..101 (`face_small` legacy 106-pt fallback and `FaceWarp3D`).
-        //    `face_width` now runs in Engine A (`contour.rs` Type 1016) before `UvMesh`.
-        let mut dst = src;
-        let small_strength = (0.50 * (s_pt[1] / sh_safe) + 0.80).clamp(0.0, 1.0) * 0.10 * small_t;
-
-        // Precompute 3D Euler rotation matrix + perspective parameters for FaceWarp3D.
-        // Fade perspective scaling smoothly from 1.0 when pitch/yaw are zero so pure `face3d_roll`
-        // has zero near-zero pop (eliminating the `focal/(focal - z)` 1.0236x jump).
-        let pitch_rad = f3_pitch * 0.21;
-        let yaw_rad = f3_yaw * 0.25;
-        let roll_rad = f3_roll * 0.12;
-        let persp_mix = smoothstep(0.0, 0.15, f3_pitch.hypot(f3_yaw));
-        let (sp, cp) = pitch_rad.sin_cos();
-        let (sy_r, cy_r) = yaw_rad.sin_cos();
-        let (sr, cr) = roll_rad.sin_cos();
-        let pivot_3d = [
-            0.5 * (pts[55][0] + frame.nose_center[0]),
-            0.5 * (pts[55][1] + frame.nose_center[1]),
-        ];
-        let focal = 2.6 * bw;
-        let z_pivot = 0.10 * bw;
-
-        for i in 0..101 {
-            let mut p_v = src[i];
-            if small_strength != 0.0 {
-                p_v[0] -= (p_v[0] - s_pt[0]) * small_strength;
-                p_v[1] -= (p_v[1] - s_pt[1]) * small_strength;
-            }
-            if f3_active {
-                let rx = p_v[0] - pivot_3d[0];
-                let ry = p_v[1] - pivot_3d[1];
-                let lx = rx * ex[0] + ry * ex[1];
-                let ly = rx * ey[0] + ry * ey[1];
-                let lz = if i < 18 {
-                    0.15 * bw
-                } else if i < 36 {
-                    0.16 * bw
-                } else if i <= 40 {
-                    let ridge = [0.20f32, 0.27, 0.34, 0.39, 0.36];
-                    ridge[i - 36] * bw
-                } else if i < 55 {
-                    0.26 * bw
-                } else if i < 77 {
-                    0.22 * bw
-                } else if i < 94 {
-                    let nx = (lx / (0.56 * bw)).clamp(-1.0, 1.0);
-                    (1.0 - nx * nx) * 0.14 * bw
-                } else {
-                    let nx = (lx / (0.56 * bw)).clamp(-1.0, 1.0);
-                    (1.0 - nx * nx) * 0.13 * bw
-                } - z_pivot;
-
-                // Rx(pitch)
-                let y1 = ly * cp - lz * sp;
-                let z1 = ly * sp + lz * cp;
-                // Ry(yaw)
-                let x2 = lx * cy_r + z1 * sy_r;
-                let z2 = -lx * sy_r + z1 * cy_r;
-                // Rz(roll)
-                let x3 = x2 * cr - y1 * sr;
-                let y3 = x2 * sr + y1 * cr;
-                let raw_persp = focal / (focal - z2).max(0.45 * focal);
-                let persp = 1.0 + (raw_persp - 1.0) * persp_mix;
-                let nx_local = x3 * persp;
-                let ny_local = y3 * persp;
-                let silhouette_blend = if i >= 77 { 0.78 } else { 1.0 };
-                let dx_l = (nx_local - lx) * silhouette_blend;
-                let dy_l = (ny_local - ly) * silhouette_blend;
-                p_v[0] += ex[0] * dx_l + ey[0] * dy_l;
-                p_v[1] += ex[1] * dx_l + ey[1] * dy_l;
-            }
-            dst[i] = p_v;
-        }
-
-        // 4. Triangulate in source space & rasterize backward displacement (`src - dst`) on `(fw, fh_grid)`.
         let tris = delaunay_2d(&src);
         if tris.is_empty() {
             return None;
         }
+        let mut layers = Vec::new();
+        let mut push = |dst: &[[f32; 2]; 125], pose: Option<(&[f32; 125], &face3d::Mask)>| {
+            if let Some(layer) = WarpLayer::rasterize(
+                &src, dst, &tris, pose, guard, sw_safe, sh_safe, fw, fh_grid,
+            ) {
+                layers.push(layer);
+            }
+        };
+
+        // Keep the 106-point fallback independent of 3D eligibility and depth.
+        if small_t != 0.0 {
+            let mut dst = src;
+            let small_strength = (0.50 * (s_pt[1] / sh_safe) + 0.80).clamp(0.0, 1.0) * 0.10 * small_t;
+            for p_v in &mut dst[..101] {
+                p_v[0] -= (p_v[0] - s_pt[0]) * small_strength;
+                p_v[1] -= (p_v[1] - s_pt[1]) * small_strength;
+            }
+            push(&dst, None);
+        }
+        if pose_allowed {
+            let pivot = [
+                0.5 * (pts[55][0] + frame.nose_center[0]),
+                0.5 * (pts[55][1] + frame.nose_center[1]),
+            ];
+            let scale = [fw as f32 / sw_safe, fh_grid as f32 / sh_safe];
+            let [x, y, x2, y2] = face.bbox;
+            let area_ratio = (x2 - x) * (y2 - y) / (sw_safe * sh_safe);
+            for cell in face3d::cells(p, yaw_deg) {
+                let coverage = cell.mask(&pts, scale, [fw, fh_grid], area_ratio, guard);
+                let (dst, inv_w) = cell.project(&src, frame, pivot, &coverage, guard, scale);
+                push(&dst, Some((&inv_w, &coverage)));
+            }
+        }
+        if layers.is_empty() {
+            return None;
+        }
+
         let mut bx0 = sw_safe;
         let mut by0 = sh_safe;
         let mut bx1 = 0.0f32;
@@ -360,6 +328,51 @@ impl SmallFaceField {
             bx1 = bx1.max(p_a[0]);
             by1 = by1.max(p_a[1]);
         }
+        Some(Self {
+            layers,
+            bounds: [
+                (bx0 - 8.0).clamp(0.0, sw_safe),
+                (by0 - 8.0).clamp(0.0, sh_safe),
+                (bx1 + 8.0).clamp(0.0, sw_safe),
+                (by1 + 8.0).clamp(0.0, sh_safe),
+            ],
+        })
+    }
+
+    #[inline]
+    pub(super) fn bounds(&self) -> [f32; 4] {
+        self.bounds
+    }
+
+    #[inline]
+    pub(super) fn eval(&self, sx: f32, sy: f32, fscale_x: f32, fscale_y: f32) -> (f32, f32) {
+        if sx < self.bounds[0] || sx > self.bounds[2] || sy < self.bounds[1] || sy > self.bounds[3] {
+            return (0.0, 0.0);
+        }
+        // Compose inverse UVs in reverse draw order. The renderer samples RGB once.
+        let (mut dx, mut dy) = (0.0, 0.0);
+        for layer in self.layers.iter().rev() {
+            let (x, y) = layer.eval(sx + dx, sy + dy, fscale_x, fscale_y);
+            dx += x;
+            dy += y;
+        }
+        (dx, dy)
+    }
+}
+
+impl WarpLayer {
+    fn rasterize(
+        src: &[[f32; 2]; 125],
+        dst: &[[f32; 2]; 125],
+        tris: &[[usize; 3]],
+        pose: Option<(&[f32; 125], &face3d::Mask)>,
+        guard: Option<&SemanticWarpGuard>,
+        sw_safe: f32,
+        sh_safe: f32,
+        fw: usize,
+        fh_grid: usize,
+    ) -> Option<Self> {
+        let inv_w = pose.map(|(w, _)| w);
         let fscale_x = fw as f32 / sw_safe;
         let fscale_y = fh_grid as f32 / sh_safe;
 
@@ -370,6 +383,7 @@ impl SmallFaceField {
             d0: [f32; 2],
             d1: [f32; 2],
             d2: [f32; 2],
+            inv_w: [f32; 3],
             inv_det: f32,
             min_x: usize,
             max_x: usize,
@@ -378,11 +392,11 @@ impl SmallFaceField {
         }
 
         let mut active_tris = Vec::with_capacity(tris.len());
-        for [i0, i1, i2] in tris {
+        for &[i0, i1, i2] in tris {
             let d0 = [src[i0][0] - dst[i0][0], src[i0][1] - dst[i0][1]];
             let d1 = [src[i1][0] - dst[i1][0], src[i1][1] - dst[i1][1]];
             let d2 = [src[i2][0] - dst[i2][0], src[i2][1] - dst[i2][1]];
-            if d0[0].abs() + d0[1].abs() + d1[0].abs() + d1[1].abs() + d2[0].abs() + d2[1].abs()
+            if inv_w.is_none() && d0[0].abs() + d0[1].abs() + d1[0].abs() + d1[1].abs() + d2[0].abs() + d2[1].abs()
                 < 1e-4
             {
                 continue;
@@ -416,6 +430,7 @@ impl SmallFaceField {
                 d0,
                 d1,
                 d2,
+                inv_w: inv_w.map_or([1.0; 3], |w| [w[i0], w[i1], w[i2]]),
                 inv_det: 1.0 / det,
                 min_x,
                 max_x,
@@ -465,6 +480,9 @@ impl SmallFaceField {
                 let y_start = oy + chunk_idx * rows_per_chunk;
                 let chunk_rows = chunk.len() / (rw * 2);
                 let y_end = y_start + chunk_rows;
+                // Each pose pass has independent visibility. Greater reciprocal
+                // clip w is nearer. No depth buffer on the legacy 2D path.
+                let mut depth = inv_w.map(|_| vec![0.0f32; rw * chunk_rows]);
                 for tri in tris_ref {
                     if tri.max_y < y_start || tri.min_y >= y_end {
                         continue;
@@ -504,7 +522,21 @@ impl SmallFaceField {
                             let w1 = w1.max(0.0);
                             let w2 = w2.max(0.0);
                             let wsum = (w0 + w1 + w2).max(1e-6);
-                            let inv_wsum = 1.0 / wsum;
+                            let idx = row_off + (px_i - ox) * 2;
+                            let (w0, w1, w2, inv_wsum) = if let Some(ref mut z) = depth {
+                                let p = w0 * tri.inv_w[0];
+                                let q = w1 * tri.inv_w[1];
+                                let r = w2 * tri.inv_w[2];
+                                let sum = p + q + r;
+                                let near = sum / wsum;
+                                if near <= z[idx / 2] {
+                                    continue;
+                                }
+                                z[idx / 2] = near;
+                                (p, q, r, 1.0 / sum)
+                            } else {
+                                (w0, w1, w2, 1.0 / wsum)
+                            };
                             let mut dx = (w0 * d0[0] + w1 * d1[0] + w2 * d2[0]) * inv_wsum;
                             let mut dy = (w0 * d0[1] + w1 * d1[1] + w2 * d2[1]) * inv_wsum;
 
@@ -518,6 +550,13 @@ impl SmallFaceField {
                             dx *= edge_f;
                             dy *= edge_f;
 
+                            if let Some((_, coverage)) = pose {
+                                // No displacement may escape the observed face outline
+                                // into a collar, earring or a foreground accessory.
+                                let keep = smoothstep(0.5, 1.0, coverage.at(px_i, py_i));
+                                dx *= keep;
+                                dy *= keep;
+                            }
                             if let Some(g) = guard {
                                 let fx = px_i as f32;
                                 let fy = py_i as f32;
@@ -525,7 +564,6 @@ impl SmallFaceField {
                                 dx *= allow;
                                 dy *= allow;
                             }
-                            let idx = row_off + (px_i - ox) * 2;
                             chunk[idx] = dx;
                             chunk[idx + 1] = dy;
                         }
@@ -540,19 +578,8 @@ impl SmallFaceField {
             oy,
             rw,
             rh,
-            bounds: [
-                (bx0 - 8.0).clamp(0.0, sw_safe),
-                (by0 - 8.0).clamp(0.0, sh_safe),
-                (bx1 + 8.0).clamp(0.0, sw_safe),
-                (by1 + 8.0).clamp(0.0, sh_safe),
-            ],
             xy,
         })
-    }
-
-    #[inline]
-    pub(super) fn bounds(&self) -> [f32; 4] {
-        self.bounds
     }
 
     #[inline]
@@ -570,10 +597,7 @@ impl SmallFaceField {
     }
 
     #[inline]
-    pub(super) fn eval(&self, sx: f32, sy: f32, fscale_x: f32, fscale_y: f32) -> (f32, f32) {
-        if sx < self.bounds[0] || sx > self.bounds[2] || sy < self.bounds[1] || sy > self.bounds[3] {
-            return (0.0, 0.0);
-        }
+    fn eval(&self, sx: f32, sy: f32, fscale_x: f32, fscale_y: f32) -> (f32, f32) {
         let fx = ((sx + 0.5) * fscale_x - 0.5).clamp(0.0, (self.fw - 1) as f32);
         let fy = ((sy + 0.5) * fscale_y - 0.5).clamp(0.0, (self.fh - 1) as f32);
         let x0 = fx.floor() as usize;

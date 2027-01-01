@@ -4,6 +4,7 @@ mod body_hlf;
 mod geometry;
 mod eye_highlight;
 mod eye_mesh;
+mod lip_mesh;
 pub(crate) mod skin_texture;
 pub(crate) mod hlf;
 mod overlay;
@@ -11,6 +12,7 @@ mod warp;
 
 pub(crate) use eye_highlight::build_eye_highlight_bank;
 pub(crate) use eye_mesh::build_eyelight_bank;
+pub(crate) use lip_mesh::build_lip_mesh;
 pub(crate) use body_hlf::{build_hlf_atlas, HlfAtlas};
 
 pub(crate) use geometry::{
@@ -60,13 +62,22 @@ pub(crate) fn slot_pixels(bank: Bank<'_>, width: usize, slot: usize) -> impl Ite
 pub(crate) fn union_mask(
     bank: Bank<'_>, width: usize, height: usize, channels: &[LocalToneSemantic],
 ) -> Vec<u8> {
+    union_mask_with(bank, width, height, channels, |_| 0)
+}
+
+fn union_mask_with(
+    bank: Bank<'_>, width: usize, height: usize, channels: &[LocalToneSemantic],
+    extra_coverage: impl Fn(&[u8]) -> u8,
+) -> Vec<u8> {
     let mut mask = vec![0u8; width * height];
     for slot in 0..bank.slots() {
         for i in slot_pixels(bank, width, slot) {
             let pixel = bank.slot(i, slot);
+            let mut alpha = mask[i].max(extra_coverage(pixel));
             for sem in channels {
-                mask[i] = mask[i].max(pixel[sem.as_usize()]);
+                alpha = alpha.max(pixel[sem.as_usize()]);
             }
+            mask[i] = alpha;
         }
     }
     mask
@@ -219,6 +230,9 @@ fn apply_portrait_paint_and_makeup_guard(
     if pw < 32 || ph < 32 || rgba.len() != pw * ph * FACE_MASK_CHANNELS {
         return;
     }
+    let original = makeup_protect.then(|| {
+        rgba.chunks_exact(FACE_MASK_CHANNELS).map(|p| p[0]).collect::<Vec<_>>()
+    });
     if let Some(decoded) = decoded {
         let sw = analysis.source_width.max(1) as f32;
         let sh = analysis.source_height.max(1) as f32;
@@ -275,13 +289,11 @@ fn apply_portrait_paint_and_makeup_guard(
             }
         }
     }
-    if makeup_protect {
-        let mp = crate::retouch::makeup_protect::build_makeup_protect_proxy(analysis, active_face);
-        for (i, dst) in rgba.chunks_exact_mut(FACE_MASK_CHANNELS).enumerate() {
-            let w = mp[i].clamp(0.0, 1.0);
-            if w > 1e-4 && dst[0] > 0 {
-                dst[0] = (f32::from(dst[0]) * (1.0 - w)).round().clamp(0.0, 255.0) as u8;
-            }
+    if let Some(original) = original {
+        let mp = crate::retouch::makeup_protect::makeup_field(analysis, active_face, decoded);
+        for ((dst, raw), w) in rgba.chunks_exact_mut(FACE_MASK_CHANNELS).zip(original).zip(mp) {
+            // Paint and makeup are overlapping exclusions of the same input.
+            dst[0] = dst[0].min((f32::from(raw) * (1.0 - w)).round() as u8);
         }
     }
 }
@@ -393,6 +405,21 @@ pub(crate) fn build_portrait_mask_rgba_protected(
     Some((analysis.proxy_width, analysis.proxy_height, rgba))
 }
 
+/// The face parser splits a single softmax between lips, teeth and the oral
+/// cavity. Max alone leaves a movable seam wherever those labels meet. Combine
+/// the disjoint parts within one owner before taking the union across people.
+/// Keep the aggregate Mouth channel as a fallback, never add it a second time.
+fn mouth_freeze_coverage(pixel: &[u8]) -> u8 {
+    use LocalToneSemantic::{Lips, OralCavity, Teeth, WholePerson};
+    let mouth = pixel[Lips as usize]
+        .saturating_add(pixel[Teeth as usize])
+        .saturating_add(pixel[OralCavity as usize])
+        .min(pixel[WholePerson as usize]);
+    // Only bridge internal seams where the other mouth classes outweigh
+    // non-mouth coverage. The original max still defines soft outer edges.
+    mouth.saturating_sub(255 - mouth)
+}
+
 /// Build single-channel `0..255` alpha mask covering all detected faces (skin + facial features)
 /// for one-click AI Face Freeze inside manual Liquify.
 pub(crate) fn build_face_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u32, Vec<u8>)> {
@@ -402,7 +429,7 @@ pub(crate) fn build_face_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u
         return None;
     }
     if let Some(bank) = semantic_bank(analysis) {
-        let mask = union_mask(bank, w, h, &FACE_FREEZE);
+        let mask = union_mask_with(bank, w, h, &FACE_FREEZE, mouth_freeze_coverage);
         if mask.iter().any(|&v| v > 8) {
             return Some((analysis.proxy_width, analysis.proxy_height, mask));
         }
@@ -446,7 +473,7 @@ pub(crate) fn build_organs_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32,
     let bank = semantic_bank(analysis)?;
     let w = analysis.proxy_width as usize;
     let h = analysis.proxy_height as usize;
-    let mask = union_mask(bank, w, h, &FACE_PROTECTION);
+    let mask = union_mask_with(bank, w, h, &FACE_PROTECTION, mouth_freeze_coverage);
     if mask.iter().any(|&v| v > 8) {
         Some((analysis.proxy_width, analysis.proxy_height, mask))
     } else {

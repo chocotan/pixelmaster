@@ -1,10 +1,11 @@
 //! Image boundary 80036000. Provider records belong to one oriented full-frame
 //! analysis install. In particular, face positions are not provider identities.
 use super::*;
+use pm_ai::person_role::{roles_for_analysis, RoleBeautyCategory};
 use pm_ai::warp::gingiva::{
     degrees, native_inputs, prepare_face, validate_input, validate_size, FaceOutcome, Landmarks,
 };
-use pm_ai::warp::{build_dense_warp_field, DenseWarpField, LiquifyParams};
+use pm_ai::warp::{build_dense_warp_with_role_policy, DenseWarpField, LiquifyParams};
 use pm_render_contract::geometry::{GingivaPlan, UpperLipField};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -55,7 +56,7 @@ impl GingivaState {
 }
 
 struct Records {
-    native_selection: Option<f32>,
+    native_selection: Option<(f32, u64)>,
     verified_at: Option<GingivaSnapshot>,
     revision: u64,
     faces: Vec<Option<Landmarks>>,
@@ -190,7 +191,7 @@ impl Session {
         &mut self,
         verified_at: Option<GingivaSnapshot>,
         faces: Vec<Option<Landmarks>>,
-        native_selection: Option<f32>,
+        native_selection: Option<(f32, u64)>,
     ) -> Result<()> {
         let revision = reserve(1)?;
         self.clear_gingiva_plan()?;
@@ -257,25 +258,42 @@ impl Session {
             "invalid RemoveGingiva face {selected}"
         );
         let active = (selected != -1.0).then_some(selected as usize);
+        let analysis = self
+            .doc
+            .analysis
+            .clone()
+            .context("RemoveGingiva requires analysis")?;
+        let policy = crate::retouch::role_routing::policy_from_params(p);
+        let role_key = crate::retouch::role_routing::role_policy_key(p);
+        let roles = policy.is_active().then(|| roles_for_analysis(&analysis));
+        let scale = |index| {
+            policy.face_scale(
+                index,
+                active.map(|i| i as i32),
+                roles.as_ref().and_then(|r| r.get(index).copied()),
+                RoleBeautyCategory::Reshape,
+            )
+        };
+        // The image-space pass owns both upper lip and gingiva. A role change
+        // can exclude every face even when both sliders are still nonzero.
+        if (0..at.face_ids.len()).all(|i| scale(i) == 0.0) {
+            return self.clear_gingiva_plan();
+        }
+        let selection = (selected, role_key);
         if self.doc.gingiva.inputs.as_ref().is_none_or(|r| {
             r.native_selection
-                .is_some_and(|previous| previous != selected)
+                .is_some_and(|previous| previous != selection)
         }) {
-            let analysis = self
-                .doc
-                .analysis
-                .as_ref()
-                .context("RemoveGingiva requires analysis")?;
             let mut faces = vec![None; at.face_ids.len()];
             for (index, &face_id) in at.face_ids.iter().enumerate() {
-                if active.is_some_and(|i| i != index) {
+                if scale(index) == 0.0 {
                     continue;
                 }
-                let data = native_inputs(analysis, index)
+                let data = native_inputs(&analysis, index)
                     .with_context(|| format!("RemoveGingiva face {face_id}: native provider"))?;
                 faces[index] = Some(data);
             }
-            self.replace_gingiva(Some(at.clone()), faces, Some(selected))?;
+            self.replace_gingiva(Some(at.clone()), faces, Some(selection))?;
         }
         let records = self
             .doc
@@ -294,28 +312,32 @@ impl Session {
             records.revision,
             selected.to_bits(),
             degree.map(f32::to_bits),
+            role_key,
         );
         if self.sync.gingiva_key == Some(key) && !self.sync.last_geometry_sig.is_empty() {
             return Ok(());
         }
         let upper_lip = if p.upper_lip != 0.0 {
-            Some(build_dense_warp_field(
-                self.doc
-                    .analysis
-                    .as_ref()
-                    .context("RemoveGingiva requires analysis")?,
-                &LiquifyParams {
-                    upper_lip: p.upper_lip,
-                    ..Default::default()
-                },
-                active,
-            )?)
+            Some(
+                build_dense_warp_with_role_policy(
+                    &analysis,
+                    &LiquifyParams {
+                        upper_lip: p.upper_lip,
+                        ..Default::default()
+                    },
+                    active,
+                    &policy,
+                    768,
+                )?
+                .field,
+            )
         } else {
             None
         };
         let mut faces = Vec::new();
         for (index, id) in at.face_ids.iter().enumerate() {
-            if active.is_some_and(|i| i != index) {
+            let factor = scale(index);
+            if factor == 0.0 {
                 continue;
             }
             let data = records.faces[index]
@@ -327,7 +349,7 @@ impl Session {
                 .transpose()
                 .with_context(|| format!("RemoveGingiva face {id}: upper lip"))?;
             let data = moved.as_ref().unwrap_or(data);
-            match prepare_face(data, degree, at.size)
+            match prepare_face(data, degree.map(|d| d * factor), at.size)
                 .map_err(|e| anyhow::anyhow!("RemoveGingiva face {id}: {e:#}"))?
             {
                 FaceOutcome::Drawable(face) => {

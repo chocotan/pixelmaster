@@ -1,6 +1,7 @@
 //! Explicit native Float controls and externally budgeted S5 outputs.
 use super::*;
 use anyhow::ensure;
+use pm_render_contract::hdr::HdrColorMetadata;
 
 /// Companion only: the legacy ToneParams HDR slot stays rejected.
 /// Native HDR ignores every SDR rendition slider; the native SDR view applies them once.
@@ -15,8 +16,11 @@ unsafe impl bytemuck::Zeroable for NativeHdrParams {}
 unsafe impl bytemuck::Pod for NativeHdrParams {}
 impl NativeHdrParams {
     pub fn new(enabled: bool, max_ev: f32, export_hdr: bool, rendition: [f32; 6]) -> Result<Self> {
+        // Use the metadata's exact f32 ceiling for S5 and S7. GPU pow(2, EV)
+        // can round above this value at fractional EV and invalidate the EXR.
+        let peak = HdrColorMetadata::linear_srgb_d65(max_ev).peak_linear;
         let params = Self {
-            mode: [u8::from(enabled) as f32, max_ev, u8::from(export_hdr) as f32, 0.0],
+            mode: [u8::from(enabled) as f32, max_ev, u8::from(export_hdr) as f32, peak],
             rendition_a: rendition[..4].try_into().unwrap(),
             rendition_b: [rendition[4], rendition[5], 0.0, 0.0],
         };
@@ -25,14 +29,15 @@ impl NativeHdrParams {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!([0.,1.].contains(&self.mode[0]) && [0.,1.].contains(&self.mode[2])
-            && self.mode[3]==0. && self.rendition_b[2..]==[0.,0.], "invalid native HDR flags or reserved fields");
+            && self.rendition_b[2..]==[0.,0.], "invalid native HDR flags or reserved fields");
         ensure!(self.mode[1].is_finite() && (0.0..=5.0).contains(&self.mode[1]), "invalid native HDR EV");
+        ensure!(self.mode[3] == HdrColorMetadata::linear_srgb_d65(self.mode[1]).peak_linear, "invalid native HDR peak");
         ensure!(self.mode[2]==0. || self.mode[0]==1., "Float HDR export requires HDR enabled");
         ensure!(self.rendition_a.iter().chain(&self.rendition_b[..2]).all(|v|v.is_finite() && (-100.0..=100.0).contains(v)), "invalid native SDR rendition");
         Ok(())
     }
     pub fn is_hdr(&self) -> bool { self.mode[0] > 0.5 && self.mode[2] > 0.5 }
-    pub fn peak(&self) -> f32 { if self.is_hdr() { self.mode[1].exp2() } else { 1.0 } }
+    pub fn peak(&self) -> f32 { if self.is_hdr() { self.mode[3] } else { 1.0 } }
     pub(crate) fn tone(&self, params: &ToneParams) -> Result<ToneParams> {
         self.validate()?;
         params.validate()?;
@@ -99,8 +104,6 @@ fn write_display(xy: vec2<i32>, display: vec3<f32>, detailed: vec3<f32>, alpha: 
     let from_end=source[from_start..].find("fn raw_wb(").unwrap()+from_start;
     source.replace_range(from_start..from_end,"fn wb_from_cone(cone: vec3<f32>) -> vec3<f32> { return clean3(native_from_cat(cone)); }\n");
     source.replace("texture_storage_2d<rgba16float, write>", "texture_storage_2d<rgba32float, write>")
-        .replace("fn wb_dot(v: vec3<f32>, w: vec3<f32>) -> f32 { return v.x*w.x+v.y*w.y+v.z*w.z; }",
-            "fn wb_dot(v: vec3<f32>, w: vec3<f32>) -> f32 { return native_wb_dot(v,w); }")
 }
 
 impl TonePass {

@@ -333,7 +333,9 @@ pub fn parse_xmp_preset_bytes(bytes: &[u8], fallback_name: &str) -> Result<XmpIm
     .enumerate()
     {
         if let Some(v) = parse_f(k) {
-            params.parametric_splits[idx] = (v / 100.0).clamp(0.05, 0.95);
+            // XMP and AdjustParams both use percentages. Preset validation checks
+            // the ordered 10..90 range before the renderer normalizes it once.
+            params.parametric_splits[idx] = v;
             groups.insert(PresetGroups::CURVES);
         }
     }

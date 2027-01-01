@@ -25,7 +25,11 @@ fn catmull_alpha_rounds_each_f32_product_before_addition() {
     let domain=GeometryWindowDomain{geometry:GeometryParams{full_size:[257,127],canvas_size:[127,63],..Default::default()},
         render_origin:[0,0],render_extent:[127,63],mip:WholeSourceMip{extent:[129,64],level:1}};
     let descriptor=SourceDescriptor{extent:RenderExtent::source(129,64).unwrap(),identity:(119,1),encoding:SourceEncoding::LinearSrgb,element_type:ElementType::F32};
-    let warp_tex=texture(&ctx,[17,13],wgpu::TextureFormat::Rg32Float);upload(&ctx,&warp_tex,&vec![0;17*13*8],8);
+    // S1 uses bilinear taps at rest. Exercise the Catmull branch with an
+    // exactly representable, non-zero translation in full-resolution pixels.
+    let translation = [1.0_f32, -1.0];
+    let warp_tex=texture(&ctx,[17,13],wgpu::TextureFormat::Rg32Float);
+    upload(&ctx,&warp_tex,bytemuck::cast_slice(&[translation;17*13]),8);
     let warp=Some(GeometryWindowTexture::new(&ctx.device,&warp_tex,1));
     // Arbitrary native F32 alpha and HDR RGB canaries; neither is rounded to F16 in the source.
     let source:Vec<[f32;4]>=(0..129*64u32).map(|i|[3.1234567,0.33123457,1.4321987,((i.wrapping_mul(1664525).wrapping_add(1013904223))>>8)as f32/16777216.]).collect();
@@ -41,7 +45,7 @@ fn catmull_alpha_rounds_each_f32_product_before_addition() {
         let image=floats(&image,format);
         for y in 0..63 {for x in 0..127 {
             let full_x=(x as f32+0.5)*257./127.-0.5;let full_y=(y as f32+0.5)*127./63.-0.5;
-            let p=[(full_x+0.5)*129./257.-0.5,(full_y+0.5)*64./127.-0.5];
+            let p=[(full_x+translation[0]+0.5)*129./257.-0.5,(full_y+translation[1]+0.5)*64./127.-0.5];
             let expected=alpha(&source,p);
             let expected=if format==wgpu::TextureFormat::Rgba16Float{half::f16::from_f32(expected).to_f32()}else{expected};
             assert_eq!(image[(y*127+x)*4+3].to_bits(),expected.to_bits(),"{format:?} ({x},{y})");

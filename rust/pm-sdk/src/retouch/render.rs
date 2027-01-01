@@ -513,7 +513,7 @@ impl Session {
             });
         if only_native
             && !plan.has_l3
-            && plan.request.params.makeup_protect == 0.0
+            && plan.request.params.makeup_protect <= 0.5
             && (!native_clothes || target_extent.is_none_or(|e| e == plan.request.canvas))
         {
             let view = plan.request.view;

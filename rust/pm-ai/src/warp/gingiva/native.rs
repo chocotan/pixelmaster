@@ -69,12 +69,14 @@ fn oral_mask(analysis: &PhotoAnalysis, face_index: usize) -> Result<Option<OralM
         analysis.proxy_width as usize,
         analysis.proxy_height as usize,
     ];
-    // Parser Mouth and Teeth partition the oral interior; Lips must remain movable.
+    // Mouth and Teeth partition the oral interior. A majority tooth prediction
+    // is opaque even when the parser spreads some mass to the adjacent lip.
+    // Keep the feather on mixed pixels and never use the aggregate Mouth label.
     let coverage = |pixel| {
         let parts = bank.slot(pixel, slot);
-        (u16::from(parts[LocalToneSemantic::OralCavity as usize])
-            + u16::from(parts[LocalToneSemantic::Teeth as usize]))
-        .min(255) as u8
+        let teeth = parts[LocalToneSemantic::Teeth as usize];
+        let oral = parts[LocalToneSemantic::OralCavity as usize];
+        teeth.saturating_add(oral.max(teeth))
     };
     let [left, top, right, bottom] = bank.rect(slot);
     let mut bounds = [width, height, 0, 0];

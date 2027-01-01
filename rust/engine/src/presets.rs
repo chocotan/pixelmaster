@@ -1265,6 +1265,9 @@ fn validate_beauty_number(key: &str, number: f64) -> Result<()> {
         | "longLegsThigh"
         | "longLegsCalf"
         | "littleHead"
+        | "thigh"
+        | "calf"
+        | "slimNeck"
         | "neckLen"
         | "shoulderWidth"
         | "slimArm"
@@ -1668,7 +1671,7 @@ fn interpolate_params(base: &AdjustParams, full: &AdjustParams, t: f32) -> Adjus
     l!(eye_size, -100.0, 100.0);
     l!(eye_size_left, -100.0, 100.0);
     l!(eye_size_right, -100.0, 100.0);
-    l!(pupil_size, 0.0, 100.0);
+    l!(pupil_size, -100.0, 100.0);
     l!(pupil_size_left, -100.0, 100.0);
     l!(pupil_size_right, -100.0, 100.0);
     l!(eye_height, -100.0, 100.0);
@@ -1857,11 +1860,11 @@ fn interpolate_params(base: &AdjustParams, full: &AdjustParams, t: f32) -> Adjus
     l!(long_legs, -100.0, 100.0);
     l!(long_legs_thigh, -100.0, 100.0);
     l!(long_legs_calf, -100.0, 100.0);
-    l!(thigh, 0.0, 100.0);
-    l!(calf, 0.0, 100.0);
+    l!(thigh, -100.0, 100.0);
+    l!(calf, -100.0, 100.0);
     l!(little_head, -100.0, 100.0);
     l!(neck_len, -100.0, 100.0);
-    l!(slim_neck, 0.0, 100.0);
+    l!(slim_neck, -100.0, 100.0);
     l!(swan_neck, 0.0, 100.0);
     l!(right_shoulder, 0.0, 100.0);
     l!(shoulder_width, -100.0, 100.0);

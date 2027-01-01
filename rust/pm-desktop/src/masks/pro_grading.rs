@@ -326,7 +326,11 @@ pub(super) fn point_color_section(
             None,
         );
         ui.add_space(2.);
-        changed |= adjust::slider(ui, "色彩均匀度", &mut v.variance, -100.0..=100.0, 0.0, 0);
+        let mut uniformity = v.uniformity();
+        if adjust::slider(ui, "色彩均匀度", &mut uniformity, -100.0..=100.0, 0.0, 0) {
+            v.set_uniformity(uniformity);
+            changed = true;
+        }
         ui.add_space(4.);
         changed |= adjust::slider(ui, "选区总范围", &mut v.range, 0.0..=100.0, 50.0, 0);
         ui.add_space(2.);

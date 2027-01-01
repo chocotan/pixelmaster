@@ -83,6 +83,17 @@ impl Default for LocalPointColor {
 }
 
 impl LocalPointColor {
+    /// Use the same user-facing direction as the global point color slider.
+    pub fn uniformity(&self) -> f32 {
+        self.as_point_color().uniformity()
+    }
+
+    pub fn set_uniformity(&mut self, value: f32) {
+        let mut point = self.as_point_color();
+        point.set_uniformity(value);
+        self.variance = point.variance;
+    }
+
     /// Sample a local Point Color swatch from display-encoded sRGB `[0, 1]^3`.
     pub fn from_srgb(rgb: [f32; 3]) -> Self {
         let p = PointColor::from_encoded(rgb);

@@ -17,19 +17,21 @@ applying the native sample-coordinate expression.
 | Entry / production function | Input support per core |
 | --- | --- |
 | mask `init`: `ca`, eight `offsets` | binding 0: radius 3 |
-| mask `init`: `cb` | binding 1: level4 same coordinates; otherwise `x & ~1, y >> 1`, full next-level clamp |
+| mask `init`: `cb` | binding 1 uses the same coordinates at level 4 and `x >> 1, y >> 1` at the other levels |
 | mask `refine`: `mask` | binding 0: radius 2 (chroma uses a subset radius1) |
 | mask `clean`: `mask` ring loop | binding 0: radius `max(7-level,3)`; max 6 |
 | filter `top`: `offset`, `chroma_pixel` | binding 0: radius5 (chroma radius1) |
 | filter `direction`: `offset` | binding 0: radius2; binding4 center mask |
 | filter `majority`: `label` | binding 0: radius2; binding4 center mask |
-| filter `directed`: `offset`, `chroma_pixel` | binding0 radius5; binding1 native `x & ~1,y >> 1` guide; binding2/4/5 center |
+| filter `directed`: `offset`, `chroma_pixel` | binding 0 uses radius 5, binding 1 uses the `x >> 1, y >> 1` guide and bindings 2/4/5 use the center |
 | `up`: `at`, `interpolate` | binding0/1/4 center; binding2/3 `x >> 1,y >> 1` rectangle plus1 for interpolation |
-| `finish`: `at`, `interpolate` | binding0 center; binding1/2/3 half-coordinate interpolation plus1; binding1 has a SECOND disjoint rectangle for `x & ~1,y >> 1` guide |
+| `finish`: `at`, `interpolate` | binding 0 uses the center and bindings 1/2/3 use half coordinates with one extra pixel for interpolation |
 | `finish`: `mask_at` | GPU prepass copies the exact production projection/base/next arithmetic; CPU gathers the four original RGBA mask texels designated by GPU indices; the original `mask_at` floating interpolation/degree/byte mix executes on GPU |
 
-The finish guide is not a local halo. It can be arbitrarily far from the
-interpolation rectangle. It is never represented by a full-width bounding box.
+The finish guide at `x >> 1, y >> 1` falls inside the interpolation footprint.
+The compositor protects the face and the body in separate atlas planes.
+Each mask tap retains the original neck coverage in A for face exclusion,
+while B can be reduced at boundaries rejected by the body atlas.
 The sixth uniform window entries address storage buffers, not by-value function
 array arguments. The uniform is 224 bytes. Native tables remain 528 bytes of
 storage. No shader function accepts a dynamic array by value.
@@ -69,7 +71,10 @@ compare those pins to current state under its publication lock. A candidate is
 bound by lifetime and object identity to the exact `GpuContext.device`; wgpu24
 handle equality alone is insufficient across instances.
 
-The only output boundary is native GammaSrgb RGBA8 with reserved alpha exactly
-zero. HDR/F16/F32 decoding and the eventual single HDR/alpha restore are upstream
+Standalone native GammaSrgb RGBA8 output has reserved alpha exactly zero.
+Inside ordered S3 the same lane carries a binary write marker. A changed RGB
+triplet must set it to 255 and an unchanged one must preserve the previous
+marker. Readback verifies both conditions before publication.
+HDR/F16/F32 decoding and the eventual single HDR/alpha restore are upstream
 and downstream contracts respectively; this consumer receives the explicit
 PRE-MOISTURE byte checkpoint, never ORIGINAL Regional in its place.

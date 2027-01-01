@@ -77,18 +77,20 @@ fn preview_work_domain_is_stable_across_fidelity_and_display_extent() -> Result<
         &recipe, &recipe.params, View::Preview, true, Some(display),
     )?;
     assert_eq!((draft.width, draft.height), display);
-    assert_eq!(draft.rgba, fit_frame_to(settled, display.0, display.1).rgba);
+    // Model inputs remain canonical. Both presentations sample the source at display size.
     let cache = session.retouch.caches[0].as_ref().unwrap();
     eprintln!("L1 calls: {:?}; canonical geometry: {}", calls.lock().unwrap(), geom_key);
     assert_eq!(cache.key, key);
     assert_eq!(cache.geom_key, geom_key);
     assert_eq!((cache.base.width, cache.base.height), canonical);
-    assert_eq!(*calls.lock().unwrap(), [canonical], "warm draft must reuse the same L1/model canvas");
+    assert_eq!(*calls.lock().unwrap(), [canonical, display], "drag should sample the source without recomputing canonical L1");
     let settled_again = session.render_retouch_models_for_target(
         &recipe, &recipe.params, View::Preview, false, Some(display),
     )?;
     assert_eq!((settled_again.width, settled_again.height), display);
-    assert_eq!(*calls.lock().unwrap(), [canonical, display], "settled shrunk preview samples source once at display extent");
+    assert_eq!(*calls.lock().unwrap(), [canonical, display, display],
+        "the settled base must not promote an interactive artifact");
+    assert_eq!(draft.rgba, settled_again.rgba, "source pixels must not jump on release");
     let cache = session.retouch.caches[0].as_ref().unwrap();
     assert_eq!(cache.key, key);
     assert_eq!(cache.geom_key, geom_key);

@@ -140,6 +140,17 @@ pub fn native_enabled(p: &BeautyParams) -> bool {
     .iter()
     .any(|v| v.abs() > 0.00001)
 }
+/// Local edits must sample the same source and geometry as Off. They still
+/// run in S3 and retain wide inputs when another active operator needs them.
+pub(crate) fn needs_wide_input(p: &BeautyParams) -> bool {
+    let mut other = skin_texture::without_skin(*p);
+    other.unify[0] = 0.;
+    other.face_hl[0] = 0.;
+    other.body_hl[0] = 0.;
+    other.moisturize[0] = 0.;
+    other.moisturize[1] = 0.;
+    native_enabled(&other)
+}
 /// True when `face_hl_smooth` and/or `body_hl_smooth` are the only active native S3 effects.
 pub fn is_hlf_only_params(p: &BeautyParams) -> bool {
     (p.face_hl[0] > 0.00001 || p.body_hl[0] > 0.00001)

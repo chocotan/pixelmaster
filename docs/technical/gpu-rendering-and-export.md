@@ -206,7 +206,7 @@ PM_DESKTOP_TRACE=1 cargo run --release --locked -p pm-desktop
 
 `LensBlurPass`（`rust/pm-gpu-engine/src/passes/lens_blur.rs` 与 `rust/pm-gpu-engine/src/shaders/lens_blur.wgsl`，无头环境自动回退至 `rayon` 并行同数学核 `cpu_lens_blur`）结合人物语义掩码与物理光学采样，根除了单图虚化的前景边缘漏色与散景干瘪问题：
 
-1. **前景人物掩码深度加固与 `3 × 3` 中值拾取对焦**：`reinforce_with_person_mask` 提取 `WholePerson >= 128` 掩码像素的第 **65 百分位**深度（限幅于 `[0.45, 0.98]`）作为前景保底深度 `fg_floor`，对覆盖率 `cov > 0.1` 的人物边缘与发丝执行 $\max(d,\ \text{cov}\cdot d_{\text{floor}} + (1 - \text{cov})\cdot d)$ 平滑抬升，防止单目深度在细碎发丝处跌落至背景层。默认焦平面自动取首张人脸框深度中位数（限幅 `[0.15, 0.98]`），并支持画布点击执行 `3 × 3` 邻域中值测距（`sample_depth_at_uv`）无抖动切换前后景焦点。
+1. **人物深度与对焦**。深度越大，物体越靠近镜头。`reinforce_with_person_mask` 将 `WholePerson >= 128` 像素的深度第 65 百分位限制在 `[0.45, 0.98]`，作为人物深度下限。覆盖率超过 0.1 时，按覆盖率将过低的深度向该下限抬升。默认焦点 0.50 在检测到人脸时取首张脸框内的代表深度，限制在 `[0.15, 0.98]`。人物掩码和自动对焦都在原图中计算，随后按输出到原图的几何映射投影整幅深度图。画布点击调用 `pick_lens_blur_depth`，把当前配方和手动液化下的点击位置映射到原图，取邻近 3 × 3 的深度中值。点击和缩小导出均同步请求深度，避免将预览首帧的临时估计写入配方或导出文件。
 2. **弥散圆（CoC）深度曲线、24 点 Vogel 黄金角螺旋与机械口径蚀猫眼**：画布自适应最大散景半径按 $R_{\max} = \operatorname{clamp}\!\bigl(\max(W_{\text{full}}, H_{\text{full}})\cdot 0.022\cdot \frac{W_{\text{frame}}}{W_{\text{region}}},\ 2.0,\ 48.0\bigr)$ 缩放。设像素深度 $d \in [0, 1]$、焦平面 $d_{\text{focus}}$、景深范围 $w_{\text{range}} \in [0.05, 0.50]$、虚化强度 $a \in [0, 1]$，弥散圆半径与第 $i \in \{0,\dots,23\}$ 个 Vogel 黄金角（$\phi = 2.39996323\ \text{rad}$）采样坐标满足：
 
 $$
@@ -219,7 +219,7 @@ $$
 w_{\text{cat},i} = 1 - \operatorname{smoothstep}\!\bigl(0.65 - 0.45\kappa,\ 1.05 - 0.40\kappa,\ f_i\cdot(0.55 + 0.45\,p_i)\bigr)
 $$
 
-3. **非对称深度门控防前景漏色（Anti-Bleeding）**：每个采样点 $q_i$ 同时校验邻点弥散圆匹配度 $m_{\text{coc}} = \operatorname{clamp}\!\bigl(\frac{r_{\text{CoC}}(d_i)}{\max(0.45\,r_{\text{CoC}}(d_c),\,0.5)},\ 0.15,\ 1.0\bigr)$ 与深度先后门控 $g_{\text{bg}} = \operatorname{smoothstep}(-0.08,\ 0.04,\ d_i - d_c + 0.06)$；若采样点比中心点更远（$d_i > d_c + 0.04$）则向 `1.0` 放宽 `0.85` 权重以保持背景散景饱满融合，反之当背景虚化圆盘撞上锐利近景人物（$d_i < d_c$）时迅速压零权重，彻底消除人物轮廓外围的彩色光晕渗漏。
+3. **避免合焦物体向失焦区漏色**。令中心深度与采样深度分别为 $d_c$、$d_i$。背景失焦时取 $a_i = d_c - d_i$，前景失焦时取 $a_i = d_i - d_c$。朝焦平面的采样点因此具有负的 $a_i$。先将弥散圆匹配度 $m_{\text{coc}} = \operatorname{clamp}\!\bigl(\frac{r_{\text{CoC}}(d_i)}{\max(0.45\,r_{\text{CoC}}(d_c),\,0.5)},\ 0.15,\ 1.0\bigr)$ 乘以 $\operatorname{smoothstep}(-0.08,\ 0.04,\ a_i + 0.06)$。当 $a_i > 0.04$ 时，再把该权重向 1 插值 85%。GPU 和 CPU 使用相同的方向和阈值。
 
 ### 4.2 S4.5 场景线性 3D 法线人像重打光（`PortraitRelightPass`）
 

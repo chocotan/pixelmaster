@@ -553,6 +553,9 @@ pub fn verify_beauty(
 pub fn required(photo: &PhotoEntry, doc: &CustomMaskDocument) -> bool {
     let p = &photo.params;
     beauty::is_active(p)
+        || (p.color_match_strength > 0. && p.color_match_skin_protect > 0.
+            && (p.color_match_stats.is_active() || photo.color_match_ref_path().is_some())
+            && config(PipelineCacheSlotKind::Ui).has_base_analysis_models())
         || doc.requires_semantics()
         || doc.requires_recomputable_ai()
         || p.lt_adjustment_bank[..RECORDS * CONTROLS]

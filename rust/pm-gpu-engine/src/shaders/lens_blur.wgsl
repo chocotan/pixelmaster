@@ -90,10 +90,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let quv = p.region.xy + ((vec2<f32>(q) + 0.5) / vec2<f32>(dims)) * p.region.zw;
         let d_tap = sample_depth(quv);
         let r_tap = coc_radius(d_tap);
-        // Prevent blurred background taps from bleeding heavily into razor-sharp foreground subjects.
-        let bg_allow = smoothstep(-0.08, 0.04, d_tap - d_center + 0.06);
+        // Depth increases toward the camera. Reject taps across the focal
+        // plane, reversing the direction when the foreground is defocused.
+        let away = select(d_center - d_tap, d_tap - d_center, d_center > p.controls.y);
+        let allow = smoothstep(-0.08, 0.04, away + 0.06);
         let tap_coc_match = clamp(r_tap / max(max_r * 0.45, 0.5), 0.15, 1.0);
-        let w = mix(tap_coc_match * bg_allow, 1.0, select(0.0, 0.85, d_tap > d_center + 0.04)) * mix(1.0, cat_weight, select(0.0, 1.0, catseye_clip > 0.05));
+        let w = mix(tap_coc_match * allow, 1.0, select(0.0, 0.85, away > 0.04)) * mix(1.0, cat_weight, select(0.0, 1.0, catseye_clip > 0.05));
         let s_lin = srgb_to_lin(textureLoad(source_tex, q, 0).rgb);
         acc += s_lin * w;
         w_sum += w;

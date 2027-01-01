@@ -4,7 +4,9 @@ use super::*;
 fn historical_process_hwm_is_not_a_second_runtime_allocation() -> Result<()> {
     let gib = 1024 * 1024 * 1024;
     // The two actual failures exceed the unchanged RAW policy before any source charge.
-    assert!(4_152_840_192 > 3 * gib && 4_604_518_400 > 3 * gib);
+    for measurement in [4_152_840_192, 4_604_518_400] {
+        assert!(measurement > 3 * gib);
+    }
     // Five GiB of pre-existing application residency and any earlier HWM are not this load.
     assert_eq!(host_estimate(5 * gib, 5 * gib + 512 * 1024 * 1024, 32 * 1024 * 1024, 128 * 1024 * 1024)?,
                544 * 1024 * 1024);

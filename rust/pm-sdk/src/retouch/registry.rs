@@ -16,6 +16,9 @@ impl DomainMask {
     pub const TEETH: Self = Self(1 << 3);
     pub const HAIR: Self = Self(1 << 4);
     pub const CLOTHES: Self = Self(1 << 5);
+    // Body unification samples the result of face unification but leaves
+    // face pixels unchanged. Keep unrelated face passes independent.
+    const FACE_TONE_REFERENCE: Self = Self(1 << 6);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -479,7 +482,7 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::NasolabialFolds, P::FaceWrinkles, D::FACE_SKIN, 512, 1.00, false, false)
         .with_model_priority(5)
         .with_warp_footprint(FOOTPRINT_NOSE_MOUTH_CHEEK),
-    roi_stage(S::FaceSkinUnify, P::FaceSkinUnify, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::FaceSkinUnify, P::FaceSkinUnify, D::FACE_SKIN.union(D::FACE_TONE_REFERENCE), 512, 1.00, false, false),
     roi_stage(S::BodyNeutralGray, P::BodyNeutralGray, D::BODY_SKIN, 768, 1.00, true, true),
     roi_stage(S::EyeRedness, P::EyeRedness, D::EYE, 256, 1.00, false, false)
         .native_hd_roi()
@@ -564,13 +567,19 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .native_hd_roi()
         .with_gpu_fallback()
         .with_warp_footprint(FOOTPRINT_EYE),
-    roi_stage(S::BodySkinUnify, P::BodySkinUnify, D::BODY_SKIN, 512, 1.00, false, true)
+    // The reference crop follows facial warps, including in the persistent
+    // result cache. Faceless photos still have the native fallback.
+    roi_stage(S::BodySkinUnify, P::BodySkinUnify, D::BODY_SKIN.union(D::FACE_TONE_REFERENCE), 512, 1.00, false, false)
+        .with_requires_face(false)
+        .with_warp_footprint(WarpZoneMask::ALL)
         .with_gpu_fallback(),
     // The 512-only compositor bypasses the native footwear and ownership gate.
     roi_stage(S::FootVeins, P::FootVeins, D::BODY_SKIN, 512, 1.00, true, true)
         .native_hd_roi()
         .disable_gpu512(),
-    roi_stage(S::StretchMarks, P::StretchMarks, D::BODY_SKIN, 512, 1.00, true, true),
+    // A 512-only composite cannot enforce the source-resolution ownership mask.
+    roi_stage(S::StretchMarks, P::StretchMarks, D::BODY_SKIN, 512, 1.00, true, true)
+        .disable_gpu512(),
     roi_stage(S::TeethRepair, P::TeethRepair, D::TEETH, 512, 1.00, false, false)
         .native_hd_roi()
         .with_warp_footprint(FOOTPRINT_MOUTH),
@@ -580,8 +589,11 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .with_warp_footprint(FOOTPRINT_EYE),
     roi_stage(S::MakeupRemoval, P::MakeupRemoval, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_FACE_SKIN.union(WarpZoneMask::EYE)),
-    roi_stage(S::ClavicleEnhance, P::ClavicleEnhance, D::BODY_SKIN, 512, 1.00, false, false)
-        .with_warp_footprint(FOOTPRINT_BODY),
+    // Enforce ownership at the target pixel too. Resampling the model crop
+    // alone can cross hand, hair and collar edges.
+    roi_stage(S::ClavicleEnhance, P::ClavicleEnhance, D::BODY_SKIN, 768, 1.00, false, false)
+        .disable_gpu512()
+        .with_warp_footprint(FOOTPRINT_JAW_BODY),
     roi_stage(S::Plump, P::Plump, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::JawlineEnhance, P::JawlineEnhance, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.00, false, false)
         .disable_gpu512()
@@ -660,7 +672,7 @@ pub(crate) const EXEC_ORDER_IDS: [StageId; COUNT] = [
     S::BeardStubble,
     S::BeardShadow,
     // Texture 32124100, DB 32124200, plump 32124400, deoil 32125000.
-    // Global makeup_protect restore runs after `Qyg`, BEFORE eye/lip/makeup-removal stages below.
+    // The face-group restore is separate from acne and runs after deoil.
     S::FaceTexturedSmooth,
     S::FaceNeutralGrayFlat,
     S::FaceNeutralGrayStereo,
@@ -745,7 +757,7 @@ pub(crate) const fn stage_exec_pos(stage: usize) -> usize {
 /// Last FaceGroup skin-smoothing/deoil member before eye, lip, and makeup-removal stages.
 pub(crate) const MAKEUP_PROTECT_ANCHOR: StageId = StageId::FaceDeoil;
 
-/// Only acne and FaceGroup skin edits trigger the legacy single restore. Eye-only
+/// Only acne and FaceGroup skin edits trigger their respective restore. Eye-only
 /// edits must not activate the synthetic eyelid proxy before real makeup segmentation.
 #[inline]
 pub(crate) fn is_makeup_protected_stage(stage: usize) -> bool {
@@ -773,11 +785,19 @@ pub(crate) const fn is_wrinkle_v2_stage(stage: usize) -> bool {
     stage < COUNT && matches!(STAGE_SPECS[stage].preset, RetouchPreset::FaceWrinkles)
 }
 
-/// Same-domain stage pairs that edit disjoint masks (`wrinkle_v2` zones, or `HairFlyaway`
-/// background halo vs `HairStrand` person/skin halo) and therefore never invalidate each other.
+/// Both eye endpoints predict increments from the same source. The whiten
+/// endpoint computes its own intermediate internally, independent of the
+/// user's redness strength. Only the compositor adds the two increments.
+#[inline]
+pub(super) const fn input_anchor(stage: usize) -> usize {
+    if stage == StageId::EyeWhiten.index() { StageId::EyeRedness.index() } else { stage }
+}
+
+/// Same-domain stages with disjoint masks or independent outputs from a shared input.
 #[inline]
 pub(crate) const fn is_decoupled_same_domain_pair(earlier: usize, later: usize) -> bool {
     (is_wrinkle_v2_stage(earlier) && is_wrinkle_v2_stage(later))
+        || (earlier == StageId::EyeRedness.index() && later == StageId::EyeWhiten.index())
         || (earlier == StageId::HairFlyaway.index() && later == StageId::HairStrand.index())
 }
 
@@ -798,6 +818,16 @@ pub(crate) fn stage_warp_footprint(stage: usize) -> WarpZoneMask {
     StageId::from_index(stage)
         .map(|id| id.spec().warp_footprint)
         .unwrap_or(WarpZoneMask::ALL)
+}
+
+/// A refined edit depends on both its target geometry and every sampled
+/// exclusion mask. Retain a smaller domain for geometry-only preprocessing.
+pub(crate) fn material_warp_footprint(stage: usize) -> WarpZoneMask {
+    match StageId::from_index(stage) {
+        Some(StageId::FaceBlemish | StageId::FaceMole | StageId::FaceSkinUnify
+            | StageId::Plump | StageId::FaceTexturedSmooth | StageId::MakeupRemoval) => WarpZoneMask::ALL,
+        _ => stage_warp_footprint(stage),
+    }
 }
 
 /// Consolidate active `EXEC_ORDER` stages into sequential waves whose members are mutually
@@ -870,6 +900,10 @@ mod registration_tests {
                     assert_eq!(spec.prepare(), PreparePolicy::SkinMask(mask_slot));
                     assert_eq!(spec.post(), PostPolicy::TiledDelta);
                 }
+                ExecKind::RoiPatch { .. } if spec.id == StageId::FaceTexturedSmooth => {
+                    assert_eq!(spec.prepare(), PreparePolicy::Aligned142);
+                    assert_eq!(spec.post(), PostPolicy::TexturedApply127);
+                }
                 ExecKind::RoiPatch { edge, normalize_multi_roi } => {
                     assert_eq!(spec.prepare(), PreparePolicy::RoiMask { edge });
                     assert_eq!(spec.post(), PostPolicy::RoiDelta { normalize_multi_roi });
@@ -883,7 +917,13 @@ mod registration_tests {
         assert_eq!(registered_prepare_stages().iter().map(|s| s.id).collect::<Vec<_>>(),
             [StageId::HairFlyaway, StageId::HairStrand]);
         let hair = StageId::HairStrand.spec();
-        assert!(hair.earlier_dependencies().any(|s| s == StageId::HairFlyaway));
+        // Flyaway and strand predict independent corrections. Smoothing
+        // consumes both and must be invalidated when either one changes.
+        assert!(!hair.earlier_dependencies().any(|s| s == StageId::HairFlyaway));
         assert!(!hair.earlier_dependencies().any(|s| s == StageId::FaceBlemish));
+        let smooth = StageId::HairSmooth.spec();
+        for upstream in [StageId::HairFlyaway, StageId::HairStrand] {
+            assert!(smooth.earlier_dependencies().any(|s| s == upstream));
+        }
     }
 }

@@ -1,5 +1,5 @@
 use super::SemanticWarpGuard;
-use crate::warp::face::{WIDTH_NEGATIVE_X, WIDTH_POSITIVE_X};
+use crate::warp::face::{HEIGHT_Y, WIDTH_NEGATIVE_X, WIDTH_POSITIVE_X};
 use crate::warp::{
     eye_scale_delta, NATIVE_HEADER_ROWS, NATIVE_MAX_OPS, NATIVE_OP_ANISO_SCALE, NATIVE_OP_EYE,
     NATIVE_OP_ROTATE, NATIVE_OP_SCALE,
@@ -11,7 +11,7 @@ use crate::warp::{
 /// Supports isotropic scale, directional push, local rigid rotation (`OP_ROTATE`),
 /// anisotropic axis scale (`OP_ANISO_SCALE`), and two-sided semantic protection.
 #[inline]
-pub(super) fn eval_mode_b_tables(
+pub(in crate::warp) fn eval_mode_b_tables(
     tables: &[[[f32; 4]; 64]],
     gx: f32,
     gy: f32,
@@ -25,6 +25,9 @@ pub(super) fn eval_mode_b_tables(
         return (0.0, 0.0);
     }
     let min_ext = sw.min(sh).max(1.0);
+    // The farthest a kernel centre can be from its nearest sample is
+    // half a cell diagonal. Larger kernels already have a true sample.
+    let half_diagonal_sq = 0.25 * (fscale_x.recip().powi(2) + fscale_y.recip().powi(2));
     let mut px = gx;
     let mut py = gy;
     for table in tables {
@@ -40,7 +43,7 @@ pub(super) fn eval_mode_b_tables(
         } else {
             (1.0, 0.0)
         };
-        let eval_keep = |qx: f32, qy: f32, mask_bits: u32| -> f32 {
+        let eval_keep = |qx: f32, qy: f32, mask_bits: u32, liquid: bool| -> f32 {
             let mut raw = 1.0f32;
             for z in 0..3usize {
                 if (mask_bits & (1u32 << z)) != 0 {
@@ -82,7 +85,15 @@ pub(super) fn eval_mode_b_tables(
                         keep *= g.small_face_at(fx, fy);
                     }
                     if (mask_bits & PROTECT_SEM_GLASSES) != 0 {
-                        keep *= (1.0 - g.glasses_lock_at(fx, fy)).clamp(0.0, 1.0);
+                        // Eye symmetry uses the brow guard for its non-liquid edits.
+                        let lock = if liquid {
+                            super::smoothstep(0.05, 0.25, g.eye_glasses_lock_at(fx, fy))
+                        } else if mask_bits & PROTECT_SEM_BROWS != 0 {
+                            g.eye_glasses_lock_at(fx, fy)
+                        } else {
+                            g.glasses_lock_at(fx, fy)
+                        };
+                        keep *= (1.0 - lock).clamp(0.0, 1.0);
                     }
                     if (mask_bits & PROTECT_SEM_BROWS) != 0 {
                         keep *= (1.0 - 0.78 * g.brow_lock_at(fx, fy)).clamp(0.0, 1.0);
@@ -105,7 +116,9 @@ pub(super) fn eval_mode_b_tables(
             let ocy = r0[2] * sh;
             let mask_bits = r0[3].round().max(0.0) as u32;
             let eye_width = kind == WIDTH_NEGATIVE_X || kind == WIDTH_POSITIVE_X;
-            let min_radius = if kind == NATIVE_OP_EYE || eye_width { 1e-6 } else { 1.0 };
+            let directional_eye = eye_width || kind == HEIGHT_Y;
+            let liquid = kind == NATIVE_OP_EYE || directional_eye;
+            let min_radius = if liquid { 1e-6 } else { 1.0 };
             let orx = (r1[0] * min_ext).max(min_radius);
             let ory = (r1[1] * min_ext).max(min_radius);
             let dxp = px - ocx;
@@ -115,8 +128,9 @@ pub(super) fn eval_mode_b_tables(
             let u = lx / orx;
             let v = ly / ory;
             let r2 = u * u + v * v;
-            // A whole half-eye kernel can fall between field samples at small degrees.
-            let subpixel = eye_width && orx * fscale_x.min(fscale_y) < 2.0;
+            // A small eye kernel can fit between field samples. Sample toward a
+            // lobe peak within the affected texel, without enlarging the kernel.
+            let subpixel = liquid && orx * orx < half_diagonal_sq;
             if subpixel {
                 if (dxp.abs() - orx) * fscale_x >= 0.5 || (dyp.abs() - orx) * fscale_y >= 0.5 {
                     continue;
@@ -136,34 +150,52 @@ pub(super) fn eval_mode_b_tables(
                 let rlx = lx * ca - ly * sa - lx;
                 let rly = lx * sa + ly * ca - ly;
                 (rlx * c_dir - rly * s_dir, rlx * s_dir + rly * c_dir)
-            } else if eye_width {
-                // The circular support is measured in pixels, the directional warp in UV.
-                let (s, c) = r1[3].sin_cos();
+            } else if liquid {
+                // The falloff is circular in source pixels. The local X/Y
+                // projections and their inverse rotations are in normalized UV.
+                let (s, c) = if directional_eye { r1[3].sin_cos() } else { (0.0, 1.0) };
+                let (ax, ay) = if kind == HEIGHT_Y { (-s, c) } else { (c, s) };
                 let (dx, dy, r2) = if subpixel {
-                    // Sample toward the lobe peak within this texel. Fade back to the
-                    // center once the field resolves the lobe, keeping the physical radius.
-                    let half = 0.5 * (2.0 - orx * fscale_x.min(fscale_y)).min(1.0);
-                    let sign = if kind == WIDTH_NEGATIVE_X { -1.0 } else { 1.0 };
-                    let peak = sign * 0.5 * orx / (c / sw).hypot(s / sh);
-                    let dx = (peak * c / sw).clamp(dxp - half / fscale_x, dxp + half / fscale_x);
-                    let dy = (peak * s / sh).clamp(dyp - half / fscale_y, dyp + half / fscale_y);
+                    let half = 0.5 * (1.0 - orx * orx / half_diagonal_sq);
+                    let (vx, vy) = if directional_eye {
+                        let sign = if eye_width {
+                            if kind == WIDTH_NEGATIVE_X { -1.0 } else { 1.0 }
+                        } else {
+                            (ax * (dxp / sw) + ay * (dyp / sh)).signum()
+                        };
+                        (sign * ax / sw, sign * ay / sh)
+                    } else {
+                        (dxp, dyp)
+                    };
+                    let peak = 0.5 * orx / vx.hypot(vy).max(1e-12);
+                    let dx = (peak * vx).clamp(dxp - half / fscale_x, dxp + half / fscale_x);
+                    let dy = (peak * vy).clamp(dyp - half / fscale_y, dyp + half / fscale_y);
                     (dx, dy, (dx * dx + dy * dy) / (orx * orx))
                 } else {
                     (dxp, dyp, r2)
                 };
-                let x = c * (dx / sw) + s * (dy / sh);
-                if r2 >= 1.0 || (kind == WIDTH_NEGATIVE_X && x > 0.0)
-                    || (kind == WIDTH_POSITIVE_X && x < 0.0)
-                {
+                if r2 >= 1.0 {
                     continue;
                 }
-                let shift = x * eye_scale_delta(r2.sqrt(), r1[2]);
-                (shift * c * sw, shift * s * sh)
-            } else if kind == NATIVE_OP_EYE {
                 let r = r2.sqrt();
-                let dlx = lx * eye_scale_delta(r, r1[2]);
-                let dly = ly * eye_scale_delta(r, r1[3]);
-                (dlx * c_dir - dly * s_dir, dlx * s_dir + dly * c_dir)
+                if directional_eye {
+                    let projection = ax * (dx / sw) + ay * (dy / sh);
+                    if (kind == WIDTH_NEGATIVE_X && projection > 0.0)
+                        || (kind == WIDTH_POSITIVE_X && projection < 0.0)
+                    {
+                        continue;
+                    }
+                    let shift = projection * eye_scale_delta(r, r1[2]);
+                    (shift * ax * sw, shift * ay * sh)
+                } else if r1[2] == r1[3] {
+                    let delta = eye_scale_delta(r, r1[2]);
+                    (dx * delta, dy * delta)
+                } else {
+                    // The 106-point fallback uses the eye-line frame.
+                    let dlx = (dx * c_dir + dy * s_dir) * eye_scale_delta(r, r1[2]);
+                    let dly = (-dx * s_dir + dy * c_dir) * eye_scale_delta(r, r1[3]);
+                    (dlx * c_dir - dly * s_dir, dlx * s_dir + dly * c_dir)
+                }
             } else if (kind - NATIVE_OP_ANISO_SCALE).abs() < 0.5 {
                 let sx = r1[2].clamp(-0.32, 0.32);
                 let sy = r1[3].clamp(-0.400000989, 0.400000989);
@@ -182,8 +214,8 @@ pub(super) fn eval_mode_b_tables(
                 let w_push = ratio * ratio;
                 (-w_push * push_dx, -w_push * push_dy)
             };
-            let w_dst = eval_keep(px, py, mask_bits);
-            let w_src = eval_keep(px + rdx * w_dst, py + rdy * w_dst, mask_bits);
+            let w_dst = eval_keep(px, py, mask_bits, liquid);
+            let w_src = eval_keep(px + rdx * w_dst, py + rdy * w_dst, mask_bits, liquid);
             let w_eff = w_dst * w_src;
             px += rdx * w_eff;
             py += rdy * w_eff;

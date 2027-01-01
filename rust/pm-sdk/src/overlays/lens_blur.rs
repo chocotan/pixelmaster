@@ -562,6 +562,10 @@ pub(crate) fn sample_depth_at_uv(session: &crate::Session, uv_x: f64, uv_y: f64)
             256,
         ))
     };
+    sample_depth_median(&dm, uv_x, uv_y)
+}
+
+pub(crate) fn sample_depth_median(dm: &DepthMap, uv_x: f64, uv_y: f64) -> f32 {
     let dw = dm.width.max(1) as i32;
     let dh = dm.height.max(1) as i32;
     let cx = ((uv_x.clamp(0.0, 1.0) as f32) * (dw - 1) as f32).round() as i32;
@@ -591,6 +595,7 @@ pub(crate) fn apply_lens_blur_overlay(
     full_h: u32,
     analysis: Option<&PhotoAnalysis>,
     params: &AdjustParams,
+    mapper: &crate::masks::OutputToSourceMapper,
     session: Option<&crate::Session>,
     allow_async_depth: bool,
 ) {
@@ -618,6 +623,29 @@ pub(crate) fn apply_lens_blur_overlay(
             }
         }
     }
+    // The cached depth, person mask and autofocus box are all in source
+    // coordinates. Reproject only the small, reinforced map after autofocus.
+    // Both gather implementations then sample the same full-canvas depth,
+    // including when rendering a subregion or exporting a cropped image.
+    let dm = if mapper.is_identity() {
+        dm
+    } else {
+        let (width, height) = if params.crop.quarter_turns % 2 == 0 {
+            (dm.width, dm.height)
+        } else {
+            (dm.height, dm.width)
+        };
+        let mut values = vec![0.; (width * height) as usize];
+        values.par_chunks_mut(width as usize).enumerate().for_each(|(y, row)| {
+            let v = (y as f32 + 0.5) / height as f32;
+            for (x, value) in row.iter_mut().enumerate() {
+                let u = (x as f32 + 0.5) / width as f32;
+                let (su, sv) = mapper.map_output_norm(u, v);
+                *value = sample_depth(&dm, su, sv);
+            }
+        });
+        Arc::new(DepthMap { width, height, values })
+    };
     let scale_x = frame_w as f32 / region_w.max(1) as f32;
     let max_radius_px = (full_w.max(full_h) as f32 * 0.022 * scale_x).clamp(2.0, 48.0);
     let region = [
@@ -730,7 +758,7 @@ fn cpu_lens_blur(
             let ry = full_v - 0.5;
             let rlen = rx.hypot(ry);
             let (rdir_x, rdir_y) = if rlen > 1e-4 { (rx / rlen, ry / rlen) } else { (0.0, 0.0) };
-            let cat_clip = catseye * (rlen * 1.4142135).clamp(0.0, 1.0);
+            let cat_clip = catseye * (rlen * std::f32::consts::SQRT_2).clamp(0.0, 1.0);
 
             for &(frac, dx, dy) in &taps {
                 let proj = (dx * rdir_x + dy * rdir_y).abs();
@@ -744,10 +772,13 @@ fn cpu_lens_blur(
                 let qv = region[1] + ((qy as f32 + 0.5) / fh as f32) * region[3];
                 let d_tap = sample_depth(dm, qu, qv);
                 let r_tap = coc(d_tap);
-                let bg_allow = smoothstep(-0.08, 0.04, d_tap - d_center + 0.06);
+                // Match lens_blur.wgsl: larger depth means closer, and the
+                // direction away from focus reverses for a defocused foreground.
+                let away = if d_center > focus { d_tap - d_center } else { d_center - d_tap };
+                let allow = smoothstep(-0.08, 0.04, away + 0.06);
                 let tap_coc_match = (r_tap / (max_r * 0.45).max(0.5)).clamp(0.15, 1.0);
-                let mut w = tap_coc_match * bg_allow;
-                if d_tap > d_center + 0.04 {
+                let mut w = tap_coc_match * allow;
+                if away > 0.04 {
                     w = w * (1.0 - 0.85) + 0.85;
                 }
                 if cat_clip > 0.05 {

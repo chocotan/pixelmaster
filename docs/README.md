@@ -2,6 +2,7 @@
 
 本目录收录 **PixelMaster Studio**（Rust · egui · wgpu · ONNX Runtime）的核心工程技术白皮书，系统性拆解从双引擎场景线性 RAW 暗房、零回读 Direct-GPU 渲染、多人测地归属切分、57 阶段本地 AI 人像精修、无折叠雅可比液化、SAM 2 + LaMa 智能消除、自适应显存/多级缓存治理，到 60+ 生产模型的训练算法与双层闭环验收体系。
 
+- [桌面端自动验收与回归命令](technical/automated-acceptance.md)
 - **项目主页**：[简体中文](../README.md) · [English](../README.en.md) · [官方网站源码](../website/index.html)
 - **模型训练与公开数据边界**：[`ml/README.md`](../ml/README.md) · [`ml/models/`](../ml/models/)
 

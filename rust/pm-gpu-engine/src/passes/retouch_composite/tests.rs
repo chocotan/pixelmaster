@@ -212,13 +212,15 @@ fn cpu_apply_patch(w: usize, h: usize, rgba: &mut [f32], p: &CpuPatch<'_>) {
                             p.desc.sub_params[1].clamp(0.0, 1.0),
                             p.desc.sub_params[2].clamp(0.0, 1.0),
                         );
-                        let base_u = mm[1].max(mm[2]);
-                        let rem = (mm[0] - base_u).max(0.0);
-                        let raw_p = ((mm[1] * a_val).max(mm[2] * f_val) + rem * (a_val * f_val)).clamp(0.0, 1.0);
-                        let db_t = ((raw_p - 0.12) / 0.14).clamp(0.0, 1.0);
+                        let confidence = |m: f32| {
+                            let t = ((m - 0.12) / 0.14).clamp(0.0, 1.0);
+                            m * t * t * (3.0 - 2.0 * t)
+                        };
+                        let total = confidence(mm[0].max(mm[1]).max(mm[2]));
+                        let spot = confidence(mm[2]);
                         let mt = ((mask_val - 0.04) / (0.45 - 0.04)).clamp(0.0, 1.0);
                         let mask_gate = mt * mt * (3.0 - 2.0 * mt);
-                        let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t)) * mask_gate;
+                        let eff_p = ((total - spot) * a_val + spot * f_val) * mask_gate;
                         let alpha = (deg * eff_p).clamp(0.0, 1.0) * feather;
                         if alpha > 1e-4 {
                             let hf = p.high_freq.filter(|_| t_val > 0.0).map(sample3).unwrap_or([0.0; 3]);

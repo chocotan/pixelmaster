@@ -47,10 +47,12 @@ pub enum FineSemantic {
     EyeGlasses,
     UpperCloth,
     LowerCloth,
+    /// Hair coverage multiplied by the owner mask before face/hat promotion.
+    BodyHairOwner,
 }
 
 impl FineSemantic {
-    pub const COUNT: usize = Self::LowerCloth as usize + 1;
+    pub const COUNT: usize = Self::BodyHairOwner as usize + 1;
 }
 
 /// Stable ABI order inside each 17-channel slot of the 68-channel semantic bank.

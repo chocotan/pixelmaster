@@ -35,33 +35,48 @@ fn protection(
     full: (u32, u32),
 ) -> Result<Vec<u8>> {
     let (w, h) = ((r - x) as usize, (b - y) as usize);
-    // Project PM's semantic FaceSkin plane, never a raw parser class number.
+    // PM classifies both the frame and the transparent lens as EyeGlasses.
+    // Keep that plane separate until we can exclude the rim from skin support.
     let mut skin = vec![0; 512 * 512];
-    skin.par_chunks_mut(512).enumerate().for_each(|(j, row)| {
-        let cy = (y as f64 + j as f64 * h as f64 / 512. + 0.5) * ctx.canvas.1 as f64
-            / full.1 as f64
-            - 0.5;
-        for (i, p) in row.iter_mut().enumerate() {
-            let cx = (x as f64 + i as f64 * w as f64 / 512. + 0.5) * ctx.canvas.0 as f64
-                / full.0 as f64
+    let mut lens = vec![0; 512 * 512];
+    skin.par_chunks_mut(512)
+        .zip(lens.par_chunks_mut(512))
+        .enumerate()
+        .for_each(|(j, (row, glass))| {
+            let cy = (y as f64 + j as f64 * h as f64 / 512. + 0.5) * ctx.canvas.1 as f64
+                / full.1 as f64
                 - 0.5;
-            let point = ctx.semantic_point(cx, cy);
-            let glass_skin = (point.fine_mask(slot, pm_ai::body_parser::FineSemantic::EyeGlasses)
-                * (1.0
-                    - point
-                        .mask(slot, LocalToneSemantic::Eyes.as_usize())
-                        .max(point.mask(slot, LocalToneSemantic::Brows.as_usize()))))
-            .clamp(0.0, 1.0);
-            let s = point
-                .mask(slot, LocalToneSemantic::FaceSkin.as_usize())
-                .max(glass_skin);
-            *p = (s * 255.).round() as u8;
-        }
-    });
+            for (i, p) in row.iter_mut().enumerate() {
+                let cx = (x as f64 + i as f64 * w as f64 / 512. + 0.5) * ctx.canvas.0 as f64
+                    / full.0 as f64
+                    - 0.5;
+                let point = ctx.semantic_point(cx, cy);
+                let glass_skin = (point
+                    .fine_mask(slot, pm_ai::body_parser::FineSemantic::EyeGlasses)
+                    * (1.0
+                        - point
+                            .mask(slot, LocalToneSemantic::Eyes.as_usize())
+                            .max(point.mask(slot, LocalToneSemantic::Brows.as_usize()))))
+                .clamp(0.0, 1.0);
+                *p =
+                    (point.mask(slot, LocalToneSemantic::FaceSkin.as_usize()) * 255.).round() as u8;
+                glass[i] = (glass_skin * 255.).round() as u8;
+            }
+        });
     ensure!(
         skin.iter().any(|&s| s > 0),
         "HYQ missing FaceSkin support for slot {slot}"
     );
+    if lens.iter().any(|&v| v != 0) {
+        // The lens extends past thin rims. Reserve four pixels where it meets
+        // skin, without enlarging the iris and brow cutouts inside the lens.
+        let non_skin: Vec<_> = skin.iter().map(|s| 255 - s).collect();
+        let interior = erode_rect_5x5(&non_skin, 512, 512);
+        let interior = erode_rect_5x5(&interior, 512, 512);
+        for ((s, glass), inner) in skin.iter_mut().zip(lens).zip(interior) {
+            *s = (*s).max(glass.min(inner));
+        }
+    }
     let mut mask = erode_rect_5x5(&skin, 512, 512);
     for p in &mut mask {
         *p = 255 - *p;

@@ -33,6 +33,7 @@ struct LensSearchCache {
 
 struct ResolvedDisplay {
     badge: &'static str,
+    source: OpticalProfileSource,
     matched: bool,
     active: bool,
     profile_name: String,
@@ -69,6 +70,7 @@ fn from_summary(summary: &OpticalProfileSummary, active: bool) -> ResolvedDispla
     };
     ResolvedDisplay {
         badge: source_badge(summary.source),
+        source: summary.source,
         matched,
         active: active && matched,
         profile_name,
@@ -112,11 +114,25 @@ fn override_display(
                 .camera
                 .map(|c| format!("{} {}", c.maker.trim(), c.model.trim()).trim().to_owned())
                 .unwrap_or_default();
+            if found.focal_mm(probe.focal_mm).is_none() {
+                return ResolvedDisplay {
+                    badge: "缺少拍摄焦距，无法矫正",
+                    source: OpticalProfileSource::None,
+                    matched: true,
+                    active: false,
+                    profile_name: override_name.to_owned(),
+                    camera_label: cam,
+                    has_distortion: false,
+                    has_tca: false,
+                    has_vignette: false,
+                    override_active: true,
+                };
+            }
             (
                 true,
                 !found.lens.calib_distortion.is_empty(),
                 !found.lens.calib_tca.is_empty(),
-                !found.lens.calib_vignetting.is_empty(),
+                probe.aperture > 0.0 && !found.lens.calib_vignetting.is_empty(),
                 cam,
             )
         } else {
@@ -129,10 +145,12 @@ fn override_display(
             .map(|o| o.auto_summary.camera_label.trim().to_owned())
             .unwrap_or_default()
     };
+    let source = if matched { OpticalProfileSource::Lensfun } else { OpticalProfileSource::None };
     ResolvedDisplay {
-        badge: if matched { "Lensfun" } else { "未匹配" },
+        badge: source_badge(source),
+        source,
         matched,
-        active: active && matched,
+        active: active && (has_distortion || has_tca || has_vignette),
         profile_name: override_name.to_owned(),
         camera_label,
         has_distortion,
@@ -145,6 +163,7 @@ fn override_display(
 fn unmatched(info: &LoadedPhotoInfo, optical: &LoadedOpticalInfo) -> ResolvedDisplay {
     ResolvedDisplay {
         badge: "未匹配",
+        source: OpticalProfileSource::None,
         matched: false,
         active: false,
         profile_name: info.lens.trim().to_owned(),
@@ -202,6 +221,7 @@ fn resolve_display(
                 };
                 ResolvedDisplay {
                     badge: source_badge(optical.embedded_source),
+                    source: optical.embedded_source,
                     matched: true,
                     active: true,
                     profile_name: lens_label,
@@ -227,6 +247,7 @@ fn resolve_display(
         }
         4 => ResolvedDisplay {
             badge: "自定义 LCP",
+            source: OpticalProfileSource::None,
             matched: false,
             active: false,
             profile_name: info.lens.trim().to_owned(),
@@ -629,7 +650,7 @@ pub(super) fn section_controls(
             .size(10.5)
             .color(palette.subtle),
         );
-    } else if !info.is_raw && current_mode == 1 {
+    } else if !info.is_raw && current_mode == 1 && photo.lens_profile_override().is_none() {
         ui.label(
             RichText::new(crate::i18n::tr(
                 "JPEG/PNG 默认不自动矫正，可切换为 Lensfun 手动启用",
@@ -648,10 +669,12 @@ pub(super) fn section_controls(
             info,
             optical,
         ))
-    } else {
+    } else if matches!(current_mode, 0 | 1 | 3) {
         override_name
             .as_deref()
             .map(|ov| override_display(ov, info, None, current_mode > 0))
+    } else {
+        None
     };
 
     if let Some(display) = resolved.as_ref() {
@@ -660,11 +683,29 @@ pub(super) fn section_controls(
 
     let profile_active = resolved.as_ref().is_some_and(|d| d.active);
     if photo.params.lens_profile_mode > 0.5 {
-        if profile_active {
-            changed |= percent_slider(ui, "畸变矫正", &mut photo.params.lens_distortion_amount);
-            changed |= percent_slider(ui, "色差矫正", &mut photo.params.lens_tca_amount);
-            changed |= percent_slider(ui, "暗角矫正", &mut photo.params.lens_vignette_amount);
-            changed |= toggle(ui, "自动裁切黑边", &mut photo.params.lens_auto_crop);
+        if resolved.as_ref().is_some_and(|d| d.source == OpticalProfileSource::Lensfun) {
+            if info.optical.is_none() {
+                ui.weak(crate::i18n::tr("未记录相机信息，使用镜头标定画幅。"));
+            }
+            if info.optical.as_ref().is_none_or(|o| o.aperture <= 0.) {
+                ui.weak(crate::i18n::tr("缺少拍摄光圈，暗角矫正不可用。"));
+            }
+        }
+        if let Some(display) = resolved.as_ref().filter(|d| d.active) {
+            if display.has_distortion {
+                changed |= percent_slider(ui, "畸变矫正", &mut photo.params.lens_distortion_amount);
+            }
+            // Auto RAW can also estimate lateral CA from the actual pixels,
+            // which are not available to the metadata-only status card.
+            if display.has_tca || (current_mode == 1 && info.is_raw) {
+                changed |= percent_slider(ui, "色差矫正", &mut photo.params.lens_tca_amount);
+            }
+            if display.has_vignette {
+                changed |= percent_slider(ui, "暗角矫正", &mut photo.params.lens_vignette_amount);
+            }
+            if display.has_distortion {
+                changed |= toggle(ui, "自动裁切黑边", &mut photo.params.lens_auto_crop);
+            }
         }
 
         let default_open = override_name.is_some()

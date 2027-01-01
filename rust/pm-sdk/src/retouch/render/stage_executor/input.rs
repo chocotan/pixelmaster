@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct RunningInput {
     rgb: Option<Vec<f32>>,
     applied_until: usize,
+    restore: makeup_protect::GroupRestore,
 }
 
 pub(super) struct StageInput<'a> {
@@ -27,11 +28,10 @@ impl RunningInput {
             .retouch
             .cache_mut(request.view)
             .context("retouch cache missing during input preparation")?;
-        let is_native_face = stage.spec.id == StageId::FaceTexturedSmooth
-            || (stage.spec.id == StageId::EyeDarkCircles && request.native_hyq());
+        // Native face stages also consume preceding edits. Their ROI fetch
+        // adds the ordered change to the HD base.
         let is_tiled = matches!(stage.spec.prepare(), PreparePolicy::SkinMask(_));
-        let need_running = !is_native_face
-            && (is_tiled || has_active_earlier_dep(stage.index(), request.strengths))
+        let need_running = (is_tiled || has_active_earlier_dep(stage.index(), request.strengths))
             && ensure_base_rgb_f32(cache);
         let rgb = if need_running {
             if self.rgb.is_none() {
@@ -42,13 +42,14 @@ impl RunningInput {
                 let stop_pos = if request.native_wrinkle323(stage.spec.id) {
                     crate::retouch::registry::stage_exec_pos(StageId::CrowFeet.index()).min(stage.exec_pos)
                 } else {
-                    stage.exec_pos
+                    stage_exec_pos(registry::input_anchor(stage.index()))
                 };
                 if self.applied_until < stop_pos {
                     for &prev in &EXEC_ORDER[self.applied_until..stop_pos] {
                         if request.strengths[prev] != 0.0
                             && frame.filter.is_none_or(|filter| filter[prev])
                         {
+                            self.restore.begin(prev, request.strengths, cache.features.as_ref(), buf);
                             gpu_compose::apply_stage_to_cpu_input(
                                 cache,
                                 buf,
@@ -60,6 +61,11 @@ impl RunningInput {
                                 &session.cancel,
                             )?;
                         }
+                        // A later model must see the same restored pixels as final composition.
+                        self.restore.finish(
+                            prev, cache.features.as_ref(), buf, &cache.base.rgba,
+                            cache.base.width as usize, [0, 0],
+                        );
                     }
                     self.applied_until = stop_pos;
                 }

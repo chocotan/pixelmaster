@@ -7,7 +7,7 @@
 mod local_mesh;
 
 use super::{
-    body_local_kernels::PreparedAnalyticBody,
+    body_local_kernels::{BodyProtectMasks, PreparedAnalyticBody},
     body_shaping_controls::{build_local_controls, FeatureKey},
     body_shaping_height_items::{
         prepare_height, HeightPrepareErrorKind, OrientedHeightStatus, PreparedOrientedHeight,
@@ -100,6 +100,8 @@ pub struct PreparedBodyProgram<'a> {
     stage1: RawBodyScene<'a>,
     stage2: RawBodyScene<'a>,
     locals: Vec<LocalMesh>,
+    boundary: Option<std::sync::Arc<BodyProtectMasks>>,
+    torso: bool,
     analytic: Option<PreparedAnalyticBody>,
     neck_warp: Option<PreparedNeckLocalWarp>,
     legs: Option<PreparedLegWarp>,
@@ -296,6 +298,8 @@ impl<'a> PreparedBodyProgram<'a> {
                 stage2_lattice,
             )?,
             locals: Vec::new(),
+            boundary: None,
+            torso: false,
             analytic: None,
             neck_warp: None,
             legs: None,
@@ -484,6 +488,11 @@ impl<'a> PreparedBodyProgram<'a> {
                 BodySupportStatus::NotApplicable
             };
             entry.reason = outcome.reason;
+        }
+        if program.analytic.is_some() || !program.locals.is_empty() || program.neck_warp.is_some() {
+            program.boundary = Some(BodyProtectMasks::cached(a, p.body_bg_protect > 0.5));
+            program.torso = ["waistLen","upperBodyLen"].iter()
+                .any(|name| program.report.feature(name).is_some_and(|s|s.applied));
         }
         if p.long_legs != 0.0 || p.body_height != 0.0 {
             let mut poses = a.context.poses.clone();
@@ -707,6 +716,7 @@ impl<'a> PreparedBodyProgram<'a> {
         if let Some(legs) = &self.legs {
             p = legs.inverse_top_left(p).unwrap_or(p);
         }
+        let local_input=[p[0]-0.5,p[1]-0.5];
         if let Some(neck) = &self.neck_warp {
             let inv = neck.inverse_pixel_center([p[0] - 0.5, p[1] - 0.5]);
             p = [inv[0] + 0.5, inv[1] + 0.5];
@@ -719,6 +729,9 @@ impl<'a> PreparedBodyProgram<'a> {
             p = mesh.map(p, true);
         }
         p = [p[0] - 0.5, p[1] - 0.5];
+        if let Some(boundary)=&self.boundary {
+            p=boundary.constrain_local(local_input,p,self.torso);
+        }
         for scene in [&self.stage2, &self.stage1] {
             let (dx, dy) = scene.sample_raw_sum(p[0], p[1])?;
             p = [p[0] + dx, p[1] + dy];
@@ -729,6 +742,8 @@ impl<'a> PreparedBodyProgram<'a> {
         );
         Ok(p)
     }
+    pub(super) fn has_local_boundary(&self) -> bool {self.boundary.is_some()}
+
     pub fn is_identity(&self) -> bool {
         !self.report.features.iter().any(|s| s.applied)
     }

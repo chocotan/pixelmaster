@@ -7,7 +7,7 @@ struct Params {
     lens_leg: vec4<f32>,
     effects: vec4<f32>,
     resources: vec4<f32>,
-    reserved: vec4<f32>,
+    reserved: vec4<f32>, // x: torso background protection, zw: inverse full extent
     halo_fields: vec4<f32>,
     mip_window: vec4<f32>,
     render_window: vec4<f32>,
@@ -16,7 +16,7 @@ struct Params {
 @group(0) @binding(1) var output: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var warp: texture_2d<f32>;
-// R = max(person channels 0,17,34,51)/255; G = background channel 11/255.
+// R = person union, G = background hint, B = enclosed object.
 @group(0) @binding(4) var person_mask: texture_2d<f32>;
 @group(0) @binding(5) var source_fields: texture_storage_2d<rgba32float, write>;
 struct OpticalLut {
@@ -162,34 +162,102 @@ fn sample_optical_vig(r_norm: f32) -> f32 {
     let a = optical_lut.vignette_gain[i0];
     return a + (optical_lut.vignette_gain[i1] - a) * t;
 }
-// xyz: full-source pixel indices + pre-stretch lens edge coverage.
-fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
+// Both addresses are after optical projection. Never interpolate the address
+// across a foreground edge: that drags background lines through the subject.
+struct GeometrySample {
+    mapped: vec4<f32>,
+    stationary: vec4<f32>,
+    background: f32,
+}
+fn moving_coverage(p: vec2<f32>) -> f32 {
+    let cell = (p + 0.5) * params.resources.xy - 0.5;
+    let lo = vec2<i32>(floor(cell));
+    let f = fract(cell);
+    let last = vec2<i32>(textureDimensions(person_mask)) - 1;
+    var coverage = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let corner = vec2<i32>(i & 1, i >> 1);
+        let w = select(1.0 - f, f, corner > vec2<i32>(0));
+        let mask = textureLoad(person_mask, clamp(lo + corner, vec2<i32>(0), last), 0);
+        coverage += max(mask.r, mask.b) * w.x * w.y;
+    }
+    return coverage;
+}
+// A receding silhouette uncovers pixels absent from the photograph. Restrict
+// their support to the immediately adjacent background instead of importing a
+// distant line or leaving a copy of the original hair in the newly open space.
+fn uncovered_background(base: vec2<f32>, moved: vec2<f32>) -> vec2<f32> {
+    let flow = (moved - base) * params.resources.xy;
+    let sideways = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), abs(flow.y) >= abs(flow.x));
+    // Look along the vacated row (column for a horizontal edit) first. This
+    // continues a background stripe through an object which touched it.
+    let step = sideways / params.resources.xy;
+    let max_span = 0.125 * dot(vec2<f32>(textureDimensions(person_mask)), sideways);
+    let span = min(max_span, max(8.0, 4.0 * length(flow)));
+    var radius = 2.0;
+    var previous = 0.0;
+    for (var i = 0; i < 10; i++) {
+        let dist = min(span, radius);
+        let left = base - step * dist;
+        let right = base + step * dist;
+        let a = all(left >= vec2<f32>(0.0)) && moving_coverage(left) < 0.04;
+        let b = all(right < params.full_canvas.xy) && moving_coverage(right) < 0.04;
+        if a || b {
+            let dir = select(step, -step, a);
+            var low = previous;
+            var high = dist;
+            for (var j = 0; j < 4; j++) {
+                let mid = (low + high) * 0.5;
+                if moving_coverage(base + dir * mid) > 0.04 { low = mid; } else { high = mid; }
+            }
+            let candidate = base + dir * (high + min(7.0, 1.5 + 0.25 * high));
+            if all(candidate >= vec2<f32>(0.0)) && all(candidate < params.full_canvas.xy)
+                && moving_coverage(candidate) < 0.04 {
+                return candidate;
+            }
+            return base + dir * high;
+        }
+        if dist >= span { break; }
+        previous = dist;
+        radius *= 1.8;
+    }
+    var inside = base;
+    var outside = moved;
+    for (var i = 0; i < 7; i++) {
+        let mid = mix(inside, outside, 0.5);
+        if moving_coverage(mid) > 0.15 {
+            inside = mid;
+        } else {
+            outside = mid;
+        }
+    }
+    let distance = length((moved - outside) * params.resources.xy);
+    let t = min(1.0, 4.0 / max(distance, 0.001));
+    return mix(outside, moved, t);
+}
+fn coordinates(pixel: vec2<u32>) -> GeometrySample {
     let full = params.full_canvas.xy;
     let global = vec2<f32>(pixel) + params.tile_scale.xy + 0.5;
-    let uv = native_divide(global,params.full_canvas.zw);
-    var base = native_divide(fma(global,full,vec2<f32>(0.0)),params.full_canvas.zw) - 0.5;
-    if params.crop_x.w > 0.5 {
+    // Undo a discrete turn/flip on the half-integer canvas centers first.
+    // Reflecting rounded UVs instead can change a bilinear tap by one code.
+    let swapped = params.crop_x.x == 0.0 && params.crop_y.y == 0.0;
+    var base: vec2<f32>;
+    if swapped || (params.crop_x.y == 0.0 && params.crop_y.x == 0.0) {
+        let canvas = select(params.full_canvas.zw, params.full_canvas.wz, swapped);
+        let center = select(global, global.yx, swapped);
+        let span = vec2<f32>(params.crop_x.x + params.crop_x.y, params.crop_y.x + params.crop_y.y);
+        let origin = vec2<f32>(params.crop_x.z, params.crop_y.z) + min(span, vec2<f32>(0.0));
+        let oriented = select(center, canvas - center, span < vec2<f32>(0.0));
+        base = native_divide(fma(oriented, abs(span), vec2<f32>(0.0)), canvas) + origin - 0.5;
+    } else {
+        let uv = native_divide(global, params.full_canvas.zw);
         base = vec2<f32>(dot(params.crop_x.xy, uv) + params.crop_x.z,
                          dot(params.crop_y.xy, uv) + params.crop_y.z) - 0.5;
     }
     let kd = clamp(params.lens_leg.x / 100.0, -1.0, 1.0);
-    var kv = clamp(params.lens_leg.y / 100.0, -1.0, 1.0) * 0.35;
-    var kh = clamp(params.lens_leg.z / 100.0, -1.0, 1.0) * 0.35;
-    if params.crop_x.w > 0.5 && (abs(kv) > 1e-4 || abs(kh) > 1e-4) {
-        let ax = params.crop_x.x / max(full.x, 1.0);
-        let bx = params.crop_x.y / max(full.x, 1.0);
-        let dy = params.crop_y.x / max(full.y, 1.0);
-        let ey = params.crop_y.y / max(full.y, 1.0);
-        let kv_in = kv;
-        let kh_in = kh;
-        if abs(ax) >= abs(dy) {
-            kv = kv_in * select(1.0, -1.0, ey < 0.0);
-            kh = kh_in * select(1.0, -1.0, ax < 0.0);
-        } else {
-            kv = kh_in * select(1.0, -1.0, dy < 0.0);
-            kh = kv_in * select(1.0, -1.0, bx < 0.0);
-        }
-    }
+    // Already oriented by the crop adapter, independently of the straighten angle.
+    let kv = clamp(params.lens_leg.y / 100.0, -1.0, 1.0) * 0.35;
+    let kh = clamp(params.lens_leg.z / 100.0, -1.0, 1.0) * 0.35;
     var bounds = 1.0;
     if abs(kd) > 1e-4 || abs(kv) > 1e-4 || abs(kh) > 1e-4 {
         let n = (base + 0.5) * params.reserved.zw * 2.0 - 1.0;
@@ -264,6 +332,19 @@ fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
     if params.crop_y.w > 0.5 { disp *= full; }
     let displaced = base + disp;
     let disp_len = length(disp);
+    var stationary = vec4<f32>(base, bounds, 0.0);
+    var background = 0.0;
+    if params.reserved.x > 0.5 && disp_len > 1e-4 && all(textureDimensions(person_mask) > vec2<u32>(1u)) {
+        let source = moving_coverage(displaced);
+        let original = moving_coverage(base);
+        background = 1.0 - smoothstep(0.45, 0.98, source);
+        if original > 0.035 && source < 0.15 {
+            let exterior = uncovered_background(base, displaced);
+            stationary = vec4<f32>(mix(base, exterior, smoothstep(0.035, 0.12, original)), bounds, 0.0);
+        } else if original > 0.035 {
+            background *= 1.0 - smoothstep(0.035, 0.12, original);
+        }
+    }
     if disp_len > 1e-4 && (abs(kd) > 1e-4 || opt_has_geom) {
         let final_uv = (displaced + 0.5) / full;
         let feather = 1.5 / full;
@@ -272,7 +353,7 @@ fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
                * smooth_unit((final_uv.y + feather.y) / feather.y)
                * smooth_unit((1.0 + feather.y - final_uv.y) / feather.y);
     }
-    return vec4<f32>(displaced, bounds, disp_len);
+    return GeometrySample(vec4<f32>(displaced, bounds, disp_len), stationary, background);
 }
 
 fn person_mask_at(p: vec2<i32>, mask_size: vec2<i32>) -> vec2<f32> {
@@ -335,14 +416,14 @@ fn bokeh_normconv_ch(eff: vec2<f32>, disp: f32, c: i32, bokeh: f32, mask_size: v
     return select(disp, sum_v / max(sum_w, 1e-4), sum_w > 1e-4);
 }
 
-fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
+fn sample_projected(coord: vec4<f32>) -> vec4<f32> {
     let sample_p = native_divide(fma(coord.xy+0.5,params.mip_window.xy,vec2<f32>(0.0)),params.full_canvas.xy) - 0.5;
     let opt_has_dist = (optical_lut.flags & 1u) != 0u;
     let opt_has_tca = (optical_lut.flags & 2u) != 0u;
     let opt_has_vig = (optical_lut.flags & 4u) != 0u;
     let opt_has_geom = opt_has_dist || abs(optical_lut.auto_crop_scale - 1.0) > 1e-6;
     var base: vec4<f32>;
-    if params.crop_y.w > 0.5 {
+    if params.crop_y.w > 0.5 && coord.w >= 0.25 {
         base = catmull9(sample_p);
     } else if opt_has_dist || coord.w >= 0.25 {
         base = catmull(sample_p);
@@ -351,7 +432,12 @@ fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
         // Only apply Catmull-Rom where the dense warp actually displaces pixels; untouched regions
         // remain identical to the identity bilinear path with a smooth transition across the boundary.
         if coord.w > 1e-4 {
-            base = mix(base, catmull(sample_p), smoothstep(1e-4, 0.25, coord.w));
+            let weight = smoothstep(1e-4, 0.25, coord.w);
+            if params.crop_y.w > 0.5 {
+                base = mix(base, catmull9(sample_p), weight);
+            } else {
+                base = mix(base, catmull(sample_p), weight);
+            }
         }
     }
     base = finite4(base);
@@ -438,11 +524,19 @@ fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
     return result;
 }
 
+fn sample_geometry(point: GeometrySample) -> vec4<f32> {
+    let coord = select(point.mapped, point.stationary, point.background >= 1.0);
+    let color = sample_projected(coord);
+    if point.background <= 0.0 || point.background >= 1.0 { return color; }
+    return mix(color, sample_projected(point.stationary), point.background);
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let size = textureDimensions(output);
     if any(invocation.xy >= size) { return; }
-    let coord = coordinates(invocation.xy);
+    let point = coordinates(invocation.xy);
+    let coord = select(point.mapped, point.stationary, point.background > 0.5);
     let halo = u32(params.halo_fields.x);
     if params.halo_fields.y > 0.5 {
         let full_fields = params.halo_fields.z > 0.5;
@@ -452,5 +546,5 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
                 vec4<f32>((coord.xy + 0.5) * params.reserved.zw, 0.0, coord.z));
         }
     }
-    textureStore(output, vec2<i32>(invocation.xy), sample_geometry(coord));
+    textureStore(output, vec2<i32>(invocation.xy), sample_geometry(point));
 }

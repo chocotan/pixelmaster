@@ -150,12 +150,17 @@ pub(super) const fn strategy_for(stage_id: StageId) -> RoiBlendStrategy {
         | StageId::HairFlyaway
         | StageId::HairStrand
         | StageId::HairGloss
+        | StageId::HairGray
+        | StageId::HairColPos
+        | StageId::HairColNeg
         | StageId::TeethRepair
         | StageId::JawlineEnhance
         | StageId::FaceDeoil
         | StageId::FaceMole
         | StageId::LipWrinkles
         | StageId::NeckWrinkles
+        | StageId::ArmpitFold
+        | StageId::ClavicleEnhance
         | StageId::BodyBlemish => RoiBlendStrategy::MaskSupportOnly,
         StageId::BodyNeutralGray => RoiBlendStrategy::BodyNeutralGraySat,
         _ => RoiBlendStrategy::StandardLinear,

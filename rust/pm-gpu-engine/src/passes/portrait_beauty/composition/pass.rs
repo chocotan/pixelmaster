@@ -113,11 +113,14 @@ impl CompositionPass {
                 }
                 Operation::Unification {current,output,dominant}=> {
                     let state=UnificationByteState {water_rgb:get(*current),masks:get(masks),fine:get(fine),coarse:get(coarse),regional:get(regional),wide:get(wide),dominant:get(*dominant),key:inputs.statistics_key,geometry_revision:inputs.beauty.geometry_revision};
-                    self.unification.encode_byte(device,encoder,&state,get(*output),&super::unification_params(&plan.params),&inputs.unification())?;
+                    let planes=plan.unification_guard_planes();
+                    let guard=inputs.hlf_mask.filter(|_| planes > 0).map(|g| (g, planes));
+                    self.unification.encode_byte_with_guard(device,encoder,&state,get(*output),&super::unification_params(&plan.params),&inputs.unification(),guard)?;
                 }
                 Operation::Moisture {current,output}=> {
                     let params=MoistureParams {face_amount:plan.params.moisturize[0].max(0.),body_amount:plan.params.moisturize[1].max(0.),reserved:[0.;2]};
-                    self.moisture.encode_byte_for_canvas(device,encoder,get(*current),get(*output),&params,&MoistureInputs {beauty:inputs.beauty,source_precision:inputs.source_precision},&MoistureResources {buffers:a.buffers.iter().collect(),tables:&self.moisture_table,table_revision:1},plan.canvas)?;
+                    let guard = inputs.hlf_mask.filter(|_| plan.uses_moisture_guard());
+                    self.moisture.encode_byte_with_guard(device,encoder,get(*current),get(*output),&params,&MoistureInputs {beauty:inputs.beauty,source_precision:inputs.source_precision},&MoistureResources {buffers:a.buffers.iter().collect(),tables:&self.moisture_table,table_revision:1},plan.canvas,guard,&plan.moisture)?;
                 }
             }
         }

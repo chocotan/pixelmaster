@@ -181,12 +181,21 @@ fn sample(pixels: &[[f64; 4]], size: [u32; 2], p: [f64; 2], cubic: bool) -> [f64
 }
 
 fn reference_pixel(p: &GeometryParams, pixels: &[[f64; 4]], size: [u32; 2], xy: [u32; 2], flow: bool, mask: bool) -> [f64; 4] {
-    let (mut full, coverage) = reference_coord(p, xy[0], xy[1]);
+    let (mut full, mut coverage) = reference_coord(p, xy[0], xy[1]);
     if flow {
         let gx = ((full[0] + 0.5) * 2. / p.full_size[0] as f64 - 0.5).clamp(0., 1.);
         let gy = ((full[1] + 0.5) * 3. / p.full_size[1] as f64 - 0.5).clamp(0., 2.);
         full[0] += 0.75 + 0.75 * gx;
         full[1] += -0.5 + 0.75 * gy;
+        if p.distortion.abs() > 0.01 {
+            // This fixture always displaces by at least 0.75 px. With distortion,
+            // feather the final sample against the sensor edges, not its origin.
+            coverage = 1.;
+            for (coord, extent) in full.into_iter().zip(p.full_size) {
+                let distance = (coord + 0.5).min(extent as f64 - coord - 0.5);
+                coverage *= smooth(1. + distance / 1.5);
+            }
+        }
     }
     let s = [
         (full[0] + 0.5) * size[0] as f64 / p.full_size[0] as f64 - 0.5,
@@ -254,14 +263,14 @@ fn reference_pixel(p: &GeometryParams, pixels: &[[f64; 4]], size: [u32; 2], xy: 
             let mut sum_w = w0;
             let r1 = bokeh * 0.5;
             for i in 0..8 {
-                let ang = i as f64 * 0.7853981634;
+                let ang = i as f64 * std::f64::consts::FRAC_PI_4;
                 let q = [eff[0] + ang.cos() * r1, eff[1] + ang.sin() * r1];
                 let w = bg_at_mip(q);
                 sum_v += sample(pixels, size, q, false)[c] * w;
                 sum_w += w;
             }
             for i in 0..12 {
-                let ang = i as f64 * 0.5235987756 + 0.2617993878;
+                let ang = i as f64 * std::f64::consts::FRAC_PI_6 + 0.2617993878;
                 let q = [eff[0] + ang.cos() * bokeh, eff[1] + ang.sin() * bokeh];
                 let w = bg_at_mip(q);
                 sum_v += sample(pixels, size, q, false)[c] * w;

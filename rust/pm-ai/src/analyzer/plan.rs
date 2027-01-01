@@ -245,7 +245,17 @@ impl NativePhotoAnalyzer {
             )),
             node!(people(proxy, primary_subjects, raw_poses) => {
                 let up = [digest_people(&primary_subjects.faces, raw_poses), digest_person_boxes(&primary_subjects.bodies), [u8::from(primary_subjects.group); 32]];
-                let (faces, poses) = self.cached_node("people", "linked-prominence-v10-bipartite-pose-dedup", &[AnalysisModelKind::Scrfd], &up, proxy_dims, &catalog,
+                // Only a synthesized crop can trigger a landmark cross-check here.
+                // Keep the other photographs' people nodes independent of the LM models.
+                let verify_heads = raw_poses.len() > 1 && primary_subjects.bodies.iter().any(|b| {
+                    b.source == crate::person_detector::DetectionSource::FaceSynthesis
+                });
+                let models: &[AnalysisModelKind] = if verify_heads {
+                    &[AnalysisModelKind::Scrfd, AnalysisModelKind::Landmark142, AnalysisModelKind::LandmarkExt52]
+                } else {
+                    &[AnalysisModelKind::Scrfd]
+                };
+                let (faces, poses) = self.cached_node("people", "linked-prominence-v11-synthetic-head-check", models, &up, proxy_dims, &catalog,
                     |p| match p { NodePayload::People(f, p) => Some((f, p)), _ => None },
                     |(f, p)| NodePayload::People(f, p), || {
                         let (mut faces, mut poses) = (primary_subjects.faces.clone(), raw_poses.clone());
@@ -261,6 +271,11 @@ impl NativePhotoAnalyzer {
                                 }
                             }
                         }
+                        if verify_heads {
+                            pose::verify_synthetic_heads(&mut faces, &mut poses, &primary_subjects.bodies, |face| {
+                                self.infer_cranial_landmarks(proxy, std::slice::from_ref(face))
+                            })?;
+                        }
                         pose::deduplicate_overlapping_poses(&mut faces, &mut poses);
                         subjects::order_faces_with_image(proxy, &mut faces, &mut poses, primary_subjects);
                         pose::filter_bystander_poses(&mut faces, &mut poses, proxy.width(), proxy.height());
@@ -273,7 +288,7 @@ impl NativePhotoAnalyzer {
                 let up = [digest_people(&people.faces, &people.poses), digest_person_boxes(&primary_subjects.bodies), digest_person_boxes(&primary_subjects.garments)];
                 let (pixels, hat_mask, fine_masks, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v2+multiperson-geodesic-v4-512px-ratio-gate+aux-eyelash-skin-excl-v1",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v3-arm-guard+multiperson-geodesic-v4-512px-ratio-gate+aux-eyelash-skin-excl-v1+fine-body-hair-owner-v1",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,

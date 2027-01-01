@@ -33,10 +33,11 @@ All source readers verify immutable open-file/path identity, length and revision
 `StreamEpoch` pins complete parameters, prepared/checkpoint epochs, statistics,
 all material descriptors, upstream pins and optional complete moisture epoch.
 
-The production byte Moisture entry sets controls.z=1: use
-`MaskProjection::OriginalCanvas`, exactly as source_bridge does. Real SourceFields
-are still mandatory, uploaded, verified and retained through its native sampler;
-standalone `SourceFields` projection is rejected for this composition executor.
+Production byte Moisture uses `MaskProjection::SourceFields`. For quarter-turns
+and mirrors the reader exposes the working bytes and field tuples on the source
+axes, then restores the result to display order. The UV values inside each tuple
+remain in the original mask coordinates. A single extra RGBA32F tile covers the
+largest temporary gather and is charged to the host reservation.
 
 Runtime:
 

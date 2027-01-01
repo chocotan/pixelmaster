@@ -184,14 +184,28 @@ impl SkinToneParams {
             [[2., 0., -5.], [-9., 6., -13.], [-8., -8., 0.]],
             [[0., 12., 0.], [-10., 19., -11.], [-5., 0., 0.]],
         ];
-        if self.preset != SkinPreset::None {
+        let strength = self.preset_strength();
+        if strength > 0.001 {
             for (slot, sector) in packed
                 .preset_hsl
                 .iter_mut()
                 .zip(PRESETS[self.preset as usize - 1])
             {
-                for c in 0..3 {
-                    slot[c] = sector[c] * self.preset_strength();
+                // The full-strength palette keeps signed lightness. Below the
+                // double threshold the worker truncates the scaled integers.
+                let scaled = if f64::from(strength) < 0.9999 {
+                    let [h, s, l] = sector.map(|v| (v * strength) as i32);
+                    [
+                        h.clamp(-100, 100) as f32,
+                        s.clamp(-100, 100) as f32,
+                        l.clamp(0, 100) as f32,
+                    ]
+                } else {
+                    sector
+                };
+                slot[..3].copy_from_slice(&scaled);
+                if scaled != [0.; 3] {
+                    packed.curve_rows[3] |= 16;
                 }
             }
         }
@@ -278,7 +292,8 @@ pub struct SkinToneUniform {
     pub local_mask: [u32; 4],
     pub translucency_hsl: [f32; 4],
     pub preset_hsl: [[f32; 4]; 8],
-    /// Brightness row, contrast row, output precision (0=F16,1=F32), flags (bit0=cold, bit1=green, bit2=is_grey, bit3=face_bright<0).
+    /// Brightness row, contrast row, output precision (0=F16,1=F32), flags (bit0=cold,
+    /// bit1=green, bit2=is_grey, bit3=face_bright<0, bit4=nonempty preset palette).
     pub curve_rows: [u32; 4],
 }
 unsafe impl bytemuck::Zeroable for SkinToneUniform {}

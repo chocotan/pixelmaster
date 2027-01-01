@@ -1,5 +1,5 @@
 //! Native SXB v2 decoupled 384x576 double-chin stages (`Role::Fold` before `JawlineEnhance`,
-//! `Role::Shadow` after `JawlineEnhance`). Opted in when `sxb_v2_{fold,shadow}_384x576.onnx`
+//! `Role::Shadow` after `JawlineEnhance`). Opted in when `double_chin_{fold,shadow}.onnx`
 //! and the pinned 1536 LM194 template are installed.
 use super::*;
 use crate::masks::hlf::fill_polygon_u8;
@@ -39,19 +39,22 @@ fn load_template(dir: &Path) -> Result<Points194> {
 struct Sim2D {
     a: f64,
     b: f64,
+    // The crop can reverse the canvas while LM194 indices stay anatomical.
+    // Matrix rows are [a, -b * sign, tx] and [b, a * sign, ty].
+    sign: f64,
     tx: f64,
     ty: f64,
 }
 
 impl Sim2D {
-    fn fit(src: &Points194, dst: &Points194) -> Result<Self> {
+    fn fit(src: &Points194, dst: &Points194, sign: f64) -> Result<Self> {
         let mean = |p: &Points194, c: usize| {
             p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.0
         };
         let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
         let (mut xx, mut yy, mut xy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (f64::from(s[0]) - sx, f64::from(s[1]) - sy);
+            let (x, y) = (f64::from(s[0]) - sx, sign * (f64::from(s[1]) - sy));
             let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
             xx += x * x;
             yy += y * y;
@@ -66,34 +69,36 @@ impl Sim2D {
         Ok(Self {
             a,
             b,
-            tx: dx - a * sx + b * sy,
-            ty: dy - b * sx - a * sy,
+            sign,
+            tx: dx - a * sx + b * sign * sy,
+            ty: dy - b * sx - a * sign * sy,
         })
     }
 
     #[inline]
     fn inverse(self) -> Self {
         let det = self.a * self.a + self.b * self.b;
-        let (a, b) = (self.a / det, -self.b / det);
+        let (a, b) = (self.a / det, -self.sign * self.b / det);
         Self {
             a,
             b,
-            tx: -a * self.tx + b * self.ty,
-            ty: -b * self.tx - a * self.ty,
+            sign: self.sign,
+            tx: -a * self.tx + b * self.sign * self.ty,
+            ty: -b * self.tx - a * self.sign * self.ty,
         }
     }
 
     #[inline]
     fn project(self, [x, y]: [f32; 2]) -> [f32; 2] {
         [
-            (self.a * f64::from(x) - self.b * f64::from(y) + self.tx) as f32,
-            (self.b * f64::from(x) + self.a * f64::from(y) + self.ty) as f32,
+            (self.a * f64::from(x) - self.b * self.sign * f64::from(y) + self.tx) as f32,
+            (self.b * f64::from(x) + self.a * self.sign * f64::from(y) + self.ty) as f32,
         ]
     }
 
     #[inline]
     fn as_rows(self) -> [[f64; 3]; 2] {
-        [[self.a, -self.b, self.tx], [self.b, self.a, self.ty]]
+        [[self.a, -self.b * self.sign, self.tx], [self.b, self.a * self.sign, self.ty]]
     }
 
     /// Exact match to `chinkd_align.matrices(meta, shape, hw=(384, 576))`.
@@ -106,6 +111,7 @@ impl Sim2D {
         let grid = Self {
             a: self.a * scale,
             b: self.b * scale,
+            sign: self.sign,
             tx: tx1 * scale + gw * 0.5 + (scale - 1.0) * 0.5,
             ty: ty1 * scale + gh * 0.5 + (scale - 1.0) * 0.5,
         };
@@ -121,8 +127,8 @@ impl Sim2D {
             (0.0, CANON_SIDE),
             (CANON_SIDE, CANON_SIDE),
         ] {
-            let px = (inv.a * cx - inv.b * cy + inv.tx).floor() as i64;
-            let py = (inv.b * cx + inv.a * cy + inv.ty).floor() as i64;
+            let px = (inv.a * cx - inv.b * inv.sign * cy + inv.tx).floor() as i64;
+            let py = (inv.b * cx + inv.a * inv.sign * cy + inv.ty).floor() as i64;
             x0 = x0.min(px);
             y0 = y0.min(py);
             x1 = x1.max(px + 1);
@@ -139,7 +145,8 @@ impl Sim2D {
     }
 }
 
-/// Exact float bilinear sampling matching OpenCV `warpAffine(..., INTER_LINEAR)` / `sdk01/native.rs`.
+/// OpenCV 5 INTER_LINEAR and the online teacher keep the affine in f64.
+/// Interpolate columns first, preserving subpixel precision at the border.
 #[inline]
 fn sample_cv(
     src: &impl Fn(usize) -> f32,
@@ -150,12 +157,14 @@ fn sample_cv(
     y: usize,
     border: f32,
 ) -> f32 {
-    let u = (m[0][0] as f32).mul_add(x as f32, (m[0][1] as f32).mul_add(y as f32, m[0][2] as f32));
-    let v = (m[1][0] as f32).mul_add(x as f32, (m[1][1] as f32).mul_add(y as f32, m[1][2] as f32));
-    let i = u.floor() as isize;
-    let j = v.floor() as isize;
-    let a = u - i as f32;
-    let b = v - j as f32;
+    let coord = |row: [f64; 3]| row[0] * x as f64 + (row[1] * y as f64 + row[2]);
+    let (u, v) = (coord(m[0]), coord(m[1]));
+    let (i, j) = ((u as f32).floor() as isize, (v as f32).floor() as isize);
+    let (a, b) = if i < 0 || j < 0 || i + 1 >= w as isize || j + 1 >= h as isize {
+        ((u - i as f64) as f32, (v - j as f64) as f32)
+    } else {
+        (u as f32 - i as f32, v as f32 - j as f32)
+    };
     let get = |px: isize, py: isize| -> f32 {
         if px < 0 || py < 0 || px >= w as isize || py >= h as isize {
             border
@@ -163,9 +172,9 @@ fn sample_cv(
             src(py as usize * w + px as usize)
         }
     };
-    let top = (get(i + 1, j) - get(i, j)).mul_add(a, get(i, j));
-    let bot = (get(i + 1, j + 1) - get(i, j + 1)).mul_add(a, get(i, j + 1));
-    (bot - top).mul_add(b, top)
+    let left = (get(i, j + 1) - get(i, j)).mul_add(b, get(i, j));
+    let right = (get(i + 1, j + 1) - get(i + 1, j)).mul_add(b, get(i + 1, j));
+    (right - left).mul_add(a, left)
 }
 
 /// O(W*H) separable square box-max dilation matching `cv2.dilate(mask, ones((2r+1, 2r+1))) != 0`.
@@ -208,71 +217,46 @@ fn dilate_binary_box(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
     out
 }
 
-/// Exact 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, 2012).
-fn dt1d_sq(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
-    let n = f.len();
-    let mut k = 0usize;
-    v[0] = 0;
-    z[0] = f32::NEG_INFINITY;
-    z[1] = f32::INFINITY;
-    for q in 1..n {
-        let fq = f[q];
-        let qf = q as f32;
-        let mut s = ((fq + qf * qf) - (f[v[k]] + (v[k] as f32) * (v[k] as f32)))
-            / (2.0 * (qf - v[k] as f32));
-        while s <= z[k] {
-            if k == 0 {
-                break;
+/// Match chinkd_align.forward's DIST_L2, maskSize=5 distance plane. The model
+/// was trained with this chamfer metric, including the (1, 2) neighbours.
+fn distance_to_core(core: &[u8], w: usize, h: usize) -> Vec<f32> {
+    let stride = w + 4;
+    let mut d = vec![f32::INFINITY; (h + 4) * stride];
+    for (y, row) in core.chunks_exact(w).enumerate() {
+        for (x, &v) in row.iter().enumerate() {
+            if v != 0 {
+                d[(y + 2) * stride + x + 2] = 0.0;
             }
-            k -= 1;
-            s = ((fq + qf * qf) - (f[v[k]] + (v[k] as f32) * (v[k] as f32)))
-                / (2.0 * (qf - v[k] as f32));
         }
-        k += 1;
-        v[k] = q;
-        z[k] = s;
-        z[k + 1] = f32::INFINITY;
     }
-    let mut k = 0usize;
-    for q in 0..n {
-        let qf = q as f32;
-        while z[k + 1] < qf {
-            k += 1;
-        }
-        let d = qf - v[k] as f32;
-        out[q] = d * d + f[v[k]];
-    }
-}
-
-/// Exact 2D Euclidean distance transform from nonzero `core` pixels on `w x h`.
-fn euclidean_distance_to_core(core: &[u8], w: usize, h: usize) -> Vec<f32> {
-    const INF: f32 = 1e12;
-    let mut g_t = vec![0.0_f32; w * h];
-    g_t.par_chunks_exact_mut(h)
-        .enumerate()
-        .for_each(|(x, col_out)| {
-            let mut col_f = vec![0.0_f32; h];
-            let mut v_col = vec![0usize; h];
-            let mut z_col = vec![0.0_f32; h + 1];
-            for y in 0..h {
-                col_f[y] = if core[y * w + x] != 0 { 0.0 } else { INF };
+    // Reverse the padded raster between scans to reuse the same causal stencil.
+    for _ in 0..2 {
+        for y in 2..h + 2 {
+            for x in 2..w + 2 {
+                let i = y * stride + x;
+                if d[i] == 0.0 {
+                    continue;
+                }
+                let prev = i - stride;
+                let above = prev - stride;
+                let axis = d[i - 1].min(d[prev]) + 1.0;
+                let diag = d[prev - 1].min(d[prev + 1]) + 1.4;
+                let knight = d[prev - 2]
+                    .min(d[prev + 2])
+                    .min(d[above - 1])
+                    .min(d[above + 1])
+                    + 2.1969;
+                d[i] = d[i].min(axis).min(diag).min(knight);
             }
-            dt1d_sq(&col_f, col_out, &mut v_col, &mut z_col);
-        });
-    let mut dist = vec![0.0_f32; w * h];
-    dist.par_chunks_exact_mut(w).enumerate().for_each(|(y, drow)| {
-        let mut grow = vec![0.0_f32; w];
-        for x in 0..w {
-            grow[x] = g_t[x * h + y];
         }
-        let mut v_row = vec![0usize; w];
-        let mut z_row = vec![0.0_f32; w + 1];
-        dt1d_sq(&grow, drow, &mut v_row, &mut z_row);
-        for d in drow.iter_mut() {
-            *d = d.max(0.0).sqrt();
-        }
-    });
-    dist
+        d.reverse();
+    }
+    for y in 0..h {
+        let start = (y + 2) * stride + 2;
+        d.copy_within(start..start + w, y * w);
+    }
+    d.truncate(w * h);
+    d
 }
 
 /// Build native-ROI `chin` (canonical unedited chin zone) and `deny` (dilated protection mask)
@@ -497,6 +481,7 @@ impl SxbV2 {
 
     pub(in crate::retouch) fn detect<F>(
         role: Role,
+        jawline: f32,
         dir: &Path,
         ctx: &Context,
         full: (u32, u32),
@@ -512,8 +497,13 @@ impl SxbV2 {
             "SXB v2 requires nonempty native and semantic canvases"
         );
         let tpl = load_template(dir)?;
-        let sx = full.0 as f32 / ctx.analysis.source_width.max(1) as f32;
-        let sy = full.1 as f32 / ctx.analysis.source_height.max(1) as f32;
+        let (turns, horizontal, vertical) = ctx.crop_orientation;
+        let sign = if horizontal ^ vertical { -1.0 } else { 1.0 };
+        // The face box and the yaw estimate are in source coordinates. Its
+        // axes swap on an odd quarter turn, including for the dilation radius.
+        let (w, h) = if turns % 2 == 0 { full } else { (full.1, full.0) };
+        let sx = w as f32 / ctx.analysis.source_width.max(1) as f32;
+        let sy = h as f32 / ctx.analysis.source_height.max(1) as f32;
         let mut faces = Vec::new();
 
         for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
@@ -521,7 +511,7 @@ impl SxbV2 {
             if !ctx.face_selected(fi as i32) {
                 continue;
             }
-            let role_scale = ctx.face_stage_scale(fi as i32, StageId::DoubleChin);
+            let mut role_scale = ctx.face_stage_scale(fi as i32, StageId::DoubleChin);
             if role_scale <= 1e-4 {
                 continue;
             }
@@ -567,7 +557,23 @@ impl SxbV2 {
             if !(0.33..=3.0).contains(&q) {
                 continue;
             }
-            let Ok(fit_full) = Sim2D::fit(&pts, &tpl) else {
+            // The frontal pass attenuates the combined B+C residual when
+            // jawline enhancement is strong. Measure yaw before canvas edits.
+            if role == Role::Shadow
+                && jawline * ctx.face_stage_scale(fi as i32, StageId::JawlineEnhance) > 30.0
+            {
+                let (left, right) = (lm194[18][0], lm194[36][0]);
+                let span = right - left;
+                let yaw = if span != 0.0 {
+                    (lm194[57][0] - 0.5 * (left + right)) / span
+                } else {
+                    0.0
+                };
+                if yaw.abs() <= 0.22 {
+                    role_scale *= 0.6;
+                }
+            }
+            let Ok(fit_full) = Sim2D::fit(&pts, &tpl, sign) else {
                 continue;
             };
             let Some(rect) = fit_full.roi(full)? else {
@@ -576,7 +582,7 @@ impl SxbV2 {
             let (rw, rh) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
             let local_pts: Points194 =
                 std::array::from_fn(|i| [pts[i][0] - rect[0] as f32, pts[i][1] - rect[1] as f32]);
-            let Ok(fit_local) = Sim2D::fit(&local_pts, &tpl) else {
+            let Ok(fit_local) = Sim2D::fit(&local_pts, &tpl, sign) else {
                 continue;
             };
             let aligned_pts: Points194 = std::array::from_fn(|i| fit_local.project(local_pts[i]));
@@ -612,16 +618,19 @@ impl SxbV2 {
             for y in 0..SXB_V2_H {
                 for x in 0..SXB_V2_W {
                     let i = y * SXB_V2_W + x;
-                    let d_val = sample_cv(
-                        &|k| f32::from(deny[k]),
-                        rw,
-                        rh,
-                        &from_grid,
-                        x,
-                        y,
-                        1.0,
-                    );
-                    valid_grid[i] = if d_val == 0.0 { 1.0 } else { 0.0 };
+                    // warpAffine(deny_f32, border=1) == 0 requires every
+                    // contributing pixel to be allowed. Keep f64 coordinates
+                    // here so a tiny nonzero contribution never rounds away.
+                    let [u, v] = from_grid.map(|r| {
+                        r[0] * x as f64 + (r[1] * y as f64 + r[2])
+                    });
+                    if u >= 0.0 && u <= (rw - 1) as f64 && v >= 0.0 && v <= (rh - 1) as f64 {
+                        let (x0, x1) = (u as usize, u.ceil() as usize);
+                        let (y0, y1) = (v as usize * rw, v.ceil() as usize * rw);
+                        let blocked = deny[y0 + x0] | deny[y0 + x1]
+                            | deny[y1 + x0] | deny[y1 + x1];
+                        valid_grid[i] = f32::from(blocked == 0);
+                    }
                     let c_val = sample_cv(
                         &|k| f32::from(chin[k]),
                         rw,
@@ -631,7 +640,7 @@ impl SxbV2 {
                         y,
                         0.0,
                     );
-                    core_grid[i] = u8::from(c_val >= 0.5);
+                    core_grid[i] = u8::from(c_val > 0.5);
                 }
             }
             if !valid_grid.iter().any(|&v| v > 0.0) || !core_grid.iter().any(|&v| v != 0) {
@@ -641,7 +650,7 @@ impl SxbV2 {
             let src = fetch(rect)?;
             ensure!(src.len() == rw * rh * 3, "SXB v2 ROI RGB size mismatch");
 
-            let dist = euclidean_distance_to_core(&core_grid, SXB_V2_W, SXB_V2_H);
+            let dist = distance_to_core(&core_grid, SXB_V2_W, SXB_V2_H);
             let mut input_5ch = vec![0.0_f32; 5 * SXB_V2_PIXELS];
             for c in 0..3 {
                 let plane = &mut input_5ch[c * SXB_V2_PIXELS..(c + 1) * SXB_V2_PIXELS];
@@ -687,6 +696,14 @@ impl SxbV2 {
                     let deny_row = &deny[y * rw..(y + 1) * rw];
                     for x in 0..rw {
                         if deny_row[x] != 0 {
+                            continue;
+                        }
+                        // The model grid includes interpolation padding. It is
+                        // context only, outside the lower-face write rectangle.
+                        let [u, v] = fit_local.project([x as f32, y as f32]);
+                        if !(ear_l as f32..ear_r as f32).contains(&u)
+                            || !(768.0..CANON_SIDE as f32).contains(&v)
+                        {
                             continue;
                         }
                         for c in 0..3 {

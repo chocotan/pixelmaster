@@ -6,7 +6,7 @@ use super::upload::{
     SequenceOutputMode,
 };
 use crate::passes::retouch_composite::{
-    GpuRetouchKeepTexture, GpuRetouchOp, RetouchColorSpace, RetouchCompositeOp, RetouchDeltaAtlas,
+    GpuRetouchKeepTexture, GpuRetouchOp, RetouchBlendMode, RetouchColorSpace, RetouchCompositeOp, RetouchDeltaAtlas,
     RetouchKeepTextureInputs, RetouchKeepTextureStage, RetouchPatchDesc, TransferL3Inputs,
 };
 use crate::texture_pool::{PoolTexture, TextureKey, TexturePool};
@@ -115,7 +115,11 @@ impl SequenceEncoder<'_> {
         color_space: RetouchColorSpace, active_kt: Option<&GpuRetouchKeepTexture<'_>>,
     ) -> Result<L2Slot> {
         self.scratch.pong = Some(acquire_tex(self.pool, self.device, base_w, base_h, work_fmt)?);
-        if active_kt.is_some_and(|k| !k.is_soften()) {
+        // A protected sequence without a texture adjustment can use the
+        // same pooled scratch slot for its intermediate entry image.
+        let makeup_only = active_kt.is_none() && composite_ops[op_offset..].iter()
+            .any(|op| op.desc.mode == RetouchBlendMode::MakeupSnapshot);
+        if makeup_only || active_kt.is_some_and(|k| !k.is_soften()) {
             self.scratch.kt_snap =
                 Some(acquire_tex(self.pool, self.device, base_w, base_h, work_fmt)?);
         }

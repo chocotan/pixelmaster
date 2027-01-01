@@ -219,6 +219,14 @@ impl MakeupPass {
     }
 }
 impl MakeupNode<'_> {
+    pub(crate) fn set_sclera_radius(&mut self, radius: u32) {
+        // The face mask's presence word is 1 for ordinary full-image and
+        // tile-factory inputs. A graph ROI can supply the exact radius (2..12).
+        if radius > 0 && !self.identity {
+            self.packed.face_mask[3] = radius;
+        }
+    }
+
     pub(crate) fn buffer_bytes(&self) -> u64 {
         let include_masks = self.packed.eyes[0] > 0.;
         let include_silkworm = self.packed.face[1] > 0.001;

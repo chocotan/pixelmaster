@@ -35,15 +35,14 @@ impl Context {
             ),
             Some(S::EyeDarkCircles | S::EyeBag) => self.undereye_rois(),
             Some(
-                S::FaceSkinUnify
-                | S::EyeAegyosalRemove
+                S::EyeAegyosalRemove
                 | S::BeardShadow
                 | S::BeardStubble
                 | S::FaceFeatureLighting
                 | S::FaceContourLighting
                 | S::FaceDeoil,
             ) => &self.heads,
-            Some(S::Plump) => Self::derive_from_slice(
+            Some(S::FaceSkinUnify | S::Plump) => Self::derive_from_slice(
                 &self.plump_heads,
                 &self.heads,
                 Sem::FaceSkin as usize,
@@ -97,7 +96,14 @@ impl Context {
             Some(S::FaceNeutralGrayFlat | S::FaceNeutralGrayStereo) => &self.heads,
             Some(S::BodyNeutralGray) => self.body_macro_rois(),
             Some(S::BodySkinUnify) => self.body_unify_rois(),
-            Some(S::BodyBlemish | S::BodyBlemishDeep | S::StretchMarks) => self.body_blemish_rois(),
+            Some(S::BodyBlemish) => Self::derive_from_slice(
+                &self.body_blemish_skin,
+                self.body_blemish_rois(),
+                Sem::BodySkin as usize,
+                MaskMode::BodyBlemish,
+            ),
+            Some(S::BodyBlemishDeep) => self.body_blemish_rois(),
+            Some(S::StretchMarks) => &self.stretch_marks().rois,
             Some(S::FootVeins) => self.foot_rois(),
             Some(S::TattooRemove) => Self::derive_from_slice(
                 &self.tattoo_bodies,
@@ -111,12 +117,9 @@ impl Context {
             Some(S::EyelidEnhance) => self.eyelid_gen_rois(),
             Some(S::HairFlyaway) => &self.hair_halo_rois().1,
             Some(S::HairGloss) => self.hair_gloss_rois(),
-            Some(
-                S::HairSmooth
-                | S::HairGray
-                | S::HairColPos
-                | S::HairColNeg,
-            ) => &self.hairs,
+            Some(S::HairGray) => self.hair_gray_rois(),
+            Some(S::HairColPos | S::HairColNeg) => self.hair_color_rois(),
+            Some(S::HairSmooth) => &self.hairs,
             Some(S::HairPart) => self.hair_part_rois(),
             Some(S::HairStrand) => &self.hair_halo_rois().0,
             Some(S::ClothesWrinkle) => self.clothes_rois(),

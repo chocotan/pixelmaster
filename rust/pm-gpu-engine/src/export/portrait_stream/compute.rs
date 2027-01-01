@@ -266,15 +266,24 @@ impl PortraitStreamPlan {
             _ => self.edge,
         };
         let mut spools = Vec::new();
-        for (_, id, format) in &outputs {
+        for (binding, id, format) in &outputs {
             let refs = self.native.references();
+            // HLF atlas colors carry the change marker through each person's
+            // ROI. The mask output, intermediate lows and legacy byte path
+            // still require a zero fourth lane.
+            let hlf_color = op.module == "frequency" && match op.entry {
+                "extract_face_roi" => *binding == 8,
+                "reconstruct_byte" => super::hlf::word(&op.uniform, 52)? != 0,
+                "reconstruct_face_roi" | "composite_face_roi" => true,
+                _ => false,
+            };
             let kind = if *format == wgpu::TextureFormat::Rgba32Float {
                 PlaneKind::LinearRgba32
             } else if *format == wgpu::TextureFormat::Rgba32Uint {
                 PlaneKind::IntegerRgba32
             } else if *format == wgpu::TextureFormat::Rgba16Float {
                 PlaneKind::FloatRgba16
-            } else if op.module == "skin_texture" {
+            } else if op.module == "skin_texture" || hlf_color {
                 PlaneKind::SkinRgba
             } else if *id == refs[0] {
                 PlaneKind::OriginalBytes
@@ -370,11 +379,12 @@ impl PortraitStreamPlan {
                         )
                     }
                     TextureRef::HlfMask => {
+                        let field_binding = if op.module == "unification" { 7 } else { 6 };
                         let fields_bytes = uploads
                             .iter()
-                            .find(|u| u.binding == 6)
+                            .find(|u| u.binding == field_binding)
                             .map(|u| u.bytes.as_slice())
-                            .context("HLF extract_face_roi requires fields before hlf_mask")?;
+                            .context("face atlas sampling requires fields before hlf_mask")?;
                         let hlf_desc = self
                             .epoch
                             .hlf_mask
@@ -383,8 +393,12 @@ impl PortraitStreamPlan {
                             .hlf_mask
                             .as_deref_mut()
                             .context("stream missing face HLF mask reader")?;
-                        // `region.w` (byte 28 of the frequency uniform) selects the mask plane.
-                        let plane = super::hlf::word(&op.uniform, 28)?;
+                        let plane = if op.module == "unification" {
+                            u32::from(self.native.unification_guard_planes() == 2)
+                        } else {
+                            // region.w of the frequency uniform selects the mask plane.
+                            super::hlf::word(&op.uniform, 28)?
+                        };
                         let w = super::hlf::hlf_mask_window(fields_bytes, hlf_desc.extent, plane)?;
                         (
                             input::gather(hlf_reader, w, 4)?,

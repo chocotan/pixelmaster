@@ -4,14 +4,37 @@
 //! Repeat RECIPE OUTPUT pairs to render successive edits in the same session.
 //! Optional env: `PM_RENDER_PREVIEW_EDGE=1200` renders a preview via `session.render_preview`
 //! instead of full-resolution `session.export`.
+//! Use `--region X,Y,W,H` for an unscaled viewport in oriented output pixels.
 //! `PM_SXB_CANDIDATE` selects an isolated SXB research manifest with local-retouch.
 use anyhow::{Context, Result};
 use pm_sdk::{ExportOptions, PreviewOptions, Recipe, SdkConfig, Session};
 use std::path::PathBuf;
 fn main() -> Result<()> {
     let mut args = Vec::new();
+    let mut region: Option<[u32; 4]> = None;
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
+        if arg == "--region" {
+            anyhow::ensure!(
+                region.is_none() && std::env::var_os("PM_RENDER_PREVIEW_EDGE").is_none(),
+                "select one native region or one preview size"
+            );
+            let value = argv.next().context("missing --region X,Y,W,H")?;
+            let values = value
+                .split(',')
+                .map(str::parse)
+                .collect::<Result<Vec<u32>, _>>()?;
+            let rect: [u32; 4] = values
+                .try_into()
+                .ok()
+                .context("expected --region X,Y,W,H")?;
+            anyhow::ensure!(
+                rect[2] > 0 && rect[3] > 0,
+                "region dimensions must be positive"
+            );
+            region = Some(rect);
+            continue;
+        }
         if arg != "--model-override" {
             args.push(arg);
             continue;
@@ -19,20 +42,29 @@ fn main() -> Result<()> {
         #[cfg(feature = "local-retouch")]
         {
             let value = argv.next().context("missing --model-override value")?;
-            let (key, path) = value.split_once('=').filter(|(_, path)| !path.is_empty())
+            let (key, path) = value
+                .split_once('=')
+                .filter(|(_, path)| !path.is_empty())
                 .context("expected --model-override KEY=PATH")?;
             let path = std::path::Path::new(path);
             match key {
                 "jawline_side" => pm_ai::jawline::select_side_candidate(path)?,
-                "teeth_blemish" | "teeth_edge" => pm_ai::retouch_endpoint::teeth::select_candidate(key, path)?,
-                "glasses_glare" | "glasses_gate" => pm_ai::retouch_endpoint::glasses::select_candidate(key, path)?,
+                "teeth_blemish" | "teeth_edge" => {
+                    pm_ai::retouch_endpoint::teeth::select_candidate(key, path)?
+                }
+                "glasses_glare" | "glasses_gate" => {
+                    pm_ai::retouch_endpoint::glasses::select_candidate(key, path)?
+                }
                 _ => anyhow::bail!("unsupported --model-override key: {key}"),
             }
         }
         #[cfg(not(feature = "local-retouch"))]
         anyhow::bail!("--model-override requires --features local-retouch");
     }
-    anyhow::ensure!(args.len() >= 4 && args.len() % 2 == 0, "Usage: render SDK_CONFIG INPUT RECIPE OUTPUT.jpg [RECIPE OUTPUT ...]");
+    anyhow::ensure!(
+        args.len() >= 4 && args.len() % 2 == 0,
+        "Usage: render [--region X,Y,W,H] SDK_CONFIG INPUT RECIPE OUTPUT.jpg [RECIPE OUTPUT ...]"
+    );
     let cfg = SdkConfig::from_file(&args[0])?;
     let warm_ui = std::env::var("PM_RENDER_WARM_UI_SESSION").as_deref() == Ok("1");
     let open_for_export = std::env::var("PM_RENDER_OPEN_FOR_EXPORT").as_deref() == Ok("1");
@@ -92,7 +124,12 @@ fn main() -> Result<()> {
         anyhow::bail!("SXB candidate {:?} requires --features local-retouch", path);
     }
     for pair in args[2..].chunks_exact(2) {
-        render(&mut session, Recipe::from_file(&pair[0])?, PathBuf::from(&pair[1]))?;
+        render(
+            &mut session,
+            Recipe::from_file(&pair[0])?,
+            PathBuf::from(&pair[1]),
+            region,
+        )?;
     }
     if let Some(mut ui) = ui_session.take() {
         let after = ui.gpu_budget_snapshot();
@@ -106,8 +143,30 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn render(session: &mut Session, recipe: Recipe, path: PathBuf) -> Result<()> {
-    if let Ok(raw_edge) = std::env::var("PM_RENDER_PREVIEW_EDGE") {
+fn render(
+    session: &mut Session,
+    recipe: Recipe,
+    path: PathBuf,
+    region: Option<[u32; 4]>,
+) -> Result<()> {
+    if let Some([x, y, w, h]) = region {
+        let f = session.render_region(&recipe, x, y, w, h, false)?;
+        anyhow::ensure!(
+            [f.origin_x, f.origin_y, f.pixel_width, f.pixel_height] == [x, y, w, h],
+            "native region was clipped or rescaled"
+        );
+        image::RgbaImage::from_raw(w, h, f.rgba)
+            .context("region extent mismatch")?
+            .save(&path)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mode":"region", "outPath":path, "x":x, "y":y, "width":w, "height":h,
+                "fullWidth":f.full_width, "fullHeight":f.full_height, "gpuMs":f.gpu_ms,
+                "totalNativeMs":f.timings.total_native_ms,
+            }))?
+        );
+    } else if let Ok(raw_edge) = std::env::var("PM_RENDER_PREVIEW_EDGE") {
         let edge: u32 = raw_edge
             .trim()
             .parse()
@@ -123,7 +182,11 @@ fn render(session: &mut Session, recipe: Recipe, path: PathBuf) -> Result<()> {
         )?;
         let img = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
             .context("preview frame extent mismatch")?;
-        if path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")) {
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        {
             image::DynamicImage::ImageRgba8(img).to_rgb8().save(&path)?;
         } else {
             img.save(&path)?;
@@ -145,12 +208,10 @@ fn render(session: &mut Session, recipe: Recipe, path: PathBuf) -> Result<()> {
             .and_then(|s| s.to_str())
             .context("output extension required")?
             .to_string();
-        let include_metadata = std::env::var("PM_EXPORT_INCLUDE_METADATA")
-            .map_or(true, |v| v.trim() != "0");
-        let strip_gps = std::env::var("PM_EXPORT_STRIP_GPS")
-            .is_ok_and(|v| v.trim() == "1");
-        let overwrite = std::env::var("PM_EXPORT_OVERWRITE")
-            .map_or(true, |v| v.trim() != "0");
+        let include_metadata =
+            std::env::var("PM_EXPORT_INCLUDE_METADATA").map_or(true, |v| v.trim() != "0");
+        let strip_gps = std::env::var("PM_EXPORT_STRIP_GPS").is_ok_and(|v| v.trim() == "1");
+        let overwrite = std::env::var("PM_EXPORT_OVERWRITE").map_or(true, |v| v.trim() != "0");
         let result = session.export(
             &recipe,
             ExportOptions {

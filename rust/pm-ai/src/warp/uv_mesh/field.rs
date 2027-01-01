@@ -15,11 +15,13 @@ use crate::warp::{split_strength_pair, FaceFrame, LiquifyParams};
 use crate::Face;
 use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 
+mod lift;
+
 type SlotList = Vec<(AtlasSlot, f32, PartMode)>;
 
 #[derive(Clone, Copy)]
 enum GuardMode {
-    /// Slots 0..=13 use the atlas support directly, without semantic masks.
+    /// Slots 0..=13 share one UV field with teeth, glasses and hand protection.
     FaceShape,
     /// Face slimming: face and cheek-hugging hair deform together; only pure foreground-less
     /// background, real hands and organs are damped (no hair gate).
@@ -37,6 +39,68 @@ struct UvTri {
     max_x: usize,
     min_y: usize,
     max_y: usize,
+}
+
+impl UvTri {
+    #[inline]
+    fn weights(&self, px: f32, py: f32) -> Option<[f32; 3]> {
+        let [p0, p1, p2] = self.p;
+        let w0 = ((p1[0] - px) * (p2[1] - py) - (p2[0] - px) * (p1[1] - py)) * self.inv_det;
+        if w0 < -1e-5 {
+            return None;
+        }
+        let w1 = ((p2[0] - px) * (p0[1] - py) - (p0[0] - px) * (p2[1] - py)) * self.inv_det;
+        let w2 = 1.0 - w0 - w1;
+        (w1 >= -1e-5 && w2 >= -1e-5).then_some([w0, w1, w2])
+    }
+
+    #[inline]
+    fn sample(
+        &self,
+        canvas: &[[f32; 2]; CANVAS_N * CANVAS_N],
+        [a, b, c]: [f32; 3],
+        (sin, cos): (f32, f32),
+        include_zero: bool,
+    ) -> Option<[f32; 2]> {
+        let interp = |p: &[[f32; 2]; 3], i: usize| a * p[0][i] + b * p[1][i] + c * p[2][i];
+        let q = sample_canvas_bilinear(canvas, interp(&self.uv, 0), interp(&self.uv, 1));
+        if !include_zero && q[0].abs() < 1e-7 && q[1].abs() < 1e-7 {
+            return None;
+        }
+        let (x, y) = (q[0] * interp(&self.s, 0), q[1] * interp(&self.s, 1));
+        Some([cos * 1000. * x - sin * 1500. * y, sin * 1000. * x + cos * 1500. * y])
+    }
+}
+
+struct CheekContact {
+    center: [f32; 2],
+    shift: [f32; 2],
+    strength: f32,
+}
+
+// An object in front of the neck can be labelled as neck again below its top
+// edge. Track only confirmed jaw contacts, in the same frame as the shape field.
+// The measurement band spans the central 23% of face width on either side.
+fn chin_contacts(
+    guard: &SemanticWarpGuard,
+    [cx, cy]: [f32; 2],
+    width: f32,
+    (sin, cos): (f32, f32),
+) -> Vec<[f32; 2]> {
+    let mut rim = Vec::new();
+    for column in -9..=9 {
+        let x = column as f32 * 0.025;
+        for row in -2..=9 {
+            let y = row as f32 * 0.025;
+            let u = cx + (cos * x - sin * y) * width;
+            let v = cy + (sin * x + cos * y) * width;
+            if guard.jaw_keep_at(u, v) == 0.0 && guard.pure_bg_at(u, v) > 0.25 {
+                rim.push([x, y]);
+                break;
+            }
+        }
+    }
+    rim
 }
 
 #[inline]
@@ -238,9 +302,19 @@ impl UvMeshField {
         // Per-side 3/4-profile yaw coherence for jaw slimming: keeps unobstructed frontal / studio
         // 3/4 cheeks bilaterally balanced while smoothly easing strongly turned-away far cheeks.
         let side_profile_keep = |r: f32| {
-            let t = ((r - 0.18) / (0.52 - 0.18)).clamp(0.0, 1.0);
+            let t = ((r - 0.06) / (0.23 - 0.06)).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
+        let (left, right) = face_slim_strengths(p);
+        // The far cheek remains visible at moderate yaw. Only reduce the
+        // overall target when the face approaches a profile.
+        let profile = ((yaw_deg.abs() - 29.) / 12.).clamp(0.,1.);
+        let visible = 1. - 0.34 * profile * profile * (3. - 2. * profile);
+        let requested_sweep = (left.abs() + right.abs()) * 0.5 * visible;
+        // A cheek occupying about one percent of the photo has too few
+        // independent samples to estimate lost strength. Retain the native
+        // UV response there, independent of the requested preview size.
+        let cheek_fraction = d_l.min(d_r) / sw.max(sh).max(1.);
         let side_keep_l = side_profile_keep(d_l / d_max);
         let side_keep_r = side_profile_keep(d_r / d_max);
         for (_, strength, part) in &mut slots.face_slim {
@@ -286,17 +360,23 @@ impl UvMeshField {
             has_face_lift,
         };
         for (slots, mode, group_damp) in [
-            (&slots.shape[..], GuardMode::FaceShape, yaw_damp),
+            // Keep the smoothing local to FaceLift, before adding other UV controls.
             (&slots.face_slim[..], GuardMode::FaceSlim, yaw_damp * slim_fg_gain),
+            (&slots.shape[..], GuardMode::FaceShape, yaw_damp),
             (&slots.mouth[..], GuardMode::Mouth, yaw_damp),
         ] {
-            if group_damp <= 1e-4 {
+            if group_damp <= 1e-4 || slots.is_empty() {
                 continue;
             }
             field.raster_group(
                 atlas, &live_field, &v_scales, slots, mode,
-                guard, group_damp, (sin_t, cos_t), (fscale_x, fscale_y),
+                if matches!(mode, GuardMode::FaceSlim) { None } else { guard },
+                group_damp, (sin_t, cos_t), (fscale_x, fscale_y),
             );
+            if let (GuardMode::FaceSlim, Some(g)) = (mode, guard) {
+                let demand = requested_sweep * group_damp;
+                field.fair_lift(&pts194_raw, g, (fscale_x, fscale_y), demand, cheek_fraction);
+            }
         }
         Some(field)
     }
@@ -319,7 +399,14 @@ impl UvMeshField {
         }
         let (canvas, uv_bounds) = atlas.composite_slots(slots, yaw_damp);
         let canvas_ref: &[[f32; 2]; CANVAS_N * CANVAS_N] = canvas.as_slice().try_into().unwrap();
-        let active_tris = collect_active_tris(atlas, live_field, v_scales, uv_bounds, self.fw, self.fh);
+        let mut active_tris = collect_active_tris(atlas, live_field, v_scales, uv_bounds, self.fw, self.fh);
+        // Offsets add on the atlas, not on overlapping projected triangles. Visit
+        // the last triangle first so each covered pixel gets one sample per group,
+        // including zero samples. FaceLift keeps its own contour projection.
+        let single_sample = !matches!(mode, GuardMode::FaceSlim);
+        if single_sample {
+            active_tris.reverse();
+        }
 
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))
@@ -329,6 +416,62 @@ impl UvMeshField {
         let ex = ox + rw - 1;
         let rows_per_chunk = rh.div_ceil(n_threads).max(1);
         let tris_ref = &active_tris;
+        let [cx, cy] = live_field[131];
+        let width = dist2(live_field[115], live_field[147]).max(1.0);
+        let contacts = match (mode, guard) {
+            (GuardMode::FaceShape, Some(g)) => chin_contacts(g, [cx, cy], width, (sin_t, cos_t)),
+            _ => Vec::new(),
+        };
+        // A resting fingertip should translate with the V contour. Sample the
+        // current shape canvas at the contacting jaw vertices, independently
+        // per cheek. Vertical-only edits keep the existing hard hand pins and
+        // taper to zero before reaching them.
+        let mut fingers = Vec::new();
+        if let (GuardMode::FaceShape, Some(g)) = (mode, guard) {
+            let follows = slots.iter().any(|&(slot, ..)| matches!(slot,
+                AtlasSlot::VFaceLeftPos | AtlasSlot::VFaceLeftNeg |
+                AtlasSlot::VFaceRightPos | AtlasSlot::VFaceRightNeg
+            ));
+            for side in [117..130, 133..146] {
+                let (mut x, mut y, mut mass) = (0., 0., 0.);
+                for i in side {
+                    let [u, v] = live_field[i];
+                    let weight = g.lift_contact_at(u - 0.5, v - 0.5);
+                    if weight == 0. {
+                        continue;
+                    }
+                    mass += weight;
+                    x += u * weight;
+                    y += v * weight;
+                }
+                if mass > 0.01 {
+                    let center = [x / mass, y / mass];
+                    let mut shift = [0., 0.];
+                    if follows {
+                        // Find where the contact will land in this backward
+                        // field. Evaluating it at the old location alone
+                        // underestimates travel on a steep jaw contour.
+                        for _ in 0..6 {
+                            let u = center[0] - shift[0] * fscale_x;
+                            let v = center[1] - shift[1] * fscale_y;
+                            let Some(d) = tris_ref.iter().find_map(|tri| {
+                                tri.sample(canvas_ref, tri.weights(u, v)?, (sin_t, cos_t), true)
+                            }) else {
+                                break;
+                            };
+                            for i in 0..2 {
+                                shift[i] += 0.62 * (d[i] - shift[i]);
+                            }
+                        }
+                    }
+                    fingers.push(CheekContact {
+                        center,
+                        shift,
+                        strength: mass.min(1.),
+                    });
+                }
+            }
+        }
 
         self.xy
             .par_chunks_mut(rows_per_chunk * rw * 2)
@@ -336,6 +479,7 @@ impl UvMeshField {
             .for_each(|(chunk_idx, chunk)| {
                 let y_start = oy + chunk_idx * rows_per_chunk;
                 let y_end = y_start + chunk.len() / (rw * 2);
+                let mut covered = single_sample.then(|| vec![false; chunk.len() / 2]);
                 for tri in tris_ref {
                     if tri.max_y < y_start || tri.min_y >= y_end {
                         continue;
@@ -345,37 +489,35 @@ impl UvMeshField {
                     if rx0 > rx1 {
                         continue;
                     }
-                    let ([p0, p1, p2], [uv0, uv1, uv2], [s0, s1, s2]) = (tri.p, tri.uv, tri.s);
-                    let inv_det = tri.inv_det;
-
                     for py_i in ry0..=ry1 {
                         let py = py_i as f32 + 0.5;
                         let row_off = (py_i - y_start) * rw * 2;
                         for px_i in rx0..=rx1 {
                             let px = px_i as f32 + 0.5;
-                            let w0 = ((p1[0] - px) * (p2[1] - py) - (p2[0] - px) * (p1[1] - py)) * inv_det;
-                            if w0 < -1e-5 {
+                            let Some(weights) = tri.weights(px, py) else {
                                 continue;
+                            };
+                            let dst = row_off + (px_i - ox) * 2;
+                            if let Some(seen) = &mut covered {
+                                if std::mem::replace(&mut seen[dst / 2], true) {
+                                    continue;
+                                }
                             }
-                            let w1 = ((p2[0] - px) * (p0[1] - py) - (p0[0] - px) * (p2[1] - py)) * inv_det;
-                            if w1 < -1e-5 {
+                            let Some([mut dx, mut dy]) = tri.sample(
+                                canvas_ref, weights, (sin_t, cos_t), !fingers.is_empty(),
+                            ) else {
                                 continue;
+                            };
+                            for finger in &fingers {
+                                let [x, y] = finger.center;
+                                let r2 = ((x - px) / width).powi(2) + ((y - py) / width).powi(2);
+                                if r2 < 0.25 * 0.25 {
+                                    let t = ((0.25 - r2.sqrt()) / 0.14).clamp(0., 1.);
+                                    let w = finger.strength * t * t * (3. - 2. * t);
+                                    dx += (finger.shift[0] - dx) * w;
+                                    dy += (finger.shift[1] - dy) * w;
+                                }
                             }
-                            let w2 = 1.0 - w0 - w1;
-                            if w2 < -1e-5 {
-                                continue;
-                            }
-                            let ou = w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0];
-                            let ov = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
-                            let raw = sample_canvas_bilinear(canvas_ref, ou, ov);
-                            if raw[0].abs() < 1e-7 && raw[1].abs() < 1e-7 {
-                                continue;
-                            }
-                            let scx = w0 * s0[0] + w1 * s1[0] + w2 * s2[0];
-                            let scy = w0 * s0[1] + w1 * s1[1] + w2 * s2[1];
-                            let (ox_val, oy_val) = (raw[0] * scx, raw[1] * scy);
-                            let mut dx = cos_t * 1000.0 * ox_val - sin_t * 1500.0 * oy_val;
-                            let mut dy = sin_t * 1000.0 * ox_val + cos_t * 1500.0 * oy_val;
                             // USE_EG_PRESERV: apply image-UV frame edge attenuation uniformly
                             // across all UV-atlas modes (FaceShape, FaceSlim, and Mouth).
                             let edge = (px / fw - 0.5).abs().max((py / fh - 0.5).abs());
@@ -388,13 +530,34 @@ impl UvMeshField {
                                     // Preserve cheek-hugging hair & bilateral cheek-contact continuity while
                                     // strictly protecting teeth and eyeglasses.
                                     GuardMode::FaceShape => {
-                                        (1.0 - 0.90 * g.teeth_lock_at(fx, fy))
+                                        let mut keep = 1.0;
+                                        if !contacts.is_empty() {
+                                            let x = ((px - cx) * cos_t + (py - cy) * sin_t) / width;
+                                            let y = ((py - cy) * cos_t - (px - cx) * sin_t) / width;
+                                            // Continue each contact downwards. Feather towards
+                                            // exposed skin, leaving the sampling footprint fixed.
+                                            let mut d2 = f32::INFINITY;
+                                            for &[u, v] in &contacts {
+                                                d2 = d2.min((x - u).powi(2) + (v - y).max(0.).powi(2));
+                                            }
+                                            let t = ((d2.sqrt() - 0.035) / 0.17).clamp(0., 1.);
+                                            keep = t * t * (3. - 2. * t);
+                                        }
+                                        keep * (1.0 - 0.90 * g.teeth_lock_at(fx, fy))
                                             * (1.0 - 0.95 * g.glasses_lock_val_at(fx, fy))
                                     }
-                                    GuardMode::FaceSlim => g.face_slim_at(fx, fy),
+                                    GuardMode::FaceSlim => unreachable!("FaceLift is protected after contour projection"),
                                     GuardMode::Mouth => {
+                                        // Fade the atlas tail between the subnasale and philtrum
+                                        // midpoint. A fully covered incisor retains no offset.
+                                        let axis = sub2(live_field[111], live_field[59]);
+                                        let d = sub2([px, py], live_field[59]);
+                                        let gap2 = axis[0] * axis[0] + axis[1] * axis[1];
+                                        let a = ((axis[0] * d[0] + axis[1] * d[1])
+                                            / gap2.max(1e-6)).clamp(0.0, 1.0);
                                         g.small_face_at(fx, fy)
-                                            * (1.0 - 0.65 * g.teeth_lock_at(fx, fy))
+                                            * (a * a * (3.0 - 2.0 * a))
+                                            * (1.0 - g.teeth_lock_at(fx, fy))
                                             * g.hand_occ_keep_at(fx, fy)
                                     }
                                 };
@@ -405,23 +568,7 @@ impl UvMeshField {
                                     let (mx, my) = (fx + 0.5 * dfx, fy + 0.5 * dfy);
                                     let (ex_s, ey_s) = (fx + dfx, fy + dfy);
                                     match mode {
-                                        GuardMode::FaceSlim => {
-                                            let mut src_k = g
-                                                .face_slim_src_keep_at(mx, my)
-                                                .min(g.face_slim_src_keep_at(ex_s, ey_s));
-                                            let hand_dst = g.hand_mask_at(fx, fy);
-                                            if hand_dst > 0.05 {
-                                                // Prevent hand/thumb pixels touching a slimmed cheek
-                                                // from sampling outward into pure background (no bite).
-                                                let bg_src = g
-                                                    .pure_bg_at(mx, my)
-                                                    .max(g.pure_bg_at(ex_s, ey_s));
-                                                let t = ((bg_src - 0.12) / (0.52 - 0.12)).clamp(0.0, 1.0);
-                                                let bg_s = t * t * (3.0 - 2.0 * t);
-                                                src_k *= (1.0 - hand_dst * bg_s).clamp(0.0, 1.0);
-                                            }
-                                            src_k
-                                        }
+                                        GuardMode::FaceSlim => unreachable!(),
                                         GuardMode::FaceShape => {
                                             let mut src_k = 1.0 - 0.95 * g.glasses_lock_val_at(ex_s, ey_s);
                                             let hand_dst = g.hand_mask_at(fx, fy);
@@ -435,9 +582,12 @@ impl UvMeshField {
                                             }
                                             src_k
                                         }
-                                        GuardMode::Mouth => g
-                                            .hand_occ_keep_at(mx, my)
-                                            .min(g.hand_occ_keep_at(ex_s, ey_s)),
+                                        GuardMode::Mouth => {
+                                            let oral = g.teeth_lock_at(mx, my)
+                                                .max(g.teeth_lock_at(ex_s, ey_s));
+                                            g.hand_occ_keep_at(mx, my)
+                                                .min(g.hand_occ_keep_at(ex_s, ey_s)) * (1.0 - oral)
+                                        }
                                     }
                                 } else {
                                     1.0
@@ -445,7 +595,6 @@ impl UvMeshField {
                                 dx = tx * src_allow;
                                 dy = ty * src_allow;
                             }
-                            let dst = row_off + (px_i - ox) * 2;
                             chunk[dst] += dx;
                             chunk[dst + 1] += dy;
                         }

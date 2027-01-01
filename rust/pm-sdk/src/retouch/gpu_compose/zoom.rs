@@ -58,7 +58,7 @@ impl ZoomProjector {
         let mut bytes = plane.checked_mul(2)?;
         let mut count = 0;
         for detail in hd {
-            let super::hd_roi::HighResRoiSource::Gpu512(batch) = detail.source else {
+            let super::hd_roi::HighResRoiSource::Gpu512(batch, _) = detail.source else {
                 return None;
             };
             let is_qyg = detail.stage_id == StageId::FaceDeoil;

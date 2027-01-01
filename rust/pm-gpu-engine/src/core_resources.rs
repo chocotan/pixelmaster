@@ -213,7 +213,12 @@ impl CoreResources {
             height,
             ctx.device.limits().max_texture_dimension_2d,
         );
-        if (!direct || large) && key.roi.mip == 0 && [roi.width,roi.height] != [roi.canvas_width,roi.canvas_height] {
+        // A native crop may cover an entire large preview. The S1 bounds pass
+        // counts up to 256 taps per pixel including a four-pixel halo per side.
+        let fits_window = u64::from(roi.width.saturating_add(8))
+            * u64::from(roi.height.saturating_add(8)) <= u64::from(u32::MAX) / 256;
+        if fits_window && (!direct || large) && key.roi.mip == 0
+            && [roi.width,roi.height] != [roi.canvas_width,roi.canvas_height] {
             // No resident whole mip of the required precision. S1 will gather mapped taps.
             if let Some(placeholder)=source.mips.iter().chain(self.window_sources.iter()).find(|t|t.key.format==format) {
                 return Ok((placeholder.texture.clone(),key,true));

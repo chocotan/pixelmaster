@@ -59,10 +59,18 @@ pub(super) fn uses_blemish_input(stage: usize, strengths: &[f32]) -> bool {
     let active = |i| strengths.get(i).is_some_and(|&s| s != 0.0);
     active(blemish)
         && registry::stage_exec_pos(stage) > registry::stage_exec_pos(blemish)
-        && stage != StageId::FaceTexturedSmooth.index()
         && StageId::from_index(stage).is_some_and(|id| {
             id.is_tiled() || id.spec().earlier_dependencies().any(|dep| active(dep.index()))
         })
+}
+
+// A body-only consumer sees the face reference indirectly through the
+// body tone pass. With that pass off, the two domains stay independent.
+pub(super) fn uses_body_unify_input(stage: usize, strengths: &[f32]) -> bool {
+    let body = StageId::BodySkinUnify.index();
+    strengths.get(body).is_some_and(|&s| s > 0.0)
+        && registry::stage_exec_pos(stage) > registry::stage_exec_pos(body)
+        && stage_domains(stage).intersects(registry::DomainMask::BODY_SKIN)
 }
 
 pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
@@ -89,7 +97,8 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
         if earlier >= strengths.len() {
             continue;
         }
-        if !stage_domains(earlier).intersects(dom) {
+        let via_body = earlier == StageId::FaceSkinUnify.index() && uses_body_unify_input(stage, strengths);
+        if !stage_domains(earlier).intersects(dom) && !via_body {
             if earlier != StageId::FaceBlemish.index() || !uses_blemish_input(stage, strengths) {
                 continue;
             }

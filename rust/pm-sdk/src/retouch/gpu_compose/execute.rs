@@ -23,7 +23,7 @@ use crate::retouch::features;
 use crate::retouch::params::SparseSubParams;
 #[cfg(feature = "wgpu-backend")]
 use crate::retouch::registry::{
-    is_makeup_protected_stage, ExecKind, MAKEUP_PROTECT_ANCHOR,
+    is_makeup_protected_stage, ExecKind,
 };
 use crate::retouch::registry::{StageId, COUNT, EXEC_ORDER};
 use crate::retouch::stages::apply_single_stage_mem_at;
@@ -271,13 +271,15 @@ fn build_gpu_ops<'a>(
 ) -> Result<BuiltGpuOps<'a>> {
     let extent = [cache.base.width, cache.base.height];
     let mut planned: Vec<PlannedGpuOp<'a>> = Vec::with_capacity(24);
-    let anchor_idx = MAKEUP_PROTECT_ANCHOR.index();
-    let (mut face_skin_modified, mut makeup_restored) = (false, false);
+    let mut makeup_start = None;
 
     for &stage_idx in &EXEC_ORDER {
         let degree = crate::retouch::registry::square_roi_degree(stage_idx, controls.strengths[stage_idx]);
         if degree != 0.0 {
             anyhow::ensure!(degree.is_finite() && (0.0..=100.0).contains(&degree), "invalid retouch degree");
+            if makeup_assets.is_some() && is_makeup_protected_stage(stage_idx) {
+                makeup_start.get_or_insert(planned.len());
+            }
             let st = cache.stages[stage_idx].as_ref().context("missing retouch stage endpoint")?;
             if controls.strict_upstream {
                 let expected = feature_upstream_for_view_mode_sub(
@@ -325,16 +327,22 @@ fn build_gpu_ops<'a>(
                     plan_sparse_stage(stage_id, st.gpu_tag, degree, patches, controls, &mut planned);
                 }
             }
-            if is_makeup_protected_stage(stage_idx) {
-                face_skin_modified = true;
-            }
         }
-        if stage_idx == anchor_idx && face_skin_modified && !makeup_restored {
-            if let (Some((mp_tag, mp_mask)), Some(base_rgb)) = (makeup_assets, cache.base_rgb_f32.as_deref()) {
-                let key = splitmix_atlas_key(*mp_tag, 4, extent[0], extent[1], 0);
-                planned.push(lerp_endpoint_op(key, extent, 1.0, base_rgb, Some(mp_mask.as_slice())));
+        if crate::retouch::makeup_protect::ends_group(stage_idx) {
+            let Some(start) = makeup_start.take().filter(|&i| i < planned.len()) else { continue; };
+            let (mp_tag, mp_mask) = makeup_assets.context("missing makeup protection mask")?;
+            let base_rgb = cache.base_rgb_f32.as_deref().context("missing makeup entry")?;
+            let key = splitmix_atlas_key(*mp_tag, 4, extent[0], extent[1], 0);
+            let mut restore = lerp_endpoint_op(key, extent, 1.0, base_rgb, Some(mp_mask.as_slice()));
+            if start > 0 {
+                // The first group can use the base atlas. Subsequent groups
+                // snapshot the current GPU texture in the same submission.
+                let mut snapshot = restore;
+                snapshot.1.mode = RetouchBlendMode::MakeupSnapshot;
+                planned.insert(start, snapshot);
             }
-            makeup_restored = true;
+            restore.1.mode = RetouchBlendMode::MakeupRestore;
+            planned.push(restore);
         }
     }
     Ok(BuiltGpuOps { planned })
@@ -361,9 +369,16 @@ fn submit_gpu_sequence(
     let keys: Vec<u64> = built.planned.iter().map(|(k, _, _)| *k).collect();
     let hits = engine.has_retouch_atlases(&keys);
     let make_ops = |include_cached: bool| -> Vec<GpuRetouchOp<'_>> {
-        built.planned.iter().zip(hits.iter()).map(|((key, desc, slices), &hit)| GpuRetouchOp {
-            atlas_key: *key, desc: *desc,
-            host_slices: if !include_cached && hit { None } else { Some(*slices) },
+        // The snapshot and the two restores share one immutable mask atlas.
+        let mut supplied_makeup = false;
+        built.planned.iter().zip(hits.iter()).map(|((key, desc, slices), &hit)| {
+            let makeup = matches!(desc.mode, RetouchBlendMode::MakeupSnapshot | RetouchBlendMode::MakeupRestore);
+            let provide = (include_cached || !hit) && !(makeup && supplied_makeup);
+            supplied_makeup |= makeup && provide;
+            GpuRetouchOp {
+                atlas_key: *key, desc: *desc,
+                host_slices: provide.then_some(*slices),
+            }
         }).collect()
     };
     let run_seq = |ops: &[GpuRetouchOp<'_>]| {

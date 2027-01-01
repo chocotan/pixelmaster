@@ -168,7 +168,7 @@ impl Session {
         } else {
             &recipe.local_pro_grading
         };
-        pm_render_contract::span_timing::measure("prepare.curves", "backend.prepare", || {
+        let self_reference = pm_render_contract::span_timing::measure("prepare.curves", "backend.prepare", || {
             apply_curves_if_changed(self, &curves, &local)?;
             apply_local_pro_grading_if_changed(self, pro_grading)?;
             apply_global_lut_path_if_changed(
@@ -198,6 +198,11 @@ impl Session {
         } else {
             recipe.params
         };
+        // Keep the saved recipe intact. Bypass both transfer modes, including
+        // the non-bit-exact sRGB/Lab round trip for an identity LUT.
+        if self_reference {
+            params.color_match_strength = 0.0;
+        }
         if !neutral && self.config.retouch_models_dir.is_some() {
             self.prune_faceless_retouch(&mut params);
         }
@@ -400,14 +405,9 @@ fn sync_relight_sidecar(
         session.sync.base_preview_cache = None;
         session.sync.base_preview_artifact = None;
     }
-    let has_real_depth_after = session.doc.source_sha256.is_some_and(|sha| {
-        crate::overlays::lens_blur::cached_depth_for_sha(&session.doc.depth_map, sha).is_some()
-    });
-    session.sync.last_relight_sig = Some((
-        session.doc.source_sha256,
-        has_real_depth_after,
-        session.doc.analysis_install_id,
-        params.active_face.to_bits(),
-    ));
+    // Async depth can finish while filtering/uploading the analytic fallback.
+    // Recording the cache state after upload would mark that fallback as real
+    // and skip the refresh on the next frame. Keep the input signature.
+    session.sync.last_relight_sig = Some(sig);
     Ok(())
 }

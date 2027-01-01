@@ -940,8 +940,12 @@ fn apply_ai_patch_region(
     let dy0 = (ny0 * full_h as f32).floor() as i64;
     let dx1 = (nx1 * full_w as f32).ceil() as i64;
     let dy1 = (ny1 * full_h as f32).ceil() as i64;
-    let dw = (dx1 - dx0).max(1) as f32;
-    let dh = (dy1 - dy0).max(1) as f32;
+    // Rounded destination bounds are for clipping only. Scaling to those bounds
+    // changes the sampling grid inside an unchanged patch when feather adds padding.
+    let x0 = nx0 * full_w as f32;
+    let y0 = ny0 * full_h as f32;
+    let dw = (nx1 * full_w as f32 - x0).max(f32::EPSILON);
+    let dh = (ny1 * full_h as f32 - y0).max(f32::EPSILON);
 
     let rx0 = origin_x as i64;
     let ry0 = origin_y as i64;
@@ -963,14 +967,14 @@ fn apply_ai_patch_region(
 
     for gy in iy0..iy1 {
         let ly = (gy - ry0) as usize;
-        let fy = (((gy - dy0) as f32 + 0.5) * ph_f / dh - 0.5).clamp(0.0, (ph - 1) as f32);
+        let fy = ((gy as f32 + 0.5 - y0) * ph_f / dh - 0.5).clamp(0.0, (ph - 1) as f32);
         let py0 = fy.floor() as usize;
         let py1 = (py0 + 1).min(ph - 1);
         let ty = fy - py0 as f32;
         let ity = 1.0 - ty;
         for gx in ix0..ix1 {
             let lx = (gx - rx0) as usize;
-            let fx = (((gx - dx0) as f32 + 0.5) * pw_f / dw - 0.5).clamp(0.0, (pw - 1) as f32);
+            let fx = ((gx as f32 + 0.5 - x0) * pw_f / dw - 0.5).clamp(0.0, (pw - 1) as f32);
             let px0 = fx.floor() as usize;
             let px1 = (px0 + 1).min(pw - 1);
             let tx = fx - px0 as f32;

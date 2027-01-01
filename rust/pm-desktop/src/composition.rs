@@ -9,7 +9,6 @@ use pm_engine::{
     project::PhotoEntry,
     AdjustParams,
 };
-use pm_render_contract::geometry::orient_keystone_from_affine;
 use pm_sdk::{PreviewOptions, Recipe, Session};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -127,7 +126,7 @@ impl Composition {
         } else {
             params.crop.rect
         };
-        let rendered_lens = Self::oriented_lens_for(&params, source);
+        let rendered_lens = Self::oriented_lens_for(&params);
         Self {
             source,
             canvas_rewound: false,
@@ -199,32 +198,17 @@ impl Composition {
         (rect, mesh)
     }
 
-    pub(crate) fn oriented_lens_for(params: &AdjustParams, source: SourceSize) -> [f32; 3] {
-        let orientation = CropSettings {
-            quarter_turns: params.crop.quarter_turns,
-            flip_h: params.crop.flip_h,
-            flip_v: params.crop.flip_v,
-            ..Default::default()
-        };
-        let (kv, kh) = match orientation.frame(source) {
-            Ok(frame) if orientation != CropSettings::default() => orient_keystone_from_affine(
-                params.keystone_v,
-                params.keystone_h,
-                frame.halide_affine(),
-                [source.width as f32, source.height as f32],
-            ),
-            _ => (params.keystone_v, params.keystone_h),
-        };
+    pub(crate) fn oriented_lens_for(params: &AdjustParams) -> [f32; 3] {
+        let (kv, kh) = params.crop.source_keystone(params.keystone_v, params.keystone_h);
         [kv, kh, params.distortion]
     }
 
     pub fn lens(&self) -> [f32; 3] {
-        Self::oriented_lens_for(&self.params, self.source)
+        Self::oriented_lens_for(&self.params)
     }
 
     // The canvas applies quarter turns, flips and straightening to the full texture.
-    // Orient `(keystone_v, keystone_h)` into sensor axes here so `crop: Default` preview matches
-    // committed S1's `orient_keystone_from_affine` 1:1 across 90°/180°/270° turns and flips.
+    // The draft has no crop in the SDK. Resolve the same source axes as the committed recipe.
     pub fn preview(&self) -> AdjustParams {
         let [keystone_v, keystone_h, distortion] = self.lens();
         AdjustParams {

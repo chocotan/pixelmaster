@@ -166,6 +166,10 @@ pub(super) struct Cell<'a> {
     revision: u64,
 }
 
+pub(super) fn only_curves(cells: &[Cell<'_>]) -> bool {
+    cells.iter().all(|cell| matches!(cell.index, 1..=3))
+}
+
 pub(super) fn resolve<'a>(
     domain: SkinTextureDomain,
     p: &BeautyParams,
@@ -303,15 +307,19 @@ pub(super) fn append_skin_texture(
     plan: &mut CompositionPlan,
     current: &mut usize,
     cells: &[Cell<'_>],
+    gloss_only: bool,
 ) {
     if cells.is_empty() {
         return;
     }
     plan.uniform_bytes += 32; // one zero-origin window for the resident executor
     for cell in cells {
-        let u = cell.uniform;
+        let mut u = cell.uniform;
+        if gloss_only {
+            u.kernel[3] = 1.;
+        }
         plan.skin_revision = fingerprint(&(
-            b"skin-v1.1.0",
+            b"skin-v1.1.0-prefilter",
             plan.skin_revision,
             cell.revision,
             cell.face.face_id,
@@ -345,6 +353,7 @@ pub(super) fn append_skin_texture(
                 if cell.index == 4 {
                     "project_overlay"
                 } else {
+                    bindings.push((10, Original));
                     "gray_curve"
                 }
             }

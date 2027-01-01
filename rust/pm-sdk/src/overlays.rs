@@ -22,7 +22,7 @@ use pm_ai::analyzer::PhotoAnalysis;
 use pm_engine::AdjustParams;
 use semantic_cache::{cached_semantic_bounds_for_analysis, FrameViewport, SlotSelection};
 
-pub use hair_skin::sample_skin_color_64_roi;
+pub use hair_skin::{legacy_hair_color_key, sample_skin_color_64_roi};
 pub(crate) use semantic_cache::register_analysis_handle;
 
 #[cfg(test)]
@@ -135,26 +135,14 @@ pub(crate) fn apply_frame_overlays_with_optical_mode(
         && params.skin_picker_amount <= 0.1
         && !makeup.is_active()
         && per_face.is_none();
-    if hair_blur_only && params.lens_blur_amount > 0.1 {
-        lens_blur::apply_lens_blur_overlay(
-            rgba,
-            frame_w,
-            frame_h,
-            origin_x,
-            origin_y,
-            region_w,
-            region_h,
-            full_w,
-            full_h,
-            analysis,
-            params,
-            context.map(|(s, _)| s),
-            allow_async_depth,
-        );
-        return Ok(());
-    }
-    let Some(analysis) = analysis else {
+    let Some(analysis) = analysis.filter(|_| !hair_blur_only) else {
         if params.lens_blur_amount > 0.1 {
+            let (sw, sh) = match hair_session {
+                Some(session) => session.doc.source_dimensions()?,
+                None => analysis.map_or((full_w, full_h), |a| (a.source_width, a.source_height)),
+            };
+            let mapper = OutputToSourceMapper::for_source(analysis, params, sw, sh)?
+                .with_optical(optical);
             lens_blur::apply_lens_blur_overlay(
                 rgba,
                 frame_w,
@@ -165,9 +153,10 @@ pub(crate) fn apply_frame_overlays_with_optical_mode(
                 region_h,
                 full_w,
                 full_h,
-                None,
+                analysis,
                 params,
-                context.map(|(s, _)| s),
+                &mapper,
+                hair_session,
                 allow_async_depth,
             );
         }
@@ -231,7 +220,8 @@ pub(crate) fn apply_frame_overlays_with_optical_mode(
             full_h,
             Some(analysis),
             params,
-            context.map(|(s, _)| s),
+            &viewport.mapper,
+            hair_session,
             allow_async_depth,
         );
     }

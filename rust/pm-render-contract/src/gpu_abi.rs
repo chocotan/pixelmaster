@@ -133,6 +133,8 @@ pub enum RetouchBlendModeCode {
     ClothesTopBottom = 8,
     LerpEndpoint = 9,
     MaskSupportOnly = 10,
+    MakeupSnapshot = 11,
+    MakeupRestore = 12,
 }
 
 impl RetouchBlendModeCode {
@@ -155,6 +157,8 @@ impl RetouchBlendModeCode {
             8 => Some(Self::ClothesTopBottom),
             9 => Some(Self::LerpEndpoint),
             10 => Some(Self::MaskSupportOnly),
+            11 => Some(Self::MakeupSnapshot),
+            12 => Some(Self::MakeupRestore),
             _ => None,
         }
     }
@@ -494,6 +498,16 @@ pub fn emit_wgsl_abi_header() -> String {
         &mut out,
         "PM_RETOUCH_MODE_MASK_SUPPORT_ONLY",
         RetouchBlendModeCode::MaskSupportOnly as u32,
+    );
+    push_u32(
+        &mut out,
+        "PM_RETOUCH_MODE_MAKEUP_SNAPSHOT",
+        RetouchBlendModeCode::MakeupSnapshot as u32,
+    );
+    push_u32(
+        &mut out,
+        "PM_RETOUCH_MODE_MAKEUP_RESTORE",
+        RetouchBlendModeCode::MakeupRestore as u32,
     );
     push_f32(&mut out, "PM_RETOUCH_MASK_ALPHA_NORM", retouch_constants::MASK_ALPHA_NORM);
     push_f32(

@@ -1,7 +1,7 @@
 //! Per-face High/Low Frequency (HLF) mask, ROI, and `state+0x318` detail-permission builder.
 //!
-//! Reuses existing `SegNeXt22` pure `FaceSkin` semantics (strictly excluding `NeckSkin` and
-//! `BodySkin`) and `pm_landmark_142` (`landmarks_194`) to produce:
+//! Intersects the parser's face skin with each owner's contour, fine occlusion
+//! masks and native 194-point landmarks to produce the following data.
 //! - Per-face `FaceHlfRegion` (`1.125x` ROI, full-res ROI long side, single-face area %)
 //! - Proxy-sized RGBA8 `hlf_face_mask`:
 //!   - `R`: pure face skin mask eroded (`5x5`) and feathered (`7x7 BORDER_REFLECT_101`) in 384x384 canonical face space
@@ -9,9 +9,9 @@
 //!   - `B`: 1-based owning face ID (`1..=PERSON_SLOTS`, `0` = none) for overlapping-ROI isolation
 //!   - `A`: reserved (`0`)
 
-use pm_ai::analyzer::PhotoAnalysis;
+use pm_ai::{analyzer::PhotoAnalysis, anatomy::lm194};
 use pm_render_contract::semantics::{
-    Bank, FaceHlfRegion, HlfRegionKind, LocalToneSemantic, FACE_MASK_CHANNELS, FACE_PROTECTION,
+    Bank, FaceHlfRegion, FineSemantic, HlfRegionKind, LocalToneSemantic, FACE_MASK_CHANNELS, FACE_PROTECTION,
     PERSON_SLOTS,
 };
 
@@ -64,8 +64,9 @@ pub(crate) fn build_face_hlf_data(
     let min_active_pixels = 32usize.min((pw * ph / 64).max(1));
     let clothes_all = super::union_mask(bank, pw, ph, &[LocalToneSemantic::Clothes]);
     let body_all = super::union_mask(bank, pw, ph, &[LocalToneSemantic::BodySkin]);
+    let fine_masks: Vec<_> = analysis.fine_masks.iter().flatten().collect();
     let mp_proxy = makeup_protect
-        .then(|| crate::retouch::makeup_protect::build_makeup_protect_proxy(analysis, active_face));
+        .then(|| crate::retouch::makeup_protect::makeup_field(analysis, active_face, decoded));
 
     for (slot, face_idx) in selected_slots {
         if regions.len() >= PERSON_SLOTS {
@@ -89,12 +90,16 @@ pub(crate) fn build_face_hlf_data(
             .round()
             .clamp(0.0, (ph - crop_side) as f32) as usize;
 
-        // Extract pure FaceSkin * (1 - Protection) * (1 - Hair) strictly excluding NeckSkin & BodySkin.
+        // The semantic bank includes both ears in FaceSkin. Recover the facial
+        // outline and organ exclusions locally, before the canonical erosion.
         let [left, top, right, bottom] = bank.rect(slot);
         if left >= right || top >= bottom {
             continue;
         }
         let mut raw_crop = vec![0.0f32; crop_side * crop_side];
+        let geometry = face_skin_support(
+            analysis, face.landmarks_194.as_deref(), [crop_x0, crop_y0], crop_side, [bx2 - bx1, by2 - by1],
+        );
         let mut any_raw = false;
         for py in crop_y0.max(top)..bottom.min(crop_y0 + crop_side) {
             let ly = py - crop_y0;
@@ -103,7 +108,13 @@ pub(crate) fn build_face_hlf_data(
                 let idx = py * pw + px;
                 let pixel = bank.slot(idx, slot);
                 let face_skin = pixel[LocalToneSemantic::FaceSkin.as_usize()];
-                if face_skin == 0 {
+                // A portrait printed on the background can have both a valid
+                // landmark contour and a skin parse. Require foreground support.
+                if face_skin == 0
+                    || geometry[ly * crop_side + lx] == 0
+                    || bank.background(idx) >= 128
+                    || analysis.hat_mask.as_ref().and_then(|m| m.get(idx)).is_some_and(|&v| v >= 128)
+                {
                     continue;
                 }
                 let hair = pixel[LocalToneSemantic::Hair.as_usize()];
@@ -113,7 +124,12 @@ pub(crate) fn build_face_hlf_data(
                 for &sem in &FACE_PROTECTION {
                     prot = prot.max(pixel[sem.as_usize()]);
                 }
-                // Suppress hand/arm occluders (e.g. hand-on-cheek) and clothing overlap.
+                // An occluding hand can belong to someone other than the selected face.
+                for fine in &fine_masks {
+                    for part in [FineSemantic::LeftHand, FineSemantic::RightHand, FineSemantic::EyeGlasses] {
+                        prot = prot.max(fine.sample(px as u32, py as u32, part));
+                    }
+                }
                 let hand_cut = if body_occl > 48 { body_occl } else { 0 };
                 let occ = prot.max(hair).max(clothes).max(hand_cut);
                 let pure = (face_skin as f32 * (1.0 / 255.0))
@@ -133,6 +149,12 @@ pub(crate) fn build_face_hlf_data(
         let eroded = erode_rect_5x5(&canonical, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE);
         let feathered = box_blur_reflect101(&eroded, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE, 3);
         let mut pure_crop = resize_u8(&feathered, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE, crop_side, crop_side);
+        // The 7x7 blur extends beyond the 5x5 erosion. Do not let interpolation
+        // re-open a protected pixel, including small eyes in group photographs.
+        for (m, support) in pure_crop.iter_mut().zip(raw_crop) {
+            *m = (*m).min((support * 255.).round() as u8);
+        }
+        let unguarded = mp_proxy.as_ref().map(|_| pure_crop.clone());
         if let Some(rgb_crop) = decoded.and_then(|d| {
             super::sample_decoded_srgb_f32_crop(d, pw, ph, crop_x0, crop_y0, crop_side, crop_side)
         }) {
@@ -143,7 +165,7 @@ pub(crate) fn build_face_hlf_data(
                 &mut pure_crop,
             );
         }
-        if let Some(mp) = mp_proxy.as_deref() {
+        if let (Some(mp), Some(raw)) = (mp_proxy.as_deref(), unguarded) {
             for ly in 0..crop_side {
                 let py = crop_y0 + ly;
                 for lx in 0..crop_side {
@@ -151,8 +173,8 @@ pub(crate) fn build_face_hlf_data(
                     let w = mp[py * pw + px].clamp(0.0, 1.0);
                     if w > 1e-4 {
                         let slot_i = ly * crop_side + lx;
-                        pure_crop[slot_i] =
-                            (f32::from(pure_crop[slot_i]) * (1.0 - w)).round().clamp(0.0, 255.0) as u8;
+                        pure_crop[slot_i] = pure_crop[slot_i]
+                            .min((f32::from(raw[slot_i]) * (1.0 - w)).round() as u8);
                     }
                 }
             }
@@ -162,13 +184,14 @@ pub(crate) fn build_face_hlf_data(
         for ly in 0..crop_side {
             let py = crop_y0 + ly;
             for lx in 0..crop_side {
-                if pure_crop[ly * crop_side + lx] > 10 {
+                if pure_crop[ly * crop_side + lx] > 0 {
                     let px = crop_x0 + lx;
                     mx0 = mx0.min(px);
                     my0 = my0.min(py);
                     mx1 = mx1.max(px + 1);
                     my1 = my1.max(py + 1);
-                    active_count += 1;
+                    // Preserve the original minimum of clearly active samples.
+                    active_count += usize::from(pure_crop[ly * crop_side + lx] > 10);
                 }
             }
         }
@@ -176,17 +199,17 @@ pub(crate) fn build_face_hlf_data(
             continue;
         }
 
-        // Reference ROI expansion (~6.5% margin + 1.125x around center).
-        let bw = (mx1 - mx0) as f32;
-        let bh = (my1 - my0) as f32;
-        let rcx = 0.5 * (mx0 + mx1) as f32;
-        let rcy = 0.5 * (my0 + my1) as f32;
-        let rw = (bw * 1.125 * 1.12).round().max(1.0);
-        let rh = (bh * 1.125 * 1.12).round().max(1.0);
-        let rx0 = (rcx - rw * 0.5).round().clamp(0.0, (pw - 1) as f32) as usize;
-        let ry0 = (rcy - rh * 0.5).round().clamp(0.0, (ph - 1) as f32) as usize;
-        let rx1 = ((rx0 as f32 + rw).round() as usize).clamp(rx0 + 1, pw);
-        let ry1 = ((ry0 as f32 + rh).round() as usize).clamp(ry0 + 1, ph);
+        // Expand the nonzero mask extent by 25 pixels in mask space, then
+        // scale about its centre. Clip both ends independently at image edges.
+        let bounds = |lo: usize, hi: usize, limit: usize| {
+            let lo = lo.saturating_sub(25);
+            let hi = (hi + 25).min(limit);
+            let mid = (lo + hi) / 2;
+            let span = (hi - lo) * 9 / 8;
+            (mid.saturating_sub(span / 2), (mid + span.div_ceil(2)).min(limit))
+        };
+        let (rx0, rx1) = bounds(mx0, mx1, pw);
+        let (ry0, ry1) = bounds(my0, my1, ph);
 
         let roi_norm = [
             rx0 as f32 / pw as f32,
@@ -268,6 +291,89 @@ fn source_to_proxy(value: f32, source: u32, proxy: u32) -> f32 {
     } else {
         value * (proxy - 1) as f32 / (source - 1) as f32
     }
+}
+
+/// The shared FaceSkin class includes ears and nostril openings. Apply the
+/// geometric exclusions only when a full set of finite landmarks is available.
+fn face_skin_support(
+    analysis: &PhotoAnalysis,
+    landmarks: Option<&[[f32; 2]]>,
+    [crop_x0, crop_y0]: [usize; 2],
+    crop_side: usize,
+    [cw, ch]: [f32; 2],
+) -> Vec<u8> {
+    let mut geometry = vec![255; crop_side * crop_side];
+    if let Some(lm) = landmarks
+        .filter(|lm| lm.len() >= lm194::TOTAL && lm.iter().flatten().all(|v| v.is_finite()))
+    {
+        let local: Vec<_> = lm
+            .iter()
+            .map(|&[x, y]| {
+                [
+                    source_to_proxy(x, analysis.source_width, analysis.proxy_width)
+                        - crop_x0 as f32,
+                    source_to_proxy(y, analysis.source_height, analysis.proxy_height)
+                        - crop_y0 as f32,
+                ]
+            })
+            .collect();
+        geometry.fill(0);
+        fill_polygon_u8(
+            &mut geometry,
+            crop_side,
+            crop_side,
+            &local[lm194::OUTER_CONTOUR],
+            255,
+        );
+        for hole in [lm194::LEFT_EYE, lm194::RIGHT_EYE, lm194::MOUTH_OUTER] {
+            fill_polygon_u8(&mut geometry, crop_side, crop_side, &local[hole], 0);
+        }
+        // Eyebrow hairs extend beyond the sparse nine-point outline. Cover
+        // the fringe by the diameter of the canonical feather support.
+        let fringe = crop_side as f32 * 6. / CANONICAL_MASK_SIZE as f32;
+        let [dx, dy] =
+            std::array::from_fn(|i| local[lm194::RIGHT_PUPIL][i] - local[lm194::LEFT_PUPIL][i]);
+        let unit = fringe / dx.hypot(dy).max(1.);
+        for brow in [lm194::LEFT_BROW, lm194::RIGHT_BROW] {
+            let envelope: Vec<_> = local[brow]
+                .iter()
+                .enumerate()
+                .map(|(i, &[x, y])| {
+                    let sign = if (1..=4).contains(&i) { -1. } else { 1. };
+                    [x - sign * dy * unit, y + sign * dx * unit]
+                })
+                .collect();
+            fill_polygon_u8(&mut geometry, crop_side, crop_side, &envelope, 0);
+        }
+        // The primary parser folds the nostril openings into Nose.
+        // Keep the septum and tip under state318 rather than masking the
+        // whole band between the two openings.
+        for (wing, center) in [
+            (
+                lm194::NOSE_LEFT_NOSTRIL_OUTER,
+                lm194::NOSE_LEFT_NOSTRIL_CENTER,
+            ),
+            (
+                lm194::NOSE_RIGHT_NOSTRIL_OUTER,
+                lm194::NOSE_RIGHT_NOSTRIL_CENTER,
+            ),
+        ] {
+            let [x, y] = local[center];
+            let [a, b] = local[wing];
+            let mut hole = [[0.; 2]; 16];
+            for (i, point) in hole.iter_mut().enumerate() {
+                let angle = (i as f32 / 16.) * std::f32::consts::TAU;
+                let (v, u) = angle.sin_cos();
+                // Use the same 3% x 1.8% nostril core as the pore material.
+                *point = [
+                    0.5 * (x + a) + u * cw * 0.03,
+                    0.5 * (y + b) + v * ch * 0.018,
+                ];
+            }
+            fill_polygon_u8(&mut geometry, crop_side, crop_side, &hole, 0);
+        }
+    }
+    geometry
 }
 
 /// Rasterize Reference nose/brow/eye detail-permission map on a `512x512` ROI canvas.

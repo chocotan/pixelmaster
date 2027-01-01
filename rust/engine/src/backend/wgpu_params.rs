@@ -278,14 +278,15 @@ pub(crate) fn pack_with_geometry_for_output(
             height: source.height,
         })
         .map_err(anyhow::Error::msg)?;
+    let (keystone_vertical, keystone_horizontal) = p.crop.source_keystone(p.keystone_v, p.keystone_h);
     let geometry = GeometryParams {
         full_size: [source.width, source.height],
         canvas_size: [out_width, out_height],
         crop_affine: (p.crop != crate::crop::CropSettings::default())
             .then(|| frame.halide_affine()),
         distortion: p.distortion,
-        keystone_vertical: p.keystone_v,
-        keystone_horizontal: p.keystone_h,
+        keystone_vertical,
+        keystone_horizontal,
         long_legs: (p.long_legs + p.body_height * 0.65).clamp(-100.0, 100.0),
         portrait_blur: p.portrait_blur,
         color_dispersion: p.color_dispersion,
@@ -344,6 +345,33 @@ fn ui_xy_to_source_xy(dx_ui: f32, dy_ui: f32, crop: &crate::crop::CropSettings) 
     let sv = sin * du + cos * dv;
     [su, -sv]
 }
+
+/// Host inputs resolved into auxiliary color resources before GPU submission.
+/// A uniform-only comparison misses changes to these inputs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColorSourceInputs {
+    pub lut_space: u32,
+    pub illuminant: crate::sony_sr2::CreativeLookIlluminant,
+    pub match_stats: Option<crate::color_match::ColorMatchStats>,
+    pub tone_scale: f32,
+    pub color_scale: f32,
+}
+
+impl ColorSourceInputs {
+    pub fn resolve(p: &AdjustParams) -> Self {
+        let custom = p.global_lut_id.round() as u32 == crate::cube_lut::CUSTOM_GLOBAL_LUT_ID;
+        Self {
+            lut_space: if custom {
+                crate::cube_lut::LutInputColorSpace::from_f32(p.global_lut_color_space).as_u32()
+            } else { 0 },
+            illuminant: crate::sony_sr2::CreativeLookIlluminant::from_f32(p.creative_look_illuminant),
+            match_stats: p.color_match_stats.is_active().then_some(p.color_match_stats),
+            tone_scale: (p.color_match_tone / 100.0).clamp(0.0, 2.0),
+            color_scale: (p.color_match_color / 100.0).clamp(0.0, 2.0),
+        }
+    }
+}
+
 
 pub(crate) fn pack_relight(p: &AdjustParams, source_width: u32, source_height: u32) -> RelightParams {
     let master_amount = if p.is_relight_active() {
@@ -514,6 +542,13 @@ fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, sdr: bool) -> ToneParams {
     tone.calibration[0][3] = enabled;
     tone.calibration[1][3] = ohno_xy[0];
     tone.calibration[2][3] = ohno_xy[1];
+    if use_ohno_wb && p.kelvin <= 0.0 {
+        // Relative temperature zero is 5250 K on the same Planckian locus.
+        // Keep the absolute camera reference and all three matrix rows intact.
+        let [x, y] = crate::wb_ohno::ohno_xy_for_shader(5250.0, 0.0);
+        tone.wb_matrix[0][3] = x;
+        tone.wb_matrix[1][3] = y;
+    }
     tone
 }
 

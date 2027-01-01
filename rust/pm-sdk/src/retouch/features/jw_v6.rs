@@ -1,26 +1,28 @@
-//! Native JW v6 1:1 dual-stage neck-wrinkle removal (`jw_m1.onnx` + `jw_m2.onnx`).
+//! Native dual-stage neck-wrinkle removal.
 //!
-//! 1:1 mirror of `ml/train/jw_1to1_teacher.py` & `ml/eval/jw/eval_jw_suite.py`:
-//! 1. `+0.18*fh` downward-shifted square view (`384x384`) builds clean neck & protection masks
-//!    (`NeckSkin` minus 3x3-dilated `Hair/Clothes/Accessory/Organs`, zeroed inside `POLY_IDS` face poly).
+//! 1. Use the same downward-shifted 384² view as the training target (+0.18 face heights).
+//!    Exclude face, torso and occlusions before estimating the neck centroid.
 //! 2. Roll-normalized `1536x1280` canvas affine (`front_hd`) from `lm142` (`138-112` roll, `89-125` chin).
 //! 3. `jw_m1` runs at `768x640` (`t100, t34` signed `[-1, 1]` -> `t14` att, `t59` clean RGB, `t18` route);
 //!    `dlo = (t59 - small) * t14` is computed at `768x640` BEFORE bilinear upsample to `1536x1280`.
 //! 4. Sparse `128x128` tiles where `t18 > 0.01` run in one batched `jw_m2` call; HF deltas add into `d_hd`.
-//! 5. Single-gate `alpha_hd = (1 - blur25(protect_hd))` where `neck >= 16 && protect < 128`, inverse-warped
-//!    to the native neck ROI with linear slider `strength ∈ [0, 1]` and `±1` quiet deadzone.
+//! 5. Apply the slider, protection and ±1 lookup on the HD grid. Strong attention
+//!    selects the corrected HD image. Elsewhere project only the residual.
 
+use super::resize::{axis, resize_u8};
 use super::*;
 use crate::masks::hlf::fill_polygon_u8;
+use crate::retouch::dsp::{bilinear, dilate_blur_2d};
 use anyhow::ensure;
 use pm_ai::body_parser::FineSemantic;
 use pm_ai::jw_v6::{
     self, JW_HD_H, JW_HD_W, JW_M1_H, JW_M1_PIXELS, JW_M1_W, JW_M2_ATT, JW_M2_TILE, JW_ROUTE_H,
-    JW_ROUTE_W, JW_ROUTE_THR,
+    JW_ROUTE_THR, JW_ROUTE_W,
 };
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
 
 const VIEW_SIDE: usize = 384;
+const PROTECTION_KERNEL: usize = 25;
 const POLY_IDS: [usize; 8] = [108, 120, 110, 0, 9, 140, 130, 108];
 
 #[derive(Clone, Copy)]
@@ -29,6 +31,44 @@ struct Affine2x3 {
 }
 
 impl Affine2x3 {
+    /// Undo only the output-axis flips and quarter turns. The fitted crop,
+    /// straightening, lens and warp geometry remain in the projected landmarks.
+    fn output_to_upright(
+        (quarter_turns, flip_h, flip_v): (u8, bool, bool),
+        full: (u32, u32),
+    ) -> Result<((u32, u32), Self)> {
+        use pm_engine::crop::{CropSettings, SourceSize};
+        let size = if quarter_turns % 2 == 0 {
+            full
+        } else {
+            (full.1, full.0)
+        };
+        let crop = CropSettings {
+            quarter_turns,
+            flip_h,
+            flip_v,
+            ..Default::default()
+        };
+        let frame = crop
+            .frame(SourceSize {
+                width: size.0,
+                height: size.1,
+            })
+            .map_err(anyhow::Error::msg)?;
+        // CropFrame maps normalized pixel boundaries. The HD fit uses pixel indices.
+        let [a, b, c, d, e, f] = frame.affine;
+        let row = |x: f64, y: f64, offset: f64| {
+            let (x, y) = (x / f64::from(full.0), y / f64::from(full.1));
+            [x, y, offset + 0.5 * (x + y - 1.0)]
+        };
+        Ok((
+            size,
+            Self {
+                m: [row(a, b, c), row(d, e, f)],
+            },
+        ))
+    }
+
     #[inline]
     fn apply(&self, x: f64, y: f64) -> [f64; 2] {
         [
@@ -119,6 +159,8 @@ fn morph_open_binary(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
     if r == 0 || w == 0 || h == 0 {
         return src.to_vec();
     }
+    // OpenCV anchors even-width kernels at floor(k / 2).
+    let right = k - 1 - r;
     let erode_pass = |input: &[u8]| -> Vec<u8> {
         let mut tmp = vec![0u8; w * h];
         for y in 0..h {
@@ -126,14 +168,14 @@ fn morph_open_binary(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
             let d = &mut tmp[y * w..(y + 1) * w];
             for x in 0..w {
                 let lo = x.saturating_sub(r);
-                let hi = (x + r).min(w - 1);
+                let hi = (x + right).min(w - 1);
                 d[x] = u8::from(s[lo..=hi].iter().all(|&v| v != 0));
             }
         }
         let mut out = vec![0u8; w * h];
         for y in 0..h {
             let lo = y.saturating_sub(r);
-            let hi = (y + r).min(h - 1);
+            let hi = (y + right).min(h - 1);
             let d = &mut out[y * w..(y + 1) * w];
             for x in 0..w {
                 let mut all_on = true;
@@ -155,14 +197,14 @@ fn morph_open_binary(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
             let d = &mut tmp[y * w..(y + 1) * w];
             for x in 0..w {
                 let lo = x.saturating_sub(r);
-                let hi = (x + r).min(w - 1);
+                let hi = (x + right).min(w - 1);
                 d[x] = u8::from(s[lo..=hi].iter().any(|&v| v != 0));
             }
         }
         let mut out = vec![0u8; w * h];
         for y in 0..h {
             let lo = y.saturating_sub(r);
-            let hi = (y + r).min(h - 1);
+            let hi = (y + right).min(h - 1);
             let d = &mut out[y * w..(y + 1) * w];
             for py in lo..=hi {
                 let t = &tmp[py * w..(py + 1) * w];
@@ -279,81 +321,33 @@ fn warp_affine_u8(
     out
 }
 
-/// Bilinear resize of `u8` buffer (`cv2.resize(..., INTER_LINEAR)` pixel-center convention).
-fn resize_bilinear_u8_to_f32(
-    src: &[u8],
+/// Bilinear resize of interleaved `f32` buffer (`cv2.resize(..., INTER_LINEAR)`).
+fn resize_bilinear_f32<const C: usize>(
+    src: &[f32],
     sw: usize,
     sh: usize,
-    ch: usize,
     dw: usize,
     dh: usize,
 ) -> Vec<f32> {
-    let mut out = vec![0.0_f32; dw * dh * ch];
-    let sx_scale = sw as f64 / dw as f64;
-    let sy_scale = sh as f64 / dh as f64;
-    out.par_chunks_exact_mut(dw * ch)
+    let mut out = vec![0.0_f32; dw * dh * C];
+    out.par_chunks_exact_mut(dw * C)
         .enumerate()
         .for_each(|(y, row)| {
-            let fy = ((y as f64 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f64);
-            let y0 = fy.floor() as usize;
-            let y1 = (y0 + 1).min(sh - 1);
-            let ty = (fy - y0 as f64) as f32;
+            let (y0, y1, ty) = axis(y, sh, dh);
             let ity = 1.0 - ty;
             for x in 0..dw {
-                let fx = ((x as f64 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f64);
-                let x0 = fx.floor() as usize;
-                let x1 = (x0 + 1).min(sw - 1);
-                let tx = (fx - x0 as f64) as f32;
+                let (x0, x1, tx) = axis(x, sw, dw);
                 let itx = 1.0 - tx;
-                let i00 = (y0 * sw + x0) * ch;
-                let i10 = (y0 * sw + x1) * ch;
-                let i01 = (y1 * sw + x0) * ch;
-                let i11 = (y1 * sw + x1) * ch;
+                let i00 = (y0 * sw + x0) * C;
+                let i10 = (y0 * sw + x1) * C;
+                let i01 = (y1 * sw + x0) * C;
+                let i11 = (y1 * sw + x1) * C;
                 let w00 = itx * ity;
                 let w10 = tx * ity;
                 let w01 = itx * ty;
                 let w11 = tx * ty;
-                let d = x * ch;
-                for c in 0..ch {
-                    row[d + c] = f32::from(src[i00 + c]) * w00
-                        + f32::from(src[i10 + c]) * w10
-                        + f32::from(src[i01 + c]) * w01
-                        + f32::from(src[i11 + c]) * w11;
-                }
-            }
-        });
-    out
-}
-
-/// Bilinear resize of interleaved 3-channel `f32` buffer (`cv2.resize(..., INTER_LINEAR)`).
-fn resize_bilinear_f32_rgb(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
-    let mut out = vec![0.0_f32; dw * dh * 3];
-    let sx_scale = sw as f64 / dw as f64;
-    let sy_scale = sh as f64 / dh as f64;
-    out.par_chunks_exact_mut(dw * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let fy = ((y as f64 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f64);
-            let y0 = fy.floor() as usize;
-            let y1 = (y0 + 1).min(sh - 1);
-            let ty = (fy - y0 as f64) as f32;
-            let ity = 1.0 - ty;
-            for x in 0..dw {
-                let fx = ((x as f64 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f64);
-                let x0 = fx.floor() as usize;
-                let x1 = (x0 + 1).min(sw - 1);
-                let tx = (fx - x0 as f64) as f32;
-                let itx = 1.0 - tx;
-                let i00 = (y0 * sw + x0) * 3;
-                let i10 = (y0 * sw + x1) * 3;
-                let i01 = (y1 * sw + x0) * 3;
-                let i11 = (y1 * sw + x1) * 3;
-                let w00 = itx * ity;
-                let w10 = tx * ity;
-                let w01 = itx * ty;
-                let w11 = tx * ty;
-                let d = x * 3;
-                for c in 0..3 {
+                let d = x * C;
+                for c in 0..C {
                     row[d + c] = src[i00 + c] * w00
                         + src[i10 + c] * w10
                         + src[i01 + c] * w01
@@ -370,14 +364,61 @@ struct ViewMasks {
     d: f64,
     neck_clean_384: Vec<u8>,
     protect_384: Vec<u8>,
-    person_384: Vec<u8>,
+    face_size: [f64; 2],
+}
+
+/// BodySkin can continue down to a necklace below the parser crop. Use the
+/// owner's shoulder line only as a backstop for the *output* mask. With missing
+/// shoulders or an implausible pose, retain the neck and torso probabilities.
+fn shoulder_line(
+    ctx: &Context,
+    slot: usize,
+    lm142: &[[f32; 2]],
+    upright_to_canvas: Affine2x3,
+) -> Option<[f64; 3]> {
+    let pose = ctx.pose_for_slot(slot, ctx.slot_faces[slot])?;
+    let to_upright = upright_to_canvas.invert()?;
+    let shoulder = |[x, y, confidence]: [f32; 3]| {
+        // Match the visible clavicle ROI's confidence requirement. A pose
+        // still needs both shoulders, the correct owner and plausible span.
+        if confidence < 0.30 || ![x, y, confidence].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [u, v] = ctx.source_to_output([f64::from(x), f64::from(y)])?;
+        Some(to_upright.apply(
+            u * f64::from(ctx.canvas.0) - 0.5,
+            v * f64::from(ctx.canvas.1) - 0.5,
+        ))
+    };
+    let [x0, y0] = shoulder(pose.keypoints[5])?;
+    let [x1, y1] = shoulder(pose.keypoints[6])?;
+    let [x, y] = lm142[125].map(f64::from);
+    let [l, t] = lm142[109].map(f64::from);
+    let [r, b] = lm142[141].map(f64::from);
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let length = dx.hypot(dy);
+    if length < 0.65 * (r - l).hypot(b - t) || length < 1.0 {
+        return None;
+    }
+    let sign = (dx * (y - y0) - dy * (x - x0)).signum();
+    let (a, b_line) = (sign * dy / length, -sign * dx / length);
+    let c = -a * x0 - b_line * y0;
+    // The jaw centre and chin must lie on the same side. Do not discard
+    // genuine lower-neck lines when a raised shoulder crosses the face.
+    if a * (l + r) * 0.5 + b_line * (t + b) * 0.5 >= a * x + b_line * y
+        || a * x + b_line * y + c >= 0.0
+    {
+        return None;
+    }
+    Some([a, b_line, c])
 }
 
 fn build_view_masks(
     ctx: &Context,
     slot: usize,
     lm142: &[[f32; 2]],
-    full: (u32, u32),
+    upright_size: (u32, u32),
+    upright_to_canvas: Affine2x3,
     cancel: &CancellationToken,
 ) -> Result<Option<ViewMasks>> {
     let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
@@ -388,9 +429,11 @@ fn build_view_masks(
         max_x = max_x.max(p[0]);
         max_y = max_y.max(p[1]);
     }
-    let bw = (max_x - min_x).max(1.0) as f64;
-    let bh = (max_y - min_y).max(1.0) as f64;
-    let (fw, fh) = (full.0 as f64, full.1 as f64);
+    let (min_x, min_y) = (min_x.floor(), min_y.floor());
+    let (max_x, max_y) = (max_x.floor() + 1.0, max_y.floor() + 1.0);
+    let bw = (max_x - min_x) as f64;
+    let bh = (max_y - min_y) as f64;
+    let (fw, fh) = (upright_size.0 as f64, upright_size.1 as f64);
     let d = fw.min(fh).min((bw.max(bh) * 2.0).round().max(64.0));
     if d < 16.0 {
         return Ok(None);
@@ -403,78 +446,75 @@ fn build_view_masks(
         .clamp(0.0, (fh - d).max(0.0));
 
     let inv_s = d / VIEW_SIDE as f64;
-    let scale_x = ctx.canvas.0 as f64 / fw;
-    let scale_y = ctx.canvas.1 as f64 / fh;
 
     let mut neck_raw = vec![0u8; VIEW_SIDE * VIEW_SIDE];
     let mut person = vec![0u8; VIEW_SIDE * VIEW_SIDE];
-    let mut hair_acc = vec![0u8; VIEW_SIDE * VIEW_SIDE];
-    let mut organs = vec![0u8; VIEW_SIDE * VIEW_SIDE];
+    let mut hair = vec![0f32; VIEW_SIDE * VIEW_SIDE];
     let mut occ = vec![0u8; VIEW_SIDE * VIEW_SIDE];
 
     neck_raw
         .par_chunks_exact_mut(VIEW_SIDE)
         .zip(person.par_chunks_exact_mut(VIEW_SIDE))
-        .zip(hair_acc.par_chunks_exact_mut(VIEW_SIDE))
-        .zip(organs.par_chunks_exact_mut(VIEW_SIDE))
+        .zip(hair.par_chunks_exact_mut(VIEW_SIDE))
         .zip(occ.par_chunks_exact_mut(VIEW_SIDE))
         .enumerate()
-        .try_for_each(
-            |(y, ((((n_row, p_row), ha_row), o_row), occ_row))| -> Result<()> {
-                if y & 31 == 0 {
-                    cancel.check()?;
-                }
-                let full_y = vy + (y as f64 + 0.5) * inv_s;
-                let cy = full_y * scale_y - 0.5;
-                for x in 0..VIEW_SIDE {
-                    let full_x = vx + (x as f64 + 0.5) * inv_s;
-                    let cx = full_x * scale_x - 0.5;
-                    let pt = ctx.semantic_point(cx, cy);
-                    let nk = pt.mask(slot, Sem::NeckSkin.as_usize());
-                    let pr = pt.mask(slot, Sem::WholePerson.as_usize());
-                    let mut ha = 0.0_f32;
-                    let mut org = 0.0_f32;
-                    for owner in 0..ctx.slot_count() {
-                        ha = ha
+        .try_for_each(|(y, (((n_row, p_row), hair_row), occ_row))| -> Result<()> {
+            if y & 31 == 0 {
+                cancel.check()?;
+            }
+            let uy = vy + (y as f64 + 0.5) * inv_s - 0.5;
+            for x in 0..VIEW_SIDE {
+                let ux = vx + (x as f64 + 0.5) * inv_s - 0.5;
+                let [cx, cy] = upright_to_canvas.apply(ux, uy);
+                let pt = ctx.semantic_point(cx, cy);
+                let nk = pt.mask(slot, Sem::NeckSkin.as_usize());
+                let pr = pt.mask(slot, Sem::WholePerson.as_usize());
+                // The face parser's lower crop is extended with connected
+                // BodySkin. Resolve that overlap against the independent
+                // torso plane before it can move the centroid onto the chest.
+                let mut blocked = pt
+                    .fine_mask(slot, FineSemantic::Torso)
+                    .max(pt.mask(slot, Sem::AllFace.as_usize()));
+                let mut org = 0.0_f32;
+                for owner in 0..ctx.slot_count() {
+                    hair_row[x] = hair_row[x].max(pt.mask(owner, Sem::Hair.as_usize()));
+                    blocked = blocked
+                        .max(hair_row[x])
+                        .max(pt.mask(owner, Sem::Clothes.as_usize()))
+                        .max(pt.fine_mask(owner, FineSemantic::EyeGlasses))
+                        .max(pt.fine_mask(owner, FineSemantic::LeftHand))
+                        .max(pt.fine_mask(owner, FineSemantic::RightHand))
+                        .max(pt.fine_mask(owner, FineSemantic::LeftLowArm))
+                        .max(pt.fine_mask(owner, FineSemantic::RightLowArm));
+                    if owner != slot && pt.mask(owner, Sem::WholePerson.as_usize()) >= 0.35 {
+                        let competing = pt
+                            .mask(owner, Sem::AllSkin.as_usize())
                             .max(pt.mask(owner, Sem::Hair.as_usize()))
-                            .max(pt.mask(owner, Sem::Clothes.as_usize()))
-                            .max(pt.fine_mask(owner, FineSemantic::EyeGlasses))
-                            .max(pt.fine_mask(owner, FineSemantic::LeftHand))
-                            .max(pt.fine_mask(owner, FineSemantic::RightHand))
-                            .max(pt.fine_mask(owner, FineSemantic::LeftLowArm))
-                            .max(pt.fine_mask(owner, FineSemantic::RightLowArm));
-                        if owner != slot
-                            && pt.mask(owner, Sem::WholePerson.as_usize()) >= 0.35
-                        {
-                            let competing = pt
-                                .mask(owner, Sem::AllSkin.as_usize())
-                                .max(pt.mask(owner, Sem::Hair.as_usize()))
-                                .max(pt.mask(owner, Sem::Clothes.as_usize()));
-                            ha = ha.max(competing);
-                        }
-                        for sem in [
-                            Sem::Eyes,
-                            Sem::Brows,
-                            Sem::Lips,
-                            Sem::Mouth,
-                            Sem::Teeth,
-                        ] {
-                            org = (org + pt.mask(owner, sem.as_usize())).min(1.0);
-                        }
+                            .max(pt.mask(owner, Sem::Clothes.as_usize()));
+                        blocked = blocked.max(competing);
                     }
-                    n_row[x] = (nk * 255.0).round().clamp(0.0, 255.0) as u8;
-                    p_row[x] = (pr * 255.0).round().clamp(0.0, 255.0) as u8;
-                    let ha_u = (ha * 255.0).round().clamp(0.0, 255.0) as u8;
-                    let org_u = (org * 255.0).round().clamp(0.0, 255.0) as u8;
-                    ha_row[x] = ha_u;
-                    o_row[x] = org_u;
-                    occ_row[x] = ha_u.max(org_u);
+                    for sem in [Sem::Eyes, Sem::Brows, Sem::Lips, Sem::Mouth, Sem::Teeth] {
+                        org = (org + pt.mask(owner, sem.as_usize())).min(1.0);
+                    }
                 }
-                Ok(())
-            },
-        )?;
+                n_row[x] = (nk * 255.0).round().clamp(0.0, 255.0) as u8;
+                p_row[x] = (pr * 255.0).round().clamp(0.0, 255.0) as u8;
+                let blocked_u = (blocked * 255.0).round().clamp(0.0, 255.0) as u8;
+                let org_u = (org * 255.0).round().clamp(0.0, 255.0) as u8;
+                occ_row[x] = blocked_u.max(org_u);
+            }
+            Ok(())
+        })?;
 
     let guard = dilate_3x3_u8(&occ, VIEW_SIDE, VIEW_SIDE);
+    // Thin strands over the neck can carry only a single nonzero hair
+    // confidence level. Require nearby definite hair before protecting
+    // the adjacent soft silhouette; do not erode the entire neck.
+    let hair_core = dilate_blur_2d(&hair, VIEW_SIDE, PROTECTION_KERNEL, 0);
+    for (h, core) in hair.iter_mut().zip(hair_core) {
+        *h = f32::from(*h > 0. && core >= 0.5);
+    }
+    let fringe = dilate_blur_2d(&hair, VIEW_SIDE, PROTECTION_KERNEL / 2, 0);
     let mut face_poly = vec![0u8; VIEW_SIDE * VIEW_SIDE];
     let scale_v = VIEW_SIDE as f64 / d;
     let poly_384: Vec<[f32; 2]> = POLY_IDS
@@ -490,12 +530,26 @@ fn build_view_masks(
 
     let mut neck_clean_384 = vec![0u8; VIEW_SIDE * VIEW_SIDE];
     let mut protect_384 = vec![0u8; VIEW_SIDE * VIEW_SIDE];
+    let shoulders = shoulder_line(ctx, slot, lm142, upright_to_canvas);
     for i in 0..VIEW_SIDE * VIEW_SIDE {
         let non_person = if person[i] <= 128 { 255u8 } else { 0u8 };
-        protect_384[i] = face_poly[i].max(organs[i]).max(hair_acc[i]).max(non_person);
-        if person[i] > 180 && face_poly[i] == 0 {
+        protect_384[i] = if fringe[i] > 0. {
+            255
+        } else {
+            face_poly[i].max(occ[i]).max(non_person)
+        };
+        if let Some([a, b, c]) = shoulders {
+            let x = vx + (i % VIEW_SIDE) as f64 * inv_s;
+            let y = vy + (i / VIEW_SIDE) as f64 * inv_s;
+            if a * x + b * y + c >= 0.0 {
+                protect_384[i] = 255;
+            }
+        }
+        if person[i] > 200 && face_poly[i] == 0 {
             let g = f32::from(guard[i]) / 255.0;
-            neck_clean_384[i] = (f32::from(neck_raw[i]) * (1.0 - g)).round().clamp(0.0, 255.0) as u8;
+            neck_clean_384[i] = (f32::from(neck_raw[i]) * (1.0 - g))
+                .round()
+                .clamp(0.0, 255.0) as u8;
         }
     }
 
@@ -505,7 +559,7 @@ fn build_view_masks(
         d,
         neck_clean_384,
         protect_384,
-        person_384: person,
+        face_size: [bw, bh],
     }))
 }
 
@@ -518,7 +572,7 @@ fn compute_jw_affine(lm142: &[[f32; 2]], masks: &ViewMasks) -> Option<Affine2x3>
     for y in 0..VIEW_SIDE {
         for x in 0..VIEW_SIDE {
             let i = y * VIEW_SIDE + x;
-            if masks.neck_clean_384[i] >= 128 && masks.person_384[i] > 200 {
+            if masks.neck_clean_384[i] >= 128 {
                 loc[i] = 1;
                 m00 += 1.0;
                 m10 += x as f64;
@@ -529,19 +583,10 @@ fn compute_jw_affine(lm142: &[[f32; 2]], masks: &ViewMasks) -> Option<Affine2x3>
     if m00 < 16.0 {
         return None;
     }
-    let cx = masks.vx + (m10 / m00) / scale_v;
-    let cy = masks.vy + (m01 / m00) / scale_v;
+    let cx = masks.vx + (m10 / m00).round() / scale_v;
+    let cy = masks.vy + (m01 / m00).round() / scale_v;
 
-    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
-    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for p in lm142 {
-        min_x = min_x.min(f64::from(p[0]));
-        min_y = min_y.min(f64::from(p[1]));
-        max_x = max_x.max(f64::from(p[0]));
-        max_y = max_y.max(f64::from(p[1]));
-    }
-    let bw = (max_x - min_x).max(1.0);
-    let bh = (max_y - min_y).max(1.0);
+    let [bw, bh] = masks.face_size;
     let radius = bw.max(bh) * 0.5;
     let d_chin = ((f64::from(lm142[89][0]) - f64::from(lm142[125][0]))
         .hypot(f64::from(lm142[89][1]) - f64::from(lm142[125][1])))
@@ -566,13 +611,9 @@ fn compute_jw_affine(lm142: &[[f32; 2]], masks: &ViewMasks) -> Option<Affine2x3>
         ],
     };
 
-    let k = ((0.1 * bw * scale_v).round() as usize).clamp(3, 13);
+    let k = ((0.1 * bw * scale_v) as usize).clamp(3, 13);
     let opened = morph_open_binary(&loc, VIEW_SIDE, VIEW_SIDE, k);
-    let active = if opened.iter().any(|&v| v != 0) {
-        &opened
-    } else {
-        &loc
-    };
+    let active = &opened;
     let (mut rx_min, mut ry_min) = (f64::INFINITY, f64::INFINITY);
     let (mut rx_max, mut ry_max) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     for y in 0..VIEW_SIDE {
@@ -593,7 +634,10 @@ fn compute_jw_affine(lm142: &[[f32; 2]], masks: &ViewMasks) -> Option<Affine2x3>
         return None;
     }
     let (bx, by) = (rx_min.floor(), ry_min.floor());
-    let (bcw, bch) = ((rx_max.ceil() - bx).max(1.0), (ry_max.ceil() - by).max(1.0));
+    let (bcw, bch) = (
+        (rx_max.floor() + 1.0 - bx).max(1.0),
+        (ry_max.floor() + 1.0 - by).max(1.0),
+    );
 
     let mut l = cx - radius - d_chin;
     let mut t = cy - radius - d_chin;
@@ -628,21 +672,173 @@ fn compute_jw_affine(lm142: &[[f32; 2]], masks: &ViewMasks) -> Option<Affine2x3>
     let sx = JW_HD_W as f64 / span;
     let sy = JW_HD_H as f64 * 1.25 / span;
     let t_mat = Affine2x3 {
-        m: [
-            [sx, 0.0, 768.0 - sx * cx],
-            [0.0, sy, 640.0 - sy * cy],
-        ],
+        m: [[sx, 0.0, 768.0 - sx * cx], [0.0, sy, 640.0 - sy * cy]],
     };
     Some(t_mat.compose(&rot))
+}
+
+/// The encoded residual has neutral byte 80. Apply the dead zone to each
+/// channel *after* weighting; quantizing an already resampled delta is different.
+const NEUTRAL: i16 = 80;
+
+#[inline]
+fn quantize_delta(delta: f32) -> i16 {
+    let value = (delta + NEUTRAL as f32 + 0.5).clamp(0.0, 255.0) as i16 - NEUTRAL;
+    if value.abs() <= 1 {
+        0
+    } else {
+        value
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PasteMode {
+    Protected,
+    Additive,
+    Reference,
+}
+
+/// Project t14 independently of the route map. The latter only selects M2 tiles.
+/// Statistics are on the native pixel grid, matching the preview trace.
+fn paste_modes(
+    (w, h): (usize, usize),
+    to_hd: Affine2x3,
+    att: &[f32],
+    alpha: &[f32],
+    delta: &[f32],
+    cancel: &CancellationToken,
+) -> Result<(Vec<PasteMode>, (usize, u8))> {
+    let att_hd = resize_bilinear_f32::<1>(att, JW_M1_W, JW_M1_H, JW_HD_W, JW_HD_H);
+    let mut attention = vec![0.0_f32; w * h];
+    let mut mode = vec![PasteMode::Protected; w * h];
+    let stats = attention
+        .par_chunks_exact_mut(w)
+        .zip(mode.par_chunks_exact_mut(w))
+        .enumerate()
+        .map(|(y, (row, modes))| -> Result<(usize, u8)> {
+            if y & 31 == 0 {
+                cancel.check()?;
+            }
+            let (mut count, mut peak) = (0, 0u8);
+            for x in 0..w {
+                let [u, v] = to_hd.apply(x as f64, y as f64);
+                if !(0.0..=(JW_HD_W - 1) as f64).contains(&u)
+                    || !(0.0..=(JW_HD_H - 1) as f64).contains(&v)
+                {
+                    continue;
+                }
+                row[x] = bilinear(u, v, JW_HD_W, JW_HD_H, |xx, yy| att_hd[yy * JW_HD_W + xx]);
+                // A nearby high-attention pixel cannot turn the current
+                // protected pixel into an RGB resampling target.
+                if alpha[v.round() as usize * JW_HD_W + u.round() as usize] <= 0. {
+                    continue;
+                }
+                modes[x] = PasteMode::Additive;
+                let mut magnitude = 0u8;
+                for c in 0..3 {
+                    let d = bilinear(u, v, JW_HD_W, JW_HD_H, |xx, yy| {
+                        delta[(yy * JW_HD_W + xx) * 3 + c]
+                    });
+                    magnitude = magnitude.max(d.abs().round() as u8);
+                }
+                count += usize::from(magnitude > 0);
+                peak = peak.max(magnitude);
+            }
+            Ok((count, peak))
+        })
+        .try_reduce(|| (0, 0), |(n, p), (m, q)| Ok((n + m, p.max(q))))?;
+    let mut sum = 0.0_f32;
+    let mut max = 0.0_f32;
+    let mut count = 0usize;
+    for &a in &attention {
+        if a > 1e-5 {
+            sum += a;
+            max = max.max(a);
+            count += 1;
+        }
+    }
+    let threshold = if count == 0 {
+        1e-5
+    } else {
+        0.5 * (max + sum / count as f32)
+    };
+    for (m, a) in mode.iter_mut().zip(attention) {
+        if *m == PasteMode::Additive && a >= threshold {
+            *m = PasteMode::Reference;
+        }
+    }
+    Ok((mode, stats))
 }
 
 struct FaceJwV6 {
     rect: [u32; 4],
     role_scale: f32,
     src: Vec<u8>,
-    /// Unscaled signed residual on ROI grid in `u8` units (`[-255, 255]`), already gated by `alpha_hd`.
-    raw_delta_u8: Vec<f32>,
+    // Only the visible neck subrectangle is retained across slider changes.
+    roi_to_patch: Affine2x3,
+    patch_size: (usize, usize),
+    patch_rgb: Vec<u8>,
+    patch_delta: Vec<f32>,
+    mode: Vec<PasteMode>,
+    stats: (usize, u8),
     delta: Vec<i16>,
+}
+
+impl FaceJwV6 {
+    fn apply(&mut self, weight: f32, cancel: &CancellationToken) -> Result<()> {
+        let rw = (self.rect[2] - self.rect[0]) as usize;
+        let rh = (self.rect[3] - self.rect[1]) as usize;
+        let (w, h) = self.patch_size;
+        let gain = weight * self.role_scale;
+        self.delta.clear();
+        self.delta.resize(self.src.len(), 0);
+        if gain <= 1e-4 {
+            return Ok(());
+        }
+        self.delta
+            .par_chunks_exact_mut(rw * 3)
+            .enumerate()
+            .try_for_each(|(y, row)| -> Result<()> {
+                if y & 31 == 0 {
+                    cancel.check()?;
+                }
+                if y == 0 || y + 1 == rh {
+                    return Ok(());
+                }
+                for x in 1..rw - 1 {
+                    let k = y * rw + x;
+                    if self.mode[k] == PasteMode::Protected {
+                        continue;
+                    }
+                    let [u, v] = self.roi_to_patch.apply(x as f64, y as f64);
+                    if !(0.0..=(w - 1) as f64).contains(&u) || !(0.0..=(h - 1) as f64).contains(&v)
+                    {
+                        continue;
+                    }
+                    let reference = self.mode[k] == PasteMode::Reference;
+                    for c in 0..3 {
+                        let src = i16::from(self.src[k * 3 + c]);
+                        let sample = bilinear(u, v, w, h, |xx, yy| {
+                            let i = (yy * w + xx) * 3 + c;
+                            let q = quantize_delta(self.patch_delta[i] * gain);
+                            if reference {
+                                f32::from((i16::from(self.patch_rgb[i]) + q).clamp(0, 255))
+                            } else {
+                                f32::from(q + NEUTRAL)
+                            }
+                        })
+                        .round() as i16;
+                        let after = if reference {
+                            sample
+                        } else {
+                            (src + sample - NEUTRAL).clamp(0, 255)
+                        };
+                        row[x * 3 + c] = after - src;
+                    }
+                }
+                Ok(())
+            })
+    }
 }
 
 pub(in crate::retouch) struct JwV6 {
@@ -661,7 +857,9 @@ impl JwV6 {
             .iter()
             .map(|f| {
                 (f.src.len()
-                    + f.raw_delta_u8.len() * std::mem::size_of::<f32>()
+                    + f.patch_rgb.len()
+                    + f.mode.len() * std::mem::size_of::<PasteMode>()
+                    + f.patch_delta.len() * std::mem::size_of::<f32>()
                     + f.delta.len() * std::mem::size_of::<i16>()) as u64
             })
             .sum()
@@ -672,19 +870,8 @@ impl JwV6 {
     }
 
     pub(in crate::retouch) fn trace_stats(&self) -> (usize, usize, u8) {
-        let mut active_px = 0usize;
-        let mut max_u8 = 0u8;
-        for f in &self.faces {
-            for px in f.raw_delta_u8.chunks_exact(3) {
-                let m = px[0].abs().max(px[1].abs()).max(px[2].abs()).round().min(255.0) as u8;
-                if m >= 1 {
-                    active_px += 1;
-                }
-                if m > max_u8 {
-                    max_u8 = m;
-                }
-            }
-        }
+        let active_px = self.faces.iter().map(|f| f.stats.0).sum();
+        let max_u8 = self.faces.iter().map(|f| f.stats.1).max().unwrap_or(0);
         (self.faces.len(), active_px, max_u8)
     }
 
@@ -703,11 +890,18 @@ impl JwV6 {
             full.0 > 0 && full.1 > 0 && ctx.canvas.0 > 0 && ctx.canvas.1 > 0,
             "JW v6 requires nonempty native and semantic canvases"
         );
-        let sx = full.0 as f32 / ctx.analysis.source_width.max(1) as f32;
-        let sy = full.1 as f32 / ctx.analysis.source_height.max(1) as f32;
+        let (upright_size, full_to_upright) =
+            Affine2x3::output_to_upright(ctx.crop_orientation, full)?;
+        let upright_to_full = full_to_upright.invert().context("invalid JW orientation")?;
+        let sx = f64::from(ctx.canvas.0) / f64::from(full.0);
+        let sy = f64::from(ctx.canvas.1) / f64::from(full.1);
+        let upright_to_canvas = Affine2x3 {
+            m: [[sx, 0.0, 0.5 * (sx - 1.0)], [0.0, sy, 0.5 * (sy - 1.0)]],
+        }
+        .compose(&upright_to_full);
         let mut faces = Vec::new();
 
-        for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
+        for fi in 0..ctx.analysis.context.faces.len() {
             cancel.check()?;
             if !ctx.face_selected(fi as i32) {
                 continue;
@@ -719,36 +913,33 @@ impl JwV6 {
             let Some(slot) = (0..ctx.slot_count()).find(|&s| ctx.slot_faces[s] == fi as i32) else {
                 continue;
             };
-            let Some(raw_lm) = face.landmarks_194.as_deref() else {
+            let Some(mut lm142) = ctx.strip_landmarks(fi as i32, full)? else {
                 continue;
             };
-            if raw_lm.len() < 142 {
-                continue;
-            }
-            let mut lm142 = [[0.0_f32; 2]; 142];
-            for (dst, &src_pt) in lm142.iter_mut().zip(&raw_lm[..142]) {
-                if !ctx.geometry.is_identity() {
-                    let (u, v) = ctx
-                        .geometry
-                        .source_to_output_norm(src_pt[0] + 0.5, src_pt[1] + 0.5)?;
-                    *dst = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
-                } else {
-                    *dst = [src_pt[0] * sx, src_pt[1] * sy];
-                }
+            for p in &mut lm142 {
+                *p = full_to_upright
+                    .apply(f64::from(p[0]), f64::from(p[1]))
+                    .map(|v| v as f32);
             }
             if !lm142.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
 
-            let Some(masks) = build_view_masks(ctx, slot, &lm142, full, cancel)? else {
+            let Some(masks) =
+                build_view_masks(ctx, slot, &lm142, upright_size, upright_to_canvas, cancel)?
+            else {
                 continue;
             };
-            let Some(front_hd) = compute_jw_affine(&lm142, &masks) else {
+            let Some(upright_to_hd) = compute_jw_affine(&lm142, &masks) else {
                 continue;
             };
-            let Some(hd_to_full) = front_hd.invert() else {
+            let Some(hd_to_upright) = upright_to_hd.invert() else {
                 continue;
             };
+            // Compose once, keeping RGB sampling and delta writeback in the
+            // output frame while the downward-shifted neck view stays upright.
+            let front_hd = upright_to_hd.compose(&full_to_upright);
+            let hd_to_full = upright_to_full.compose(&hd_to_upright);
 
             // Tight ROI rectangle covering the 1536x1280 canvas in full-image coordinates.
             let corners = [
@@ -787,13 +978,13 @@ impl JwV6 {
             };
             let hd_to_roi = full_to_roi.compose(&hd_to_full);
             let scale_v = VIEW_SIDE as f64 / masks.d;
-            let full_to_384 = Affine2x3 {
+            let upright_to_384 = Affine2x3 {
                 m: [
                     [scale_v, 0.0, -masks.vx * scale_v],
                     [0.0, scale_v, -masks.vy * scale_v],
                 ],
             };
-            let hd_to_384 = full_to_384.compose(&hd_to_full);
+            let hd_to_384 = upright_to_384.compose(&hd_to_upright);
 
             let rgb_hd = warp_affine_u8(&src, rw, rh, 3, JW_HD_W, JW_HD_H, &hd_to_roi, 0);
             let neck_hd = warp_affine_u8(
@@ -816,27 +1007,27 @@ impl JwV6 {
                 &hd_to_384,
                 255,
             );
-            let prot_soft = box_blur_reflect101_u8_to_f32(&prot_hd, JW_HD_W, JW_HD_H, 25);
+            let prot_soft =
+                box_blur_reflect101_u8_to_f32(&prot_hd, JW_HD_W, JW_HD_H, PROTECTION_KERNEL);
             let mut alpha_hd = vec![0.0_f32; JW_HD_W * JW_HD_H];
             for i in 0..alpha_hd.len() {
                 if neck_hd[i] >= 16 && prot_hd[i] < 128 {
-                    alpha_hd[i] = (1.0 - prot_soft[i] / 255.0).clamp(0.0, 1.0);
+                    alpha_hd[i] = (1.0 - prot_soft[i].round() / 255.0).clamp(0.0, 1.0);
                 }
             }
 
-            // Stage 1 (`jw_m1.onnx` @ 768x640)
-            let small = resize_bilinear_u8_to_f32(&rgb_hd, JW_HD_W, JW_HD_H, 3, JW_M1_W, JW_M1_H);
-            let nk_small =
-                resize_bilinear_u8_to_f32(&neck_hd, JW_HD_W, JW_HD_H, 1, JW_M1_W, JW_M1_H);
+            // The two half-size inputs are resized as bytes before normalization.
+            let small = resize_u8::<3>(&rgb_hd, JW_HD_W, JW_HD_H, JW_M1_W, JW_M1_H);
+            let nk_small = resize_u8::<1>(&neck_hd, JW_HD_W, JW_HD_H, JW_M1_W, JW_M1_H);
             let mut t100 = vec![0.0_f32; 3 * JW_M1_PIXELS];
             let mut t34 = vec![0.0_f32; JW_M1_PIXELS];
             const INV_127_5: f32 = 1.0 / 127.5;
             for i in 0..JW_M1_PIXELS {
                 let s = i * 3;
-                t100[i] = (small[s] - 127.5) * INV_127_5;
-                t100[JW_M1_PIXELS + i] = (small[s + 1] - 127.5) * INV_127_5;
-                t100[2 * JW_M1_PIXELS + i] = (small[s + 2] - 127.5) * INV_127_5;
-                t34[i] = (nk_small[i] - 127.5) * INV_127_5;
+                t100[i] = (f32::from(small[s]) - 127.5) * INV_127_5;
+                t100[JW_M1_PIXELS + i] = (f32::from(small[s + 1]) - 127.5) * INV_127_5;
+                t100[2 * JW_M1_PIXELS + i] = (f32::from(small[s + 2]) - 127.5) * INV_127_5;
+                t34[i] = (f32::from(nk_small[i]) - 127.5) * INV_127_5;
             }
             let m1 = jw_v6::infer_m1(dir, &t100, &t34)?;
             cancel.check()?;
@@ -846,13 +1037,13 @@ impl JwV6 {
             for i in 0..JW_M1_PIXELS {
                 let a = m1.att[i];
                 let d = i * 3;
-                dlo[d] = (m1.col[i] - small[d]) * a;
-                dlo[d + 1] = (m1.col[JW_M1_PIXELS + i] - small[d + 1]) * a;
-                dlo[d + 2] = (m1.col[2 * JW_M1_PIXELS + i] - small[d + 2]) * a;
+                dlo[d] = (m1.col[i] - f32::from(small[d])) * a;
+                dlo[d + 1] = (m1.col[JW_M1_PIXELS + i] - f32::from(small[d + 1])) * a;
+                dlo[d + 2] = (m1.col[2 * JW_M1_PIXELS + i] - f32::from(small[d + 2])) * a;
             }
-            let mut d_hd = resize_bilinear_f32_rgb(&dlo, JW_M1_W, JW_M1_H, JW_HD_W, JW_HD_H);
+            let mut d_hd = resize_bilinear_f32::<3>(&dlo, JW_M1_W, JW_M1_H, JW_HD_W, JW_HD_H);
 
-            // Stage 2 (`jw_m2.onnx` sparse 128x128 tiles where `t18 > 0.01`, batched)
+            // Refine only the selected 128x128 tiles in one batch.
             let mut coords = Vec::new();
             for r_idx in 0..JW_ROUTE_H {
                 for c_idx in 0..JW_ROUTE_W {
@@ -933,59 +1124,50 @@ impl JwV6 {
                     }
                 });
 
-            // Inverse-warp `d_hd` from `1536x1280` back to the native ROI `[l, t, r, b]`.
             let roi_to_full = Affine2x3 {
                 m: [[1.0, 0.0, l as f64], [0.0, 1.0, t as f64]],
             };
-            let roi_to_hd = front_hd.compose(&roi_to_full);
-            let mut raw_delta_u8 = vec![0.0_f32; rw * rh * 3];
-            let hd_w_i = JW_HD_W as isize;
-            let hd_h_i = JW_HD_H as isize;
-            raw_delta_u8
-                .par_chunks_exact_mut(rw * 3)
-                .enumerate()
-                .for_each(|(y, row)| {
-                    let yf = y as f64;
-                    for x in 0..rw {
-                        let [hx, hy] = roi_to_hd.apply(x as f64, yf);
-                        if hx < 0.0
-                            || hy < 0.0
-                            || hx > (JW_HD_W - 1) as f64
-                            || hy > (JW_HD_H - 1) as f64
-                        {
-                            continue;
-                        }
-                        let x0 = hx.floor() as isize;
-                        let y0 = hy.floor() as isize;
-                        let x1 = (x0 + 1).min(hd_w_i - 1);
-                        let y1 = (y0 + 1).min(hd_h_i - 1);
-                        let tx = (hx - x0 as f64) as f32;
-                        let ty = (hy - y0 as f64) as f32;
-                        let itx = 1.0 - tx;
-                        let ity = 1.0 - ty;
-                        let i00 = (y0 as usize * JW_HD_W + x0 as usize) * 3;
-                        let i10 = (y0 as usize * JW_HD_W + x1 as usize) * 3;
-                        let i01 = (y1 as usize * JW_HD_W + x0 as usize) * 3;
-                        let i11 = (y1 as usize * JW_HD_W + x1 as usize) * 3;
-                        let w00 = itx * ity;
-                        let w10 = tx * ity;
-                        let w01 = itx * ty;
-                        let w11 = tx * ty;
-                        let d = x * 3;
-                        for c in 0..3 {
-                            row[d + c] = d_hd[i00 + c] * w00
-                                + d_hd[i10 + c] * w10
-                                + d_hd[i01 + c] * w01
-                                + d_hd[i11 + c] * w11;
-                        }
-                    }
-                });
-
+            let mut roi_to_patch = front_hd.compose(&roi_to_full);
+            let (mode, stats) =
+                paste_modes((rw, rh), roi_to_patch, &m1.att, &alpha_hd, &d_hd, cancel)?;
+            // Include one extra pixel on all sides for bilinear neighbours.
+            let (mut left, mut top, mut right, mut bottom) = (JW_HD_W, JW_HD_H, 0, 0);
+            for (i, &a) in alpha_hd.iter().enumerate() {
+                if a > 0.0 {
+                    let (x, y) = (i % JW_HD_W, i / JW_HD_W);
+                    left = left.min(x.saturating_sub(1));
+                    top = top.min(y.saturating_sub(1));
+                    right = right.max((x + 2).min(JW_HD_W));
+                    bottom = bottom.max((y + 2).min(JW_HD_H));
+                }
+            }
+            if right <= left || bottom <= top {
+                continue;
+            }
+            let patch_size = (right - left, bottom - top);
+            roi_to_patch.m[0][2] -= left as f64;
+            roi_to_patch.m[1][2] -= top as f64;
+            let mut patch_rgb = Vec::with_capacity(patch_size.0 * patch_size.1 * 3);
+            let mut patch_delta = Vec::with_capacity(patch_size.0 * patch_size.1 * 3);
+            for y in top..bottom {
+                let span = (y * JW_HD_W + left) * 3..(y * JW_HD_W + right) * 3;
+                patch_rgb.extend_from_slice(&rgb_hd[span.clone()]);
+                patch_delta.extend_from_slice(&d_hd[span]);
+            }
+            ensure!(
+                patch_delta.iter().all(|v| (-255.0..=255.0).contains(v)),
+                "JW invalid HD residual"
+            );
             faces.push(FaceJwV6 {
                 rect,
                 role_scale,
                 src,
-                raw_delta_u8,
+                roi_to_patch,
+                patch_size,
+                patch_rgb,
+                patch_delta,
+                mode,
+                stats,
                 delta: Vec::new(),
             });
         }
@@ -1009,30 +1191,7 @@ impl JwV6 {
         self.applied = None;
         for f in &mut self.faces {
             cancel.check()?;
-            f.delta.clear();
-            f.delta.resize(f.src.len(), 0);
-            let f_weight = weight * f.role_scale;
-            if f_weight <= 0.0 {
-                continue;
-            }
-            f.delta
-                .par_chunks_exact_mut(3)
-                .zip(f.src.par_chunks_exact(3))
-                .zip(f.raw_delta_u8.par_chunks_exact(3))
-                .for_each(|((d_out, s_in), raw)| {
-                    // ±1 u8 quiet deadzone suppresses sub-LSB noise on smooth necks.
-                    let max_mag = raw[0].abs().max(raw[1].abs()).max(raw[2].abs());
-                    if max_mag < 1.0 {
-                        return;
-                    }
-                    for c in 0..3 {
-                        let s = i16::from(s_in[c]);
-                        let after = (f32::from(s) + raw[c] * f_weight + 0.5)
-                            .floor()
-                            .clamp(0.0, 255.0) as i16;
-                        d_out[c] = after - s;
-                    }
-                });
+            f.apply(weight, cancel)?;
         }
         self.applied = Some(weight);
         Ok(())

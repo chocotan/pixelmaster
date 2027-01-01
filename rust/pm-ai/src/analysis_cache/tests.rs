@@ -4,7 +4,7 @@ use super::codec::body::{
 use super::codec::read_bytes;
 use super::identity::ANALYSIS_MODEL_FILES;
 use super::*;
-use crate::body_parser::{LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS};
+use crate::body_parser::{LOCAL_TONE_CHANNELS, LOCAL_TONE_SEMANTICS};
 use crate::body_shaping_local_v1::LocalBodyShapingMask;
 use crate::body_shaping_materials::{validate_materials, BodyShapingPersonMaterial, ScopedBodyFeedback};
 use crate::body_shaping_v1::BodyShapingFlowField;
@@ -35,8 +35,8 @@ fn photo_key(photo: &Path) -> AnalysisCacheKey {
 fn sample_analysis(previews: bool) -> PhotoAnalysis {
     let pixels = 2 * 2;
     let mut bank = vec![0u8; pixels * LOCAL_TONE_CHANNELS];
-    bank[LOCAL_TONE_PERSON_SLOTS * 0 + 0] = 200;
-    bank[LOCAL_TONE_PERSON_SLOTS * 1 + 3] = 150;
+    bank[0] = 200;
+    bank[LOCAL_TONE_SEMANTICS + 3] = 150;
     PhotoAnalysis {
         context: AIContext {
             faces: vec![Face {

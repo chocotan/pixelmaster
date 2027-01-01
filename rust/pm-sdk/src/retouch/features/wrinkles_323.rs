@@ -1,19 +1,20 @@
-//! Native WrinklesMain323 1:1 unified 8-zone facial-wrinkle engine (`wrinkles_main_323.onnx`).
+//! Native WrinklesMain323 unified 8-zone facial-wrinkle engine (`face_wrinkles.onnx`).
 //!
 //! Architecture:
 //! - Aligns each face via 194-point Umeyama similarity transform to the pinned `1536x1536` template.
 //! - Builds `t126 [1,4,1024,1024]` from aligned RGB + nostril-perforated `FaceSkin` support.
-//! - Shares ONE `wrinkles_main_323.onnx` forward pass per face across all 8 facial wrinkle sliders
+//! - Shares one `face_wrinkles.onnx` forward pass per face across all 8 facial wrinkle sliders
 //!   (`Yzw`, `Ttw`, `Czw`, `Bbw`, `Ljw`, `Zzw`, `Flw` [incl. L/R split], `Mow`) via an LRU cache.
 //! - Computes a unified neural wrinkle envelope `E_wrinkle` (preserving `hard_neg` precision while
 //!   reviving `Ljw` cheek creases), an explicit `1024x1024` anatomical organ guard `P_organ`, and
 //!   a hierarchical `C^1` Partition-of-Unity (`PoU`) 9-way weighting (`sum_z W_z == 1.0` everywhere)
-//!   so all 8 sliders are strictly isolated with zero cross-talk and zero additive overshoot.
+//!   so feathered boundaries share a single correction budget across all 8 sliders.
 
 use super::*;
 use crate::masks::hlf::fill_polygon_u8;
 use crate::retouch::params::SparseSubParams;
 use anyhow::ensure;
+use pm_ai::anatomy::lm194;
 use pm_ai::body_parser::FineSemantic;
 use pm_ai::wrinkles_323::{
     self, WRINKLES_323_CANON, WRINKLES_323_PIXELS, WRINKLES_323_PLANES, WRINKLES_323_SIDE,
@@ -174,19 +175,23 @@ fn load_template(dir: &Path) -> Result<Points194> {
 struct Sim2D {
     a: f64,
     b: f64,
+    // The first column of the linear part is x_sign * [a, b].
+    // Landmark indices retain their source-side identity under a crop flip.
+    x_sign: f64,
     tx: f64,
     ty: f64,
 }
 
 impl Sim2D {
-    fn fit(src: &Points194, dst: &Points194) -> Result<Self> {
+    fn fit(src: &Points194, dst: &Points194, mirrored: bool) -> Result<Self> {
+        let x_sign = if mirrored { -1.0 } else { 1.0 };
         let mean = |p: &Points194, c: usize| {
             p.iter().map(|q| f64::from(q[c])).sum::<f64>() / 194.0
         };
         let (sx, sy, dx, dy) = (mean(src, 0), mean(src, 1), mean(dst, 0), mean(dst, 1));
         let (mut xx, mut yy, mut dot, mut cross) = (0.0, 0.0, 0.0, 0.0);
         for (s, t) in src.iter().zip(dst) {
-            let (x, y) = (f64::from(s[0]) - sx, f64::from(s[1]) - sy);
+            let (x, y) = (x_sign * (f64::from(s[0]) - sx), f64::from(s[1]) - sy);
             let (u, v) = (f64::from(t[0]) - dx, f64::from(t[1]) - dy);
             xx += x * x;
             yy += y * y;
@@ -201,33 +206,33 @@ impl Sim2D {
         Ok(Self {
             a,
             b,
-            tx: dx - a * sx + b * sy,
-            ty: dy - b * sx - a * sy,
+            x_sign,
+            tx: dx - a * x_sign * sx + b * sy,
+            ty: dy - b * x_sign * sx - a * sy,
         })
     }
 
     #[inline]
     fn inverse(self) -> Self {
         let det = self.a * self.a + self.b * self.b;
-        let (a, b) = (self.a / det, -self.b / det);
+        let (a, b) = (self.a / det, -self.x_sign * self.b / det);
         Self {
             a,
             b,
-            tx: -a * self.tx + b * self.ty,
-            ty: -b * self.tx - a * self.ty,
+            x_sign: self.x_sign,
+            tx: -a * self.x_sign * self.tx + b * self.ty,
+            ty: -b * self.x_sign * self.tx - a * self.ty,
         }
     }
 
     #[inline]
     fn project(self, [x, y]: [f32; 2]) -> [f32; 2] {
-        [
-            (self.a * f64::from(x) - self.b * f64::from(y) + self.tx) as f32,
-            (self.b * f64::from(x) + self.a * f64::from(y) + self.ty) as f32,
-        ]
+        self.apply(f64::from(x), f64::from(y)).map(|v| v as f32)
     }
 
     #[inline]
     fn apply(self, x: f64, y: f64) -> [f64; 2] {
+        let x = self.x_sign * x;
         [
             self.a * x - self.b * y + self.tx,
             self.b * x + self.a * y + self.ty,
@@ -260,13 +265,17 @@ impl Sim2D {
 #[inline]
 fn wrinkle_gain(strength: f32, linear: bool) -> f32 {
     let x = strength.clamp(0.0, 1.0);
-    if linear {
-        return x;
-    }
     if x <= 0.001 {
         return 0.0;
     }
+    if linear {
+        return x;
+    }
     let s = x * x;
+    // The worker checks the effective gain again before dispatching the zone.
+    if s <= 0.001 {
+        return 0.0;
+    }
     if s > 0.4 && s < 0.8 {
         let t = (s - 0.4) / 0.4;
         return 0.4 + 0.4 * (t * t * (3.0 - 2.0 * t));
@@ -1468,6 +1477,17 @@ fn build_anatomical_pou_1024(f_pts1536: &Points194) -> ([Vec<f32>; POU_ZONE_COUN
 
     // Explicit 1024x1024 landmark organ protection mask (lips/oral, nostrils, dilated eyes, brows).
     let mut organ_block = lip_poly;
+    // FaceSkin can include the ears. Stop at the per-face jaw contour, carrying
+    // its temple endpoints upward to leave the full forehead under skin control.
+    let mut face = vec![0u8; n * n];
+    let mut outline = pts[lm194::JAW].to_vec();
+    outline.extend([[pts[lm194::RIGHT_TEMPLE][0], 0.0], [pts[lm194::LEFT_TEMPLE][0], 0.0]]);
+    fill_polygon_u8(&mut face, n, n, &outline, 1);
+    for (block, inside) in organ_block.iter_mut().zip(face) {
+        if inside == 0 {
+            *block = 255;
+        }
+    }
     let nostril_poly: Vec<[f32; 2]> = NOSTRIL_RING_IDX.iter().map(|&idx| pts[idx]).collect();
     fill_polygon_u8(&mut organ_block, n, n, &nostril_poly, 255);
     let mut eye_b = vec![0u8; n * n];
@@ -1491,6 +1511,70 @@ fn build_anatomical_pou_1024(f_pts1536: &Points194) -> ([Vec<f32>; POU_ZONE_COUN
     )
 }
 
+/// The central forehead selector subtracts c1 where the glabella selector uses
+/// it. Pool that competition across the same brow span and 21-row feather as
+/// the selectors. A single noisy c1 pixel must not split a horizontal line.
+fn glabella_share(p: &[[i32; 2]; 194], forehead: &[f32], glabella: &[f32]) -> Vec<f32> {
+    let n = WRINKLES_323_SIDE;
+    let left = p[2][0].min(p[11][0]).clamp(0, n as i32) as usize;
+    let right = p[2][0].max(p[11][0]).clamp(0, n as i32) as usize;
+    let pooled = |mask: &[f32]| {
+        let rows: Vec<f32> = mask.chunks_exact(n)
+            .map(|row| row[left..right].iter().sum())
+            .collect();
+        box_blur_reflect101_f32(&rows, 1, n, 1, 21)
+    };
+    pooled(forehead).into_iter().zip(pooled(glabella))
+        .map(|(f, g)| smoothstep_f32(0.35, 0.65, g / (f + g).max(f32::EPSILON)))
+        .collect()
+}
+
+/// Transfer only the disputed part of an existing partition. Neither operation
+/// adds a new residual, increases the all-on envelope or borrows from the mouth.
+fn refine_zone_ownership(
+    weights: &mut [Vec<f32>; POU_ZONE_COUNT],
+    p: &[[i32; 2]; 194],
+    glabella: &[f32],
+    folds: &[f32],
+    gate: &[f32],
+) {
+    let n = WRINKLES_323_SIDE;
+    let [forehead, frown, _, _, cheek, _, _, left, right] = weights;
+    let x0 = 0.5 * (p[2][0] + p[22][0]) as f32;
+    let x1 = 0.5 * (p[11][0] + p[40][0]) as f32;
+    let mut grown = vec![0.0_f32; n];
+    let mut window = VecDeque::with_capacity(22);
+    for y in 0..n {
+        let start = y * n;
+        if glabella[y] > 0.0 {
+            for x in 0..n {
+                let i = start + x;
+                let px = x as f32 + 0.5;
+                let side = smoothstep_f32(x0 - 10.0, x0 + 10.0, px)
+                    * (1.0 - smoothstep_f32(x1 - 10.0, x1 + 10.0, px));
+                let upper = forehead[i] + frown[i];
+                frown[i] = frown[i].max(upper * glabella[y] * side);
+                forehead[i] = upper - frown[i];
+            }
+        }
+        // Follow a curved c4/c6 fold by at most the 10-pixel dilation radius.
+        // Horizontal growth preserves the commissure split from marionette lines.
+        let range = start..start + n;
+        for fold in [&mut left[range.clone()], &mut right[range.clone()]] {
+            morph_1d_f32(fold, &mut grown, 21, true, &mut window);
+            for x in 0..n {
+                let i = start + x;
+                if cheek[i] > 0.0 && folds[i] > 0.0 && gate[i] > 0.0 {
+                    let confidence = (folds[i] / gate[i]).clamp(0.0, 1.0);
+                    let shift = (grown[x] - fold[x]).min(cheek[i]) * confidence;
+                    fold[x] += shift;
+                    cheek[i] -= shift;
+                }
+            }
+        }
+    }
+}
+
 /// Build all 9 quantized `C^1` Partition-of-Unity zone masks (`W_z * E_wrinkle * P_organ`) once per face.
 fn build_pou_zone_masks_q16(
     f_pts: &Points194,
@@ -1507,20 +1591,24 @@ fn build_pou_zone_masks_q16(
 
     // Unified neural wrinkle envelope E_wrinkle = max(combined_323, c6_cheek_env * (W_ljw > 0.1)) * P_organ.
     let mut combined = select_ttw(&p_raw, gate, plane(1), plane(2));
-    let merge = |acc: &mut [f32], m: Vec<f32>| {
+    let merge = |acc: &mut [f32], m: &[f32]| {
         for (a, b) in acc.iter_mut().zip(m) {
-            if b > *a {
-                *a = b;
+            if *b > *a {
+                *a = *b;
             }
         }
     };
-    merge(&mut combined, select_czw(&p_raw, gate, plane(1)));
-    merge(&mut combined, select_yzw(&p_raw, gate, plane(4), plane(5), plane(7)));
-    merge(&mut combined, select_bbw(&p_raw, gate, plane(1), plane(4), plane(8)));
-    merge(&mut combined, select_ljw(f_pts, &p_raw, gate, plane(4), plane(6), scale));
-    merge(&mut combined, select_mow(&p_raw, gate, plane(0), plane(3), plane(6)));
-    merge(&mut combined, select_zzw(f_pts, &p_raw, gate, plane(0)));
-    merge(&mut combined, select_flw_combined(gate, plane(4), plane(6)));
+    let czw = select_czw(&p_raw, gate, plane(1));
+    let glabella = glabella_share(&p_raw, &combined, &czw);
+    merge(&mut combined, &czw);
+    drop(czw);
+    merge(&mut combined, &select_yzw(&p_raw, gate, plane(4), plane(5), plane(7)));
+    merge(&mut combined, &select_bbw(&p_raw, gate, plane(1), plane(4), plane(8)));
+    merge(&mut combined, &select_ljw(f_pts, &p_raw, gate, plane(4), plane(6), scale));
+    merge(&mut combined, &select_mow(&p_raw, gate, plane(0), plane(3), plane(6)));
+    merge(&mut combined, &select_zzw(f_pts, &p_raw, gate, plane(0)));
+    let folds = select_flw_combined(gate, plane(4), plane(6));
+    merge(&mut combined, &folds);
 
     let c6 = plane(6);
     let c6_bin: Vec<f32> = (0..npix)
@@ -1528,7 +1616,7 @@ fn build_pou_zone_masks_q16(
         .collect();
     let c6_cheek_blur = box_blur_reflect101_f32(&c6_bin, n, n, 21, 21);
 
-    let (w_pou, organ_allow) = build_anatomical_pou_1024(f_pts);
+    let (mut w_pou, organ_allow) = build_anatomical_pou_1024(f_pts);
     let w_ljw_ref = &w_pou[POU_IDX_LJW];
     let env_organ: Vec<f32> = (0..npix)
         .into_par_iter()
@@ -1542,6 +1630,7 @@ fn build_pou_zone_masks_q16(
         })
         .collect();
 
+    refine_zone_ownership(&mut w_pou, &p_raw, &glabella, &folds, gate);
     std::array::from_fn(|zi| {
         w_pou[zi]
             .par_iter()
@@ -1669,6 +1758,7 @@ fn fingerprint_face_inputs(
     stamp: &[u8; 32],
     full: (u32, u32),
     rect: [u32; 4],
+    transform: [u64; 5],
     small: &[u8],
     supp: &[u8],
 ) -> u64 {
@@ -1676,6 +1766,7 @@ fn fingerprint_face_inputs(
     stamp.hash(&mut h);
     full.hash(&mut h);
     rect.hash(&mut h);
+    transform.hash(&mut h);
     // Strided sample across the entire 1024x1024 RGB + support planes (~85k samples, <0.2ms).
     let mut i = 0usize;
     while i < small.len() {
@@ -1805,6 +1896,11 @@ impl Wrinkles323Stage {
         let sem_sx = ctx.canvas.0 as f64 / full.0 as f64;
         let sem_sy = ctx.canvas.1 as f64 / full.1 as f64;
         let img_long = full.0.max(full.1) as f32;
+        // Quarter turns preserve winding. One reflected axis reverses it,
+        // even for a tilted or asymmetric face. Read the canvas, not the pose.
+        let [[x, y], [u, v], [p, q]] =
+            [[0., 0.], [1., 0.], [0., 1.]].map(|uv| ctx.geometry.output_to_source_boundary(uv));
+        let mirrored = (u - x) * (q - y) < (p - x) * (v - y);
 
         let mut faces = Vec::new();
         for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
@@ -1851,7 +1947,7 @@ impl Wrinkles323Stage {
             if !pts.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
-            let Ok(fit_full) = Sim2D::fit(&pts, &tpl) else {
+            let Ok(fit_full) = Sim2D::fit(&pts, &tpl, mirrored) else {
                 continue;
             };
             let Some(rect) = fit_full.roi(full) else {
@@ -1861,7 +1957,7 @@ impl Wrinkles323Stage {
             let (rw, rh) = ((r - l) as usize, (b - t) as usize);
             let local_pts: Points194 =
                 std::array::from_fn(|i| [pts[i][0] - l as f32, pts[i][1] - t as f32]);
-            let Ok(mat) = Sim2D::fit(&local_pts, &tpl) else {
+            let Ok(mat) = Sim2D::fit(&local_pts, &tpl, mirrored) else {
                 continue;
             };
             let back = mat.inverse();
@@ -1870,12 +1966,16 @@ impl Wrinkles323Stage {
                 continue;
             }
 
+            // Canonical pixels can be identical after undoing orientation, but
+            // roi_src and the native semantic gate live in the output frame.
+            let transform = [mat.a, mat.b, mat.x_sign, mat.tx, mat.ty].map(f64::to_bits);
             let fast_key = input_sig.map(|sig| {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 sig.hash(&mut h);
                 model_stamp.hash(&mut h);
                 full.hash(&mut h);
                 rect.hash(&mut h);
+                transform.hash(&mut h);
                 slot.hash(&mut h);
                 h.finish()
             });
@@ -1942,7 +2042,7 @@ impl Wrinkles323Stage {
                     1,
                 );
 
-                let cache_key = fingerprint_face_inputs(&model_stamp, full, rect, &small_1024, &supp_1024);
+                let cache_key = fingerprint_face_inputs(&model_stamp, full, rect, transform, &small_1024, &supp_1024);
                 let shared = if let Some(hit) = lookup_shared_run(cache_key) {
                     if let Some(fk) = fast_key {
                         insert_shared_run(fk, Arc::clone(&hit));
@@ -1997,6 +2097,7 @@ impl Wrinkles323Stage {
             let mat_1024 = Sim2D {
                 a: mat.a * s1024,
                 b: mat.b * s1024,
+                x_sign: mat.x_sign,
                 tx: mat.tx * s1024,
                 ty: mat.ty * s1024,
             };

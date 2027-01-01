@@ -42,6 +42,16 @@ pub struct SdkConfig {
     pub pipeline_cache_slot: Option<PipelineCacheSlotKind>,
 }
 impl SdkConfig {
+    /// Check availability without opening model sessions. The analysis job
+    /// performs the normal weight verification before using the models.
+    pub fn has_base_analysis_models(&self) -> bool {
+        let Some(dir) = self.models_dir.as_deref() else { return false };
+        crate::ModelCatalogSnapshot::capture().is_ok_and(|catalog| {
+            catalog.required_analysis_models(pm_ai::analyzer::AnalysisScope::Base)
+                .all(|kind| catalog.runtime_path(dir, kind.id()).is_ok())
+        })
+    }
+
     /// Load config with paths relative to the config file, independently of cwd.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = std::fs::canonicalize(path.as_ref())?;

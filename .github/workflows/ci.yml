@@ -43,6 +43,8 @@ jobs:
             rust
             config
             ml/config/body_parsing
+            scripts
+            tests/visual
       - uses: ./.github/actions/setup-desktop
         with:
           target: ${{ matrix.target }}
@@ -51,8 +53,33 @@ jobs:
       - name: Check default (no local-retouch) desktop build
         if: runner.os == 'Linux'
         run: cargo check --locked --target ${{ matrix.target }} -p pm-desktop --bin pm-desktop
-      - name: Run existing CPU contract and WGSL checks
+      - name: Run unified desktop checks
         if: runner.os == 'Linux'
+        env:
+          PM_QA_TARGET: ${{ matrix.target }}
+        run: python3 scripts/qa.py fast
+      - name: Exercise the Linux desktop with generated charts
+        if: runner.os == 'Linux'
+        env:
+          PM_QA_TARGET: ${{ matrix.target }}
         run: |
-          cargo test --locked --target ${{ matrix.target }} -p pm-render-contract --lib
-          cargo test --locked --target ${{ matrix.target }} -p pm-gpu-engine --test shaders
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool mesa-vulkan-drivers
+          python3 -m pip install --quiet pillow numpy
+          python3 scripts/qa.py window --app target/${{ matrix.target }}/debug/pm-desktop
+          python3 scripts/qa.py charts
+      - name: Preserve acceptance reports
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fast-acceptance
+          path: |
+            ml/qa/desktop_acceptance/runs/*/report.*
+            ml/qa/desktop_acceptance/runs/*/*.log
+            ml/qa/desktop_acceptance/runs/*/coverage.json
+            ml/qa/desktop_acceptance/runs/*/controls.json
+            ml/qa/desktop_acceptance/runs/*/inventory.json
+            ml/qa/desktop_acceptance/runs/*/*/checks.jsonl
+            ml/qa/desktop_acceptance/runs/*/*/index.md
+            ml/qa/desktop_acceptance/runs/*/window/metrics.json
+            ml/qa/desktop_acceptance/runs/*/window/*.jpg
+          if-no-files-found: warn

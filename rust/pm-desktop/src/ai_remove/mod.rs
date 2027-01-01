@@ -164,6 +164,7 @@ pub struct AiRemove {
     pub has_mask: bool,
 
     pub candidates: Vec<ScoredPerson>,
+    passerby_hits: Option<pm_sdk::PasserbyHitMap>,
     pub selected_ids: Vec<usize>,
     pub passerby_scanned: bool,
     pub passerby_applied: bool,
@@ -231,6 +232,7 @@ impl Default for AiRemove {
             object_iou: None,
             has_mask: false,
             candidates: Vec::new(),
+            passerby_hits: None,
             selected_ids: Vec::new(),
             passerby_scanned: false,
             passerby_applied: false,
@@ -1108,6 +1110,7 @@ impl AiRemove {
         self.passerby_edit_mask = true;
         self.passerby_brush_add = true;
         self.candidates.clear();
+        self.passerby_hits = None;
         self.selected_ids.clear();
         self.passerby_scanned = false;
         self.passerby_applied = false;
@@ -1252,6 +1255,7 @@ impl AiRemove {
                         )
                     };
                     self.candidates = candidates;
+                    self.passerby_hits = delivery.passerby_hits;
                     self.has_mask = delivery.has_mask;
                 } else if task.marks_passerby_applied {
                     self.passerby_applied = true;

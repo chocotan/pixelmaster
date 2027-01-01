@@ -338,6 +338,7 @@ impl CullingAnalyzer {
 
         let status = classify_single_status(
             overall_score,
+            exposure_score,
             eyes_closed,
             is_blurry,
             self.config.pick_score_threshold,
@@ -461,6 +462,7 @@ pub fn cluster_and_rank_bursts(results: &mut [PhotoCullingResult], config: &Cull
             .retain(|r| *r != CullingReason::DuplicateSuboptimal);
         item.status = classify_single_status(
             item.overall_score,
+            item.exposure_score,
             item.eyes_closed,
             item.is_blurry,
             config.pick_score_threshold,
@@ -518,13 +520,17 @@ pub fn cluster_and_rank_bursts(results: &mut [PhotoCullingResult], config: &Cull
         next_group_id += 1;
         let gsize = members.len() as u32;
 
-        // Strict ranking priority: eyes open >> sharp focus >> higher composite score.
+        // Prefer recoverable exposures among equally sharp, open-eyed takes.
         members.sort_by(|&a, &b| {
             let ra = &results[a];
             let rb = &results[b];
             ra.eyes_closed
                 .cmp(&rb.eyes_closed)
                 .then_with(|| ra.is_blurry.cmp(&rb.is_blurry))
+                .then_with(|| {
+                    (ra.exposure_score <= EXPOSURE_FLOOR)
+                        .cmp(&(rb.exposure_score <= EXPOSURE_FLOOR))
+                })
                 .then_with(|| rb.overall_score.total_cmp(&ra.overall_score))
                 .then_with(|| rb.focus_score.total_cmp(&ra.focus_score))
                 .then_with(|| a.cmp(&b))
@@ -537,7 +543,8 @@ pub fn cluster_and_rank_bursts(results: &mut [PhotoCullingResult], config: &Cull
             item.group_rank = Some(rank);
             item.group_size = Some(gsize);
             if rank == 1 {
-                item.is_group_best = !item.eyes_closed && !item.is_blurry;
+                item.is_group_best = !item.eyes_closed && !item.is_blurry
+                    && item.exposure_score > EXPOSURE_FLOOR;
                 if item.is_group_best {
                     item.status = CullingStatus::Pick;
                 }
@@ -1115,6 +1122,8 @@ fn compute_central_subject_focus(gray: &[f32], w: usize, h: usize) -> f32 {
     }
 }
 
+const EXPOSURE_FLOOR: f32 = 15.0;
+
 fn compute_region_exposure(
     gray: &[f32],
     w: usize,
@@ -1170,7 +1179,7 @@ fn compute_region_exposure(
         0.0
     };
     let clip_penalty = (hi_frac - 0.08).max(0.0) * 90.0 + (lo_frac - 0.18).max(0.0) * 60.0;
-    (96.0 - mean_penalty - clip_penalty).clamp(15.0, 100.0)
+    (96.0 - mean_penalty - clip_penalty).clamp(EXPOSURE_FLOOR, 100.0)
 }
 
 fn compute_overall_score(
@@ -1204,12 +1213,17 @@ fn compute_overall_score(
 
 fn classify_single_status(
     overall_score: f32,
+    exposure_score: f32,
     eyes_closed: bool,
     is_blurry: bool,
     pick_threshold: f32,
 ) -> CullingStatus {
     if eyes_closed || is_blurry {
         CullingStatus::Reject
+    } else if exposure_score <= EXPOSURE_FLOOR {
+        // Sharp high-contrast edges can survive even when the subject is
+        // completely clipped. Keep it available for review without auto-picking.
+        CullingStatus::Review
     } else if overall_score >= pick_threshold {
         CullingStatus::Pick
     } else if overall_score >= 54.0 {

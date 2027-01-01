@@ -692,22 +692,7 @@ impl AiRemove {
     }
 
     fn hit_test_candidate(&self, uv: Vec2) -> Option<usize> {
-        self.candidates
-            .iter()
-            .filter(|c| {
-                uv.x >= c.bbox_norm[0]
-                    && uv.x <= c.bbox_norm[2]
-                    && uv.y >= c.bbox_norm[1]
-                    && uv.y <= c.bbox_norm[3]
-            })
-            .min_by(|a, b| {
-                let area_a = (a.bbox_norm[2] - a.bbox_norm[0]).max(0.0)
-                    * (a.bbox_norm[3] - a.bbox_norm[1]).max(0.0);
-                let area_b = (b.bbox_norm[2] - b.bbox_norm[0]).max(0.0)
-                    * (b.bbox_norm[3] - b.bbox_norm[1]).max(0.0);
-                area_a.total_cmp(&area_b)
-            })
-            .map(|c| c.id)
+        pm_sdk::PasserbyHitMap::pick(self.passerby_hits.as_ref(), &self.candidates, [uv.x, uv.y])
     }
 
     pub(super) fn toggle_candidate(&mut self, id: usize) {

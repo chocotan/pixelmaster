@@ -25,7 +25,7 @@ pub(super) fn sidecars(
     let gather_module = match op.module {
         "prepare" if op.entry == "prepare" => "prepare_gather",
         "exit" => "exit_gather",
-        "unification" if op.entry == "unify" => "semantic_gather",
+        "unification" if matches!(op.entry, "unify" | "unify_guarded") => "semantic_gather",
         "surface" if op.entry == "finish_byte" && epoch.semantics.is_some() => {
             "surface_semantic_gather"
         }

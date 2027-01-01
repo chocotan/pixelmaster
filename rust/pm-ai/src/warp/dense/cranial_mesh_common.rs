@@ -3,6 +3,53 @@
 
 use super::SemanticWarpGuard;
 
+/// Keep the original connectivity and displacement away from collapsing
+/// triangles. A blend towards the source varies signed area quadratically.
+/// Resolve a first violation continuously, then recheck adjacent triangles
+/// sharing the adjusted vertices. The dense field guard still runs afterwards.
+pub(in crate::warp) fn stabilize_triangles(
+    src: &[[f32; 2]],
+    dst: &mut [[f32; 2]],
+    tris: &[[u16; 3]],
+) {
+    use crate::warp::{add2, mul, sub, subdiv2d::area2};
+    let area = |[a, b, c]: [[f32; 2]; 3]| area2(a, b, c);
+    for pass in 0..12 {
+        let mut changed = false;
+        for &tri in tris {
+            let ids = tri.map(usize::from);
+            let s = ids.map(|i| src[i]);
+            let d = ids.map(|i| dst[i]);
+            let orig = area(s);
+            if orig == 0. || area(d) / orig >= 0.2 {
+                continue;
+            }
+            let blend = |t| [0, 1, 2].map(|i| add2(s[i], mul(sub(d[i], s[i]), t)));
+            let scale = if pass == 0 {
+                let (mut lo, mut hi) = (0., 1.);
+                for _ in 0..14 {
+                    let mid = (lo + hi) * 0.5;
+                    if area(blend(mid)) / orig >= 0.201 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            } else {
+                0.5
+            };
+            for (i, p) in ids.into_iter().zip(blend(scale)) {
+                dst[i] = p;
+            }
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 pub(super) const BIN_DIM: usize = 40;
 pub(super) const RINGS: usize = 5;
 pub(super) const RING_SCALE: [f32; RINGS] = [0.0, 0.3, 0.6, 0.9, 1.2];
@@ -10,7 +57,7 @@ pub(super) const RING_SCALE: [f32; RINGS] = [0.0, 0.3, 0.6, 0.9, 1.2];
 /// Linear frame-edge attenuation across the outer `1 / 4.98 = 20.08%` of the frame,
 /// evaluated at the sampled source coordinate `(sx, sy)`.
 #[inline]
-pub(super) fn clamp_edge_factor(sx: f32, sy: f32, sw: f32, sh: f32) -> f32 {
+pub(in crate::warp) fn clamp_edge_factor(sx: f32, sy: f32, sw: f32, sh: f32) -> f32 {
     let cn_x = 2.49 - (4.98 * (sx / sw - 0.5)).abs();
     let cn_y = 2.49 - (4.98 * (sy / sh - 0.5)).abs();
     cn_x.min(cn_y).clamp(0.0, 1.0)
@@ -76,7 +123,7 @@ struct PrecomputedTri {
 }
 
 /// Uniform `BIN_DIM x BIN_DIM` spatial index over destination triangles for fast barycentric lookup.
-pub(super) struct TriangleGridIndex {
+pub(in crate::warp) struct TriangleGridIndex {
     bounds: [f32; 4],
     bins_origin: [f32; 2],
     bins_inv_cell: [f32; 2],
@@ -86,7 +133,7 @@ pub(super) struct TriangleGridIndex {
 }
 
 impl TriangleGridIndex {
-    pub(super) fn build(
+    pub(in crate::warp) fn build(
         src: &[[f32; 2]],
         dst: &[[f32; 2]],
         tris: &[[u16; 3]],
@@ -197,7 +244,7 @@ impl TriangleGridIndex {
     }
 
     #[inline]
-    pub(super) fn bounds(&self) -> [f32; 4] {
+    pub(in crate::warp) fn bounds(&self) -> [f32; 4] {
         self.bounds
     }
 
@@ -213,7 +260,7 @@ impl TriangleGridIndex {
 
     /// Interpolated undeformed source position `S` of the deformed triangle containing `(px, py)`.
     #[inline]
-    pub(super) fn source_of(&self, px: f32, py: f32) -> Option<[f32; 2]> {
+    pub(in crate::warp) fn source_of(&self, px: f32, py: f32) -> Option<[f32; 2]> {
         if self.bin_items.is_empty() {
             return None;
         }

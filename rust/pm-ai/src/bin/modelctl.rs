@@ -376,7 +376,12 @@ mod tests {
     #[test]
     fn pending_body_candidates_fail_before_filesystem_or_network_access() {
         for filename in ["body_shaping.onnx", "body_shaping_local.onnx"] {
-            let model = model_manifest::find_by_filename(filename).unwrap();
+            // These model IDs can acquire released weights. Exercise the
+            // pending state explicitly so a unit test never fetches a model.
+            let mut model = model_manifest::find_by_filename(filename).unwrap();
+            model.artifact.bytes = 0;
+            model.artifact.sha256.clear();
+            model.source.url = "repo:pending".into();
             let error = fetch_model(&model, Path::new("unused-pending-model-download")).unwrap_err();
             assert!(error.to_string().contains("artifact 尚待实际 candidate"));
         }

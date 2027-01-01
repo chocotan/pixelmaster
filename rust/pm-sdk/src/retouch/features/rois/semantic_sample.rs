@@ -5,6 +5,14 @@ use pm_render_contract::semantics::{
 };
 pub(super) use pm_render_contract::semantics::FACE_PROTECTION as FACIAL_FEATURE_PROTECTION;
 
+const FOOT_VETO: u8 = 26;
+const FOOTWEAR: [FineSemantic; 4] = [
+    FineSemantic::LeftShoe,
+    FineSemantic::RightShoe,
+    FineSemantic::LeftSock,
+    FineSemantic::RightSock,
+];
+
 use super::face_eye::eye_sclera_and_iris_core;
 use crate::retouch::dsp::{bilinear, smoothstep};
 use crate::retouch::features::{Context, FootSide, MaskMode, Roi};
@@ -96,12 +104,10 @@ impl Context {
         if left.max(right) < 128 || left == right { return None; }
 
         // Veto either side's footwear, including crossed legs, before interpolating coverage.
-        const VETO: u8 = 26; // 10% confidence
-        if [LeftShoe, RightShoe, LeftSock, RightSock, UpperCloth, LowerCloth]
-            .into_iter().any(|part| sample(part) >= VETO)
-            || [Sem::Clothes, Sem::Hair, Sem::AllFace].into_iter().any(|s| px[s as usize] >= VETO)
+        if FOOTWEAR.into_iter().chain([UpperCloth, LowerCloth]).any(|part| sample(part) >= FOOT_VETO)
+            || [Sem::Clothes, Sem::Hair, Sem::AllFace].into_iter().any(|s| px[s as usize] >= FOOT_VETO)
             || (0..self.slot_count()).any(|s| {
-                s != slot && self.slot_pixel(i, s)[Sem::WholePerson as usize] >= VETO
+                s != slot && self.slot_pixel(i, s)[Sem::WholePerson as usize] >= FOOT_VETO
             })
         {
             return None;
@@ -207,6 +213,22 @@ impl Context {
         let mut m = point.mask(roi.slot, roi.semantic);
         match roi.mode {
             MaskMode::FootLowerLegClean(side) => point.foot_lower_leg(roi.slot, side),
+            MaskMode::ArmpitFold => if point.armpit_allowed(roi.slot) { m } else { 0.0 },
+            MaskMode::ClavicleChest => if point.clavicle_parts(roi.slot).0 { m } else { 0.0 },
+            // The student learned from a soft guide. Keep protection at native resolution.
+            MaskMode::StretchMarks => m,
+            MaskMode::BodyBlemish => {
+                // Subtract hair on the byte skin map before resizing it into
+                // the tile. Keep the face exclusion separate from this step.
+                let skin = point.interpolate(|i| {
+                    let px = self.slot_pixel(i, roi.slot);
+                    let body = f32::from(px[LocalToneSemantic::BodySkin as usize]);
+                    let hair = f32::from(px[LocalToneSemantic::Hair as usize]);
+                    (body - 1.2 * hair).max(0.0).round() / 255.0
+                });
+                let face = point.mask(roi.slot, LocalToneSemantic::AllFace as usize);
+                skin * (1.0 - (face * 1.25).clamp(0.0, 1.0))
+            }
             MaskMode::IncludeLips => {
                 // Lip wrinkle model (cw) uses face_seg mask that includes lips while excluding hair and background.
                 let lips = self
@@ -216,7 +238,8 @@ impl Context {
                 m = m.max(lips) * (1.0 - hair);
                 m.clamp(0.0, 1.0)
             }
-            MaskMode::TeethDilated(_) | MaskMode::HairDilated(_) => m.clamp(0.0, 1.0),
+            MaskMode::TeethDilated(_) | MaskMode::HairDilated(_) | MaskMode::HairGloss
+            | MaskMode::HairGray | MaskMode::HairColorUnify => m.clamp(0.0, 1.0),
             MaskMode::HairHalo => {
                 let face_excl = self.max_masks(x, y, roi.slot, &HAIR_HALO_GATE_EXCLUSION);
                 let clothes_excl = self.mask(x, y, roi.slot, LocalToneSemantic::Clothes as usize);
@@ -305,15 +328,15 @@ impl Context {
                 let keep = 1.0 - smoothstep(0.08, 0.45, excl);
                 (m * keep).clamp(0.0, 1.0)
             }
-            MaskMode::BodySkinClean => {
+            MaskMode::BodySkinClean | MaskMode::BodySkinUnify => {
                 let point = self.semantic_point(x, y);
                 let body = point.mask(roi.slot, LocalToneSemantic::BodySkin as usize);
                 if body <= 0.0 {
                     return 0.0;
                 }
-                // Recover exact body-parser body skin (torso/arms/legs) without face-parser's
-                // upper-neck merge so under-chin shadows and closed-collar turtlenecks stay zero.
-                let pure_body = if self.analysis.fine_masks[roi.slot].is_some() {
+                // Only smoothing excludes the merged neck. The body color
+                // reference is the face, and the visible neck is a target.
+                let pure_body = if roi.mode == MaskMode::BodySkinClean && self.analysis.fine_masks[roi.slot].is_some() {
                     let torso = point.fine_mask(roi.slot, FineSemantic::Torso);
                     let neck = point.mask(roi.slot, LocalToneSemantic::NeckSkin as usize);
                     torso.max((body - neck).max(0.0)).min(body)
@@ -358,7 +381,109 @@ pub(in crate::retouch::features) struct SemanticPoint<'a> {
 }
 
 impl SemanticPoint<'_> {
-    pub(in crate::retouch::features) fn foot_lower_leg(&self, slot: usize, side: FootSide) -> f32 {
+    /// Use the same source-space veto for fresh and restored tattoo patches.
+    pub(in crate::retouch::features) fn tattoo_allowed(&self, slot: usize) -> bool {
+        use LocalToneSemantic as Sem;
+        let body = self.mask(slot, Sem::BodySkin as usize);
+        if (body < 0.15 && self.mask(slot, Sem::WholePerson as usize) <= 0.50)
+            || self.mask(slot, Sem::Clothes as usize) >= 0.25
+            || self.others(slot) >= 0.5
+        {
+            return false;
+        }
+        let head = self.mask(slot, Sem::AllFace as usize).max(self.mask(slot, Sem::Hair as usize));
+        let hands = self.context.tattoo_hand_mask();
+        (head * 255.).round() < 33.
+            && (hands.is_empty() || self.interpolate(|i| f32::from(hands[i])).round() < 33.)
+    }
+
+    /// Chest edits use neck and torso. The RGB context also includes the
+    /// owner's clothing, hair and limbs, but never a face or a bystander.
+    pub(in crate::retouch::features) fn clavicle_parts(&self, slot: usize) -> (bool, bool) {
+        use FineSemantic::*;
+        use LocalToneSemantic as Sem;
+        let nearest = usize::from(self.tx >= 0.5) + 2 * usize::from(self.ty >= 0.5);
+        let i = self.indices[nearest];
+        let px = self.context.slot_pixel(i, slot);
+        if px[Sem::WholePerson as usize] < 115 || px[Sem::AllFace as usize] >= 128
+            || self.others(slot) >= 0.5
+        {
+            return (false, false);
+        }
+        // A fine strand crossing bare skin can have high torso confidence
+        // and sub-majority hair. Match the chest teacher's nonzero hair veto.
+        if px[Sem::BodySkin as usize] < 128 || px[Sem::Clothes as usize] >= 128
+            || px[Sem::Hair as usize] != 0
+        {
+            return (false, true);
+        }
+        let w = self.context.analysis.proxy_width as usize;
+        let chest = self.context.analysis.fine_masks[slot].as_ref().is_some_and(|f| {
+            let at = |part| f.sample((i % w) as u32, (i / w) as u32, part);
+            // The fine parser combines neck with face. Recover the separate
+            // neck plane before thresholding, or the ridge is cut in half.
+            let torso = at(Torso);
+            torso.saturating_add(px[Sem::NeckSkin as usize]) > 50
+                && (torso >= 128 || [LeftHand, RightHand, LeftLowArm, RightLowArm, LeftUpArm,
+                    RightUpArm, LeftUpLeg, RightUpLeg, LeftLowLeg, RightLowLeg]
+                    .into_iter().all(|part| at(part) < 128))
+        });
+        (chest, true)
+    }
+
+    /// The analysis bank holds soft coverages after upsampling and hair fusion.
+    /// Require a skin majority in the proxy cell. Use a categorical garment
+    /// map before the model-grid dilation, like the parser's discrete labels.
+    pub(in crate::retouch::features) fn armpit_allowed(&self, slot: usize) -> bool {
+        use FineSemantic::{LeftHand, LeftLowArm, RightHand, RightLowArm};
+        use LocalToneSemantic as Sem;
+        let nearest = usize::from(self.tx >= 0.5) + 2 * usize::from(self.ty >= 0.5);
+        let i = self.indices[nearest];
+        let px = self.context.slot_pixel(i, slot);
+        let garment = px[Sem::Clothes as usize] >= 128;
+        if garment || px[Sem::BodySkin as usize] < 128
+            || px[Sem::Hair as usize] >= 128 || px[Sem::AllFace as usize] >= 128
+        {
+            return false;
+        }
+        let width = self.context.analysis.proxy_width as usize;
+        let arm = self.context.analysis.fine_masks[slot].as_ref().is_some_and(|f| {
+            [LeftHand, RightHand, LeftLowArm, RightLowArm].into_iter().any(|part| {
+                f.sample((i % width) as u32, (i / width) as u32, part) >= 128
+            })
+        });
+        !arm && self.others(slot) < 0.5
+    }
+
+    /// Keep the model input unchanged. A skin pixel bordering a sock or strap
+    /// can mix into footwear when the canonical correction is area-resampled.
+    /// Apply the same footwear veto to the center and corners of its footprint.
+    pub(in crate::retouch::features) fn foot_output_allowed(
+        &self, slot: usize, side: FootSide, x: f64, y: f64,
+    ) -> bool {
+        let nearest = usize::from(self.tx >= 0.5) + 2 * usize::from(self.ty >= 0.5);
+        if !matches!(self.context.foot_pixel(slot, self.indices[nearest]), Some((s, _)) if s == side) {
+            return false;
+        }
+        let Some(fine) = self.context.analysis.fine_masks[slot].as_deref() else { return false };
+        let w = self.context.analysis.proxy_width as usize;
+        let clear = |pt: &SemanticPoint<'_>| {
+            let shoe = pt.interpolate(|i| {
+                FOOTWEAR.into_iter().map(|part| fine.sample((i % w) as u32, (i / w) as u32, part))
+                    .max().unwrap_or_default() as f32
+            });
+            shoe.round() < f32::from(FOOT_VETO)
+        };
+        clear(self) && [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)]
+            .into_iter().all(|(dx, dy)| clear(&self.context.semantic_point(x + dx, y + dy)))
+    }
+
+    pub(in crate::retouch::features) fn stretch_allowed(&self, slot: usize) -> bool {
+        let nearest = usize::from(self.tx >= 0.5) + 2 * usize::from(self.ty >= 0.5);
+        self.context.stretch_marks().allows(slot, self.indices[nearest])
+    }
+
+    fn foot_lower_leg(&self, slot: usize, side: FootSide) -> f32 {
         let values = self.indices.map(|i| match self.context.foot_pixel(slot, i) {
             Some((owner_side, coverage)) if owner_side == side => coverage as f32 / 255.0,
             _ => 0.0,

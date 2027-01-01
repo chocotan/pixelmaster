@@ -52,11 +52,15 @@ fn sdk_liquify_fields_have_explicit_sidecar_ownership() {
         Some(super::Disposition::Supported),
         "verified S3 mapping must stay supported"
     );
+    assert_eq!(
+        super::disposition("eyelightAmount"),
+        Some(super::Disposition::Supported),
+        "S6 maps the active eye-light preset and amount"
+    );
     for field in [
         "retouchDoubleChin",
         "retouchTeethRepair",
         "retouchTexturedSmooth",
-        "eyelightAmount",
     ] {
         assert_eq!(
             super::disposition(field),

@@ -9,8 +9,8 @@ use image::{GrayImage, RgbImage};
 use pm_ai::{
     depth::DepthEstimator,
     inpaint::{
-        dilate_disk_mask, fast_inpaint_adaptive_with_refiner, normalize_dilate_px, AdaptivePatch,
-        InpaintEngine, InpaintOptions, LamaInpaint,
+        dilate_disk_mask, fast_inpaint_adaptive_with_edges, plan_hd_inpaint_rois, AdaptivePatch,
+        InpaintEdges, InpaintEngine, InpaintOptions, LamaInpaint,
     },
     matting_refine::{
         refine_gray_auto_with_config, MattingRefineConfig, MattingRefiner,
@@ -40,6 +40,21 @@ use super::{AiRemoveRuntime, MaskTarget};
 pub(crate) const DEFAULT_DILATE_PX: u32 = 14;
 const PASSERBY_SAM2_PROMPT_Y_RATIO: f32 = 0.42;
 const MAX_HD_ROIS_PER_ERASE: usize = 8;
+
+// An occluded person's box center can actually land on the near person's
+// clothing. Using it as a negative SAM point cuts a hole in that clothing.
+// Only resolve overlaps between passersby; a protected hero always wins.
+fn occludes_prompt(front: &ScoredPerson, back: &ScoredPerson) -> bool {
+    if !(front.is_passerby && back.is_passerby && front.has_face && !back.has_face
+        && front.depth_score > back.depth_score && front.area_ratio > back.area_ratio)
+    {
+        return false;
+    }
+    let [l, t, r, b] = front.bbox_norm;
+    let [x0, y0, x1, y1] = back.bbox_norm;
+    (l..=r).contains(&((x0 + x1) * 0.5))
+        && (t..=b).contains(&(y0 + PASSERBY_SAM2_PROMPT_Y_RATIO * (y1 - y0)))
+}
 
 /// Pre-rendered high-resolution local ROI crop for an adaptive inpaint component.
 pub struct PreRenderedHdRoi {
@@ -184,7 +199,7 @@ impl AiRemoveRuntime {
         Ok(())
     }
 
-    /// Compute normalized 2.5x context ROI rectangles for the currently active mask so the
+    /// Compute normalized context ROI rectangles for the currently active mask so the
     /// caller can pre-render 1:1 HD crops (capped at 1024px) during short-lock preparation.
     pub(crate) fn plan_hd_roi_rects(
         &self,
@@ -209,57 +224,15 @@ impl AiRemoveRuntime {
                 .iter()
                 .any(|(p, _)| selected_ids.contains(&p.id)),
         };
-        let eff_dil = normalize_dilate_px(dilate_px, w, h, from_sam2);
-        let mut work = if eff_dil > 0 {
-            dilate_disk_mask(&raw_mask, eff_dil)
-        } else {
-            raw_mask
+        let protect = match target {
+            MaskTarget::Object => protect_mask.map(|m| resize_mask_bilinear(m, w, h)),
+            MaskTarget::Passerby => self.build_passerby_protect_mask(
+                w, h, selected_ids, protect_mask, &raw_mask,
+            ),
         };
-        // Only exclude solid deep hero interior when planning HD ROI boxes so touching rims stay
-        // fully inside the planned HD crop window.
-        if let Some(pm) = protect_mask {
-            let aligned = resize_mask_bilinear(pm, w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    if aligned.get_pixel(x, y)[0] >= 245 {
-                        work.put_pixel(x, y, image::Luma([0]));
-                    }
-                }
-            }
-        }
-        let boxes = coarse_mask_boxes(&work, 8);
-        let mut rects = Vec::new();
-        for [bx0, by0, bx1, by1] in boxes.into_iter().take(MAX_HD_ROIS_PER_ERASE) {
-            let bw = (bx1 - bx0).max(1);
-            let bh = (by1 - by0).max(1);
-            let ctx_w = ((bw as f32 * 2.5).round() as u32).max(320).min(w);
-            let ctx_h = ((bh as f32 * 2.5).round() as u32).max(320).min(h);
-            let ctx_w = ctx_w.max((ctx_h as f32 / 2.2) as u32).min(w);
-            let ctx_h = ctx_h.max((ctx_w as f32 / 2.2) as u32).min(h);
-            // Only worth rendering HD when the base ROI is smaller than the 1024px HD ceiling.
-            if ctx_w.max(ctx_h) >= 960 {
-                continue;
-            }
-            let cx = (bx0 + bx1) / 2;
-            let cy = (by0 + by1) / 2;
-            let mut rx0 = cx.saturating_sub(ctx_w / 2);
-            let mut ry0 = cy.saturating_sub(ctx_h / 2);
-            if rx0 + ctx_w > w {
-                rx0 = w.saturating_sub(ctx_w);
-            }
-            if ry0 + ctx_h > h {
-                ry0 = h.saturating_sub(ctx_h);
-            }
-            let rw = ctx_w.min(w - rx0);
-            let rh = ctx_h.min(h - ry0);
-            rects.push([
-                rx0 as f32 / w as f32,
-                ry0 as f32 / h as f32,
-                (rx0 + rw) as f32 / w as f32,
-                (ry0 + rh) as f32 / h as f32,
-            ]);
-        }
-        rects
+        plan_hd_inpaint_rois(
+            &raw_mask, protect.as_ref(), dilate_px, from_sam2, MAX_HD_ROIS_PER_ERASE,
+        )
     }
 
     /// Raw (zero Base64) interactive SAM 2 segmentation.
@@ -401,6 +374,7 @@ impl AiRemoveRuntime {
         protect_mask: Option<&GrayImage>,
         dilate_px: Option<u32>,
         feather_px: Option<u32>,
+        outer_edge_optimize: bool,
         engine: InpaintEngine,
         source_crop: Option<pm_engine::crop::CropSettings>,
         hd_rois: &[PreRenderedHdRoi],
@@ -425,41 +399,30 @@ impl AiRemoveRuntime {
             from_sam2,
             engine,
         };
+        if engine == InpaintEngine::Deep {
+            self.ensure_lama(models_dir)?;
+        }
+        let edges = if outer_edge_optimize {
+            self.ensure_matting_refine(models_dir);
+            InpaintEdges::Refine(self.matting_refine.as_mut())
+        } else {
+            InpaintEdges::Preserve
+        };
         let adaptive = if engine == InpaintEngine::Fast {
-            let _ = self.ensure_matting_refine(models_dir);
-            fast_inpaint_adaptive_with_refiner(
+            fast_inpaint_adaptive_with_edges(
+                rgb, &aligned_mask, aligned_prot.as_ref(), opts, edges, check_cancel,
+            )?
+        } else {
+            let lama = self.lama.as_mut().context("LaMa inpaint unavailable")?;
+            lama.inpaint_adaptive_hd_with_edges(
                 rgb,
                 &aligned_mask,
                 aligned_prot.as_ref(),
                 opts,
-                self.matting_refine.as_mut(),
+                edges,
+                |rect_norm, _, _| Ok(match_pre_rendered_hd_roi(hd_rois, rect_norm)),
                 check_cancel,
             )?
-        } else {
-            let _ = self.ensure_lama(models_dir)?;
-            let _ = self.ensure_matting_refine(models_dir);
-            let lama = self.lama.as_mut().context("LaMa inpaint unavailable")?;
-            let matting = self.matting_refine.as_mut();
-            if hd_rois.is_empty() {
-                lama.inpaint_adaptive_with_refiner(
-                    rgb,
-                    &aligned_mask,
-                    aligned_prot.as_ref(),
-                    opts,
-                    matting,
-                    check_cancel,
-                )?
-            } else {
-                lama.inpaint_adaptive_hd_with_refiner(
-                    rgb,
-                    &aligned_mask,
-                    aligned_prot.as_ref(),
-                    opts,
-                    matting,
-                    |rect_norm, _, _| Ok(match_pre_rendered_hd_roi(hd_rois, rect_norm)),
-                    check_cancel,
-                )?
-            }
         };
         self.last_object_mask = None;
         self.object_mask_from_sam2 = false;
@@ -586,7 +549,7 @@ impl AiRemoveRuntime {
                 if neg_added >= 4 {
                     break;
                 }
-                if other.id == person.id {
+                if other.id == person.id || occludes_prompt(person, other) {
                     continue;
                 }
                 let ob = other.bbox_norm;
@@ -644,6 +607,21 @@ impl AiRemoveRuntime {
                 seg.mask = self.refine_protect_mask(models_dir, rgb, &seg.mask, gf_r);
             }
             results.push((person.clone(), seg.mask));
+        }
+
+        // A visible sleeve must not also become part of the rear person's
+        // protection mask when the user toggles one of the two boxes.
+        for i in 0..results.len() {
+            let (before, rest) = results.split_at_mut(i);
+            let ((front, foreground), after) = rest.split_first_mut().unwrap();
+            if !front.is_passerby || !front.has_face {
+                continue;
+            }
+            for (back, background) in before.iter_mut().chain(after.iter_mut()) {
+                if occludes_prompt(front, back) {
+                    apply_binary_mask_override(background, foreground, 0);
+                }
+            }
         }
 
         // Hero-costume false-passerby cleanup: drop low-confidence (< 0.35), faceless passersby
@@ -867,15 +845,22 @@ fn match_pre_rendered_hd_roi(
     hd_rois: &[PreRenderedHdRoi],
     rect_norm: [f32; 4],
 ) -> Option<RgbImage> {
-    hd_rois
-        .iter()
-        .find(|r| {
-            (r.rect_norm[0] - rect_norm[0]).abs() < 0.015
-                && (r.rect_norm[1] - rect_norm[1]).abs() < 0.015
-                && (r.rect_norm[2] - rect_norm[2]).abs() < 0.015
-                && (r.rect_norm[3] - rect_norm[3]).abs() < 0.015
-        })
-        .map(|r| r.rgb.clone())
+    // Refinement may move the requested crop. Only consume a fully covering
+    // source, and map the requested rectangle to its actual pixels. Reusing the
+    // entire nearby crop would shift the RGB relative to the mask.
+    let [l, t, r, b] = rect_norm;
+    hd_rois.iter().find_map(|roi| {
+        let [x0, y0, x1, y1] = roi.rect_norm;
+        if l < x0 || t < y0 || r > x1 || b > y1 || x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let (w, h) = roi.rgb.dimensions();
+        let px = |x: f32| (((x - x0) / (x1 - x0) * w as f32).round() as u32).min(w);
+        let py = |y: f32| (((y - y0) / (y1 - y0) * h as f32).round() as u32).min(h);
+        let (x, y) = (px(l), py(t));
+        let (cw, ch) = (px(r).checked_sub(x)?, py(b).checked_sub(y)?);
+        (cw > 0 && ch > 0).then(|| image::imageops::crop_imm(&roi.rgb, x, y, cw, ch).to_image())
+    })
 }
 
 /// Restore solid deep-interior hero pixels (`>= inset_px` inside `coarse > 127` with `coarse >= 220`)
@@ -906,93 +891,6 @@ fn preserve_guided_hero_interior(refined: &mut GrayImage, coarse: &GrayImage, in
             }
         }
     }
-}
-
-fn coarse_mask_boxes(mask: &GrayImage, min_pixels: u32) -> Vec<[u32; 4]> {
-    let (w, h) = mask.dimensions();
-    if w == 0 || h == 0 {
-        return Vec::new();
-    }
-    let stride = (w.max(h) / 256).clamp(1, 8);
-    let gw = (w + stride - 1) / stride;
-    let gh = (h + stride - 1) / stride;
-    let mut grid = vec![0u8; (gw * gh) as usize];
-    for y in 0..h {
-        let gy = y / stride;
-        for x in 0..w {
-            if mask.get_pixel(x, y)[0] > 127 {
-                grid[(gy * gw + x / stride) as usize] = 1;
-            }
-        }
-    }
-    let mut visited = vec![false; (gw * gh) as usize];
-    let mut boxes = Vec::new();
-    let mut queue = std::collections::VecDeque::new();
-    for sy in 0..gh {
-        for sx in 0..gw {
-            let si = (sy * gw + sx) as usize;
-            if grid[si] == 0 || visited[si] {
-                continue;
-            }
-            visited[si] = true;
-            queue.push_back((sx, sy));
-            let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx, sy);
-            let mut cnt = 0u32;
-            while let Some((cx, cy)) = queue.pop_front() {
-                cnt += 1;
-                x0 = x0.min(cx);
-                y0 = y0.min(cy);
-                x1 = x1.max(cx);
-                y1 = y1.max(cy);
-                for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
-                    let nx = cx as i32 + dx;
-                    let ny = cy as i32 + dy;
-                    if nx >= 0 && ny >= 0 && (nx as u32) < gw && (ny as u32) < gh {
-                        let ni = (ny as u32 * gw + nx as u32) as usize;
-                        if grid[ni] != 0 && !visited[ni] {
-                            visited[ni] = true;
-                            queue.push_back((nx as u32, ny as u32));
-                        }
-                    }
-                }
-            }
-            if cnt * stride * stride >= min_pixels {
-                boxes.push([
-                    x0 * stride,
-                    y0 * stride,
-                    ((x1 + 1) * stride).min(w),
-                    ((y1 + 1) * stride).min(h),
-                ]);
-            }
-        }
-    }
-    let gap = 24u32;
-    let mut merged = true;
-    while merged {
-        merged = false;
-        'outer: for i in 0..boxes.len() {
-            for j in (i + 1)..boxes.len() {
-                let a = boxes[i];
-                let b = boxes[j];
-                if a[0] <= b[2].saturating_add(gap)
-                    && b[0] <= a[2].saturating_add(gap)
-                    && a[1] <= b[3].saturating_add(gap)
-                    && b[1] <= a[3].saturating_add(gap)
-                {
-                    boxes[i] = [
-                        a[0].min(b[0]),
-                        a[1].min(b[1]),
-                        a[2].max(b[2]),
-                        a[3].max(b[3]),
-                    ];
-                    boxes.remove(j);
-                    merged = true;
-                    break 'outer;
-                }
-            }
-        }
-    }
-    boxes
 }
 
 fn convert_adaptive_patches(

@@ -2,12 +2,12 @@ use anyhow::Result;
 use pm_ai::anatomy::{lm106, lm194};
 use pm_render_contract::math::bilinear_mix_f32;
 use pm_render_contract::semantics::{
-    LocalToneSemantic, FACE_PROTECTION, HAIR_HALO_SAMPLE_EXCLUSION,
+    FineSemantic, LocalToneSemantic, FACE_PROTECTION, HAIR_HALO_SAMPLE_EXCLUSION,
     HAIR_PERSON_HALO_FINE_EXCLUSION,
 };
 use rayon::prelude::*;
 
-use crate::retouch::dsp::blur::{box_blur_gray_2d, morph_extrema_2d};
+use crate::retouch::dsp::blur::box_blur_gray_2d;
 use crate::retouch::dsp::{dilate_blur_2d, smoothstep};
 use crate::retouch::features::{Context, Roi};
 
@@ -493,6 +493,7 @@ pub(super) fn sample_hair_person_halo_channels(
                 let face_organs = FACE_PROTECTION.into_iter().map(sample).fold(0.0, f32::max);
                 let fine_excl = HAIR_PERSON_HALO_FINE_EXCLUSION
                     .into_iter()
+                    .chain([FineSemantic::LeftHand, FineSemantic::RightHand])
                     .map(|part| point.fine_mask(slot, part))
                     .fold(0.0, f32::max);
 
@@ -513,7 +514,8 @@ pub(super) fn sample_hair_person_halo_channels(
 
                 let (nose_prot, headwear_prot) = if let Some(guard) = anatomy_guard.as_ref() {
                     let src_xy = context.output_to_warped_source(px, py);
-                    let (sx, sy) = (src_xy[0] as f32, src_xy[1] as f32);
+                    // Geometry returns source boundaries. Landmarks index pixel centers.
+                    let (sx, sy) = ((src_xy[0] - 0.5) as f32, (src_xy[1] - 0.5) as f32);
                     let headwear = if clothes > 0.05 && guard.is_above_headwear_line(sx, sy) {
                         clothes
                     } else {
@@ -570,7 +572,7 @@ pub(super) fn sample_hair_person_halo_channels(
 fn chamfer_dist_from_mask(mask: &[f32], g: usize, thr: f32) -> Vec<f32> {
     const INF: f32 = 1.0e6;
     const ORTHO: f32 = 1.0;
-    const DIAG: f32 = 1.4142135;
+    const DIAG: f32 = std::f32::consts::SQRT_2;
     let mut dist = vec![INF; g * g];
     for (d, &m) in dist.iter_mut().zip(mask.iter()) {
         if m >= thr {
@@ -718,11 +720,6 @@ pub(super) fn build_hair_person_halo_mask_v2(
     let (outer_r, _erode_r) = hair_halo_radii(context, roi, rect, edge);
     let halo_r = (outer_r * 2 / 3).clamp(12, 64);
     let other_r = (halo_r / 8).clamp(1, 3);
-    let open_r = if edge >= 64 {
-        (edge / 160).clamp(2, 3)
-    } else {
-        0
-    };
     let surface_r = if edge >= 64 {
         (edge / 64).clamp(4, 8)
     } else {
@@ -740,15 +737,7 @@ pub(super) fn build_hair_person_halo_mask_v2(
                     || dilate_blur_2d_fast(&outer_seed, edge, halo_r, 4),
                     || {
                         rayon::join(
-                            || {
-                                if open_r > 0 {
-                                    let eroded =
-                                        morph_extrema_2d(&channels.whole_person, edge, open_r, false);
-                                    morph_extrema_2d(&eroded, edge, open_r, true)
-                                } else {
-                                    channels.whole_person.clone()
-                                }
-                            },
+                            || super::super::flyaway::open_person(&channels.whole_person, edge),
                             || {
                                 if surface_r > 0 {
                                     Some(dilate_blur_2d_fast(

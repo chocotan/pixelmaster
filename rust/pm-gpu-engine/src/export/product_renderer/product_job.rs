@@ -27,6 +27,8 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     records:&[LocalControlRecord],local_color:&LocalColorSidecars,directory:&Path,snapshot:&JobSnapshot,current:&C,
     consume:impl FnOnce(&mut dyn SourceReader,&mut ExportProductRenderer<'_,'_,C>)->Result<R>)->Result<R> {
     snapshot.validate()?;portrait.validate()?;curves.validate()?;
+    let mut params = params;
+    params.geometry.protect_body_background |= resources.sidecars.has_subject_warp();
     ensure!(resources.source.identity==(snapshot.revisions.source_id,snapshot.revisions.source_revision),"backend source differs from product snapshot");
     ensure!(params.geometry.tile_origin==[0,0]&&job.plan().roi_origin()==[0,0]
         &&job.plan().canvas()==job.plan().output_extent(),"production file export requires the complete canvas");
@@ -92,9 +94,9 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     }
     let relight_sidecar=sidecars.relight_snapshot();
     let _person_host=Reservation::new(ledger.clone(),crate::export::portrait_checkpoint::CheckpointMemory {
-        host_bytes:if params.geometry.portrait_blur>0.1&&sidecars.export_person_host_bytes()==0&&semantic_metadata.is_semantic() {
+        host_bytes:if params.geometry.needs_person_mask()&&sidecars.export_person_host_bytes()==0&&semantic_metadata.is_semantic() {
             u64::from(semantic_metadata.width)*u64::from(semantic_metadata.height)*4}else{0},..Default::default()})?;
-    let person=if params.geometry.portrait_blur>0.1 {sidecars.person_mask(ctx,pool,source.identity)?.map(|t|(t.texture.clone(),t.revision))}else{None};
+    let person=if params.geometry.needs_person_mask() {sidecars.person_mask(ctx,pool,source.identity)?.map(|t|(t.texture.clone(),t.revision))}else{None};
     let color=match sidecars.local_color(ctx,pool,source.identity,records,local_color)? {
         Some(c)=>Some(c),
         None if params.color.vignette_extra[3]>1e-4&&params.color.calibration_sat[3]>1e-4 => {
@@ -161,13 +163,14 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         )?;
         // A zero override or missing material must not change upstream precision.
         let s3_active=!composition.is_identity();
+        let s3_wide=s3_active&&crate::passes::portrait_beauty::composition::needs_wide_input(&portrait.beauty);
         let local_dehaze=records.iter().any(|r|r.values[9]!=0.);
-        let s2_active=params.denoise.luminance_amount!=0.||params.denoise.chroma_amount!=0.||params.denoise.dehaze!=0.||local_dehaze;
-        let portrait_active=!portrait.skin.is_identity()||portrait.makeup.needs_wide_input();
-        let s1_wide=hdr.is_some()||source.is_f32()||s3_active||((has_coverage||light_active)&&portrait_active&&!s2_active)||repair.is_some()||source.alpha_is_wide();
+        let s2_active=params.denoise.global_active()||local_dehaze;
+        let portrait_active=!portrait.skin.is_identity();
+        let s1_wide=hdr.is_some()||source.is_f32()||s3_wide||((has_coverage||light_active)&&portrait_active&&!s2_active)||repair.is_some()||source.alpha_is_wide();
         let s1_format=if s1_wide{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
-        let s2_format=if hdr.is_some()||s3_active{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
-        let working_format=if has_skin&&!portrait.skin.is_identity()||s3_active {wgpu::TextureFormat::Rgba32Float}
+        let s2_format=if hdr.is_some()||s3_wide{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
+        let working_format=if has_skin&&!portrait.skin.is_identity()||s3_wide {wgpu::TextureFormat::Rgba32Float}
             else if s2_active{s2_format}else{s1_format};
         let optical_key=optical_lut.as_ref().map(|o|(o.revision,o.content_hash));
         let prepared_revision=fingerprint(&(format!("{snapshot:?}{params:?}"),optical_key,"S2-global-prepared-f32")).max(1);

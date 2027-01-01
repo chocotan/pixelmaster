@@ -19,7 +19,7 @@ use pm_gpu_engine::passes::portrait_beauty::unification::{
 `UnificationParams` has `face`, `body`, and `deoil` slider values. Negative native
 values clamp to zero. `TryFrom<&BeautyParams>` consumes `unify[0..2]` and
 `repair[2]`, and rejects unrelated active operators in the standalone wrapper.
-The private GPU uniform is **128 bytes**.
+The private GPU uniform is **864 bytes**.
 
 For a future ordered S3 factory:
 
@@ -29,8 +29,11 @@ For a future ordered S3 factory:
    `encode_dominant` computes the native 12×12 face/body dominant target into
    2×12 RGBA32F rows and a 2×1 RGBA32F target. It can be computed once and retained.
 3. `encode_byte` consumes `UnificationByteState.water_rgb` = native `water_u8`,
-   plus the original references and protected native byte masks. It emits exactly
-   **`deoil_unif_u8`, RGBA8Uint RGB, unused A=0**. Deoil is deliberately included
+   plus the original references and protected native byte masks. It emits
+   **`deoil_unif_u8`, RGBA8Uint**. In the local face path a changed RGB byte
+   sets A to 255 so the final composition can bypass untouched pixels. This
+   internal coverage flag is independent of the original image alpha.
+   Deoil is deliberately included
    because `face_highlight::apply_sampled` has no byte store before unification.
    An already rounded/deoiled byte image would change native mixed-control math.
 4. Keep this byte output for signed texture → HLFreq → moisturizing → clarity.
@@ -41,6 +44,11 @@ For a future ordered S3 factory:
 `UnificationByteState.masks` is native `[face, body, pouch, unpatched face]`.
 This stage reads only face/body; it neither rewrites nor manufactures the pouch
 or inpaint-unpatched masks. Upstream correction keeps their native semantics.
+For legacy `faceSkinUniform` playback, the composition also samples the
+face plane of the existing HLF atlas when available. This plane isolates
+facial skin from neck and organ coverage. The guarded byte kernels clamp
+face coverage to that plane and discard values at or below 64/255.
+The standalone interface retains its existing mask bindings.
 The standalone wrapper uses existing `BeautyInputs.face_mask` (source-space
 RGBA8Unorm `[face, protection, body, pouch]`) and original Surface references.
 As required by the unchanged BeautyInputs API, source fields are full-canvas

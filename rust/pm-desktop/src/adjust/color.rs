@@ -977,7 +977,11 @@ pub(super) fn points(ui: &mut Ui, p: &mut AdjustParams, picking: &mut bool) -> b
         changed |= gradient(ui, "色相偏移", &mut v.hue_shift, &hue_track);
         changed |= gradient(ui, "饱和度偏移", &mut v.sat_shift, &sat_track);
         changed |= gradient(ui, "明度偏移", &mut v.lum_shift, &lum_track);
-        changed |= signed(ui, "色彩均匀度", &mut v.variance);
+        let mut uniformity = v.uniformity();
+        if signed(ui, "色彩均匀度", &mut uniformity) {
+            v.set_uniformity(uniformity);
+            changed = true;
+        }
         ui.add_space(4.);
         draw_point_range_preview(ui, *v);
         ui.add_space(2.);

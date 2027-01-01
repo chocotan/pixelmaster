@@ -5,6 +5,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use crate::retouch::dsp;
+use crate::retouch::features::Context;
 use crate::retouch::params::SparseSubParams;
 use crate::retouch::registry::{ExecKind, StageId, COUNT};
 use crate::retouch::{Cache, Gpu512Batch, StageData};
@@ -12,7 +13,7 @@ use crate::retouch::{Cache, Gpu512Batch, StageData};
 /// Source payload backing a [`HighResRoiDetail`].
 #[derive(Clone, Copy)]
 pub(in crate::retouch) enum HighResRoiSource<'a> {
-    Gpu512(&'a Gpu512Batch),
+    Gpu512(&'a Gpu512Batch, Option<&'a Context>),
     CwV6 {
         data: &'a crate::retouch::features::CwV6,
         canonical: [u32; 2],
@@ -118,7 +119,9 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
         && batch.deltas.len() > 1;
     has_relevant.then_some(HighResRoiDetail {
         stage_id,
-        source: HighResRoiSource::Gpu512(batch),
+        source: HighResRoiSource::Gpu512(batch, cache.features.as_ref().filter(|c| {
+            c.is_makeup_protect_enabled() && crate::retouch::registry::is_makeup_protected_stage(idx)
+        })),
         degree: deg,
         mask_div_080: !matches!(
             stage_id,
@@ -334,14 +337,7 @@ fn bake_multihead_hd_delta(
             continue;
         }
         let s = p * 3;
-        let bm = mm[s];
-        let am = mm[s + 1];
-        let fm = mm[s + 2];
-        let base_u = am.max(fm);
-        let rem = (bm - base_u).max(0.0);
-        let raw_p = ((am * a_val).max(fm * f_val) + rem * (a_val * f_val)).clamp(0.0, 1.0);
-        let db_t = ((raw_p - 0.12) / 0.14).clamp(0.0, 1.0);
-        let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t)) * mask_gate;
+        let eff_p = crate::retouch::stages::blemish_coverage(&mm[s..s + 3], a_val, f_val) * mask_gate;
         let alpha = (deg * eff_p).clamp(0.0, 1.0);
         if alpha > 1e-4 {
             baked[s] = delta[s] * alpha;
@@ -433,8 +429,8 @@ pub(in crate::retouch) fn prepare_hd_rois(
     }
     let mut out = Vec::new();
     for hd in details {
-        let batch = match hd.source {
-            HighResRoiSource::Gpu512(batch) => batch,
+        let (batch, makeup) = match hd.source {
+            HighResRoiSource::Gpu512(batch, makeup) => (batch, makeup),
             HighResRoiSource::CwV6 { data, canonical } => {
                 let full = data.full_extent();
                 let sx = full[0] as f64 / canonical[0].max(1) as f64;
@@ -626,6 +622,24 @@ pub(in crate::retouch) fn prepare_hd_rois(
                     )
                 };
 
+            // Both terms of the HD residual must refer to the same protected
+            // group. Otherwise the raw model detail reappears over restored makeup.
+            let (mask, div080) = if let Some(ctx) = makeup {
+                let mut retained = mask.to_vec();
+                retained.par_chunks_exact_mut(edge).enumerate().for_each(|(y, row)| {
+                    let cy = rt as f64 + (y as f64 + 0.5) * rh as f64 / edge as f64 - 0.5;
+                    for (x, m) in row.iter_mut().enumerate() {
+                        if *m <= 0. { continue; }
+                        let cx = rl as f64 + (x as f64 + 0.5) * rw as f64 / edge as f64 - 0.5;
+                        let protection = (ctx.makeup_protection(cx, cy) * 255.).round();
+                        let alpha = if div080 { (*m / 0.8).clamp(0., 1.) } else { *m };
+                        *m = if protection >= 255. { 0. } else { alpha * (1. - protection / 256.) };
+                    }
+                });
+                (Arc::from(retained), false)
+            } else {
+                (mask, div080)
+            };
             let (pw, ph, canon_padded) = if has_super_res {
                 let pw = rw + 2;
                 let ph = rh + 2;

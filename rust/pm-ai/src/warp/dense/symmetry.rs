@@ -1,6 +1,47 @@
 use super::{smoothstep, SemanticWarpGuard};
-use crate::warp::{FaceFrame, LiquifyParams};
+use crate::anatomy::lm194;
+use crate::warp::{add2, dot, mul, sub, FaceFrame, LiquifyParams};
 use crate::Face;
+
+/// Template mask coordinates relative to the center of another person's
+/// face. The eye/cheek frame here belongs to the face being edited.
+struct NeighborMask {
+    origin: [f32; 2],
+    u: [f32; 2],
+    v: [f32; 2],
+}
+
+impl NeighborMask {
+    fn from_jaw(left: [f32; 2], right: [f32; 2], chin: [f32; 2]) -> Option<Self> {
+        // (16,32), (48,32), (32,48) map to the widened temples and chin.
+        let origin = mul(add2(left, right), 0.5);
+        let a = mul(sub(right, left), 0.6);
+        let b = sub(chin, origin);
+        let det = a[0] * b[1] - a[1] * b[0];
+        if !det.is_finite() || det.abs() < 1e-8 {
+            return None;
+        }
+        Some(Self {
+            origin,
+            u: mul([b[1], -b[0]], 16.0 / det),
+            v: mul([-a[1], a[0]], 16.0 / det),
+        })
+    }
+
+    fn keep(&self, p: [f32; 2]) -> f32 {
+        let d = sub(p, self.origin);
+        let x = dot(d, self.u);
+        let y = dot(d, self.v) + 6.0;
+        // The 64² face disk (r=21, centre=(32,26)) leaves the chin at r=22.
+        // Extend the solid exclusion through the chin plus one sigma (2 px)
+        // and fade to the three-sigma edge of the original disk.
+        let disk = smoothstep(24.0 * 24.0, 27.0 * 27.0, x * x + y * y);
+        // Also cover the lower corners of the temple/chin box. The disk
+        // alone misses the bilinear footprint beside an adjacent small jaw.
+        let jaw = smoothstep(18.0, 21.0, x.abs().max((y - 6.0).abs()));
+        disk.min(jaw)
+    }
+}
 
 /// Regularized 2D Thin-Plate Spline (TPS) facial symmetry warp (`sym_liquify`).
 ///
@@ -9,9 +50,14 @@ use crate::Face;
 /// with `SemanticWarpGuard` so background and clothing remain strictly fixed.
 pub(super) struct TpsSymmetryField {
     origin: [f32; 2],
+    chin: [f32; 2],
+    eye_to_cheek: [[f32; 2]; 2],
+    ear_height: [f32; 4],
+    neighbors: Vec<NeighborMask>,
     ex: [f32; 2],
     ey: [f32; 2],
     bw: f32,
+    strength: f32,
     bounds: [f32; 4],
     /// Pre-sampled raw `(dlx, dly)` normalized TPS displacement grid over `nx in [-1.32, 1.32]`,
     /// `ny in [-1.56, 1.56]`, replacing 50 `ln()` calls per pixel with bilinear lookup while keeping
@@ -81,17 +127,80 @@ impl TpsSymmetryField {
         Some(x)
     }
 
-    pub(super) fn build(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Option<Self> {
-        let sym_raw = (p.sym_liquify / 100.0).clamp(0.0, 1.0);
-        if sym_raw <= 1e-4 {
+    // PM142 pairs are ordered alike on both sides for brows, eyes and nose wings.
+    // The four lip arcs and jaw each run from left to right. Midline points pair
+    // with themselves, so a skew nose or chin still contributes to the error.
+    fn mirror(i: usize) -> usize {
+        match i {
+            0..=8 => i + 9,
+            9..=17 => i - 9,
+            18..=35 => i + 18,
+            36..=53 => i - 18,
+            59..=65 => i + 7,
+            66..=72 => i - 7,
+            73..=83 => 156 - i,
+            84..=94 => 178 - i,
+            95..=101 => 196 - i,
+            102..=106 => 208 - i,
+            109..=141 => 250 - i,
+            _ => i,
+        }
+    }
+
+    /// Fit x = a*y + b to inner-feature midpoints in the roll-corrected eye frame.
+    /// Reject the entire face when even one reflected point misses by >= 15% of
+    /// the larger face span. A yaw estimate alone misses tilted and occluded faces.
+    fn native_axis(points: &[[f32; 2]], frame: &FaceFrame) -> Option<([f32; 2], [f32; 2])> {
+        let points = points.get(..lm194::BASE_142)?;
+        if !points.iter().flatten().all(|v| v.is_finite()) {
             return None;
         }
-        let lm = &face.landmarks;
-        if lm.len() != 106 {
+        let mut local = [[0.0; 2]; lm194::BASE_142];
+        let mut lo = [f32::INFINITY; 2];
+        let mut hi = [f32::NEG_INFINITY; 2];
+        for (slot, &p) in local.iter_mut().zip(points) {
+            let d = sub(p, frame.le);
+            *slot = [dot(d, frame.ex), dot(d, frame.ey)];
+            for c in 0..2 {
+                lo[c] = lo[c].min(slot[c]);
+                hi[c] = hi[c].max(slot[c]);
+            }
+        }
+        let inner = lm194::MOUTH.end;
+        // The inner subset is closed under reflection, so the two means agree.
+        let centre = mul(local[..inner].iter().copied().fold([0.0; 2], add2), 1.0 / inner as f32);
+        let (mut xy, mut yy) = (0.0, 0.0);
+        for i in 0..inner {
+            let [x, y] = sub(mul(add2(local[i], local[Self::mirror(i)]), 0.5), centre);
+            xy += x * y;
+            yy += y * y;
+        }
+        if yy <= 1e-8 {
             return None;
         }
-        let bw = frame.bw.max(8.0);
-        let fh = frame.fh.max(8.0);
+        let a = xy / yy;
+        let norm = a.hypot(1.0);
+        let normal = [1.0 / norm, -a / norm];
+        let limit = 0.15 * (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        for (i, &p) in local.iter().enumerate() {
+            let j = Self::mirror(i);
+            if j < i {
+                continue;
+            }
+            let reflected = sub(p, mul(normal, 2.0 * dot(sub(p, centre), normal)));
+            let error = sub(reflected, local[j]);
+            let squared = dot(error, error);
+            if !squared.is_finite() || squared >= limit * limit {
+                return None;
+            }
+        }
+        let origin = add2(frame.le, add2(mul(frame.ex, centre[0]), mul(frame.ey, centre[1])));
+        let ey = mul(add2(mul(frame.ex, a), frame.ey), 1.0 / norm);
+        Some((origin, ey))
+    }
+
+    // Older analyses may only have the compatibility landmarks.
+    fn legacy_axis(lm: &[[f32; 2]], frame: &FaceFrame) -> ([f32; 2], [f32; 2]) {
         let eye_mid = [
             0.5 * (frame.le[0] + frame.re[0]),
             0.5 * (frame.le[1] + frame.re[1]),
@@ -144,6 +253,29 @@ impl TpsSymmetryField {
                 ey = cand;
             }
         }
+        (origin, ey)
+    }
+
+    pub(super) fn build(
+        face: &Face,
+        frame: &FaceFrame,
+        p: &LiquifyParams,
+        neighbors: &[[[f32; 2]; lm194::TOTAL]],
+    ) -> Option<Self> {
+        let sym_raw = (p.sym_liquify / 100.0).clamp(0.0, 1.0);
+        if !sym_raw.is_finite() || sym_raw <= 1e-4 {
+            return None;
+        }
+        let lm = &face.landmarks;
+        if lm.len() != 106 {
+            return None;
+        }
+        let bw = frame.bw.max(8.0);
+        let fh = frame.fh.max(8.0);
+        let (origin, ey) = match face.landmarks_194.as_deref() {
+            Some(points) => Self::native_axis(points, frame)?,
+            None => Self::legacy_axis(lm, frame),
+        };
         let ex = [ey[1], -ey[0]];
         let to_norm = |pt: [f32; 2]| -> [f32; 2] {
             let dx = pt[0] - origin[0];
@@ -157,8 +289,10 @@ impl TpsSymmetryField {
         let r_span = to_norm(lm[29])[0];
         let yaw_asym = ((l_span - r_span) / (l_span + r_span).max(0.1)).abs();
         let yaw_keep = 1.0 - smoothstep(0.22, 0.38, yaw_asym);
-        let alpha = sym_raw * 0.72 * yaw_keep;
-        if alpha <= 1e-4 {
+        // Solve the full displacement once. Intensity scales the resulting backward
+        // map, so partial strengths do not move the interpolation anchors.
+        let alpha = 0.72 * yaw_keep;
+        if sym_raw * alpha <= 1e-4 {
             return None;
         }
 
@@ -313,9 +447,31 @@ impl TpsSymmetryField {
         let r_bound = bw.max(fh) * 1.45;
         Some(Self {
             origin,
+            neighbors: neighbors
+                .iter()
+                .filter_map(|pts| {
+                    NeighborMask::from_jaw(
+                        to_norm(pts[lm194::LEFT_TEMPLE]),
+                        to_norm(pts[lm194::RIGHT_TEMPLE]),
+                        to_norm(pts[lm194::CHIN_TIP]),
+                    )
+                })
+                .collect(),
+            chin: to_norm(lm[0]),
+            eye_to_cheek: [
+                [to_norm(lm[35])[0], to_norm(lm[14])[0]],
+                [to_norm(lm[93])[0], to_norm(lm[30])[0]],
+            ],
+            ear_height: [
+                to_norm(lm[73])[1],
+                to_norm(lm[74])[1],
+                to_norm(lm[80])[1],
+                to_norm(frame.mouth_center)[1],
+            ],
             ex,
             ey,
             bw,
+            strength: sym_raw,
             bounds: [
                 origin[0] - r_bound,
                 origin[1] - r_bound,
@@ -368,14 +524,86 @@ impl TpsSymmetryField {
         let dly_b = self.raw_xy[i01 + 1] + (self.raw_xy[i11 + 1] - self.raw_xy[i01 + 1]) * tx;
         let dlx = dlx_t + (dlx_b - dlx_t) * ty;
         let dly = dly_t + (dly_b - dly_t) * ty;
-        let mut dx = self.ex[0] * dlx + self.ey[0] * dly;
-        let mut dy = self.ex[1] * dlx + self.ey[1] * dly;
+        let dx = self.ex[0] * dlx + self.ey[0] * dly;
+        let dy = self.ex[1] * dlx + self.ey[1] * dly;
+        let mut allow;
         if let Some(g) = guard {
-            let allow = g.small_face_at(fx, fy) * (1.0 - 0.70 * g.teeth_lock_at(fx, fy));
-            dx *= allow;
-            dy *= allow;
+            allow = self.support(g, nx, ny, fx, fy);
+            if allow <= 0.0 {
+                return (0.0, 0.0);
+            }
+            // A hard stop at a protected edge compresses a whole cheek into the
+            // last grid cell. Bound the drop along the backward sampling ray to
+            // 0.4 px/px, leaving room for the TPS gradient and bilinear sampling.
+            // Pixel centres obey f + 0.5 = scale * (s + 0.5) on both SDK paths.
+            let vx = dx * (fx + 0.5) / (sx + 0.5).max(0.5);
+            let vy = dy * (fy + 0.5) / (sy + 0.5).max(0.5);
+            let distance = vx.hypot(vy);
+            const MAX_DROP: f32 = 0.4;
+            if distance * allow > MAX_DROP * 0.5 {
+                // Probe half-cell steps, at most 32 for very large faces.
+                let step = (0.5 / distance).max(1.0 / (MAX_DROP * 32.0));
+                let mut t = step;
+                while MAX_DROP * t < allow {
+                    let ahead = self.support(
+                        g,
+                        nx + t * dlx / self.bw,
+                        ny + t * dly / self.bw,
+                        fx + t * vx,
+                        fy + t * vy,
+                    );
+                    allow = allow.min(ahead + MAX_DROP * t);
+                    t += step;
+                }
+            }
+        } else {
+            allow = self.neighbor_support(nx, ny);
         }
-        (dx, dy)
+        let weight = allow * self.strength;
+        (dx * weight, dy * weight)
+    }
+
+    #[inline]
+    fn neighbor_support(&self, nx: f32, ny: f32) -> f32 {
+        self.neighbors.iter().map(|m| m.keep([nx, ny])).fold(1.0, f32::min)
+    }
+
+    #[inline]
+    fn support(&self, g: &SemanticWarpGuard, nx: f32, ny: f32, fx: f32, fy: f32) -> f32 {
+        let allowed = g.small_face_at(fx, fy) * self.neighbor_support(nx, ny);
+        if allowed <= 0.0 {
+            return 0.0;
+        }
+        // A blurred face mask may extend over an object held against the jaw.
+        // Protect the bilinear footprint too, as in the contour chin pass.
+        // Use the same central chin zone as the neck/background pin mask.
+        let d = sub([nx, ny], self.chin);
+        let chin_weight = smoothstep(0.30 * 0.30, 0.23 * 0.23, dot(d, d));
+        let occlusion = if chin_weight > 0.0 {
+            chin_weight * g.chin_occ_at(fx, fy)
+                .max(g.chin_occ_at(fx - 1.0, fy))
+                .max(g.chin_occ_at(fx + 1.0, fy))
+                .max(g.chin_occ_at(fx, fy - 1.0))
+                .max(g.chin_occ_at(fx, fy + 1.0))
+        } else {
+            0.0
+        };
+        // Keep the ear and attached jewellery clear of the lateral warp.
+        // Fade between the eye and the upper jaw, then return to full cheek
+        // support below the nose. All distances are in the aligned face frame.
+        let [eye, cheek] = self.eye_to_cheek[usize::from(nx > 0.0)];
+        let [bridge, lower_bridge, nose, lips] = self.ear_height;
+        let ear = smoothstep(0.5 * (eye + cheek), cheek, nx)
+            * smoothstep(bridge, lower_bridge, ny)
+            * smoothstep(lips, nose, ny);
+        let eyewear = g.eye_glasses_lock_at(fx, fy);
+        let foreground = g.face_fg_at(fx, fy).max(g.organ_lock_at(fx, fy));
+        allowed
+            * smoothstep(0.15, 0.55, foreground)
+            * (1.0 - occlusion)
+            * g.hand_occ_keep_at(fx, fy)
+            * (1.0 - eyewear.max(ear))
+            * (1.0 - 0.70 * g.teeth_lock_at(fx, fy))
     }
 
     /// Invert the backward TPS displacement field via fixed-point iteration to locate where

@@ -6,7 +6,7 @@ use std::{path::PathBuf, time::Instant};
 #[test]
 #[ignore = "requires PM_RETOUCH_MODELS, ORT_DYLIB_PATH, PM_RETOUCH_TEST_IMAGE and a compatible wgpu device"]
 fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> anyhow::Result<()> {
-    let exports = PathBuf::from(std::env::var("PM_RETOUCH_MODELS")?);
+    let exports = PathBuf::from(std::env::var("PM_RETOUCH_MODELS")?).join("retouch");
     let root = PathBuf::from(std::env::var("PM_RETOUCH_TEST_OUTPUT")?);
     std::fs::create_dir_all(&root)?;
     let image = image::open(std::env::var("PM_RETOUCH_TEST_IMAGE")?)?.to_rgb8();
@@ -253,5 +253,117 @@ fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> 
             &serde_json::json!({"status":"passed","models":measurements,"scope":"Actual ONNX; single-stage tile/full, sequential float cascade reference, zero, strengths, preview/region/PNG export, replay, edit/rotation/open invalidation, missing-model error"}),
         )?,
     )?;
+    Ok(())
+}
+
+// The older whole-RGB ORT comparison above requires historical unmasked models.
+// Current four-channel models must execute with real analysis and native masks.
+#[test]
+#[ignore = "requires DSC04494.jpg, production models, ORT and wgpu"]
+fn masked_retouch_preview_region_and_export() -> anyhow::Result<()> {
+    let root = PathBuf::from(std::env::var("PM_RETOUCH_TEST_OUTPUT")?);
+    std::fs::create_dir_all(&root)?;
+    let photo = PathBuf::from(std::env::var("PM_RETOUCH_TEST_IMAGE")?);
+    let mut config = SdkConfig::from_environment()?;
+    config.backend = Backend::Cpu;
+    let mut session = Session::new(config)?;
+    session.open(&photo)?;
+    session.analyze(false)?;
+    let preview = PreviewOptions {
+        max_width: 2048,
+        max_height: 2048,
+        neutral_compare: false,
+    };
+    let mut recipe = Recipe::default();
+    recipe.params.exposure = 0.25;
+    let off = session.render_preview(&recipe, preview)?;
+    // DSC04494, fixed image-space box around the face, independent of parser output.
+    let (x, y, w, h) = (1750, 1440, 700, 900);
+    let neutral = session.render_region(&recipe, x, y, w, h, false)?;
+    recipe.params.retouch_blemish = 100.;
+    let drag = session.render_preview_with_flags(&recipe, preview, true, true)?;
+    let on = session.render_preview(&recipe, preview)?;
+    let zoom = session.render_region(&recipe, x, y, w, h, false)?;
+    let path = root.join("export.png");
+    session.export(
+        &recipe,
+        ExportOptions {
+            path: path.clone(),
+            format: "png".into(),
+            ..Default::default()
+        },
+    )?;
+    let exported = image::open(&path)?.into_rgba8();
+    assert_eq!(exported.dimensions(), image::image_dimensions(&photo)?);
+    let crop = image::imageops::crop_imm(&exported, x, y, w, h).to_image();
+    let mut measurements = serde_json::Map::new();
+    for (name, pixels, baseline, width, height) in [
+        ("preview", &on.rgba, &off.rgba, on.width, on.height),
+        ("drag", &drag.rgba, &off.rgba, drag.width, drag.height),
+        ("zoom", &zoom.rgba, &neutral.rgba, w, h),
+        ("export_roi", crop.as_raw(), &neutral.rgba, w, h),
+    ] {
+        assert_eq!(pixels.len(), baseline.len(), "{name}");
+        let mut changed = 0;
+        let mut outside = 0;
+        let mut amplified = Vec::with_capacity(pixels.len());
+        for (i, (p, q)) in pixels
+            .chunks_exact(4)
+            .zip(baseline.chunks_exact(4))
+            .enumerate()
+        {
+            let d = [0, 1, 2].map(|j| p[j].abs_diff(q[j]));
+            if *d.iter().max().unwrap() >= 3 {
+                let (u, v) = (
+                    (i as u32 % width) as f32 / width as f32,
+                    (i as u32 / width) as f32 / height as f32,
+                );
+                if width == w || (0.37..0.55).contains(&u) && (0.19..0.35).contains(&v) {
+                    changed += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+            amplified.extend(d.map(|c| c.saturating_mul(8)));
+        }
+        image::save_buffer(
+            root.join(format!("{name}.png")),
+            pixels,
+            width,
+            height,
+            image::ColorType::Rgba8,
+        )?;
+        image::save_buffer(
+            root.join(format!("{name}-x8.png")),
+            &amplified,
+            width,
+            height,
+            image::ColorType::Rgb8,
+        )?;
+        measurements.insert(
+            name.to_owned(),
+            serde_json::json!({"active":changed,"outside":outside}),
+        );
+    }
+    let count = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 3).count();
+    let zoom_gap = count(&zoom.rgba, crop.as_raw());
+    let drag_gap = count(&drag.rgba, &on.rgba);
+    std::fs::write(
+        root.join("measurements.json"),
+        serde_json::to_vec_pretty(
+            &serde_json::json!({"observations":measurements,"zoom_gap":zoom_gap,"drag_gap":drag_gap}),
+        )?,
+    )?;
+    for (name, row) in measurements {
+        assert!(
+            row["active"].as_u64().unwrap() >= 20,
+            "no visible response: {name} {row}"
+        );
+        assert_eq!(row["outside"], 0, "unexpected background changes: {name}");
+    }
+    assert_eq!(zoom_gap, 0, "1:1 region diverged from PNG");
+    assert_eq!(drag_gap, 0, "drag and settle diverged");
+    recipe.params.retouch_blemish = 0.;
+    assert_eq!(session.render_preview(&recipe, preview)?.rgba, off.rgba);
     Ok(())
 }

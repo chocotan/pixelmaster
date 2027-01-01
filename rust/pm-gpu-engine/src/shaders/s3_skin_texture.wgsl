@@ -119,9 +119,26 @@ fn gray_curve(@builtin(global_invocation_id) id: vec3u) {
     let prev = textureLoad(first,xy,0);
     let uv = face_uv(textureLoad(fields,xy,0).rg);
     if !permitted(uv) { textureStore(dst,id.xy,prev); return; }
-    let s = vec3f(prev.rgb)/255.;
+    var s = vec3f(prev.rgb)/255.;
+    // Standalone gloss is a straight-alpha layer. Reconstruct the first
+    // curve's result before looking up the second curve, retaining the
+    // original sub-byte colour under the soft edge of both masks.
+    let opacity = f32(prev.a)/255.;
+    if p.kernel.w>0. {
+        let lin = saturate(textureLoad(original,xy,0).rgb);
+        let base = select(1.055*pow(lin,vec3f(1./2.4))-0.055,lin*12.92,lin<=vec3f(0.0031308));
+        s = mix(base,s,opacity);
+    }
     let v = vec3f(sample_plane(material,vec2f(s.r,0.5)),sample_plane(material,vec2f(s.g,0.5)),sample_plane(material,vec2f(s.b,0.5)));
     let m = sample_plane(primary,uv)*sample_plane(isolation,uv);
+    if p.kernel.w>0. {
+        let a = m*p.kernel.z;
+        if a<=0. { textureStore(dst,id.xy,prev); return; }
+        let old = opacity*(1.-a);
+        let layer = (vec3f(prev.rgb)*(old/255.)+v*a)/(old+a);
+        textureStore(dst,id.xy,quant(vec4f(layer,old+a)));
+        return;
+    }
     store_cell(id.xy,prev,mix(s,saturate(s+(v-s)*p.kernel.z),m));
 }
 fn cross2(a: vec2f,b: vec2f) -> f32 { return a.x*b.y-a.y*b.x; }
@@ -160,6 +177,37 @@ fn blur_plane(img: texture_2d<f32>, uv: vec2f, delta: vec2f) -> f32 {
     }
     return sum;
 }
+// Filter at material texel centres, then interpolate the four filtered bytes
+// at the projected UV. Moving fractional taps to the UV changes pore contrast.
+// The two lanes are the separable weights for adjacent output centres 0 and 1.
+fn pore_weights(i: i32, radius: f32) -> vec2f {
+    let x = vec2f(f32(i),f32(i-1));
+    let middle = saturate(1.-abs(x));
+    let sides = saturate(1.-abs(x-radius)) + saturate(1.-abs(x+radius));
+    return 0.5*middle + 0.25*sides;
+}
+fn pore_sample(uv: vec2f, radius: f32) -> f32 {
+    if radius==0. { return sample_plane(material,uv); }
+    let dims = vec2i(textureDimensions(material));
+    let at = clamp(uv*vec2f(dims)-0.5,vec2f(0.),vec2f(dims-1));
+    let base = vec2i(floor(at));
+    let f = fract(at);
+    let r = i32(ceil(radius));
+    var filtered = vec4f(0.);
+    // The largest radius is 2.17. Share each source load between all four
+    // texels instead of allocating an extra 2048-square image for every face.
+    for (var y=-r; y<=r+1; y++) {
+        var row = vec2f(0.);
+        for (var x=-r; x<=r+1; x++) {
+            let coord = clamp(base+vec2i(x,y),vec2i(0),dims-1);
+            row += textureLoad(material,coord,0).r*pore_weights(x,radius);
+        }
+        filtered += row.xyxy*pore_weights(y,radius).xxyy;
+    }
+    let v = round(filtered*255.)/255.;
+    let pair = mix(v.xy,v.zw,f.y);
+    return mix(pair.x,pair.y,f.x);
+}
 @compute @workgroup_size(8,8)
 fn project_overlay(@builtin(global_invocation_id) id: vec3u) {
     if any(id.xy>=textureDimensions(dst)) { return; }
@@ -171,7 +219,7 @@ fn project_overlay(@builtin(global_invocation_id) id: vec3u) {
     if !permitted(uv) || any(ip<vec2f(0.)) || any(ip>vec2f(1.)) { textureStore(dst,id.xy,prev); return; }
     let m = p.kernel.z*blur_plane(primary,uv,p.mask_step.xy)*sample_plane(isolation,uv);
     if m<=0.01 { textureStore(dst,id.xy,prev); return; }
-    let v = blur_plane(material,ip,p.kernel.xy/2048.);
+    let v = pore_sample(ip,p.kernel.x);
     let s = vec3f(prev.rgb)/255.;
     let o = select(1.-2.*(1.-s)*(1.-v),2.*s*v,s<vec3f(0.5));
     store_cell(id.xy,prev,mix(s,o,m));

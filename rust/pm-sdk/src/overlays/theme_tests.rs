@@ -107,7 +107,7 @@ fn activated() -> AdjustParams {
 #[test]
 fn theme_presets_and_degree_change_all_three_regions_on_an_activated_baseline() {
     let analysis = analysis();
-    for base in [AdjustParams::default(), activated()] {
+    for (base, overridden) in [(AdjustParams::default(), false), (activated(), true)] {
         let baseline = render(&analysis, &base);
         let mut outputs = Vec::new();
         for theme in 1..=7 {
@@ -135,6 +135,11 @@ fn theme_presets_and_degree_change_all_three_regions_on_an_activated_baseline() 
                         .map(|c| (i32::from(frame[i + c]) - i32::from(baseline[i + c])).abs())
                         .sum::<i32>()
                 };
+                if overridden {
+                    assert_eq!(distance(&half), 0, "explicit {region} at half theme");
+                    assert_eq!(distance(&full), 0, "explicit {region} at full theme");
+                    continue;
+                }
                 assert!(
                     distance(&half) > 0,
                     "theme {theme} {region} degree50 must change RGB"
@@ -157,11 +162,16 @@ fn theme_presets_and_degree_change_all_three_regions_on_an_activated_baseline() 
                     );
                 }
             }
-            assert!(
-                !outputs.contains(&full),
-                "theme {theme} must have a distinct result"
-            );
-            outputs.push(full);
+            if overridden {
+                assert_eq!(half, baseline, "all child controls own their layers");
+                assert_eq!(full, baseline, "theme degree cannot scale explicit controls");
+            } else {
+                assert!(
+                    !outputs.contains(&full),
+                    "theme {theme} must have a distinct result"
+                );
+                outputs.push(full);
+            }
             params.makeup_theme = 0.;
             assert_eq!(
                 render(&analysis, &params),
@@ -188,10 +198,10 @@ fn theme_keeps_individual_controls_face_selection_and_region_stitching_effective
     independent.makeup_theme = 0.;
     let mut sequential = render(&analysis, &theme_only);
     assert_ne!(sequential, full, "custom layer must not be discarded");
-    assert_ne!(
+    assert_eq!(
         render(&analysis, &independent),
         full,
-        "theme layer must not be discarded"
+        "explicit controls replace all three theme children"
     );
     apply_frame_overlays(
         &mut sequential,
@@ -207,9 +217,9 @@ fn theme_keeps_individual_controls_face_selection_and_region_stitching_effective
         &independent,
     )
     .unwrap();
-    assert_eq!(
+    assert_ne!(
         sequential, full,
-        "each layer executes once, theme before independent customization"
+        "drawing the theme under explicit choices would apply each effect twice"
     );
     let mut degrees_zero = params.clone();
     degrees_zero.makeup_lip_amount = 0.;
@@ -217,9 +227,39 @@ fn theme_keeps_individual_controls_face_selection_and_region_stitching_effective
     degrees_zero.makeup_contact_amount = 0.;
     assert_eq!(
         render(&analysis, &degrees_zero),
-        render(&analysis, &theme_only),
-        "zero individual degrees leave the theme layer intact"
+        SOURCE.repeat(W * H),
+        "selected swatches at zero disable inherited layers"
     );
+    assert!(!has_active_overlays(&degrees_zero));
+
+    // Retain one explicit lip and let the theme own cheek and iris. Compare
+    // every pixel against three separately resolved, non-overlapping owners.
+    let mut mixed = theme_only.clone();
+    mixed.makeup_lip_color = params.makeup_lip_color;
+    mixed.makeup_lip_amount = params.makeup_lip_amount;
+    let mut explicit_lip = independent.clone();
+    explicit_lip.makeup_blush_color = 0.;
+    explicit_lip.makeup_contact_preset = 0.;
+    let mut inherited = mixed.clone();
+    inherited.makeup_lip_amount = 0.;
+    let mut expected = render(&analysis, &inherited);
+    apply_frame_overlays(
+        &mut expected,
+        W as u32,
+        H as u32,
+        0,
+        0,
+        W as u32,
+        H as u32,
+        W as u32,
+        H as u32,
+        Some(&analysis),
+        &explicit_lip,
+    )
+    .unwrap();
+    assert_eq!(render(&analysis, &mixed), expected, "only the lip is replaced");
+    assert_ne!(expected, full, "other children still inherit from the theme");
+
     degrees_zero.makeup_theme_amount = 0.;
     assert!(!has_active_overlays(&degrees_zero));
     assert_eq!(render(&analysis, &degrees_zero), SOURCE.repeat(W * H));

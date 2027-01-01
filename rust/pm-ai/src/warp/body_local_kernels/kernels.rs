@@ -4,14 +4,13 @@
 
 use std::f32::consts::PI;
 
-use super::masks::BodyProtectMasks;
+use super::masks::{BodyProtectMasks, LimbProtection};
 
 /// Protection flags for a single analytic warp kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProtectFlags {
     pub(crate) face: bool,
-    pub(crate) hand: bool,
-    pub(crate) arm_hand: bool,
+    pub(super) limbs: LimbProtection,
     /// `0` = no bg mask, `1` = tight foreground keep (slimming), `2` = wider foreground keep (expansion).
     pub(crate) bg_mode: u8,
 }
@@ -275,8 +274,7 @@ impl AnalyticOp {
                         *bounds,
                         0.035,
                         c.protect.face,
-                        c.protect.hand,
-                        c.protect.arm_hand,
+                        c.protect.limbs,
                         c.protect.bg_mode,
                     );
                     let self_grad = (2.0 * c.gain.abs()).max(0.0);
@@ -301,8 +299,7 @@ impl AnalyticOp {
                         sb,
                         0.05,
                         s.protect.face,
-                        s.protect.hand,
-                        s.protect.arm_hand,
+                        s.protect.limbs,
                         s.protect.bg_mode,
                     );
                     let lip = s.shift.abs() * (0.5 * PI / s.radius + grad_mask);
@@ -607,35 +604,12 @@ fn vertical_torso_shift(
     if owner_keep <= 1e-5 {
         return 0.0;
     }
-    let fg_keep = if masks.bg_protect_enabled() {
-        // Smooth transition between wider head/shoulder halo (`t <= -0.05`) and tight waist halo
-        // (`t >= 0.30`) eliminates the old `t > 0.15` step discontinuity while keeping waist-adjacent
-        // background railings straight and letting the lifted head rise cleanly into upper margin.
-        let blend_u = ((t + 0.05) / 0.35).clamp(0.0, 1.0);
-        let slim_w = blend_u * blend_u * (3.0 - 2.0 * blend_u);
-        let fg_at = |qx: f32, qy: f32| {
-            let exp_v = masks.fg_expand_keep(qx, qy);
-            if slim_w <= 1e-5 {
-                exp_v
-            } else if slim_w >= 1.0 - 1e-5 {
-                masks.fg_slim_keep(qx, qy)
-            } else {
-                let slim_v = masks.fg_slim_keep(qx, qy);
-                exp_v + (slim_v - exp_v) * slim_w
-            }
-        };
-        let here = fg_at(p[0], p[1]);
-        if v.lift_px > 0.0 {
-            let probe_x = p[0] + v.down[0] * v.lift_px * v_w;
-            let probe_y = p[1] + v.down[1] * v.lift_px * v_w;
-            here.max(fg_at(probe_x, probe_y))
-        } else {
-            here
-        }
-    } else {
-        1.0
-    };
-    v.lift_px * v_w * h_w * owner_keep * edge * fg_keep
+    // Translate foreground and held objects together. Applying the static
+    // silhouette at every integration step causes a stationary ridge where
+    // the shoulder used to be. Coverage is resolved at the mapped position.
+    let held = masks.carried(p[0], p[1]);
+    let weight = v_w * h_w;
+    v.lift_px * owner_keep * edge * (weight + (1. - weight) * held)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -731,7 +705,7 @@ fn estimate_cosine_lipschitz(
         return 0.0;
     }
     let grad_mask = if let Some(u) = uniform_protect_of(controls) {
-        masks.max_combined_weight_grad_in(bounds, edge_frac, u.face, u.hand, u.arm_hand, u.bg_mode)
+        masks.max_combined_weight_grad_in(bounds, edge_frac, u.face, u.limbs, u.bg_mode)
     } else {
         let mut g = 0.0_f32;
         for c in controls {
@@ -745,8 +719,7 @@ fn estimate_cosine_lipschitz(
                 cb,
                 edge_frac,
                 c.protect.face,
-                c.protect.hand,
-                c.protect.arm_hand,
+                c.protect.limbs,
                 c.protect.bg_mode,
             ));
         }
@@ -809,11 +782,11 @@ fn protect_weight(x: f32, y: f32, flags: ProtectFlags, masks: &BodyProtectMasks)
     if flags.face {
         keep *= 1.0 - masks.face_at(x, y);
     }
-    if flags.arm_hand {
-        keep *= 1.0 - 0.90 * masks.arm_hand_at(x, y);
-    } else if flags.hand {
-        keep *= 1.0 - 0.92 * masks.hand_at(x, y);
-    }
+    let coverage = match flags.limbs {
+        LimbProtection::Hands => masks.hand_at(x, y),
+        LimbProtection::ArmsAndHands | LimbProtection::StationaryArms => masks.arm_hand_at(x, y),
+    };
+    keep *= flags.limbs.keep(coverage);
     if flags.bg_mode == 1 {
         keep *= masks.fg_slim_keep(x, y);
     } else if flags.bg_mode == 2 {

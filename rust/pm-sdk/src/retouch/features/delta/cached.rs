@@ -232,6 +232,13 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                         if mask_val <= 0.0 {
                             continue;
                         }
+                        // The live body-gray projection also checks the target pixel. An
+                        // interpolated mask can cross a garment or another person's boundary.
+                        if stage_id == StageId::BodyNeutralGray
+                            && context.allowed((cl + dx as u32) as f64, (ct + dy as u32) as f64, roi) <= 0.0
+                        {
+                            continue;
+                        }
                         let feather = if do_feather {
                             let full_lx = off_x + dx;
                             let dx_e = (full_lx as f32 + 0.5).min((full_rw - full_lx) as f32 - 0.5);
@@ -325,6 +332,7 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
             let target_gate_clip: Option<Vec<u8>> = if matches!(
                 roi.mode,
                 MaskMode::EyelidCrease | MaskMode::BodySkinFillInkHoles | MaskMode::FootLowerLegClean(_)
+                    | MaskMode::StretchMarks | MaskMode::ArmpitFold | MaskMode::ClavicleChest
             ) {
                 let mut g = vec![1u8; cw * ch];
                 let ox = (clip_rect_pre[0] + origin[0]) as f64;
@@ -335,23 +343,17 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                         let gx = ox + dx as f64;
                         let pt = context.semantic_point(gx, gy);
                         let allow = match roi.mode {
-                            MaskMode::FootLowerLegClean(side) => pt.foot_lower_leg(roi.slot, side) > 0.0,
+                            MaskMode::FootLowerLegClean(side) => pt.foot_output_allowed(roi.slot, side, gx, gy),
+                            MaskMode::StretchMarks => pt.stretch_allowed(roi.slot),
+                            MaskMode::ArmpitFold => pt.armpit_allowed(roi.slot),
+                            MaskMode::ClavicleChest => pt.clavicle_parts(roi.slot).0,
                             MaskMode::EyelidCrease => {
                                 !(pt.mask(roi.slot, 15) > 0.18
                                     || pt.mask(roi.slot, 16) > 0.12
                                     || pt.mask(roi.slot, 6) > 0.45
                                     || pt.mask(roi.slot, 3) < 0.15)
                             }
-                            MaskMode::BodySkinFillInkHoles => {
-                                let hard_excl = pt
-                                    .mask(roi.slot, 1)
-                                    .max(pt.mask(roi.slot, 5))
-                                    .max(pt.mask(roi.slot, 12));
-                                let bg_excl = (1.0 - pt.mask(roi.slot, 0).max(pt.mask(roi.slot, 4)))
-                                    .clamp(0.0, 1.0);
-                                !(hard_excl >= 0.25
-                                    || (bg_excl >= 0.50 && pt.mask(roi.slot, 4) < 0.15))
-                            }
+                            MaskMode::BodySkinFillInkHoles => pt.tattoo_allowed(roi.slot),
                             _ => true,
                         };
                         *dst = u8::from(allow);

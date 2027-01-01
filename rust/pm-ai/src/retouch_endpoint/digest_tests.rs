@@ -201,10 +201,10 @@ fn cached_runtime_invalidates_on_changes_and_propagates_missing_or_unreadable_fi
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(&runtime_path, b"unreadable runtime")?;
         runtime_file_digest(&runtime_path)?;
-        std::fs::set_permissions(&runtime_path, std::fs::Permissions::from_mode(0))?;
+        std::fs::set_permissions(&runtime_path, std::fs::Permissions::from_mode(0o000))?;
         if File::open(&runtime_path).is_err() { assert!(runtime_file_digest(&runtime_path).is_err()); }
         std::fs::set_permissions(&runtime_path, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::set_permissions(&model_path, std::fs::Permissions::from_mode(0))?;
+        std::fs::set_permissions(&model_path, std::fs::Permissions::from_mode(0o000))?;
         if File::open(&model_path).is_err() {
             assert!(model.optimized_cache_path_with_runtime(&cache, "CPU", &runtime_path).is_err());
         }

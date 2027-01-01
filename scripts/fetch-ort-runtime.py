@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import os
 import shutil
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -32,6 +34,29 @@ PACKAGES = {
 }
 
 
+def download_package(url: str, output: Path) -> None:
+    """Do not extract a short response. Retry transient transport errors only."""
+    for attempt in range(1, 4):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response, output.open("wb") as target:
+                expected = response.headers.get("Content-Length")
+                # Let local write errors propagate, including out-of-space failures.
+                while data := response.read(1 << 20):
+                    target.write(data)
+                if expected is not None and target.tell() != int(expected):
+                    raise urllib.error.ContentTooShortError(
+                        f"received {target.tell()} of {expected} bytes", None
+                    )
+            return
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == 3:
+                raise
+        except (urllib.error.URLError, http.client.IncompleteRead, TimeoutError, ConnectionError):
+            if attempt == 3:
+                raise
+        print(f"[ort] Interrupted download, retrying ({attempt + 1}/3)", flush=True)
+
+
 def fetch_ort(platform: str, out_dir: Path, version: str = ORT_VERSION) -> Path:
     pkg, prefix, exts = PACKAGES[platform]
     url = f"https://api.nuget.org/v3-flatcontainer/{pkg}/{version}/{pkg}.{version}.nupkg"
@@ -41,7 +66,7 @@ def fetch_ort(platform: str, out_dir: Path, version: str = ORT_VERSION) -> Path:
     with tempfile.TemporaryDirectory(prefix="ort-fetch-") as tmp:
         nupkg = Path(tmp) / f"{pkg}.zip"
         print(f"[ort] Downloading {url} ...", flush=True)
-        urllib.request.urlretrieve(url, nupkg)
+        download_package(url, nupkg)
 
         extracted: list[Path] = []
         with zipfile.ZipFile(nupkg, "r") as zf:

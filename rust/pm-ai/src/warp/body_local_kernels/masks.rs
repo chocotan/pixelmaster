@@ -4,6 +4,8 @@
 //! long edge) so every local body warp shares smooth, fold-free protection for faces, hands,
 //! arms, and background straight lines without injecting hard-pinned Delaunay vertices.
 
+mod boundary;
+
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pm_cache::SmallLru;
@@ -17,8 +19,33 @@ use crate::body_parser::LocalToneSemantic;
 const MASK_MAX_EDGE: u32 = 384;
 const MASK_CACHE_CAPACITY: usize = 6;
 
+/// The arm may be the target, an adjacent moving surface (e.g. clothing),
+/// or a separate limb crossing a waist correction. The same weight is used
+/// by the integration step estimator and the final inverse sampler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LimbProtection {
+    Hands,
+    ArmsAndHands,
+    StationaryArms,
+}
+
+impl LimbProtection {
+    #[inline]
+    pub(super) fn keep(self, coverage: f32) -> f32 {
+        match self {
+            Self::Hands => 1. - 0.92 * coverage,
+            Self::ArmsAndHands => 1. - 0.90 * coverage,
+            Self::StationaryArms => {
+                let t = ((coverage - 0.02) / 0.32).clamp(0., 1.);
+                1. - t * t * (3. - 2. * t)
+            }
+        }
+    }
+}
+
 /// Soft `[0, 1]` protection masks on a compact lattice (`1.0` = fully protected / foreground).
 pub(crate) struct BodyProtectMasks {
+    boundary: boundary::Boundary,
     sw: f32,
     sh: f32,
     w: usize,
@@ -235,6 +262,7 @@ impl BodyProtectMasks {
         };
 
         Self {
+            boundary: boundary::Boundary::build(analysis, &fg_bin, &hand_bin, w, h, has_fg),
             sw,
             sh,
             w,
@@ -300,6 +328,48 @@ impl BodyProtectMasks {
     #[inline]
     pub(crate) fn has_multi_slots(&self) -> bool {
         self.slot_person.len() > 1
+    }
+
+    /// A neighboring sleeve can fit between the contour probes. Limit the
+    /// whole cosine disk before evaluation, allowing a cell diagonal for
+    /// interpolation, so it tapers smoothly to zero before the other person.
+    pub(crate) fn limit_radius_to_owner(&self, owner: usize, center: [f32; 2], radius: f32) -> f32 {
+        if !self.has_multi_slots() || owner >= self.slot_person.len() {
+            return radius;
+        }
+        let others = self
+            .slot_person
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, person)| (slot != owner).then_some(person.as_slice()));
+        self.limit_radius_to_masks(center, radius, others, 0.5)
+    }
+
+    fn limit_radius_to_masks<'a>(
+        &self,
+        [x, y]: [f32; 2],
+        radius: f32,
+        masks: impl Iterator<Item = &'a [f32]>,
+        threshold: f32,
+    ) -> f32 {
+        let sx = self.sw / self.w as f32;
+        let sy = self.sh / self.h as f32;
+        let margin = sx.hypot(sy);
+        let reach = radius + margin;
+        let (x0, y0, x1, y1) = self.grid_range([x - reach, y - reach, x + reach, y + reach]);
+        let mut nearest_sq = reach * reach;
+        for mask in masks {
+            for iy in y0..=y1 {
+                let dy = (iy as f32 + 0.5) * sy - 0.5 - y;
+                for ix in x0..=x1 {
+                    if mask[iy * self.w + ix] >= threshold {
+                        let dx = (ix as f32 + 0.5) * sx - 0.5 - x;
+                        nearest_sq = nearest_sq.min(dx * dx + dy * dy);
+                    }
+                }
+            }
+        }
+        (nearest_sq.sqrt() - margin).clamp(0.0, radius)
     }
 
     /// Soft `[0, 1]` weight indicating a pixel belongs to another person's slot (not `owner_slot`).
@@ -388,13 +458,12 @@ impl BodyProtectMasks {
     /// Maximum discrete gradient magnitude (in `1 / source_px`) of the actual combined weight
     /// `border_taper(x, y, edge_frac) * protect(x, y)` inside `bounds`, avoiding conservative
     /// over-summing of spatially disjoint border/face/hand/foreground edges.
-    pub(crate) fn max_combined_weight_grad_in(
+    pub(super) fn max_combined_weight_grad_in(
         &self,
         bounds: [f32; 4],
         edge_frac: f32,
         face: bool,
-        hand: bool,
-        arm_hand: bool,
+        limbs: LimbProtection,
         bg_mode: u8,
     ) -> f32 {
         if self.w < 2 || self.h < 2 {
@@ -406,8 +475,8 @@ impl BodyProtectMasks {
             || bounds[2] > self.sw - band
             || bounds[3] > self.sh - band;
         let use_face = face && self.has_face;
-        let use_arm = arm_hand && self.has_arm_hand;
-        let use_hand = !arm_hand && hand && self.has_hand;
+        let use_arm = limbs != LimbProtection::Hands && self.has_arm_hand;
+        let use_hand = limbs == LimbProtection::Hands && self.has_hand;
         let use_slim = bg_mode == 1 && self.has_fg;
         let use_exp = bg_mode == 2 && self.has_fg;
         if !touches_border && !use_face && !use_arm && !use_hand && !use_slim && !use_exp {
@@ -439,9 +508,9 @@ impl BodyProtectMasks {
                 w *= 1.0 - self.face[idx];
             }
             if use_arm {
-                w *= 1.0 - 0.90 * self.arm_hand[idx];
+                w *= limbs.keep(self.arm_hand[idx]);
             } else if use_hand {
-                w *= 1.0 - 0.92 * self.hand[idx];
+                w *= limbs.keep(self.hand[idx]);
             }
             if use_slim {
                 w *= self.fg_slim[idx];
@@ -505,6 +574,11 @@ impl BodyProtectMasks {
 
     #[inline]
     fn sample(&self, buf: &[f32], px: f32, py: f32) -> f32 {
+        self.sample_raw(buf, px, py).clamp(0.,1.)
+    }
+
+    #[inline]
+    fn sample_raw(&self, buf: &[f32], px: f32, py: f32) -> f32 {
         let fx = ((px + 0.5) * self.w as f32 / self.sw - 0.5).clamp(0.0, (self.w - 1) as f32);
         let fy = ((py + 0.5) * self.h as f32 / self.sh - 0.5).clamp(0.0, (self.h - 1) as f32);
         let x0 = fx.floor() as usize;
@@ -517,7 +591,7 @@ impl BodyProtectMasks {
         let r1 = y1 * self.w;
         let top = buf[r0 + x0] + (buf[r0 + x1] - buf[r0 + x0]) * tx;
         let bot = buf[r1 + x0] + (buf[r1 + x1] - buf[r1 + x0]) * tx;
-        (top + (bot - top) * ty).clamp(0.0, 1.0)
+        top + (bot - top) * ty
     }
 }
 

@@ -1138,6 +1138,7 @@ impl Canvas {
         let full = egui::vec2(size.width as f32, size.height as f32);
         let display = full * (self.scale / self.dpi);
         let rect = Rect::from_center_size(view.bounds.center() + self.pan, display);
+        crate::trace::qa_rect(ui, ui.id().with("qa-photo"), "photo", rect.intersect(view.bounds));
         self.last_photo_rect = Some(rect);
         self.last_canvas_bounds = Some(view.bounds);
         let painter = painter.with_clip_rect(view.bounds.intersect(rect));

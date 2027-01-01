@@ -97,11 +97,11 @@ pub(crate) fn degrees(p: &AdjustParams) -> [f32; COUNT] {
 
 pub(crate) use registry::stage_exec_pos;
 #[cfg(test)]
-pub(crate) use registry::consolidate_disjoint_domain_batches;
+pub(crate) use registry::{consolidate_disjoint_domain_batches, stage_warp_footprint};
 pub(crate) use registry::{
-    has_active_earlier_dep, is_makeup_protected_stage, is_tiled_stage, stage_domains,
-    stage_warp_footprint, DomainMask, ExecKind, SkinMaskSlot, StageId, WarpZoneMask, COUNT,
-    EXEC_ORDER, MAKEUP_PROTECT_ANCHOR, STAGE_SPECS,
+    has_active_earlier_dep, is_tiled_stage, stage_domains,
+    DomainMask, ExecKind, SkinMaskSlot, StageId, WarpZoneMask, COUNT,
+    EXEC_ORDER, STAGE_SPECS,
 };
 #[cfg(test)]
 pub(crate) use render::crop_frame;
@@ -401,7 +401,7 @@ struct Cache {
     skin_masks: [Option<Pixels>; 2],
     composed_l2_id: u64,
     composed_l2: Option<Box<([f32; COUNT], [u32; 24], u32, Arc<[u8]>)>>,
-    composed_l2_prefix: Option<Box<([f32; COUNT], [u32; 24], usize, bool, bool, Vec<f32>)>>,
+    composed_l2_prefix: Option<Box<([f32; COUNT], [u32; 24], usize, Vec<f32>)>>,
     /// Materialized `base` flat RGB f32 buffer for fast zero-dep ROI cropping & unified cascade.
     base_rgb_f32: Option<Vec<f32>>,
     /// Shared resized ROI RGB inputs `(rect, edge) -> SourceRgb` for zero-dependency stages.

@@ -250,6 +250,14 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn set_warp_field(&self, _width: u32, _height: u32, _warp_xy: &[f32]) -> Result<()> {
         unsupported("warp fields")
     }
+    fn set_dense_warp(&self, field: pm_render_contract::geometry::WarpFieldView<'_>) -> Result<()> {
+        match field.sampling {
+            pm_render_contract::geometry::WarpSampling::WholeImage => {
+                self.set_warp_field(field.size[0], field.size[1], field.xy)
+            }
+            pm_render_contract::geometry::WarpSampling::Subject => unsupported("subject warp sampling"),
+        }
+    }
     fn set_optical_lut(
         &self,
         _lut: Option<&pm_render_contract::OpticalCorrectionLut>,
@@ -445,10 +453,10 @@ mod tests {
 
     #[test]
     fn face_selection_rejects_nonfinite_fractional_and_out_of_range_values() {
-        for valid in [-1.0, 0.0, 1.0, 2.0, 3.0] {
+        for valid in [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 49.0] {
             assert!(validate_face_selection(valid).is_ok());
         }
-        for invalid in [-2.0, 4.0, 0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for invalid in [-2.0, 50.0, 0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(validate_face_selection(invalid).is_err());
         }
     }

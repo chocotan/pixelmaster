@@ -141,17 +141,30 @@ impl Session {
             .source_sha256
             .context("loaded source identity unavailable")?;
         let snapshot = SourceSnapshot::from_session(self, source_id, decoder_identity(path))?;
-        let needs_geometry =
-            !context.neutral && pipeline::geometry_sidecar_required(&recipe.params);
+        // A direct SDK call can be the first edit. Resolve the same semantic
+        // inputs as the display and cache paths, before constructing the request.
+        let needs_portrait = !context.neutral
+            && (self.config.models_dir.is_some() || self.doc.analysis.is_some())
+            && (!recipe.makeup_face_overrides.is_empty()
+                || super::portrait_uses_analysis(&recipe.params));
         let needs_features = !context.neutral
             && retouch::features_enabled_with_dir(
                 &recipe.params,
                 self.config.retouch_models_dir.as_deref(),
             );
         let needs_eye_mesh = !context.neutral && recipe.params.eyelight_params()?.active();
+        // Brightening can be the first edit, before any tool has installed eye masks.
+        let needs_bright_eye = !context.neutral && recipe.params.eye_bright > 0.
+            && (recipe.params.eye_bright_white > 0. || recipe.params.eye_bright_pupil > 0.
+                || recipe.params.eye_bright_highlight > 0.);
         let needs_relight = !context.neutral && recipe.params.is_relight_active();
-        let required = needs_features || needs_eye_mesh
-            || ((needs_geometry || needs_relight) && self.config.models_dir.is_some())
+        // Standalone color match may be the very first edit. Keep its shader's
+        // analytic protection available in installations without portrait models.
+        let needs_skin = !context.neutral && recipe.color_match_uses_skin_masks()
+            && (self.doc.analysis.is_some() || self.config.has_base_analysis_models());
+        let required = needs_features || needs_eye_mesh || needs_bright_eye
+            || needs_skin || needs_portrait
+            || (needs_relight && self.config.models_dir.is_some())
             || (!context.neutral && crate::masks::skin_texture::requested(&recipe.params));
         if needs_features {
             retouch::validate_feature_geometry(&recipe.params)?;

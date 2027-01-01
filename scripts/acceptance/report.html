@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PixelMaster · 验收报告</title>
+<style>
+:root{color-scheme:light dark;--ink:#1e2b34;--paper:#f5f7f8;--card:#fff;--line:#d8e0e5;--sub:#506372;--accent:#006a83;--bad:#b42423;--ok:#117349;--warn:#956300}
+@media(prefers-color-scheme:dark){:root{--ink:#f1f5f7;--paper:#151b22;--card:#1c242e;--line:#34414e;--sub:#a6bacb;--accent:#79deec;--bad:#ff9888;--ok:#6be4af;--warn:#ffd27b}}
+*{box-sizing:border-box}
+body{background:var(--paper);color:var(--ink);font:15px/1.6 system-ui,sans-serif;margin:0}
+main{max-width:1380px;margin:auto;padding:24px 3vw 56px}
+h1,h2{font-weight:650;margin:0 0 10px} h2{font-size:19px;margin-top:22px}
+small{display:block;font:13px/1.7 ui-monospace,monospace}small,p,th,header,.NOT_RUN,.NA,.UNAVAILABLE{color:var(--sub)}
+a,summary{color:var(--accent);text-underline-offset:3px}summary{cursor:pointer}
+.cards{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));margin:20px 0}
+.cards div,nav,table{background:var(--card);border:1px solid var(--line);border-radius:10px}
+.cards div{padding:14px 18px;color:var(--sub)}strong{display:block;color:var(--ink);font-size:26px}
+nav{display:flex;gap:12px;align-items:center;position:sticky;top:0;padding:12px;flex-wrap:wrap;z-index:1}
+input,select{border:1px solid var(--line);border-radius:6px;background:var(--paper);padding:8px;color:var(--ink);font:inherit}
+input{flex:1;min-width:180px}section{overflow:auto}table{border-spacing:0;width:100%}td,th{text-align:left;padding:10px 14px;vertical-align:top}
+td{border-top:1px solid var(--line);overflow-wrap:anywhere}tr:hover td{background:var(--paper)}th{white-space:nowrap}
+li{margin-bottom:4px}.FAIL,.MISSING{color:var(--bad);font-weight:bold}.PASS{color:var(--ok)}.REVIEW,.INTERRUPTED{color:var(--warn);font-weight:bold}
+</style>
+<main>
+<h1>PixelMaster 验收报告</h1>
+<header><!--header--></header>
+<div class="cards"><!--summary--></div>
+<p>只显示本轮证据。真实窗口列记录拖动、复位和该图变化的像素数。展开区域响应可查看目标区和保护区各自的变化像素数及对照图。相关专项组的结果适用于该组列出的场景。独立模型质量需另行验收。</p>
+<nav>
+<input id="filter" type="search" aria-label="搜索" placeholder="搜索控件、功能或文件名">
+<select id="state" aria-label="按检查结果筛选">
+<option value="">全部状态</option><option value="issues">失败、缺证据和待复核</option>
+<option value="NOT_RUN">含未运行</option><option value="UNAVAILABLE">已停用</option><option value="PASS">含通过</option>
+</select>
+<a href="report.md">执行报告</a><a href="coverage.json">覆盖明细</a><a href="report.json">原始结果</a>
+</nav>
+<!--content-->
+</main>
+<script>
+const field=document.getElementById('filter'),state=document.getElementById('state')
+const rows=[...document.querySelectorAll('tbody tr')].map(row=>[row,row.textContent.toLowerCase(),row.dataset.state.split(' ')])
+function refresh(){
+ const q=field.value.trim().toLowerCase(),s=state.value
+ for(const [row,text,status] of rows){
+  const match=s==='issues'?status.some(x=>['FAIL','MISSING','REVIEW'].includes(x)):!s||status.includes(s)
+  row.hidden=!match||!text.includes(q)
+ }
+ for(const part of document.querySelectorAll('section'))part.hidden=!part.querySelector('tbody tr:not([hidden])')
+}
+field.addEventListener('input',refresh)
+state.addEventListener('change',refresh)
+</script>
+</html>

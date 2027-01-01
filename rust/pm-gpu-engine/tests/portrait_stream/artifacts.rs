@@ -36,8 +36,7 @@ fn actual_public_shader_artifacts_and_pipeline_readout() {
         .unwrap();
         fs::write(directory.join(format!("{name}.actual.wgsl")), source).unwrap();
     }
-    let case = case("photo-moist-positive-clarity");
-    let plan = case.plan(512);
+    let plan = moisture_plan();
     let mut file = fs::File::create(qa().join("production-pipeline.tsv")).unwrap();
     writeln!(
         file,

@@ -1,5 +1,5 @@
-use anyhow::Result;
-use pm_ai::analyzer::NativePhotoAnalyzer;
+use anyhow::{Context, Result};
+use pm_ai::analyzer::{AnalysisScope, NativePhotoAnalyzer};
 
 use pm_ai::analysis_models::{AnalysisModel, AnalysisModelKind, AnalysisModelProvider};
 use std::sync::{Arc, Mutex};
@@ -47,7 +47,7 @@ fn main() -> Result<()> {
             }),
         )
     } else {
-        NativePhotoAnalyzer::new(models)
+        NativePhotoAnalyzer::new(&models)
     };
     for image in &images {
         let path = std::path::Path::new(image);
@@ -59,26 +59,42 @@ fn main() -> Result<()> {
         }
         let _trace = pm_ai::portrait_trace::enter(pm_ai::portrait_trace::start(None));
         pm_ai::portrait_trace::event("analysis_input", || serde_json::json!({"path":image}));
-        analyze(&mut analyzer, path, output)?;
+        analyze(&mut analyzer, models.as_ref(), path, output)?;
     }
     Ok(())
 }
 
 fn analyze(
     analyzer: &mut NativePhotoAnalyzer,
+    models: &std::path::Path,
     path: &std::path::Path,
     output: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let decoded = pm_engine::decode_file(path)?;
     let started = std::time::Instant::now();
-    let result = if std::env::var_os("PM_AI_DEBUG_BASE").is_some() {
-        analyzer.analyze_with_scope(&decoded, pm_ai::analyzer::AnalysisScope::Base)?
+    let scope = if std::env::var_os("PM_AI_DEBUG_BASE").is_some() {
+        AnalysisScope::Base
     } else {
-        analyzer.analyze(&decoded)?
+        AnalysisScope::Full
     };
+    let result = analyzer.analyze_with_scope(&decoded, scope)?;
     if let (Some(bank), Some(output)) = (result.bank(), output) {
         let materials = &result.body_shaping_materials;
         std::fs::create_dir_all(&output)?;
+        // PNG planes are unions useful for inspection. They do not contain
+        // owner identity or hand masks. A replay needs the native payload.
+        if std::env::var_os("PM_AI_DEBUG_NATIVE").is_some() {
+            use pm_ai::analysis_cache::{self, AnalysisCacheKey};
+            let key = AnalysisCacheKey::for_photo_with_scope(&path.canonicalize()?, models, scope)
+                .context("cannot identify original photo and models")?;
+            let store = output.join("native");
+            analysis_cache::write_in(&key, &result, &store);
+            anyhow::ensure!(
+                analysis_cache::cache_file_in(&key, &store).is_file(),
+                "failed to store native analysis for {}",
+                path.display()
+            );
+        }
         std::fs::write(
             output.join("coordinates.json"),
             serde_json::to_vec_pretty(&serde_json::json!({

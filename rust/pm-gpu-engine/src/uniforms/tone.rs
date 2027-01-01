@@ -11,14 +11,16 @@ pub struct ToneParams {
     /// Kelvin, relative temperature, tint, Native WB matrix enabled.
     /// Host packing must zero relative temperature/tint when applying the Native matrix.
     pub white_balance: [f32; 4],
+    /// Rows multiply RGB. For relative Ohno WB, the first two .w values
+    /// carry the reference white xy on the same locus as the source.
     pub wb_matrix: [[f32; 4]; 3],
-    /// Row .w is unused except row 0 .w, which enables calibration.
+    /// Row 0 .w enables calibration. Rows 1 and 2 .w carry Ohno source xy.
     pub calibration: [[f32; 4]; 3],
     /// Source low/median/high EV statistics, valid flag; required for highlights/shadows.
     pub statistics: [f32; 4],
     /// Texture, clarity, sharpen amount, noise reduction amount.
     pub detail: [f32; 4],
-    /// Sharpen radius, sharpen detail, sharpen masking, unused.
+    /// Sharpen radius, sharpen detail, sharpen masking, Ohno WB enabled.
     pub sharpen: [f32; 4],
     /// RAW defaults enabled, exposure white = 2^(-0.7-baselineEV), HDR export, repairs active.
     pub source: [f32; 4],

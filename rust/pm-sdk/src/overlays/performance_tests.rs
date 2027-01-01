@@ -24,15 +24,19 @@ fn overlay_all_pixel_baseline_bits_degree_person_protection_and_tiles() {
         if *value != 0 && i % 5 == 0 { *value = (i % 251 + 1) as u8; }
     }
     let original = source(128, 64);
+    let cached = std::sync::Arc::new(analysis.clone());
+    register_analysis_handle(&cached);
     let mut case = 0;
     for theme in 0..=7 {
         for degree in [0., 0.1, 50., 100.] {
             for independent in [false, true] {
+                // An omitted selector inherits. A selected swatch at zero would
+                // explicitly suppress the theme and leave this matrix untested.
                 let mut params = AdjustParams {
                     makeup_theme: theme as f32, makeup_theme_amount: degree,
-                    makeup_lip_color: 2., makeup_lip_amount: if independent { 55. } else { 0. },
-                    makeup_blush_color: 3., makeup_blush_amount: if independent { 55. } else { 0. },
-                    makeup_contact_preset: 4., makeup_contact_amount: if independent { 55. } else { 0. },
+                    makeup_lip_color: if independent { 2. } else { 0. }, makeup_lip_amount: if independent { 55. } else { 0. },
+                    makeup_blush_color: if independent { 3. } else { 0. }, makeup_blush_amount: if independent { 55. } else { 0. },
+                    makeup_contact_preset: if independent { 4. } else { 0. }, makeup_contact_amount: if independent { 55. } else { 0. },
                     ..Default::default()
                 };
                 let mut digest = Sha256::new();
@@ -48,11 +52,17 @@ fn overlay_all_pixel_baseline_bits_degree_person_protection_and_tiles() {
                         let mut full = original.clone();
                         apply(&mut full, 128, 64, &analysis, &params);
                         assert!(full.chunks_exact(4).zip(original.chunks_exact(4)).all(|(out, input)| out[3] == input[3]));
+                        if selected == 9. {
+                            assert_eq!(full, original, "unmapped face must be untouched");
+                        }
+                        let mut warm = original.clone();
+                        apply(&mut warm, 128, 64, &cached, &params);
+                        assert_eq!(full, warm, "cold vs cached, case={case}, geometry={geometry}, person={selected}");
                         let mut tiled = original.clone();
                         for (y, height) in [(0, 17), (17, 29), (46, 18)] {
                             let start = y * 128 * 4;
                             apply_frame_overlays(&mut tiled[start..start + height * 128 * 4], 128, height as u32,
-                                0, y as u32, 128, height as u32, 128, 64, Some(&analysis), &params).unwrap();
+                                0, y as u32, 128, height as u32, 128, 64, Some(&cached), &params).unwrap();
                         }
                         assert_eq!(full, tiled, "case={case}, geometry={geometry}, person={selected}");
                         digest.update(&full);
@@ -152,71 +162,33 @@ fn large_coverage_falls_back_to_full_scan_and_keeps_both_layers() {
     assert_eq!(combined, separate);
 }
 
-// Captured from the production overlay (with strict unmapped-face no-op & per-face slot isolation),
-// over every RGBA byte in each case.
+// Independent scalar replay: three inverse maps, two raw mask slots, and
+// four face selections. Each SHA-256 covers 12 complete RGBA8 frames.
+// The CPU pass never reapplies the S6 catchlight. Explicit children replace
+// all three theme layers, hence the same independent digest in every odd case.
+const OFF: &str = "22fd079188676aef8d4ad2c4c005652880e2136a5dfa52dfdda5b28029dd4ab2";
+const CUSTOM: &str = "8a788059b3dc8ba428d6ee7c4ba7ab5a0a31ec5c23b2665a8eaf8565e4f928e5";
 const GOLDEN: [&str; 64] = [
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "748b8a5e45822cb3136bb23b21e0391d8be3883f0160f5bcf7d43458729a648a",
-    "533e8c3ab5cab86abd03d811920d919991b572ee4e70a9274cfb8dc6dcf27319",
-    "5ec3bd1c65f796e0590367e5a2394f74236e317211c02d83b60039be332960a1",
-    "16161dc238eb35a17ae4d89b1254f602cdde03eabf675a960761a3168c59dfc6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "485e8931d3c913f4e20cb3cd54d7f014d19e9e2e0885a590c4cd1537ae8c8c4a",
-    "721a022a4f852b43c3d04512bbe81e68d88f6edba20fce2923bf746bc0eb5d4f",
-    "e3d0cecac6d5a5e6e40151a2f852acb082e66465b0a7a072c01fe83805c78b06",
-    "4fa7e46abde9ee8946dea827ef8f7c2e660b3542d33f91ef2a6e08e7951e7de4",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "59af3dcbd5afac2092bd23d216525be71c0e7b7ca38bf4aec307302e37fc070f",
-    "a430f0d3100d3be0f5d259d29f116f5fa37907ebb9fc54188286b3ce381d7d68",
-    "18850d20a4737228ac2753b71bf3b1c6a03fe8990fe8cbc96040bed4086b7512",
-    "3c62cf636069cd3dab504cf1b0cb1ad76bf4422d0531e9203a2193ed78bdc784",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "b7fab966579dd3406ab28737cb5f4210f9c67ad89cdc86cc443a5eccc056dcba",
-    "cfee009eedddad8ed78e708928cc93adf35b784d435450d9bd2bcc58ac3b03c6",
-    "ce08b47b6a65a5ffcdf2b049bc3cf7a294ca437ec33d94fd94f959e1d2c431f6",
-    "612ecb69676521a6a7d5aff3af90a82a0ac975d797b0883ee3156b74b55ac9df",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "a3fbf884227bab708901aab51fa5747f123b119e9c3f6d6c446c998dc0809ace",
-    "61fa5b631d15627cabb3e3ef28a2060bf915381a2b6b18cdc51ae917aaa59564",
-    "d2a9c29972eed96d157fd6aa8b493a3410605585d6de7eb6e5a41c00e4d835f0",
-    "d96239826c620f31271bfcbdf99518e7596f042cb1e02e9ba028ab9276d5e614",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "c86ae1c3250ff4ff230faf6873f77c725ccebfba9c9b01464a31d5a8b51dbdd3",
-    "a7a9bb37e408d294bd86525b6775aad627f7784fbace59a9abad25fdd4829128",
-    "61286429bfd918e686b5419e238cb11f0c0da88941c3a2dd35081e506d968d93",
-    "b834f17ce89a3574808468d80c79447855f1aab91fea4b3c351040923067ce10",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "8af944a4ca45234a953c913f8bc71b503e4cfe194c8780220eaebfe6c5b7e20d",
-    "2414c9f1d0565bf8a92290412d5e7b6d130e9ca3c2d80886daecb1dcaf8bcdb6",
-    "40a87f9a7dc90731fe3fd38038e04778c4218892c812b6c9641bba7496b0a363",
-    "88b079cd6a46c7505874cdb48966d625d41ebdcae1483684020b127388ebb76d",
-    "875f88a5dbbd4117ed542e2f8a61ca792699100cad738b4458558df966c98df7",
-    "a493663d84eb42616ba9d67e41d7f3d165a755c2d15006c66cdb9f4aa1f7b609",
+    OFF, CUSTOM, OFF, CUSTOM, OFF, CUSTOM, OFF, CUSTOM,
+    OFF, CUSTOM, OFF, CUSTOM,
+    "6dd48a62bb06f27259932e101d2e299af9ddcd8dda4928550089e2e60456de29", CUSTOM,
+    "3ea7f3829ef346dbd3f3de0047ee6653daeca78a8a526021955a3886c63df3f2", CUSTOM,
+    OFF, CUSTOM, OFF, CUSTOM,
+    "de9b9663a780d8c59b6148864c1c73582c8a4ccff7758517538eefd02a84d3a8", CUSTOM,
+    "6874fda2774d6d67a8ad78db6e051d348dad1fe358a1b0f0737d0471fc88fbcf", CUSTOM,
+    OFF, CUSTOM, OFF, CUSTOM,
+    "b1ebdfdf98d9df9f926624716e96d8afd7331bdefe5368784b39ddf71f236b26", CUSTOM,
+    "7fb3a41cb3696acb511857cb802fb4750d888bdf9aa99d00364d6d76ddbb9ffa", CUSTOM,
+    OFF, CUSTOM, OFF, CUSTOM,
+    "ab4c92c5cddf2840ec82473c6819472e3dc91027c42cdd9cc59d56b4af341cce", CUSTOM,
+    "f893b0c970af5bb73923712393ad1d631f7d3835122a39852baf9022ec7a25cd", CUSTOM,
+    OFF, CUSTOM, OFF, CUSTOM,
+    "fe20c6bb3cc3eecc3ac1d98325f02f7dfb7c1ef47371db8db61ea066dedf4dbd", CUSTOM,
+    "af2bb04f6581d32eca966924350b4d94524ab489409038f53f3abfba950ff28c", CUSTOM,
+    OFF, CUSTOM, OFF, CUSTOM,
+    "094273b217fc0f7e17264decf3d3e00897f1b0aec4400e471160197af724d6f0", CUSTOM,
+    "6922c3e3a05d6f89aeb9b2f98b6527554edc62c8a1d7d9a3736e967d754a2d0e", CUSTOM,
+    OFF, CUSTOM, OFF, CUSTOM,
+    "fb54ea5737d53f42c5378ecf4ba3bcba51c5ef8a9b173cf3062fb8d0327ad0ab", CUSTOM,
+    "25bbe409f1dc052677b0d457484487d27bdfa7dac8c188c527580ea7099695b2", CUSTOM,
 ];

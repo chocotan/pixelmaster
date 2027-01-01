@@ -138,10 +138,10 @@ impl WgpuBackend {
         state.source.context("face surgery requires source")?;
         self.engine.set_face_surgery_plan(plan)
     }
-    pub(super) fn publish_warp(&self, w: u32, h: u32, xy: &[f32]) -> Result<()> {
+    pub(super) fn publish_warp(&self, field: pm_render_contract::geometry::WarpFieldView<'_>) -> Result<()> {
         let state = self.state()?;
         state.source.context("warp requires source")?;
-        self.engine.set_warp_field(w, h, xy)
+        self.engine.set_dense_warp(field)
     }
     pub fn set_optical_lut(
         &self,

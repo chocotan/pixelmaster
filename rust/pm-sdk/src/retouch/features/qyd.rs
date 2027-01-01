@@ -1,15 +1,16 @@
 //! Dedicated Qyd/Wocan material; no generic 4-channel ROI, under-eye Refiner or HD reinjection.
 //! Protection uses available PM semantic planes, not the unavailable reference 17-plane parser.
 use super::*;
-use crate::masks::hlf::fill_polygon_u8;
+use crate::masks::hlf::{box_blur_reflect101, erode_rect_5x5, fill_polygon_u8};
+use crate::retouch::guards::rasterize_eyelash_rim_protection;
 use anyhow::ensure;
 use geometry::{Geometry, Points, N};
-use pm_render_contract::semantics::LocalToneSemantic as Sem;
+use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
 use sha2::{Digest, Sha256};
 mod geometry;
 
 const TEMPLATE_SHA: &str = "1e1bca8e8b7c760e81ed76da4dec51173e0d43b3b264c4e79d21ddb02587919f";
-const PROTECTION:&str="PM FaceSkin>80; PM Eyes/Brows/Hair/Clothes/Background/Mouth/Teeth/Lips/NeckSkin veto; LM194 nose D19/B9 and upper-lid B15; missing reference17/accessories/lashes/nose planes; no manual10010 service";
+const PROTECTION: &str = "PM skin + lens + soft rim >80; eye D2/B3, LM194 lash guard, rim D4/B5, lip D9, hand/arm, hair, clothing, background, mouth, neck veto; LM194 nose D19/B9, upper lid B15; PM proxies, no reference17 or manual10010";
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -31,6 +32,73 @@ fn float_sha(values: &[f32]) -> String {
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<_>>(),
     )
+}
+
+// Only the contour filters run at the parser's 384 scale. Keep the existing native
+// skin and organ samples at full resolution, even on rotated or warped portraits.
+fn semantic_edges(
+    ctx: &Context,
+    slot: usize,
+    geo: &Geometry,
+    scale: [f64; 2],
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>> {
+    use rayon::prelude::*;
+    const SIDE: usize = 384;
+    let to_image = geo.semantic_sampler(SIDE);
+    let owners = ctx.face_occluders([
+        0,
+        0,
+        ctx.analysis.proxy_width as usize,
+        ctx.analysis.proxy_height as usize,
+    ]);
+    let mut samples = vec![[0u8; 4]; SIDE * SIDE];
+    samples
+        .par_chunks_mut(SIDE)
+        .enumerate()
+        .try_for_each(|(y, row)| -> Result<()> {
+            cancel.check()?;
+            for (x, sample) in row.iter_mut().enumerate() {
+                let [u, v] = to_image(x, y);
+                let point =
+                    ctx.semantic_point((u + 0.5) * scale[0] - 0.5, (v + 0.5) * scale[1] - 0.5);
+                *sample = [
+                    point.mask(slot, Sem::Eyes.as_usize()),
+                    point.mask(slot, Sem::Lips.as_usize()),
+                    point.fine_mask(slot, FineSemantic::EyeGlasses),
+                    point.face_occlusion(&|p| ctx.face_occlusion_pixel(slot, &owners, p), [0.; 2]),
+                ]
+                .map(|f| (f * 255.).round_ties_even() as u8);
+            }
+            Ok(())
+        })?;
+    let plane = |c: usize| samples.iter().map(|s| s[c]).collect::<Vec<_>>();
+    let eyes = box_blur_reflect101(&geometry::dilate::<SIDE>(&plane(0), 2), SIDE, SIDE, 1);
+    let lips = geometry::dilate::<SIDE>(&plane(1), 9);
+
+    // PM classifies the lens and frame together. Its morphological gradient approximates
+    // the accessory plane. Fill the eye holes before erosion so the iris outline
+    // doesn't turn into a second frame across the lower lid.
+    let support = |q| if q > 80 { 255u8 } else { 0u8 };
+    let lens: Vec<_> = samples
+        .iter()
+        .map(|p| support(p[2].saturating_add(p[0])))
+        .collect();
+    let glasses: Vec<_> = samples.iter().map(|p| support(p[2])).collect();
+    let mut rim = geometry::dilate::<SIDE>(&glasses, 5);
+    for (v, inner) in rim.iter_mut().zip(erode_rect_5x5(&lens, SIDE, SIDE)) {
+        *v = v.saturating_sub(inner);
+    }
+    let rim = box_blur_reflect101(&geometry::dilate::<SIDE>(&rim, 4), SIDE, SIDE, 2);
+    let mut edges = Vec::with_capacity(3 * SIDE * SIDE);
+    for (i, &[eye, lip, _, occlusion]) in samples.iter().enumerate() {
+        // The native veto already contains the original eye and lip probabilities.
+        let margin = eyes[i]
+            .saturating_sub(eye)
+            .saturating_add(lips[i].saturating_sub(lip));
+        edges.extend_from_slice(&[rim[i], margin, occlusion]);
+    }
+    Ok(super::resize::resize_u8::<3>(&edges, SIDE, SIDE, N, N))
 }
 
 fn protection(
@@ -60,7 +128,7 @@ fn protection(
                 let point = ctx.semantic_point(cx, cy);
                 let s = point
                     .mask(slot, Sem::FaceSkin.as_usize())
-                    .max(point.fine_mask(slot, pm_ai::body_parser::FineSemantic::EyeGlasses));
+                    .max(point.fine_mask(slot, FineSemantic::EyeGlasses));
                 ensure!(
                     s.is_finite() && (0.0..=1.0).contains(&s),
                     "Qyd invalid skin support"
@@ -74,7 +142,7 @@ fn protection(
                         Sem::Hair,
                         Sem::Clothes,
                         Sem::Background,
-                        Sem::Mouth,
+                        Sem::OralCavity,
                         Sem::Teeth,
                         Sem::Lips,
                         Sem::NeckSkin,
@@ -91,6 +159,10 @@ fn protection(
             }
             Ok(())
         })?;
+    let edges = semantic_edges(ctx, slot, geo, [scale_x, scale_y], cancel)?;
+    // PM's lash head attenuates FaceSkin only. Glasses and stage makeup can
+    // therefore leave exposed lash roots. Reuse the SDK's native rim guard.
+    let lashes = rasterize_eyelash_rim_protection(&geo.points, N);
     let skin = geo.canonical_gray(&skin)?;
     let veto = geo.canonical_gray(&veto)?;
     let poly = |ids: &[usize]| {
@@ -99,7 +171,7 @@ fn protection(
         fill_polygon_u8(&mut out, N, N, &p, 255);
         out
     };
-    let nose = geometry::dilate(&poly(&[58, 62, 63, 64, 65, 72, 71, 70, 69]), 19);
+    let nose = geometry::dilate::<N>(&poly(&[58, 62, 63, 64, 65, 72, 71, 70, 69]), 19);
     let nose = geometry::blur(&nose.iter().map(|&v| v as f32).collect::<Vec<_>>(), 9);
     let upper = poly(&[
         4, 3, 2, 1, 0, 18, 19, 20, 21, 22, 59, 54, 66, 40, 39, 38, 37, 36, 9, 10, 11, 12, 13,
@@ -107,9 +179,15 @@ fn protection(
     let upper = geometry::blur(&upper.iter().map(|&v| v as f32).collect::<Vec<_>>(), 15);
     Ok((0..N * N)
         .map(|i| {
-            let x = (veto[i] as f32 + nose[i].round_ties_even() + upper[i].round_ties_even())
+            let rim = edges[3 * i];
+            let excluded = veto[i]
+                .saturating_add(rim)
+                .saturating_add(edges[3 * i + 1])
+                .max(edges[3 * i + 2])
+                .max((lashes[i] * 255.).round_ties_even() as u8);
+            let x = (excluded as f32 + nose[i].round_ties_even() + upper[i].round_ties_even())
                 .clamp(0., 255.);
-            if skin[i] > 80 {
+            if skin[i].saturating_add(rim) > 80 {
                 (1. - x * (1. / 255.)).clamp(0., 1.)
             } else {
                 0.
@@ -253,6 +331,15 @@ impl Qyd {
             "qyd_model",
             || serde_json::json!({"sha256":qyd_sha,"wocan_sha256":wocan_sha,"template_sha256":TEMPLATE_SHA,"full":full,"semantic_contract":PROTECTION,"work_grid":"current native output; reference HD selection unavailable"}),
         );
+        // Source LM194 indices remain anatomical after a canvas reflection. Use
+        // the crop's handedness for the whole similarity, never flip one eye.
+        let [[x, y], [u, v], [p, q]] =
+            [[0., 0.], [1., 0.], [0., 1.]].map(|uv| ctx.geometry.output_to_source_boundary(uv));
+        let y_sign = if (u - x) * (q - y) < (p - x) * (v - y) {
+            -1.
+        } else {
+            1.
+        };
         let mut faces = Vec::new();
         for (id, face) in ctx.analysis.context.faces.iter().enumerate() {
             if !ctx.face_selected(id as i32) {
@@ -279,7 +366,7 @@ impl Qyd {
                 .visibility_142
                 .as_deref()
                 .with_context(|| format!("Qyd face {id} requires PM142 visibility"))?;
-            let Some(geo) = Geometry::new(&points, &target, visibility, full)? else {
+            let Some(geo) = Geometry::new(&points, &target, visibility, full, y_sign)? else {
                 pm_ai::portrait_trace::event(
                     "qyd_skip",
                     || serde_json::json!({"face":id,"reason":"native geometry/yaw/visibility legal skip"}),

@@ -4,6 +4,22 @@ use pm_ai::body_parser::LocalToneSemantic;
 use crate::retouch::dsp::{bilinear, smoothstep};
 use crate::retouch::features::{Context, MaskMode, Roi};
 
+/// Face width and projected shoulder span are measured in source pixels.
+/// The nose distances select a short or full contour for the integer bounds.
+fn clavicle_side_view(lm: &[[f32; 2]], shoulder_dx: f32) -> bool {
+    if lm.len() < 190 {
+        return false;
+    }
+    let dx = |a: usize, b: usize| (lm[a][0] - lm[b][0]).abs().trunc();
+    let span = dx(57, 63).max(dx(57, 70));
+    let count = if f64::from(dx(63, 70) / span) > 1.3 { 165 } else { 190 };
+    let (left, right) = lm[..count].iter().fold(
+        (f32::INFINITY, f32::NEG_INFINITY),
+        |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])),
+    );
+    shoulder_dx.abs().trunc() < right.floor() - left.floor() + 1.0
+}
+
 impl Context {
     /// Training-aligned face ROI for dedicated facial wrinkle stages (`Flw/Ttw/Yzw/Mow/Czw/Bbw/Ljw/Zzw`).
     /// Keeps face-skin height near the ~0.77-0.80 training framing (`1.26x` base, `1.30x` when warped)
@@ -672,12 +688,9 @@ impl Context {
         })
     }
 
-    /// Pose-shoulder-anchored, exposed-chest-gated square ROI for `StageId::ClavicleEnhance`,
-    /// matching `ml/scripts/gen_clavicle_hand_hd10k.py:248-259` 1:1:
-    /// prefers COCO shoulders `kps[5]` & `kps[6]` (`conf >= 0.30`, `sh_d >= 40.0`) with
-    /// `cx = 0.5*(l.x+r.x)`, `cy = 0.5*(l.y+r.y) + 0.08*sh_d`, `side = max(sh_d*1.15, face_max*2.0)`,
-    /// falling back to a FaceSkin-anchored square if shoulders are unavailable; skips the slot
-    /// completely when exposed chest (`BodySkin > 100 && AllFace <= 100`) is `< 2%`.
+    /// The 768px network uses the owned shoulder crop from
+    /// `body_chest_online_lib::extract_task_crop`. Retain its face-anchored
+    /// fallback for unreliable shoulder points and require 2% exposed torso.
     pub(super) fn clavicle_rois_v2(&self) -> &[Roi] {
         self.clavicles.get_or_init(|| {
             let mut rois = Vec::new();
@@ -691,54 +704,40 @@ impl Context {
                 if !self.face_selected(face_id) {
                     continue;
                 }
-                let face_src = self.face_source_bounds(slot, face_id);
-                let mut sq_opt: Option<[f64; 4]> = None;
-
-                if let Some(pose) = self.pose_for_slot(slot, face_id) {
-                    let (sh_l, sh_r) = (pose.keypoints[5], pose.keypoints[6]);
-                    if sh_l[2] >= 0.30
-                        && sh_r[2] >= 0.30
-                        && sh_l[0].is_finite()
-                        && sh_l[1].is_finite()
-                        && sh_r[0].is_finite()
-                        && sh_r[1].is_finite()
-                    {
-                        let sh_d = ((sh_r[0] - sh_l[0]) as f64).hypot((sh_r[1] - sh_l[1]) as f64);
-                        if sh_d >= 40.0 {
-                            let cx = 0.5 * (sh_l[0] as f64 + sh_r[0] as f64);
-                            let cy = 0.5 * (sh_l[1] as f64 + sh_r[1] as f64) + 0.08 * sh_d;
-                            let face_max = face_src.map_or(sh_d * 0.5, |[sl, st, sr, sb]| {
-                                (sr - sl).max(sb - st).max(1.0)
-                            });
-                            let side = (sh_d * 1.15).max(face_max * 2.0);
-                            sq_opt = Some(super::projection::clamp_square_to_source(
-                                cx, cy, side, sw, sh,
-                            ));
-                        }
-                    }
+                let Some(face) = a.context.faces.get(face_id as usize) else { continue };
+                let Some(pose) = self.pose_for_slot(slot, face_id) else { continue };
+                let [fl, ft, fr, fb] = face.bbox;
+                let face_src = if fr > fl && fb > ft && face.bbox.iter().all(|x| x.is_finite()) {
+                    Some(face.bbox.map(f64::from))
+                } else {
+                    self.face_source_bounds(slot, face_id)
+                };
+                let (left, right) = (pose.keypoints[5], pose.keypoints[6]);
+                let shoulders = [left, right].iter().all(|p| {
+                    p[2] >= 0.30 && p.iter().all(|c| c.is_finite())
+                });
+                let dx = left[0] - right[0];
+                if shoulders && face.landmarks_194.as_deref().is_some_and(|lm| {
+                    clavicle_side_view(lm, dx)
+                }) {
+                    continue;
                 }
-
-                if sq_opt.is_none() {
-                    if let Some([sl, st, sr, sb]) = face_src {
-                        let fw = (sr - sl).max(1.0);
-                        let fh = (sb - st).max(1.0);
-                        let cx = 0.5 * (sl + sr);
-                        let side = fw.max(fh) * 2.2;
-                        let cy0 = (sb - fh * 0.15).max(0.0);
-                        sq_opt = Some(super::projection::clamp_square_to_source(
-                            cx,
-                            cy0 + side * 0.5,
-                            side,
-                            sw,
-                            sh,
-                        ));
-                    }
-                }
-
-                let Some(sq) = sq_opt else {
+                let span = f64::from(dx).hypot(f64::from(left[1] - right[1]));
+                let (cx, cy, side) = if shoulders && span >= 40.0 {
+                    let face_max = face_src.map_or(0.0, |[l, t, r, b]| (r - l).max(b - t));
+                    (
+                        0.5 * (f64::from(left[0]) + f64::from(right[0])),
+                        0.5 * (f64::from(left[1]) + f64::from(right[1])) + 0.08 * span,
+                        (span * 1.15).max(face_max * 2.0),
+                    )
+                } else if let Some([l, t, r, b]) = face_src {
+                    let side = (r - l).max(b - t).max(1.0) * 2.2;
+                    (0.5 * (l + r), (b - (b - t) * 0.15).max(0.0) + side * 0.5, side)
+                } else {
                     continue;
                 };
-                if self.exposed_body_skin_fraction(slot, sq) < 0.02 {
+                let sq = super::projection::clamp_square_to_source(cx, cy, side, sw, sh);
+                if self.clavicle_exposure(slot, sq) < 0.02 {
                     continue;
                 }
                 if let Some(rect) = self.project(sq, 1.0) {
@@ -747,7 +746,7 @@ impl Context {
                         slot,
                         semantic: LocalToneSemantic::BodySkin as usize,
                         iris: false,
-                        mode: MaskMode::Standard,
+                        mode: MaskMode::ClavicleChest,
                     });
                 }
             }

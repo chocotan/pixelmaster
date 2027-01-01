@@ -71,10 +71,18 @@ impl CompositionPlan {
         let amount=super::super::moisture::MoistureParams {face_amount:p.moisturize[0].max(0.),body_amount:p.moisturize[1].max(0.),reserved:[0.;2]};
         let domain=skin_texture::SkinTextureDomain {canvas:[canvas_width,canvas_height],origin,extent:[width,height],crop_affine};
         let skin=skin_texture::resolve(domain,p,bank,overrides)?;
-        let other=skin_texture::without_skin(*p);
+        let mut other=skin_texture::without_skin(*p);
+        // A computed empty atlas is authoritative. Falling back to raw
+        // parser bytes here revives background noise and off-window owners.
+        let empty_moisture = amount.body_amount > 0.01 && matches!(
+            &face_hlf, FaceHlfPlan::PerFaceRoi { regions, body_planned: true, .. } if regions.is_empty()
+        );
+        if empty_moisture {
+            other.moisturize[..2].fill(0.);
+        }
         let empty_hlf=is_hlf_only_params(&other) && !hlf_has_work(&other,&face_hlf);
         let active=!skin.is_empty() || (coverage!=super::super::resource_plan::MaskCoverage::Empty && native_enabled(&other) && !empty_hlf);
-        let moisture=super::super::moisture::MoisturePlan::new(width,height,&amount,if active {coverage} else {super::super::resource_plan::MaskCoverage::Empty})?;
+        let moisture=super::super::moisture::MoisturePlan::for_canvas([width,height],[canvas_width,canvas_height],origin,crop_affine,&amount,if active && !empty_moisture {coverage} else {super::super::resource_plan::MaskCoverage::Empty})?;
         let mut out=Self {size:[width,height],canvas:[canvas_width,canvas_height],stages:vec![],images:vec![],allocation_keys:vec![],moisture,operations:vec![],params:*p,face_hlf,refs:[0;8],final_byte:0,uniform_bytes:0,high_lut:false,skin_planes:vec![],skin_revision:0};
         if !active {return Ok(out);}
         ensure!(width.max(height)<=16384 && u64::from(width)*u64::from(height)<=100_000_000,"S3 composition exceeds full-source envelope");
@@ -86,7 +94,22 @@ impl CompositionPlan {
     pub fn operations(&self)->&[Operation] {&self.operations}
     pub fn params(&self)->&BeautyParams {&self.params}
     pub fn halo(&self)->u32 {super::super::blur::hlf_halo_for_plan(self.canvas[0],self.canvas[1],&self.params,&self.face_hlf)}
-    pub fn uses_hlf_mask(&self)->bool {self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.textures.iter().any(|(_,r)|matches!(r,TextureRef::HlfMask))))}
+    /// The top plane also carries the facial outline and fine organ exclusions.
+    fn face_guard_planes(&self) -> u32 {
+        match &self.face_hlf {
+            FaceHlfPlan::PerFaceRoi { regions, body_planned, .. } if !regions.is_empty() => 1 + u32::from(*body_planned),
+            _ => 0,
+        }
+    }
+    pub(crate) fn unification_guard_planes(&self) -> u32 {
+        if self.params.unify[0] > 0. { self.face_guard_planes() } else { 0 }
+    }
+    pub(crate) fn uses_moisture_guard(&self) -> bool {
+        let planes = self.face_guard_planes();
+        !self.moisture.is_identity() && ((self.params.moisturize[0] > 0.01 && planes > 0)
+            || (self.params.moisturize[1] > 0.01 && planes == 2))
+    }
+    pub fn uses_hlf_mask(&self)->bool {self.uses_moisture_guard() || self.unification_guard_planes() > 0 || self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.textures.iter().any(|(_,r)|matches!(r,TextureRef::HlfMask))))}
     pub fn is_hlf_only(&self)->bool {self.skin_planes.is_empty() && is_hlf_only_params(&skin_texture::without_skin(self.params))}
     pub fn needs_hlf_lut(&self)->bool {self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.table))}
     pub fn references(&self)->[usize;8] {self.refs}

@@ -22,38 +22,13 @@ pub fn decode_lut(id: LutId, bytes: &[u8]) -> Result<Vec<u8>> {
     for b in 0..edge {
         for g in 0..edge {
             for r in 0..edge {
-                if edge == 64 {
-                    let index = (((b / 8) * 64 + g) * 512 + (b % 8) * 64 + r) * 3;
-                    rgba.extend_from_slice(&bytes[index..index + 3]);
-                } else {
-                    // Match load_packed_skin_tone_presets' F32 interpolation and lround.
-                    let rgb = [r, g, b].map(|v| v as f32 * (63.0 / 32.0));
-                    for c in 0..3 {
-                        rgba.push(sample_atlas(bytes, rgb, c).round().clamp(0.0, 255.0) as u8);
-                    }
-                }
+                let index = (((b / 8) * 64 + g) * 512 + (b % 8) * 64 + r) * 3;
+                rgba.extend_from_slice(&bytes[index..index + 3]);
                 rgba.push(255);
             }
         }
     }
     Ok(rgba)
-}
-
-fn sample_atlas(bytes: &[u8], rgb: [f32; 3], c: usize) -> f32 {
-    let lo = rgb.map(|v| v.floor() as usize);
-    let hi = lo.map(|v| (v + 1).min(63));
-    let f = std::array::from_fn::<_, 3, _>(|i| rgb[i] - lo[i] as f32);
-    let at = |r, g, b| {
-        let x = (b % 8) * 64 + r;
-        let y = (b / 8) * 64 + g;
-        bytes[(y * 512 + x) * 3 + c] as f32
-    };
-    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let c00 = mix(at(lo[0], lo[1], lo[2]), at(hi[0], lo[1], lo[2]), f[0]);
-    let c10 = mix(at(lo[0], hi[1], lo[2]), at(hi[0], hi[1], lo[2]), f[0]);
-    let c01 = mix(at(lo[0], lo[1], hi[2]), at(hi[0], lo[1], hi[2]), f[0]);
-    let c11 = mix(at(lo[0], hi[1], hi[2]), at(hi[0], hi[1], hi[2]), f[0]);
-    mix(mix(c00, c10, f[1]), mix(c01, c11, f[1]), f[2])
 }
 
 /// Original normalized GL curve coordinates use value*256-0.5, not value*255.

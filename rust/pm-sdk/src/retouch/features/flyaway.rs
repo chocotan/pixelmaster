@@ -1,7 +1,190 @@
 //! Repair narrow strands against smooth background in canonical image coordinates.
 //! Keep the coverage so projection can also remove the strand's native-resolution detail.
 use super::*;
-use crate::retouch::dsp::smoothstep;
+use crate::retouch::dsp::blur::{box_blur_gray_2d, morph_extrema_2d};
+use crate::retouch::dsp::{bilinear, smoothstep};
+use pm_render_contract::semantics::{FineSemantic, LocalToneSemantic as Sem};
+
+/// Grayscale 5x5 opening removes thin strands from the subject silhouette.
+/// Both endpoint masks and the final person/background split use this field.
+pub(super) fn open_person(person: &[f32], edge: usize) -> Vec<f32> {
+    let eroded = morph_extrema_2d(person, edge, 2, false);
+    morph_extrema_2d(&eroded, edge, 2, true)
+}
+
+/// The RGB-only repair can mistake grout, window dividers and studio seams
+/// for dark hair. Protect long, straight ridges with consistent contrast on
+/// *both* flanks in clear background. A single step edge is not a ridge.
+fn background_lines(
+    w: usize,
+    h: usize,
+    luma: &[f32],
+    background: impl Fn(usize) -> bool,
+) -> Vec<u8> {
+    let mut centers = vec![false; w * h];
+    // 17 taps cover 64 pixels. Allow two gaps at e.g. grid intersections.
+    // Swap scan axes for steep lines and use symmetric offsets for mirrors.
+    let mut ridge = vec![0i8; w * h];
+    for (along, normal) in [(w, 1), (1, w)] {
+        for i in 4 * w..(h.saturating_sub(4) * w) {
+            let x = i % w;
+            if x < 4 || x + 4 >= w || !background(i) {
+                ridge[i] = 0;
+                continue;
+            }
+            let a = luma[i - 4 * normal] - luma[i];
+            let b = luma[i + 4 * normal] - luma[i];
+            ridge[i] = if a.min(b) >= 1.5 {
+                1
+            } else if a.max(b) <= -1.5 {
+                -1
+            } else {
+                0
+            };
+        }
+        let slopes: Vec<[isize; 17]> = (-8isize..=8)
+            .map(|m| {
+                std::array::from_fn(|j| {
+                    let t = 4 * (j as isize - 8);
+                    t * along as isize + (t * m) / 8 * normal as isize
+                })
+            })
+            .collect();
+        for y in 32..h.saturating_sub(32) {
+            for x in 32..w.saturating_sub(32) {
+                let i = y * w + x;
+                let sign = ridge[i];
+                let (axis, extent) = if along == w { (y, h) } else { (x, w) };
+                if sign == 0 || (axis % 8 != 3 && (extent - 1 - axis) % 8 != 3) {
+                    continue;
+                }
+                'slope: for offsets in &slopes {
+                    let mut gaps = 0;
+                    for &off in offsets {
+                        if ridge[i.wrapping_add_signed(off)] != sign {
+                            gaps += 1;
+                            if gaps > 2 {
+                                continue 'slope;
+                            }
+                        }
+                    }
+                    for &off in offsets {
+                        centers[i.wrapping_add_signed(off)] = true;
+                    }
+                }
+            }
+        }
+    }
+    // A flank can land on the line even when the edited pixel is off
+    // its axis. Expand each joined run once by the longest normal below.
+    const RIM: usize = 11;
+    let mut keep = vec![0; w * h];
+    for (y, row) in centers.chunks_exact(w).enumerate() {
+        let mut x = 0;
+        while x < w {
+            if !row[x] {
+                x += 1;
+                continue;
+            }
+            let start = x.saturating_sub(RIM);
+            while x < w && row[x] {
+                x += 1;
+            }
+            let end = (x + RIM).min(w);
+            for v in y.saturating_sub(RIM)..=(y + RIM).min(h - 1) {
+                keep[v * w + start..v * w + end].fill(255);
+            }
+        }
+    }
+    if !keep.contains(&255) {
+        return keep;
+    }
+    // Keep the line itself intact. Blend at the outer limit to avoid
+    // visible rectangular cutoffs where a strand crosses a straight line.
+    crate::masks::hlf::box_blur_reflect101(&keep, w, h, 5)
+}
+
+fn line_protection(coverage: u8) -> f32 {
+    smoothstep(0., 0.5, f32::from(coverage) / 255.)
+}
+
+fn hand(p: &rois::SemanticPoint<'_>, slot: usize) -> f32 {
+    p.fine_mask(slot, FineSemantic::LeftHand)
+        .max(p.fine_mask(slot, FineSemantic::RightHand))
+}
+
+impl Context {
+    /// The models take their training halos and return RGB endpoints. A nonzero
+    /// halo alone does not apply the soft region split. Apply it once to the
+    /// deltas in canvas space, before caching and overlap normalization.
+    pub(in crate::retouch) fn split_flyaway_delta(
+        &self,
+        roi: Roi,
+        [l, t, r, b]: [u32; 4],
+        edge: usize,
+        input: &[f32],
+        delta: &mut [f32],
+    ) {
+        let background = roi.mode == MaskMode::HairHalo;
+        let sx = (r - l) as f64 / edge as f64;
+        let sy = (b - t) as f64 / edge as f64;
+        let mut person = vec![0.; edge * edge];
+        let mut core = vec![0.; edge * edge];
+        let mut hair = vec![0.; edge * edge];
+        person
+            .par_chunks_exact_mut(edge)
+            .zip(core.par_chunks_exact_mut(edge))
+            .zip(hair.par_chunks_exact_mut(edge))
+            .enumerate()
+            .for_each(|(y, ((split, row), hair_row))| {
+                let py = (t + self.origin[1]) as f64 + (y as f64 + 0.5) * sy - 0.5;
+                for (x, veto) in row.iter_mut().enumerate() {
+                    let px = (l + self.origin[0]) as f64 + (x as f64 + 0.5) * sx - 0.5;
+                    let p = self.semantic_point(px, py);
+                    split[x] = p.mask(roi.slot, Sem::WholePerson as usize);
+                    let hair = p.mask(roi.slot, Sem::Hair as usize);
+                    hair_row[x] = hair;
+                    let occlusion = smoothstep(0.04, 0.40, hand(&p, roi.slot));
+                    if background {
+                        // Keep the trained hair-core guard for every resolution.
+                        let skin = p.mask(roi.slot, Sem::AllSkin as usize);
+                        *veto = smoothstep(0.25, 0.80, hair.max(skin)).max(occlusion);
+                    } else {
+                        // A soft, eroded core still retains a small residual
+                        // beside the hairline. Lock its fully covered pixels.
+                        *veto = smoothstep(0.80, 0.95, hair).max(occlusion);
+                    }
+                }
+            });
+        let split = open_person(&person, edge);
+        if !background {
+            // Merge the eroded core, the hairline and hands before weighting.
+            // Multiplying independent guards would square their soft edges.
+            let eroded = morph_extrema_2d(&hair, edge, (edge / 128).clamp(2, 4), false);
+            for (veto, c) in core.iter_mut().zip(box_blur_gray_2d(&eroded, edge, 2)) {
+                *veto = veto.max(smoothstep(0.25, 0.75, c));
+            }
+        }
+        let lines = background.then(|| {
+            let luma: Vec<_> = input
+                .chunks_exact(3)
+                .map(|p| light([p[0], p[1], p[2]]) * 255.)
+                .collect();
+            background_lines(edge, edge, &luma, |i| person[i] < 0.1)
+        });
+        for (i, rgb) in delta.chunks_exact_mut(3).enumerate() {
+            // WholePerson already contains Hair. Intersect with the core
+            // veto using min coverage, so a soft silhouette is applied once.
+            let weight = match &lines {
+                Some(keep) => 1. - split[i].max(core[i]).max(line_protection(keep[i])),
+                None => split[i].min(1. - core[i]),
+            };
+            for v in rgb {
+                *v *= weight;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Sample {
@@ -69,7 +252,14 @@ fn flank(src: &[u8], i: usize, w: usize) -> Flank {
     }
 }
 
-fn repair(src: &[u8], samples: &[Sample], flanks: &[Flank], i: usize, w: usize) -> Repair {
+fn repair(
+    src: &[u8],
+    samples: &[Sample],
+    flanks: &[Flank],
+    i: usize,
+    w: usize,
+    offsets: &[isize],
+) -> Repair {
     let mut person = 0.;
     let mut wide = 0.;
     for y in 0..7 {
@@ -88,8 +278,7 @@ fn repair(src: &[u8], samples: &[Sample], flanks: &[Flank], i: usize, w: usize) 
     let soft = light(flanks[i].rgb) * 0.75 + center * 0.25;
     let mut best = 0.;
     let mut target = [0.; 3];
-    for (dx, dy) in NORMALS {
-        let offset = dx + dy * w as isize;
+    for &offset in offsets {
         let a = i.wrapping_add_signed(offset);
         let b = i.wrapping_add_signed(-offset);
         let subject = samples[a].person.max(samples[b].person);
@@ -151,6 +340,20 @@ pub(in crate::retouch) fn refine_flyaways(
         return Ok(None);
     };
     let rois = context.rois(StageId::HairFlyaway.index()).to_vec();
+    // Preserve both the search directions and the tie order on rotated
+    // previews. The asymmetric (4, 3) probes otherwise become (3, 4).
+    let (turns, flip_h, flip_v) = context.crop_orientation;
+    let offsets = NORMALS.map(|(x, y)| {
+        let (dx, dy) = match turns {
+            1 => (-y, x),
+            2 => (-x, -y),
+            3 => (y, -x),
+            _ => (x, y),
+        };
+        let dx = if flip_h { -dx } else { dx };
+        let dy = if flip_v { -dy } else { dy };
+        dx + dy * w as isize
+    });
     let mut samples = vec![
         Sample {
             person: 1.,
@@ -175,16 +378,19 @@ pub(in crate::retouch) fn refine_flyaways(
             .par_chunks_mut(w)
             .enumerate()
             .for_each(|(y, row)| {
-                let v = (2 * y + 1) * 256 / rh;
+                let v = (y as f64 + 0.5) * 512. / rh as f64 - 0.5;
                 for (x, s) in row[l as usize..r as usize].iter_mut().enumerate() {
-                    let u = (2 * x + 1) * 256 / rw;
-                    let gate = smoothstep(0.30, 0.85, grid[v * 512 + u]);
+                    let u = (x as f64 + 0.5) * 512. / rw as f64 - 0.5;
+                    let m = bilinear(u, v, 512, 512, |x, y| grid[y * 512 + x]);
+                    let gate = smoothstep(0.30, 0.85, m);
                     if gate <= s.allow {
                         continue;
                     }
                     let p = context.semantic_point(l as f64 + x as f64, t as f64 + y as f64);
-                    let person = p.mask(roi.slot, 0);
-                    let protected = (person - p.mask(roi.slot, 5)).max(p.mask(roi.slot, 2));
+                    let person = p.mask(roi.slot, Sem::WholePerson as usize);
+                    let protected = (person - p.mask(roi.slot, Sem::Hair as usize))
+                        .max(p.mask(roi.slot, Sem::AllSkin as usize))
+                        .max(hand(&p, roi.slot));
                     let allow = gate * smoothstep(0.40, 0.04, protected);
                     if allow > s.allow {
                         *s = Sample {
@@ -198,6 +404,15 @@ pub(in crate::retouch) fn refine_flyaways(
     }
     cache.features.as_ref().unwrap().check_projection()?;
     let src = &cache.base.rgba;
+    let luma: Vec<_> = (0..w * h).map(|i| light(color(src, i))).collect();
+    let lines = background_lines(w, h, &luma, |i| samples[i].person < 0.1);
+    for (sample, keep) in samples.iter_mut().zip(lines) {
+        if keep > 0 {
+            let protection = line_protection(keep);
+            sample.allow *= 1. - protection;
+            sample.person = sample.person.max(protection);
+        }
+    }
     let mut flanks = vec![Flank::default(); w * h];
     flanks
         .par_chunks_mut(w)
@@ -224,7 +439,7 @@ pub(in crate::retouch) fn refine_flyaways(
                 for x in 12..w - 12 {
                     let i = y * w + x;
                     if samples[i].allow > 0. {
-                        row[x] = repair(src, &samples, &flanks, i, w);
+                        row[x] = repair(src, &samples, &flanks, i, w, &offsets);
                     }
                 }
             }

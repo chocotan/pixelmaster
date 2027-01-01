@@ -835,8 +835,9 @@ fn build_session_with_provider(
     cuda_device_id: Option<i32>,
     verified_bytes: Option<&[u8]>,
     record_ep_assignments: bool,
+    measured_cpu: bool,
 ) -> Result<Session> {
-    let is_gpu = ep.is_some();
+    let is_gpu = ep.is_some() && !measured_cpu;
     let builder = apply_shared_session_options_for_device(
         Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?,
         cuda_device_id,
@@ -896,26 +897,48 @@ pub(crate) struct SessionSelection {
     pub runtime_library: PathBuf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionModel {
+    Registered,
+    File,
+    RawNind,
+}
+
 /// Optional immutable bytes must be nonempty; ORT validates model contents at commit.
 pub(crate) fn pm_session_with_selection(
     model_path: &str,
     verified_bytes: Option<&[u8]>,
     cpu: bool,
 ) -> Result<(Session, SessionSelection)> {
-    pm_session_with_precision(model_path, verified_bytes, cpu, false, verified_bytes.is_some(), true)
+    pm_session_with_precision(
+        model_path,
+        verified_bytes,
+        cpu,
+        false,
+        verified_bytes.is_some(),
+        SessionModel::Registered,
+    )
 }
 
-/// File-backed session loader with EP graph assignment recording enabled (used by RawNIND).
+/// File-backed session loader with EP graph assignment recording enabled.
 pub(crate) fn pm_session_with_ep_assignments(
     model_path: &str,
     cpu: bool,
 ) -> Result<(Session, SessionSelection)> {
-    pm_session_with_precision(model_path, None, cpu, false, true, false)
+    pm_session_with_precision(model_path, None, cpu, false, true, SessionModel::File)
+}
+
+pub(crate) fn pm_rawnind_session(
+    model_path: &str,
+    cpu: bool,
+) -> Result<(Session, SessionSelection)> {
+    pm_session_with_precision(model_path, None, cpu, false, true, SessionModel::RawNind)
 }
 
 /// Model-scoped policy: CUDA TF32 is disabled and CPU fallback cannot inherit an EP.
 pub(crate) fn pm_session_strict_fp32(model_path: &str, cpu: bool) -> Result<Session> {
-    pm_session_with_precision(model_path, None, cpu, true, false, true).map(|(session, _)| session)
+    pm_session_with_precision(model_path, None, cpu, true, false, SessionModel::Registered)
+        .map(|(session, _)| session)
 }
 
 fn pm_session_with_precision(
@@ -924,7 +947,7 @@ fn pm_session_with_precision(
     cpu: bool,
     strict_fp32: bool,
     record_ep_assignments: bool,
-    require_registered: bool,
+    model: SessionModel,
 ) -> Result<(Session, SessionSelection)> {
     let filename = Path::new(model_path)
         .file_name()
@@ -933,7 +956,7 @@ fn pm_session_with_precision(
     if let Some(bytes) = verified_bytes {
         let model = crate::model_manifest::find_by_filename(filename)?;
         anyhow::ensure!(!bytes.is_empty(), "模型 {} 不能为空", model.id);
-    } else if require_registered {
+    } else if model == SessionModel::Registered {
         crate::model_manifest::verify_model_path(filename, model_path)?;
     } else {
         crate::model_manifest::ensure_not_retired(filename)?;
@@ -965,6 +988,7 @@ fn pm_session_with_precision(
                 cuda_dev,
                 verified_bytes,
                 record_ep_assignments,
+                false,
             ) {
                 Ok(session) => {
                     selection.registered_accelerator = Some(kind);
@@ -985,13 +1009,22 @@ fn pm_session_with_precision(
             }
         }
     }
+    let measured_cpu = model == SessionModel::RawNind && cpu;
     Ok((
         build_session_with_provider(
             model_path,
-            (cpu || strict_fp32).then(|| ort::ep::CPU::default().build().error_on_failure()),
+            (cpu || strict_fp32).then(|| {
+                // ort's CPU::default() disables the arena. RawNIND requires the
+                // session's measured TotalAllocated for host-budget admission.
+                ort::ep::CPU::default()
+                    .with_arena_allocator(measured_cpu)
+                    .build()
+                    .error_on_failure()
+            }),
             None,
             verified_bytes,
             record_ep_assignments,
+            measured_cpu,
         )
         .with_context(|| format!("load model {model_path}"))?,
         selection,

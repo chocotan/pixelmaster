@@ -7,13 +7,20 @@ use pm_ai::{
 };
 use pm_engine::{AdjustParams, DecodedImage};
 use pm_render_contract::{
-    semantics::{LocalToneSemantic as S, PERSON_SLOTS},
+    semantics::{FineSemantic, LocalToneSemantic as S, PERSON_SLOTS},
     SkinPlane, SkinTextureBank, SkinTextureFace,
 };
 use std::sync::Arc;
 
 const N: usize = 1000;
 const AREA: usize = N * N;
+const ORGAN_FEATHER: usize = 8;
+// Rim at a hand/lens overlap can be ~8 px beyond the parsing core on
+// a 250 px face. Include that gap plus one bilinear footprint on either side.
+const GLASSES_MARGIN: u32 = (N * 4 / 100) as u32;
+// At a thin wire frame the parser can still assign up to 250/255 to skin.
+// Reserve a 99% skin core when extending protection outside the lens itself.
+const SKIN_CORE: u8 = 253; // ceil(0.99 * 255)
 const WEIGHTS: [f32; 4] = [0.04, 0.01, 0.02, 0.14];
 const RADII: [usize; 4] = [68, 32, 31, 40];
 
@@ -203,7 +210,7 @@ fn build_skin_texture_bank(
             out.faces.push(face);
             continue;
         };
-        let Some(regions) = Regions::new(f)? else {
+        let Some(mut regions) = Regions::new(f)? else {
             eprintln!("[pm-sdk] skin texture face {i}: missing contours");
             out.faces.push(face);
             continue;
@@ -222,14 +229,17 @@ fn build_skin_texture_bank(
         let mut parse = vec![0; AREA];
         let mut grid = c.then(|| vec![0; AREA]);
         let mut material = plus.then(|| vec![0; AREA]);
+        let fine = a.fine_masks[slot].as_deref();
+        let mut glasses = None;
         let support = (c || plus).then(|| feather(&regions.outline, 18));
-        let organ = (c || plus).then(|| feather(&regions.holes, 8));
+        let organ = (c || plus).then(|| feather(&regions.holes, ORGAN_FEATHER));
         let address = |u: usize, start: f32, len: f32, dim: usize| {
             (((start + (u as f32 + 0.5) / N as f32 * len) * dim as f32) as usize).min(dim - 1)
         };
         let xs: Vec<_> = (0..N).map(|u| address(u, rect[0], rect[2], pw)).collect();
         for v in 0..N {
-            let row = address(v, rect[1], rect[3], ph) * pw;
+            let y = address(v, rect[1], rect[3], ph);
+            let row = y * pw;
             for (u, &col) in xs.iter().enumerate() {
                 let k = v * N + u;
                 if regions.outline[k] == 0 || regions.holes[k] != 0 {
@@ -237,6 +247,19 @@ fn build_skin_texture_bank(
                 }
                 let p = row + col;
                 let s = bank.slot(p, slot);
+                if fine.is_some_and(|m| {
+                    m.sample(col as u32, y as u32, FineSemantic::EyeGlasses) >= 128
+                }) {
+                    let mask =
+                        glasses.get_or_insert_with(|| image::GrayImage::new(N as u32, N as u32));
+                    mask[(u as u32, v as u32)] = image::Luma([255]);
+                    regions.eyes[k] = 255;
+                    continue;
+                }
+                if s[S::Eyes as usize] >= 128 {
+                    regions.eyes[k] = 255;
+                    continue;
+                }
                 let skin = s[S::FaceSkin as usize];
                 let head = s[S::AllFace as usize];
                 if skin.max(head) < 128
@@ -249,7 +272,6 @@ fn build_skin_texture_bank(
                     S::Hair,
                     S::Clothes,
                     S::Brows,
-                    S::Eyes,
                     S::Lips,
                     S::Teeth,
                     S::Mouth,
@@ -293,6 +315,27 @@ fn build_skin_texture_bank(
         if !has_uncovered_support && allowed.contains(&255) {
             out.faces.push(face);
             continue;
+        }
+        // The aperture and spectacle mask can end on the dark lash or rim.
+        // Protect the full organ feather footprint without shrinking the
+        // independent histogram support used to select skin highlights.
+        for (permit, edge) in allowed
+            .iter_mut()
+            .zip(feather(&regions.eyes, ORGAN_FEATHER))
+        {
+            if edge != 0 {
+                *permit = 0;
+            }
+        }
+        if let Some(glasses) = glasses {
+            let rim = pm_ai::inpaint::dilate_disk_mask(&glasses, GLASSES_MARGIN);
+            // Keep fully classified cheek skin outside the narrow rim. Only
+            // uncertain pixels need the larger allowance for hand occlusion.
+            for ((permit, &coverage), &skin) in allowed.iter_mut().zip(rim.as_raw()).zip(&parse) {
+                if coverage != 0 && skin < SKIN_CORE {
+                    *permit = 0;
+                }
+            }
         }
         face.grid = grid.map(plane);
         face.protection = plane(allowed);
@@ -369,6 +412,7 @@ struct Regions {
     stats: Vec<u8>,
     outline: Vec<u8>,
     holes: Vec<u8>,
+    eyes: Vec<u8>,
     nostrils: [Point; 2],
 }
 impl Regions {
@@ -457,16 +501,21 @@ impl Regions {
         );
         let mut stats = vec![0; AREA];
         let mut outline = vec![0; AREA];
-        let mut holes = vec![0; AREA];
+        let mut eyes = vec![0; AREA];
         fill(&mut stats, &jaw);
         fill(&mut outline, &outer);
-        for shape in organs {
+        let [left_brow, right_brow, left_eye, right_eye, mouth] = organs;
+        fill(&mut eyes, &left_eye);
+        fill(&mut eyes, &right_eye);
+        let mut holes = eyes.clone();
+        for shape in [left_brow, right_brow, mouth] {
             fill(&mut holes, &shape);
         }
         Ok(Some(Self {
             stats,
             outline,
             holes,
+            eyes,
             nostrils,
         }))
     }

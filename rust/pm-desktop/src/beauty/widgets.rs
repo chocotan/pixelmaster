@@ -237,6 +237,10 @@ pub(super) fn control_with_children(
                     (pair.write)(p, Some(values));
                 }
             });
+            if enabled {
+                crate::trace::qa_rect(ui, row.response.id, c.key, row.response.rect);
+                crate::trace::qa_value(ui, row.response.id, c.key, values[0]);
+            }
             if let Some(reason) = reason {
                 row.response.on_hover_text(tr_str(&reason));
             }
@@ -418,6 +422,14 @@ pub(super) fn control(
         Kind::SkinPicker => skin_picker_widget(ui, c, p, comparing),
         Kind::MakeupV2(layer) => makeup_v2_widget(ui, c, layer, p, comparing),
     });
+    // Localized labels can repeat, e.g. high frequency in face and body.
+    // Expose the owning row as well as the actual track to the opt-in driver.
+    if enabled && !comparing && matches!(c.kind, Kind::Slider) {
+        crate::trace::qa_rect(ui, row.response.id, c.key, row.response.rect);
+        if crate::trace::qa_enabled() {
+            crate::trace::qa_value(ui, row.response.id, c.key, (c.value)(p));
+        }
+    }
     if let Some(reason) = reason {
         ui.interact(
             row.response.rect,
@@ -679,18 +691,20 @@ fn preset_grid(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing: bool) 
         _ => return false,
     };
     let palette = Palette::get(ui.ctx());
-    let legacy =
-        matches!(c.kind, Kind::HairColor) && p.hair_color_catalog == 1 && selected_id != 0.;
-    let labels = if legacy {
-        LEGACY_HAIR_COLOR_PRESETS
+    let legacy_id = if matches!(c.kind, Kind::HairColor) {
+        pm_sdk::overlays::legacy_hair_color_key(p)
     } else {
-        presets
+        None
+    };
+    let (labels, label_id) = match legacy_id {
+        Some(id) => (LEGACY_HAIR_COLOR_PRESETS, f32::from(id)),
+        None => (presets, selected_id),
     };
     let selected_name = labels
         .iter()
-        .find(|preset| f32::from(preset.id) == selected_id)
+        .find(|preset| f32::from(preset.id) == label_id)
         .map_or("无", |preset| preset.label);
-    let selected_display = if legacy {
+    let selected_display = if legacy_id.is_some() {
         if is_en() {
             format!("Legacy · {}", tr(selected_name))
         } else {
@@ -724,7 +738,11 @@ fn preset_grid(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing: bool) 
             ui.spacing_mut().item_spacing = vec2(gap, 0.);
             for preset in row {
                 let rect = ui.allocate_space(vec2(cell_w, 22.)).1;
-                let active = !legacy && selected_id == f32::from(preset.id);
+                if crate::trace::qa_enabled() && ui.is_enabled() && !comparing {
+                    let key = format!("preset/{}/{}", c.key, preset.id);
+                    crate::trace::qa_rect(ui, ui.id().with(&key), &key, rect);
+                }
+                let active = legacy_id.is_none() && selected_id == f32::from(preset.id);
                 if !swatch_cell(ui, rect, preset.label, preset.swatch, active) || comparing {
                     continue;
                 }
@@ -739,7 +757,7 @@ fn preset_grid(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing: bool) 
                     if preset.id == 0 {
                         *amount = 0.;
                     } else if *amount <= 0. {
-                        *amount = default_amount;
+                        *amount = preset.default_amount.unwrap_or(default_amount);
                     }
                     changed = true;
                 } else {
@@ -914,6 +932,9 @@ struct MakeupSwatch {
     label: &'static str,
     swatch: u32,
 }
+
+const MAKEUP_THEME_DEGREE: f32 = 70.;
+const MAKEUP_ITEM_DEGREE: f32 = 50.;
 
 const MAKEUP_V2_EXTRA_LIPS: &[MakeupSwatch] = &[
     MakeupSwatch { id: 3, label: "桑葚", swatch: 0x7D214A },
@@ -1236,13 +1257,14 @@ fn makeup_v2_theme_widget(ui: &mut Ui, c: &Control, p: &mut AdjustParams, compar
                         state.theme = match id {
                             None => OverrideState::Unset,
                             Some(theme_id) => {
-                                let degree = selected
-                                    .map(|t| t.degree)
-                                    .filter(|&d| d > 0.1)
-                                    .unwrap_or(55.);
+                                // Switching themes starts a new set of inherited layers.
+                                // Removing a theme leaves explicit choices in place.
+                                state.contact = OverrideState::Unset;
+                                state.blush = OverrideState::Unset;
+                                state.lip = OverrideState::Unset;
                                 OverrideState::Preset(ThemeChoice {
                                     id: theme_id,
-                                    degree,
+                                    degree: selected.map_or(MAKEUP_THEME_DEGREE, |t| t.degree),
                                 })
                             }
                         };
@@ -1255,7 +1277,7 @@ fn makeup_v2_theme_widget(ui: &mut Ui, c: &Control, p: &mut AdjustParams, compar
     }
     if let Some(t) = selected {
         let mut degree = t.degree;
-        if adjust::beauty_slider(ui, "主题妆容程度", &mut degree, 0.0..=100.0, 55.0, comparing, None) {
+        if adjust::beauty_slider(ui, "主题妆容程度", &mut degree, 0.0..=100.0, MAKEUP_THEME_DEGREE, comparing, None) {
             mutate_makeup_v2(p, |state| {
                 state.theme = OverrideState::Preset(ThemeChoice {
                     id: t.id,
@@ -1364,7 +1386,7 @@ fn makeup_v2_layer_widget(
                             CellAction::Disable => OverrideState::None,
                             CellAction::Swatch(id) => OverrideState::Preset(LayerChoice {
                                 id,
-                                degree: prev.map(|c| c.degree).filter(|&d| d > 0.1).unwrap_or(55.),
+                                degree: prev.map_or(MAKEUP_ITEM_DEGREE, |c| c.degree),
                                 filter_type: prev.and_then(|c| c.filter_type),
                             }),
                         };
@@ -1378,7 +1400,7 @@ fn makeup_v2_layer_widget(
 
     if let OverrideState::Preset(choice) = state {
         let mut degree = choice.degree;
-        if adjust::beauty_slider(ui, degree_label, &mut degree, 0.0..=100.0, 55.0, comparing, None) {
+        if adjust::beauty_slider(ui, degree_label, &mut degree, 0.0..=100.0, MAKEUP_ITEM_DEGREE, comparing, None) {
             mutate_makeup_v2(p, |v2| {
                 let slot = match layer {
                     MakeupLayerKind::Contact => &mut v2.contact,
@@ -1490,7 +1512,7 @@ fn makeup_v2_lip_widget(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparin
                             LipCell::Shade(id) => match LipShade::try_from(id) {
                                 Ok(shade) => {
                                     let finish = prev.map_or(LipFinish::Satin, |c| c.finish);
-                                    let raw = prev.map(|c| c.degree).filter(|&d| d > 0.1).unwrap_or(55.);
+                                    let raw = prev.map_or(MAKEUP_ITEM_DEGREE, |c| c.degree);
                                     let degree = finish
                                         .clamp_degree(usize::from(shade.get()), raw)
                                         .unwrap_or(raw.clamp(0., 100.));
@@ -1569,7 +1591,7 @@ fn makeup_v2_lip_widget(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparin
         ui.add_space(4.);
 
         let mut degree = choice.degree.clamp(0., max_degree);
-        let default_deg = 55_f32.min(max_degree);
+        let default_deg = MAKEUP_ITEM_DEGREE.min(max_degree);
         if adjust::beauty_slider(
             ui,
             "口红浓度",

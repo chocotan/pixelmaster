@@ -45,7 +45,10 @@ impl EffectPyramidIdentity {
         };
         let (source_sha256, analysis) = source()?;
         if analysis.is_none()
-            && derive_sync_execution_plan(recipe, false, false, config.retouch_models_dir.as_deref()).needs_analysis
+            && derive_sync_execution_plan(
+                recipe, recipe.color_match_uses_skin_masks() && config.has_base_analysis_models(),
+                false, config.retouch_models_dir.as_deref(),
+            ).needs_analysis
         {
             return Ok(None);
         }

@@ -7,6 +7,13 @@ use ort::session::Session;
 
 const SIZE: u32 = 512;
 
+/// Keep the same protected pixels in either mode. Refinement additionally
+/// reconstructs foreground color and alpha along a touching removal boundary.
+pub enum InpaintEdges<'a> {
+    Preserve,
+    Refine(Option<&'a mut crate::matting_refine::MattingRefiner>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InpaintEngine {
     /// Full LaMa-512 Fourier Convolution deep inpainting (best for complex backgrounds & large objects).
@@ -213,13 +220,13 @@ impl LamaInpaint {
             full_mask,
             protect_mask,
             opts,
-            matting_refiner,
+            InpaintEdges::Refine(matting_refiner),
             check_cancel,
             |roi_img, roi_mask, roi_prot| self.predict_roi_rgb(roi_img, roi_mask, roi_prot),
         )
     }
 
-    /// High-resolution local-ROI adaptive inpainting: extracts each mask component's 2.5x context
+    /// High-resolution local-ROI adaptive inpainting: extracts each mask component's square context
     /// directly from a caller-provided high-resolution source renderer (capped at `MAX_HD_ROI_EDGE`
     /// per ROI so small clutter gets full 1:1 sharpness into LaMa 512 without inflating huge masks).
     pub fn inpaint_adaptive_hd_with_cancel<R, C>(
@@ -254,6 +261,26 @@ impl LamaInpaint {
         protect_mask: Option<&GrayImage>,
         opts: InpaintOptions,
         matting_refiner: Option<&mut crate::matting_refine::MattingRefiner>,
+        render_hd_roi: R,
+        check_cancel: C,
+    ) -> Result<Vec<AdaptivePatch>>
+    where
+        R: FnMut([f32; 4], u32, u32) -> Result<Option<RgbImage>>,
+        C: Fn() -> Result<()>,
+    {
+        self.inpaint_adaptive_hd_with_edges(
+            base_image, full_mask, protect_mask, opts, InpaintEdges::Refine(matting_refiner),
+            render_hd_roi, check_cancel,
+        )
+    }
+
+    pub fn inpaint_adaptive_hd_with_edges<R, C>(
+        &mut self,
+        base_image: &RgbImage,
+        full_mask: &GrayImage,
+        protect_mask: Option<&GrayImage>,
+        opts: InpaintOptions,
+        edges: InpaintEdges<'_>,
         mut render_hd_roi: R,
         check_cancel: C,
     ) -> Result<Vec<AdaptivePatch>>
@@ -262,12 +289,12 @@ impl LamaInpaint {
         C: Fn() -> Result<()>,
     {
         if opts.engine == InpaintEngine::Fast {
-            return fast_inpaint_adaptive_with_refiner(
+            return fast_inpaint_adaptive_with_edges(
                 base_image,
                 full_mask,
                 protect_mask,
                 opts,
-                matting_refiner,
+                edges,
                 check_cancel,
             );
         }
@@ -276,7 +303,7 @@ impl LamaInpaint {
             full_mask,
             protect_mask,
             opts,
-            matting_refiner,
+            edges,
             &mut render_hd_roi,
             check_cancel,
             |roi_img, roi_mask, roi_prot| self.predict_roi_rgb(roi_img, roi_mask, roi_prot),
@@ -320,12 +347,29 @@ pub fn fast_inpaint_adaptive_with_refiner<C>(
 where
     C: Fn() -> Result<()>,
 {
+    fast_inpaint_adaptive_with_edges(
+        full_image, full_mask, protect_mask, opts, InpaintEdges::Refine(matting_refiner),
+        check_cancel,
+    )
+}
+
+pub fn fast_inpaint_adaptive_with_edges<C>(
+    full_image: &RgbImage,
+    full_mask: &GrayImage,
+    protect_mask: Option<&GrayImage>,
+    opts: InpaintOptions,
+    edges: InpaintEdges<'_>,
+    check_cancel: C,
+) -> Result<Vec<AdaptivePatch>>
+where
+    C: Fn() -> Result<()>,
+{
     inpaint_adaptive_driver(
         full_image,
         full_mask,
         protect_mask,
         opts,
-        matting_refiner,
+        edges,
         check_cancel,
         |roi_img, roi_mask, _roi_prot| Ok(fast_inpaint_roi(roi_img, roi_mask)),
     )
@@ -338,7 +382,7 @@ fn inpaint_adaptive_driver<F, C>(
     full_mask: &GrayImage,
     protect_mask: Option<&GrayImage>,
     opts: InpaintOptions,
-    matting_refiner: Option<&mut crate::matting_refine::MattingRefiner>,
+    edges: InpaintEdges<'_>,
     check_cancel: C,
     predict_roi: F,
 ) -> Result<Vec<AdaptivePatch>>
@@ -351,37 +395,21 @@ where
         full_mask,
         protect_mask,
         opts,
-        matting_refiner,
+        edges,
         &mut |_, _, _| Ok(None),
         check_cancel,
         predict_roi,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn inpaint_adaptive_driver_ex<R, F, C>(
-    full_image: &RgbImage,
+fn inpaint_mask(
     full_mask: &GrayImage,
     protect_mask: Option<&GrayImage>,
-    opts: InpaintOptions,
-    mut matting_refiner: Option<&mut crate::matting_refine::MattingRefiner>,
-    render_hd_roi: &mut R,
-    check_cancel: C,
-    mut predict_roi: F,
-) -> Result<Vec<AdaptivePatch>>
-where
-    R: FnMut([f32; 4], u32, u32) -> Result<Option<RgbImage>>,
-    F: FnMut(&RgbImage, &GrayImage, Option<&GrayImage>) -> Result<RgbImage>,
-    C: Fn() -> Result<()>,
-{
-    check_cancel()?;
-    let (fw, fh) = full_image.dimensions();
-    anyhow::ensure!(full_mask.dimensions() == (fw, fh), "mask size mismatch");
-    if let Some(pm) = protect_mask {
-        anyhow::ensure!(pm.dimensions() == (fw, fh), "protect_mask size mismatch");
-    }
-
-    let eff_dilate = normalize_dilate_px(opts.dilate_px, fw, fh, opts.from_sam2);
+    dilate_px: u32,
+    from_sam2: bool,
+) -> (GrayImage, Option<(f64, f64)>) {
+    let (fw, fh) = full_mask.dimensions();
+    let eff_dilate = normalize_dilate_px(dilate_px, fw, fh, from_sam2);
     let mut work_mask = if eff_dilate > 0 {
         dilate_disk_mask(full_mask, eff_dilate)
     } else {
@@ -407,6 +435,117 @@ where
     }
     let hero_centroid = (hero_cnt > 0.0).then(|| (hero_cx / hero_cnt, hero_cy / hero_cnt));
 
+    (work_mask, hero_centroid)
+}
+
+fn context_rect(
+    fw: u32,
+    fh: u32,
+    [bx0, by0, bx1, by1]: [u32; 4],
+    hero_centroid: Option<(f64, f64)>,
+) -> [u32; 4] {
+    let bw = (bx1 - bx0).max(1);
+    let bh = (by1 - by0).max(1);
+    // 1:1 square context window eliminates letterbox barcode streaks & maximizes 2D FFC context.
+    let ctx_side = ((bw.max(bh) as f32 * 2.2)
+        .max(bw.min(bh) as f32 * 3.0)
+        .round()
+        .max(360.0)) as u32;
+    let ctx_w = ctx_side.min(fw);
+    let ctx_h = ctx_side.min(fh);
+
+    let mut cx = ((bx0 + bx1) as f64) * 0.5;
+    let mut cy = ((by0 + by1) as f64) * 0.5;
+    // Shift ROI center away from hero centroid toward pure background while keeping >=32px margin.
+    if let Some((hcx, hcy)) = hero_centroid {
+        let dx = cx - hcx;
+        let dy = cy - hcy;
+        let len = dx.hypot(dy);
+        if len > 1e-3 {
+            let ux = dx / len;
+            let uy = dy / len;
+            cx += 0.26 * ctx_w as f64 * ux;
+            cy += 0.16 * ctx_h as f64 * uy;
+        }
+    }
+    let mut rx0 = (cx - ctx_w as f64 * 0.5).round().max(0.0) as u32;
+    let mut ry0 = (cy - ctx_h as f64 * 0.5).round().max(0.0) as u32;
+    // Guarantee >= 32 px margin around component bbox whenever ROI fits.
+    let margin = 32u32;
+    let max_rx0 = bx0.saturating_sub(margin);
+    let min_rx0 = bx1.saturating_add(margin).saturating_sub(ctx_w);
+    if min_rx0 <= max_rx0 {
+        rx0 = rx0.clamp(min_rx0, max_rx0);
+    }
+    let max_ry0 = by0.saturating_sub(margin);
+    let min_ry0 = by1.saturating_add(margin).saturating_sub(ctx_h);
+    if min_ry0 <= max_ry0 {
+        ry0 = ry0.clamp(min_ry0, max_ry0);
+    }
+    if rx0 + ctx_w > fw {
+        rx0 = fw.saturating_sub(ctx_w);
+    }
+    if ry0 + ctx_h > fh {
+        ry0 = fh.saturating_sub(ctx_h);
+    }
+    let rw = ctx_w.min(fw - rx0);
+    let rh = ctx_h.min(fh - ry0);
+
+    [rx0, ry0, rw, rh]
+}
+
+/// Use exactly the component grouping and context geometry of the inpainting pass.
+/// A small margin accommodates changes to the boundary during matting in the worker.
+pub fn plan_hd_inpaint_rois(
+    mask: &GrayImage,
+    protect: Option<&GrayImage>,
+    dilate_px: u32,
+    from_sam2: bool,
+    limit: usize,
+) -> Vec<[f32; 4]> {
+    let (w, h) = mask.dimensions();
+    let (work, centroid) = inpaint_mask(mask, protect, dilate_px, from_sam2);
+    let (components, _) = extract_mask_components_with_labels(&work, 8);
+    let margin = 24;
+    components.into_iter().filter_map(|component| {
+        let [x, y, rw, rh] = context_rect(w, h, component, centroid);
+        if rw.max(rh) >= 960 {
+            return None;
+        }
+        Some([
+            x.saturating_sub(margin) as f32 / w as f32,
+            y.saturating_sub(margin) as f32 / h as f32,
+            (x + rw + margin).min(w) as f32 / w as f32,
+            (y + rh + margin).min(h) as f32 / h as f32,
+        ])
+    }).take(limit).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inpaint_adaptive_driver_ex<R, F, C>(
+    full_image: &RgbImage,
+    full_mask: &GrayImage,
+    protect_mask: Option<&GrayImage>,
+    opts: InpaintOptions,
+    mut edges: InpaintEdges<'_>,
+    render_hd_roi: &mut R,
+    check_cancel: C,
+    mut predict_roi: F,
+) -> Result<Vec<AdaptivePatch>>
+where
+    R: FnMut([f32; 4], u32, u32) -> Result<Option<RgbImage>>,
+    F: FnMut(&RgbImage, &GrayImage, Option<&GrayImage>) -> Result<RgbImage>,
+    C: Fn() -> Result<()>,
+{
+    check_cancel()?;
+    let (fw, fh) = full_image.dimensions();
+    anyhow::ensure!(full_mask.dimensions() == (fw, fh), "mask size mismatch");
+    if let Some(pm) = protect_mask {
+        anyhow::ensure!(pm.dimensions() == (fw, fh), "protect_mask size mismatch");
+    }
+
+    let (work_mask, hero_centroid) =
+        inpaint_mask(full_mask, protect_mask, opts.dilate_px, opts.from_sam2);
     let (components, comp_grid) = extract_mask_components_with_labels(&work_mask, 8);
     if components.is_empty() {
         return Ok(Vec::new());
@@ -418,53 +557,7 @@ where
         check_cancel()?;
         let comp_id = (comp_idx + 1) as u32;
         let [bx0, by0, bx1, by1] = comp_box;
-        let bw = (bx1 - bx0).max(1);
-        let bh = (by1 - by0).max(1);
-        // 1:1 square context window eliminates letterbox barcode streaks & maximizes 2D FFC context.
-        let ctx_side = ((bw.max(bh) as f32 * 2.2)
-            .max(bw.min(bh) as f32 * 3.0)
-            .round()
-            .max(360.0)) as u32;
-        let ctx_w = ctx_side.min(fw);
-        let ctx_h = ctx_side.min(fh);
-
-        let mut cx = ((bx0 + bx1) as f64) * 0.5;
-        let mut cy = ((by0 + by1) as f64) * 0.5;
-        // Shift ROI center away from hero centroid toward pure background while keeping >=32px margin.
-        if let Some((hcx, hcy)) = hero_centroid {
-            let dx = cx - hcx;
-            let dy = cy - hcy;
-            let len = dx.hypot(dy);
-            if len > 1e-3 {
-                let ux = dx / len;
-                let uy = dy / len;
-                cx += 0.26 * ctx_w as f64 * ux;
-                cy += 0.16 * ctx_h as f64 * uy;
-            }
-        }
-        let mut rx0 = (cx - ctx_w as f64 * 0.5).round().max(0.0) as u32;
-        let mut ry0 = (cy - ctx_h as f64 * 0.5).round().max(0.0) as u32;
-        // Guarantee >= 32 px margin around component bbox whenever ROI fits.
-        let margin = 32u32;
-        let max_rx0 = bx0.saturating_sub(margin);
-        let min_rx0 = bx1.saturating_add(margin).saturating_sub(ctx_w);
-        if min_rx0 <= max_rx0 {
-            rx0 = rx0.clamp(min_rx0, max_rx0);
-        }
-        let max_ry0 = by0.saturating_sub(margin);
-        let min_ry0 = by1.saturating_add(margin).saturating_sub(ctx_h);
-        if min_ry0 <= max_ry0 {
-            ry0 = ry0.clamp(min_ry0, max_ry0);
-        }
-        if rx0 + ctx_w > fw {
-            rx0 = fw.saturating_sub(ctx_w);
-        }
-        if ry0 + ctx_h > fh {
-            ry0 = fh.saturating_sub(ctx_h);
-        }
-        let rw = ctx_w.min(fw - rx0);
-        let rh = ctx_h.min(fh - ry0);
-
+        let [rx0, ry0, rw, rh] = context_rect(fw, fh, comp_box, hero_centroid);
         let roi_rect_norm = [
             rx0 as f32 / fw as f32,
             ry0 as f32 / fh as f32,
@@ -535,14 +628,15 @@ where
         };
 
         let feather_r = resolve_feather_px(work_rw, work_rh, fw, fh, opts.feather_px);
-        let seam_plan = roi_prot.as_ref().and_then(|pm| {
-            crate::inpaint_seam_shield::plan_seam_shield(
+        let seam_plan = match (&mut edges, roi_prot.as_ref()) {
+            (InpaintEdges::Refine(refiner), Some(pm)) => crate::inpaint_seam_shield::plan_seam_shield(
                 &work_roi_img,
                 &roi_mask,
                 pm,
-                matting_refiner.as_deref_mut(),
-            )
-        });
+                refiner.as_deref_mut(),
+            ),
+            _ => None,
+        };
         let mut patch_rgba = if let Some(plan) = seam_plan.as_ref() {
             let clean_bg = predict_roi(&work_roi_img, &plan.lama_mask, roi_prot.as_ref())?;
             crate::inpaint_seam_shield::compose_patch_seam_shield(

@@ -60,18 +60,32 @@ impl Context {
 
     pub(super) fn upper_body_rois(&self) -> &[Roi] {
         self.upper_bodies.get_or_init(|| {
-            self.collect_body_slot_rois(
-                |slot, face_id| self.armpit_rois_for_slot(slot, face_id),
-                |slot, rois| {
-                    if let Some(body) = self.bodies.iter().find(|r| r.slot == slot) {
-                        let bh = body.rect[3].saturating_sub(body.rect[1]);
-                        let upper_b = (body.rect[1] + ((bh as f64 * 0.55).ceil() as u32).max(64))
-                            .min(body.rect[3]);
-                        rois.push(standard_roi([body.rect[0], body.rect[1], body.rect[2], upper_b], slot, Sem::BodySkin));
-                    }
-                },
-            )
+            // Without a matched shoulder the upper-person rectangle can contain
+            // only the neck or a raised hand. Neither is a valid side crop.
+            let mut rois = Vec::new();
+            for slot in 0..self.slot_count() {
+                let Some(face_id) = self.active_slot_face(slot) else { continue };
+                for rect in self.armpit_rois_for_slot(slot, face_id) {
+                    rois.push(Roi {
+                        mode: MaskMode::ArmpitFold,
+                        ..standard_roi(rect, slot, Sem::BodySkin)
+                    });
+                }
+            }
+            rois
         })
+    }
+
+    /// Source-frame down in the edited canvas, used only when hips are missing.
+    pub(in crate::retouch) fn armpit_down_hint(&self) -> (f32, f32) {
+        let (turns, flip_h, flip_v) = self.crop_orientation;
+        let (x, y) = match turns {
+            1 => (-1., 0.),
+            2 => (0., -1.),
+            3 => (1., 0.),
+            _ => (0., 1.),
+        };
+        (if flip_h { -x } else { x }, if flip_v { -y } else { y })
     }
 
     pub(super) fn hand_rois(&self) -> &[Roi] {
@@ -185,7 +199,7 @@ impl Context {
         Some((person, body_src))
     }
 
-    fn has_clean_body_skin_in_src(&self, slot: usize, src_rect: [f64; 4]) -> bool {
+    fn has_clean_body_skin_in_src(&self, slot: usize, src_rect: [f64; 4], mode: MaskMode) -> bool {
         let a = &self.analysis;
         let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
         if pw == 0 || ph == 0 || a.source_width == 0 || a.source_height == 0 {
@@ -207,7 +221,9 @@ impl Context {
             Sem::Hair as usize,
             Sem::Clothes as usize,
         );
-        let fine_mask = a.fine_masks[slot].as_deref();
+        // Body smoothing excludes the merged neck. Tone unification needs
+        // the visible neck even when no other body skin is exposed.
+        let fine_mask = a.fine_masks[slot].as_deref().filter(|_| mode == MaskMode::BodySkinClean);
         let [l, t, r, b] = self.slots[slot].rect;
         let mut count = 0usize;
         for y in y0.max(t)..y1.min(b) {
@@ -299,7 +315,7 @@ impl Context {
                 }
                 let mut slot_rects: Vec<[u32; 4]> = Vec::with_capacity(cands.len());
                 for cand in cands {
-                    if !self.has_clean_body_skin_in_src(slot, cand) {
+                    if !self.has_clean_body_skin_in_src(slot, cand, MaskMode::BodySkinClean) {
                         continue;
                     }
                     if let Some(rect) = self.project_rect(cand) {
@@ -333,7 +349,7 @@ impl Context {
                 let Some((pbox, body_src)) = self.person_and_body_bounds_src(slot, face_id) else {
                     continue;
                 };
-                if !self.has_clean_body_skin_in_src(slot, body_src) {
+                if !self.has_clean_body_skin_in_src(slot, body_src, MaskMode::BodySkinUnify) {
                     continue;
                 }
                 let rect = self
@@ -345,7 +361,7 @@ impl Context {
                         slot,
                         semantic: Sem::BodySkin as usize,
                         iris: false,
-                        mode: MaskMode::BodySkinClean,
+                        mode: MaskMode::BodySkinUnify,
                     });
                 }
             }
@@ -381,14 +397,13 @@ impl Context {
             let hair_sem = Sem::Hair as usize;
             for slot in 0..LOCAL_TONE_PERSON_SLOTS {
                 let Some(face_id) = self.active_slot_face(slot) else { continue };
-                for rect in self.qsf_hair_halo_rois_for_slot(slot, face_id, &self.raw_bounds[slot]) {
+                let mut rects = self.qsf_hair_halo_rois_for_slot(slot, face_id, &self.raw_bounds[slot]);
+                if rects.is_empty() {
+                    rects.extend(self.hairs.iter().filter(|r| r.slot == slot).map(|r| r.rect));
+                }
+                for rect in rects {
                     strands.push(Roi { rect, slot, semantic: hair_sem, iris: false, mode: MaskMode::HairPersonHalo });
                     halos.push(Roi { rect, slot, semantic: hair_sem, iris: false, mode: MaskMode::HairHalo });
-                }
-                if strands.is_empty() {
-                    strands.extend(self.hairs.iter().filter(|r| r.slot == slot).map(|r| {
-                        Roi { mode: MaskMode::HairPersonHalo, ..*r }
-                    }));
                 }
             }
             (strands, halos)
@@ -444,7 +459,12 @@ impl Context {
         }
 
         let src_max = src_w.max(src_h).max(1.0);
-        let is_preview = self.canvas.0 < a.source_width || self.canvas.1 < a.source_height;
+        let (cw, ch) = if self.crop_orientation.0 % 2 == 1 {
+            (self.canvas.1, self.canvas.0)
+        } else {
+            self.canvas
+        };
+        let is_preview = cw < a.source_width || ch < a.source_height;
         // Source-locked deterministic tile geometry ensures full coverage without excessive
         // redundant perimeter tiles on preview drags.
         let max_tile_src = 1280.0_f64.min(src_max);
@@ -801,7 +821,7 @@ impl Context {
         let kps = &pose.keypoints;
         // COCO-17: 5=left_shoulder, 6=right_shoulder, 7=left_elbow, 8=right_elbow, 11=left_hip, 12=right_hip
         let (l_sh, r_sh, l_el, r_el, l_hip, r_hip) = (kps[5], kps[6], kps[7], kps[8], kps[11], kps[12]);
-        let kp_ok = |kp: [f32; 3], thr: f32| kp[2] >= thr && kp[0].is_finite() && kp[1].is_finite();
+        let kp_ok = |kp: [f32; 3], thr: f32| kp[2] >= thr && kp.iter().all(|p| p.is_finite());
         let (l_ok, r_ok) = (kp_ok(l_sh, 0.25), kp_ok(r_sh, 0.25));
         let (lh_ok, rh_ok) = (kp_ok(l_hip, 0.20), kp_ok(r_hip, 0.20));
         let (le_ok, re_ok) = (kp_ok(l_el, 0.25), kp_ok(r_el, 0.25));
@@ -836,17 +856,39 @@ impl Context {
         let (src_w, src_h) = (self.analysis.source_width as f64, self.analysis.source_height as f64);
         let mut rects = Vec::new();
         let mut push_sq = |cx: f64, cy: f64, rad: f64| {
+            if !(0.0..=src_w).contains(&cx) || !(0.0..=src_h).contains(&cy) { return; }
+            if let Some(jaw) = face_opt.and_then(|f| f.landmarks_194.as_deref())
+                .and_then(|lm| lm.get(110..141))
+            {
+                if jaw.iter().any(|p| (cx - p[0] as f64).hypot(cy - p[1] as f64) < 0.2 * rad) {
+                    return;
+                }
+            }
             let sq = super::projection::clamp_square_to_source(cx, cy, rad * 2.0, src_w, src_h);
+            if self.sleeve_covers_armpit(slot, sq, down_x.abs() > down_y.abs()) { return; }
             if let Some(rect) = self.project(sq, 1.0) { rects.push(rect); }
         };
         if l_ok && r_ok && sh_w >= ref_scale * 0.42 {
-            // Front / 3/4 pose: emit tight left & right armpit ROIs centered on the armpit crease.
-            let (in_x, in_y) = (sh_dx / sh_w, sh_dy / sh_w);
             let radius = ref_scale * 0.28;
-            push_sq(l_sh[0] as f64 + down_x * ref_scale * 0.34 + in_x * sh_w * 0.08,
-                l_sh[1] as f64 + down_y * ref_scale * 0.34 + in_y * sh_w * 0.08, radius);
-            push_sq(r_sh[0] as f64 + down_x * ref_scale * 0.34 - in_x * sh_w * 0.08,
-                r_sh[1] as f64 + down_y * ref_scale * 0.34 - in_y * sh_w * 0.08, radius);
+            let centers = [(l_sh, 0.08), (r_sh, -0.08)].map(|(shoulder, inward)| [
+                shoulder[0] as f64 + down_x * ref_scale * 0.34 + sh_dx * inward,
+                shoulder[1] as f64 + down_y * ref_scale * 0.34 + sh_dy * inward,
+            ]);
+            // On a turned torso, COCO can project the hidden shoulder onto
+            // the neckline. Only disambiguate overlapping side crops with
+            // positive arm evidence on one side and no continuation on the
+            // other. Keep both when fine segmentation is missing or ambiguous.
+            let span = (centers[0][0] - centers[1][0]).hypot(centers[0][1] - centers[1][1]);
+            let visible = if span < 2.0 * radius {
+                centers.map(|center| self.visible_armpit_arm(slot, center, radius, [down_x, down_y]))
+            } else { [true; 2] };
+            for (i, (elbow, ok)) in [(l_el, le_ok), (r_el, re_ok)].into_iter().enumerate() {
+                let [x, y] = centers[i];
+                let descending = ok && (elbow[0] as f64 - x) * down_x + (elbow[1] as f64 - y) * down_y > 0.;
+                if !descending || visible[i] || !visible[1 - i] {
+                    push_sq(x, y, radius);
+                }
+            }
         } else {
             // Side-profile pose (collapsed `sh_w` or single visible shoulder): one centered armpit ROI.
             push_sq(sh_mx + down_x * ref_scale * 0.36, sh_my + down_y * ref_scale * 0.36, ref_scale * 0.30);
@@ -854,64 +896,75 @@ impl Context {
         rects
     }
 
-    /// Dedicated non-square full-hair ROI for `StageId::HairGloss` matching `gen_hair_gloss_hd10k.py`:
-    /// pads the slot's Hair bbox by `0.20 * bw` on all sides, clamps aspect ratio `<= 2.0` by expanding
-    /// the short edge symmetrically, and preserves a single ROI per person without shrinking long hair.
-    pub(super) fn hair_gloss_rois(&self) -> &[Roi] {
-        self.hair_gloss_rois.get_or_init(|| {
-            let a = &self.analysis;
-            let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
-            let (sw, sh) = (a.source_width as f64, a.source_height as f64);
-            let warp_pad = if self.warp_active { 0.25 } else { 0.20 };
-            let mut rois = Vec::new();
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                if self.active_slot_face(slot).is_none() {
-                    continue;
-                }
-                // raw_bounds[slot][3] is LocalToneSemantic::Hair
-                let [l, t, r, b] = self.raw_bounds[slot][3];
-                if r <= l || b <= t || pw <= 0.0 || ph <= 0.0 {
-                    continue;
-                }
-                let x0 = l as f64 * sw / pw;
-                let y0 = t as f64 * sh / ph;
-                let x1 = r as f64 * sw / pw;
-                let y1 = b as f64 * sh / ph;
-                let bw = (x1 - x0).max(1.0);
-                let pad = warp_pad * bw;
-                let mut rx0 = (x0 - pad).max(0.0);
-                let mut ry0 = (y0 - pad).max(0.0);
-                let mut rx1 = (x1 + pad).min(sw);
-                let mut ry1 = (y1 + pad).min(sh);
-                let rw = (rx1 - rx0).max(1.0);
-                let rh = (ry1 - ry0).max(1.0);
-                if rh > 2.0 * rw {
-                    let need = 0.5 * (0.5 * rh - rw);
-                    rx0 = (rx0 - need).max(0.0);
-                    rx1 = (rx1 + need).min(sw);
-                } else if rw > 2.0 * rh {
-                    let need = 0.5 * (0.5 * rw - rh);
-                    ry0 = (ry0 - need).max(0.0);
-                    ry1 = (ry1 + need).min(sh);
-                }
-                if let Some(rect) = self.project_rect([rx0, ry0, rx1, ry1]) {
-                    rois.push(Roi {
-                        rect,
-                        slot,
-                        semantic: pm_ai::body_parser::LocalToneSemantic::Hair as usize,
-                        iris: false,
-                        mode: MaskMode::Standard,
-                    });
-                }
+    /// A short sleeve can leave the biceps exposed, or a low neckline can
+    /// expose just the chest. Reject only when clothing spans the central
+    /// crop and fewer than 1% of cross-sections show both arm and torso.
+    fn sleeve_covers_armpit(&self, slot: usize, [l, t, r, b]: [f64; 4], sideways: bool) -> bool {
+        let a = &self.analysis;
+        let Some(fine) = a.fine_masks[slot].as_deref() else { return false };
+        let center = |lo: f64, hi: f64, proxy: u32, source: u32| {
+            let scale = proxy as f64 / source as f64;
+            let first = (lo * scale).floor() as u32;
+            let span = ((hi * scale).ceil() as u32).min(proxy).saturating_sub(first);
+            first + span / 5..first + span * 4 / 5
+        };
+        let xs = center(l, r, a.proxy_width, a.source_width);
+        let ys = center(t, b, a.proxy_height, a.source_height);
+        let (rows, cols) = if sideways { (xs, ys) } else { (ys, xs) };
+        if rows.is_empty() || cols.is_empty() { return false; }
+        let mut joint = 0;
+        let mut covered = false;
+        for row in rows.clone() {
+            let (mut arm, mut torso, mut cloth) = (false, false, true);
+            for col in cols.clone() {
+                let (x, y) = if sideways { (row, col) } else { (col, row) };
+                arm |= fine.sample(x, y, FineSemantic::LeftUpArm) >= 128
+                    || fine.sample(x, y, FineSemantic::RightUpArm) >= 128;
+                torso |= fine.sample(x, y, FineSemantic::Torso) >= 128;
+                cloth &= fine.sample(x, y, FineSemantic::UpperCloth) >= 128;
+                if arm && torso && !cloth { break; }
             }
-            rois
-        })
+            covered |= cloth;
+            joint += usize::from(arm && torso);
+            if joint * 100 >= rows.len() { return false; }
+        }
+        covered
     }
 
-    /// Fraction of proxy pixels inside `src_rect` (`[x0, y0, x1, y1]` in source coordinates)
-    /// with exposed body skin (`BodySkin > 100 && AllFace <= 100`) for `slot`.
-    #[allow(dead_code)]
-    pub(super) fn exposed_body_skin_fraction(&self, slot: usize, src_rect: [f64; 4]) -> f64 {
+    fn visible_armpit_arm(
+        &self, slot: usize, [cx, cy]: [f64; 2], radius: f64, down: [f64; 2],
+    ) -> bool {
+        let a = &self.analysis;
+        let Some(fine) = a.fine_masks[slot].as_deref() else { return false };
+        let sx = a.proxy_width as f64 / a.source_width as f64;
+        let sy = a.proxy_height as f64 / a.source_height as f64;
+        let [l, t, r, b] = fine.rect;
+        let left = (((cx - radius) * sx).floor() as u32).max(l);
+        let right = (((cx + radius) * sx).ceil() as u32).min(r);
+        let top = (((cy - radius) * sy).floor() as u32).max(t);
+        let bottom = (((cy + radius) * sy).ceil() as u32).min(b);
+        let (mut area, mut arm) = (0usize, 0usize);
+        for y in top..bottom {
+            let dy = (y as f64 + 0.5) / sy - cy;
+            for x in left..right {
+                let dx = (x as f64 + 0.5) / sx - cx;
+                if dx * down[0] + dy * down[1] < 0.0 { continue; }
+                area += 1;
+                if fine.sample(x, y, FineSemantic::LeftUpArm) >= 128
+                    || fine.sample(x, y, FineSemantic::RightUpArm) >= 128
+                {
+                    arm += 1;
+                }
+            }
+        }
+        // Apply the same 1% area floor as the exposed-skin gate. A few
+        // isolated proxy pixels cannot establish a continuing upper arm.
+        area != 0 && arm * 100 >= area
+    }
+
+    /// Measure the student's exposure gate on owned torso skin.
+    /// A neck and a hand beside a closed collar do not expose the clavicles.
+    pub(super) fn clavicle_exposure(&self, slot: usize, src_rect: [f64; 4]) -> f64 {
         let a = &self.analysis;
         let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
         if pw == 0 || ph == 0 || a.source_width == 0 || a.source_height == 0 {
@@ -929,11 +982,16 @@ impl Context {
         let total = (x1 - x0) * (y1 - y0);
         let (body_ch, face_ch) = (Sem::BodySkin as usize, Sem::AllFace as usize);
         let mut exposed = 0usize;
+        let Some(fine) = a.fine_masks[slot].as_ref() else { return 0.0 };
         let [l, t, r, b] = self.slots[slot].rect;
         for y in y0.max(t)..y1.min(b) {
             for x in x0.max(l)..x1.min(r) {
                 let pixel = self.slot_pixel(y * pw + x, slot);
-                if pixel[body_ch] > 100 && pixel[face_ch] <= 100 {
+                if pixel[body_ch] > 100 && pixel[face_ch] <= 100
+                    && pixel[Sem::WholePerson as usize] > 200
+                    && pixel[Sem::Hair as usize] < 128 && pixel[Sem::Clothes as usize] < 128
+                    && fine.sample(x as u32, y as u32, FineSemantic::Torso) > 100
+                {
                     exposed += 1;
                 }
             }
@@ -941,13 +999,8 @@ impl Context {
         exposed as f64 / total as f64
     }
 
-    /// Head/crown-aligned square ROI for `StageId::HairPart`, matching
-    /// `docs/research/2026-12-18-hair-part-root-cause-and-plan.md`:
-    /// `1.45x` face bbox shifted up 5% (`cy = 0.5*(ft+fb) - 0.05*fh`), expanded upward by
-    /// `crown_pad` when hair rises higher (same framing as `qsf_hair_halo_rois_for_slot` primary
-    /// head box), clamped via `clamp_square_to_source`, with `MaskMode::HairDilated(4)`.
-    /// When no face is detected for `slot` (`faces.is_empty()` or missing face bounds), safely
-    /// falls back to the slot's `&self.hairs` entry with `MaskMode::HairDilated(4)`.
+    /// The deployed endpoint uses a 1.45x square head crop shifted up 5% and
+    /// HairDilated(5). A pose-only slot has no landmark-defined crown.
     pub(super) fn hair_part_rois(&self) -> &[Roi] {
         self.hair_parts.get_or_init(|| {
             let mut rois = Vec::new();
@@ -970,22 +1023,22 @@ impl Context {
                 }
                 let hair_top = ht as f64 * sy;
 
-                let face_src = if a.context.faces.is_empty() {
-                    None
+                let Some(face) = usize::try_from(face_id)
+                    .ok()
+                    .and_then(|id| a.context.faces.get(id))
+                    .filter(|face| {
+                        face.landmarks_194.as_ref().is_some_and(|p| p.len() == pm_ai::anatomy::lm194::TOTAL)
+                    })
+                else {
+                    continue;
+                };
+                let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
+                let face_src = if fr > fl && fb > ft {
+                    Some([fl as f64 * sx, ft as f64 * sy, fr as f64 * sx, fb as f64 * sy])
                 } else {
-                    let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
-                    if fr > fl && fb > ft {
-                        Some([fl as f64 * sx, ft as f64 * sy, fr as f64 * sx, fb as f64 * sy])
-                    } else {
-                        usize::try_from(face_id)
-                            .ok()
-                            .and_then(|id| a.context.faces.get(id))
-                            .and_then(|f| {
-                                let [x0, y0, x1, y1] = f.bbox;
-                                (x1 > x0 && y1 > y0 && f.bbox.iter().all(|v| v.is_finite()))
-                                    .then_some([x0 as f64, y0 as f64, x1 as f64, y1 as f64])
-                            })
-                    }
+                    let [x0, y0, x1, y1] = face.bbox;
+                    (x1 > x0 && y1 > y0 && face.bbox.iter().all(|v| v.is_finite()))
+                        .then_some(face.bbox.map(f64::from))
                 };
 
                 if let Some([fl, ft, fr, fb]) = face_src {
@@ -995,8 +1048,11 @@ impl Context {
                     let crown_pad = (fw.max(fh) * 0.25).clamp(24.0, 200.0);
                     let top = (cy - base_side * 0.5).min((hair_top - crown_pad).max(0.0));
                     let bottom = cy + base_side * 0.5;
-                    let head_side = base_side.max(bottom - top);
-                    let head_cy = bottom - head_side * 0.5;
+                    // A portrait can be narrower than the requested crop.
+                    // Anchor the fitted square at the crown. Re-centering a
+                    // clipped square on the original face cuts across the part.
+                    let head_side = base_side.max(bottom - top).min(src_w.min(src_h));
+                    let head_cy = top + head_side * 0.5;
                     let sq = super::projection::clamp_square_to_source(
                         cx, head_cy, head_side, src_w, src_h,
                     );
@@ -1015,108 +1071,6 @@ impl Context {
                         mode: MaskMode::HairDilated(5),
                         ..*hair
                     });
-                }
-            }
-            rois
-        })
-    }
-
-    /// Pose-guided torso & upper-thigh square ROIs for `slot`, matching
-    /// `ml/scripts/gen_foot_stretch_hd10k.py::extract_torso_thigh_crops` 1:1:
-    /// emits up to 2 squares (shoulder `(5,6)` to hip `(11,12)` torso at `0.42/0.58`,
-    /// `side = max(280.0, span * 1.15)`; hip `(11,12)` to knee `(13,14)` upper thigh at
-    /// `0.52/0.48`, `side = max(280.0, span * 1.18)`), clamped via `clamp_square_to_source`
-    /// and gated independently by `BodySkin \ AllFace >= 2%`.
-    #[allow(dead_code)]
-    pub(in crate::retouch::features) fn torso_thigh_rois_for_slot(
-        &self,
-        slot: usize,
-        face_id: i32,
-    ) -> Vec<[u32; 4]> {
-        let Some(pose) = self.pose_for_slot(slot, face_id) else {
-            return Vec::new();
-        };
-        let kps = &pose.keypoints;
-        let (w, h) = (self.analysis.source_width as f64, self.analysis.source_height as f64);
-        if w <= 0.0 || h <= 0.0 {
-            return Vec::new();
-        }
-        let kp_ok = |kp: [f32; 3]| kp[2] >= 0.25 && kp[0].is_finite() && kp[1].is_finite();
-        let sh_mid = kp_midpoint(kps[5], kp_ok(kps[5]), kps[6], kp_ok(kps[6]));
-        let hp_mid = kp_midpoint(kps[11], kp_ok(kps[11]), kps[12], kp_ok(kps[12]));
-        let kn_mid = kp_midpoint(kps[13], kp_ok(kps[13]), kps[14], kp_ok(kps[14]));
-
-        let mut rects = Vec::new();
-        let mut push_if_exposed = |cx: f64, cy: f64, side: f64| {
-            let sq = super::projection::clamp_square_to_source(cx, cy, side, w, h);
-            if self.exposed_body_skin_fraction(slot, sq) >= 0.02 {
-                if let Some(rect) = self.project(sq, 1.0) {
-                    if !rects.contains(&rect) {
-                        rects.push(rect);
-                    }
-                }
-            }
-        };
-
-        if let (Some((sx, sy)), Some((hx, hy))) = (sh_mid, hp_mid) {
-            let span = (hx - sx).hypot(hy - sy);
-            if span >= 40.0 {
-                let cx = 0.42 * sx + 0.58 * hx;
-                let cy = 0.42 * sy + 0.58 * hy;
-                push_if_exposed(cx, cy, (span * 1.15).max(280.0));
-            }
-        }
-        if let (Some((hx, hy)), Some((kx, ky))) = (hp_mid, kn_mid) {
-            let span = (kx - hx).hypot(ky - hy);
-            if span >= 40.0 {
-                let cx = 0.52 * hx + 0.48 * kx;
-                let cy = 0.52 * hy + 0.48 * ky;
-                push_if_exposed(cx, cy, (span * 1.18).max(280.0));
-            }
-        }
-        rects
-    }
-
-    /// Cached torso/upper-thigh ROIs for `StageId::StretchMarks`, matching
-    /// `ml/scripts/gen_foot_stretch_hd10k.py::extract_torso_thigh_crops` 1:1.
-    /// When `poses` is empty (maternity belly closeup), falls back to `self.bodies` if
-    /// `BodySkin \ AllFace >= 8%`.
-    #[allow(dead_code)]
-    pub(super) fn stretch_mark_rois(&self) -> &[Roi] {
-        self.stretch_mark_rois.get_or_init(|| {
-            let mut rois = Vec::new();
-            let a = &self.analysis;
-            let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
-            let (sw, sh) = (a.source_width as f64, a.source_height as f64);
-            let body_exp = if self.warp_active { 1.2 } else { 1.1 };
-
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let Some(face_id) = self.active_slot_face(slot) else {
-                    continue;
-                };
-                let rects = self.torso_thigh_rois_for_slot(slot, face_id);
-                if !rects.is_empty() {
-                    rois.extend(rects.into_iter().map(|r| standard_roi(r, slot, Sem::BodySkin)));
-                } else if a.context.poses.is_empty() {
-                    if let Some(body) = self.bodies.iter().find(|r| r.slot == slot) {
-                        let [bl, bt, br, bb] = self.raw_bounds[slot][2];
-                        if br > bl && bb > bt && pw > 0.0 && ph > 0.0 && sw > 0.0 && sh > 0.0 {
-                            let sl = bl as f64 * sw / pw;
-                            let st = bt as f64 * sh / ph;
-                            let sr = br as f64 * sw / pw;
-                            let sb = bb as f64 * sh / ph;
-                            let sq = super::projection::clamp_square_to_source(
-                                0.5 * (sl + sr),
-                                0.5 * (st + sb),
-                                (sr - sl).max(sb - st) * body_exp,
-                                sw,
-                                sh,
-                            );
-                            if self.exposed_body_skin_fraction(slot, sq) >= 0.08 {
-                                rois.push(standard_roi(body.rect, slot, Sem::BodySkin));
-                            }
-                        }
-                    }
                 }
             }
             rois

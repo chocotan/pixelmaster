@@ -50,7 +50,8 @@ fn typed_controls_resource_plan_and_full_shader() {
         ..Default::default()
     };
     let plan = MakeupResourcePlan::new(1024, 768, &params, true).unwrap();
-    assert_eq!(plan.dispatches, 3);
+    // The eye correction and cosmetics share the fused S6 pass.
+    assert_eq!(plan.dispatches, 1);
     assert!(plan.temporary_bytes() < 7 * 1024 * 1024);
     assert_eq!(
         MakeupResourcePlan::new(1024, 768, &params, false)

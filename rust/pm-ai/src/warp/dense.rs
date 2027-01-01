@@ -13,10 +13,11 @@
 
 mod body_field;
 mod body_protect;
+mod brow;
 mod cache;
 mod contour;
 mod cranial;
-mod cranial_mesh_common;
+pub(super) mod cranial_mesh_common;
 mod forehead;
 mod crown_mesh;
 mod crown_topology;
@@ -42,6 +43,7 @@ use execute::build_face_only_dense;
 pub(super) use body_field::{build_stage_lattice, BodyFieldContext, BodyStage};
 pub use identity::register_analysis_warp_identity;
 pub(crate) use identity::warp_analysis_identity;
+pub(super) use organ::eval_mode_b_tables;
 pub(super) use semantic::{EyeSymSemanticStats, SemanticWarpGuard};
 
 const MAX_FIELD_EDGE: u32 = 768;

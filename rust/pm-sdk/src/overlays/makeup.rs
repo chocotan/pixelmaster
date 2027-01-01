@@ -1,5 +1,7 @@
 //! Display-domain makeup. Legacy swatches and typed catalog choices share mask ownership.
 
+mod geometry;
+
 use super::palettes::{
     rgb_to_luma_rec601, smoothstep, BLUSH_SHADES, CONTACT_SHADES, LIPSTICK_SHADES, MAKEUP_THEMES,
 };
@@ -14,6 +16,7 @@ use anyhow::{ensure, Context, Result};
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_ai::body_parser::LocalToneSemantic;
 use pm_engine::AdjustParams;
+use pm_render_contract::eye_material::EyelightBank;
 use pm_render_contract::semantics::Bank;
 use rayon::prelude::*;
 
@@ -206,7 +209,12 @@ impl ResolvedMakeup {
             OverrideState::Unset => self.contact,
             OverrideState::None => None,
             OverrideState::Preset(c) => {
-                Some(layer(c, &CONTACT_IDS, &CONTACT_SHADES, FilterType::Normal)?)
+                let mut lens = layer(c, &CONTACT_IDS, &CONTACT_SHADES, FilterType::Normal)?;
+                // Catalog opacity is independent of the strength slider and texture alpha.
+                if c.id <= 6 {
+                    lens.degree *= 0.85;
+                }
+                Some(lens)
             }
         }
         .filter(|l| l.degree > MASK_CUTOFF);
@@ -283,11 +291,39 @@ impl ResolvedMakeup {
         if let Some(layer) = self.blush {
             apply_cheek_blush_overlay(rgba, bank, analysis, table, viewport, selection, layer);
         }
+        let meshes = if (self.contact.is_some() || self.lip.is_some())
+            && analysis
+                .context
+                .faces
+                .iter()
+                .any(|face| face.landmarks_194.is_some())
+        {
+            crate::masks::build_eyelight_bank(analysis)
+        } else {
+            None
+        };
         if let Some(layer) = self.contact {
-            apply_contact_lens_overlay(rgba, bank, analysis, table, viewport, selection, layer);
+            apply_contact_lens_overlay(
+                rgba,
+                bank,
+                analysis,
+                table,
+                viewport,
+                selection,
+                meshes.as_ref(),
+                layer,
+            );
         }
         if let Some(layer) = self.lip {
-            apply_lipstick_overlay(rgba, bank, table, viewport, selection, layer);
+            apply_lipstick_overlay(
+                rgba,
+                bank,
+                table,
+                viewport,
+                selection,
+                meshes.as_ref(),
+                layer,
+            );
         }
     }
 }
@@ -323,6 +359,7 @@ fn apply_lipstick_overlay(
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
     selection: SlotSelection,
+    meshes: Option<&EyelightBank>,
     (layer, finish): (Layer, Option<LipFinish>),
 ) {
     let sem_lips = LocalToneSemantic::Lips as usize;
@@ -334,6 +371,15 @@ fn apply_lipstick_overlay(
     let lips = table.collect_planes(bank, sem_lips, slots);
     let teeth = table.collect_planes(bank, LocalToneSemantic::Teeth as usize, slots);
     let oral = table.collect_planes(bank, LocalToneSemantic::OralCavity as usize, slots);
+    // collect_planes enumerates set bits in ascending slot order, including gaps.
+    let owners: Vec<_> = (0..bank.slots())
+        .filter(|slot| slots & (1 << slot) != 0)
+        .map(|slot| {
+            meshes
+                .and_then(|bank| bank.lips().iter().find(|lip| lip.slot as usize == slot))
+                .map(|lip| (&lip.mesh, geometry::lip_edge_scale(&lip.mesh)))
+        })
+        .collect();
     let bounds = viewport.project_source_box_to_frame(u0, v0, u1, v1);
     dispatch_overlay_rows(rgba, viewport.row_bytes(), bounds, |y, row| {
         let row_map = viewport.mapper.row_mapper(viewport.pixel_v(y));
@@ -353,7 +399,19 @@ fn apply_lipstick_overlay(
                 if lm <= MASK_CUTOFF || lm < coverage {
                     continue;
                 }
-                let guard = sample(&teeth[i]).max(sample(&oral[i]));
+                let mouth = (sample(&teeth[i]) + sample(&oral[i])).min(1.);
+                let guard = if mouth >= lm {
+                    1.
+                } else {
+                    let clip = owners[i].map_or(1., |(lip, edge_scale)| {
+                        geometry::lip_coverage(
+                            lip,
+                            edge_scale,
+                            [u * viewport.pw as f32, v * viewport.ph as f32],
+                        )
+                    });
+                    1. - clip * (1. - mouth)
+                };
                 protection = if lm == coverage {
                     guard.max(protection)
                 } else {
@@ -401,38 +459,58 @@ fn apply_cheek_blush_overlay(
                 (reg.eye_r[1] + 0.5 + ex[1] * 0.18 * iod + ey[1] * 0.56 * iod) / viewport.src_hf,
             ],
         ];
-        let rx_u = (0.36 * iod) / viewport.src_wf;
-        let ry_v = (0.28 * iod) / viewport.src_hf;
-        for center_uv in cheeks {
-            let bounds = viewport.project_source_box_to_frame(
-                center_uv[0] - rx_u * 2.2,
-                center_uv[1] - ry_v * 2.2,
-                center_uv[0] + rx_u * 2.2,
-                center_uv[1] + ry_v * 2.2,
-            );
-            dispatch_overlay_rows(rgba, viewport.row_bytes(), bounds, |y, row| {
-                let row_map = viewport.mapper.row_mapper(viewport.pixel_v(y));
-                for x in bounds.0..bounds.1 {
-                    let Some((u, v)) = row_map.map_u(viewport.pixel_u(x)) else {
-                        continue;
-                    };
-                    let ny = (v - center_uv[1]) / ry_v.max(1e-5);
-                    let nx = (u - center_uv[0]) / rx_u.max(1e-5);
-                    let d2 = nx * nx + ny * ny;
-                    if d2 > 4.5 {
-                        continue;
-                    }
-                    let (x0, y0, x1, y1, tx, ty) =
-                        plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
-                    let fm = sample_planes_at(&face_planes, x0, y0, x1, y1, tx, ty);
-                    let g = (-0.55 * d2).exp();
-                    layer.blend(&mut row[x * 4..], layer.degree * fm.clamp(0., 1.) * g, None);
+        let mask = face
+            .landmarks_194
+            .as_deref()
+            .and_then(|p| geometry::CheekMask::new(p, viewport));
+        let (rx, ry) = (0.36 * iod, 0.28 * iod);
+        let du = 2.2 * rx / viewport.src_wf;
+        let dv = 2.2 * rx / viewport.src_hf;
+        let bounds = viewport.project_source_box_to_frame(
+            cheeks[0][0].min(cheeks[1][0]) - du,
+            cheeks[0][1].min(cheeks[1][1]) - dv,
+            cheeks[0][0].max(cheeks[1][0]) + du,
+            cheeks[0][1].max(cheeks[1][1]) + dv,
+        );
+        // Both cheeks form one material. Evaluate it in the face basis and
+        // composite once even where the two lobes meet over the nose.
+        let edge = (-0.55_f32 * 4.5).exp();
+        dispatch_overlay_rows(rgba, viewport.row_bytes(), bounds, |y, row| {
+            let row_map = viewport.mapper.row_mapper(viewport.pixel_v(y));
+            for x in bounds.0..bounds.1 {
+                let Some((u, v)) = row_map.map_u(viewport.pixel_u(x)) else {
+                    continue;
+                };
+                let distance = |[cx, cy]: [f32; 2]| {
+                    let dx = (u - cx) * viewport.src_wf;
+                    let dy = (v - cy) * viewport.src_hf;
+                    ((dx * ex[0] + dy * ex[1]) / rx).powi(2)
+                        + ((dx * ey[0] + dy * ey[1]) / ry).powi(2)
+                };
+                let d2 = distance(cheeks[0]).min(distance(cheeks[1]));
+                if d2 > 4.5 {
+                    continue;
                 }
-            });
-        }
+                let (x0, y0, x1, y1, tx, ty) =
+                    plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
+                let fm = sample_planes_at(&face_planes, x0, y0, x1, y1, tx, ty);
+                let clip = mask.as_ref().map_or(1., |mask| {
+                    let at = |y| mask.at(x0, y) * (1. - tx) + mask.at(x1, y) * tx;
+                    at(y0) * (1. - ty) + at(y1) * ty
+                });
+                // The finite PM material must reach zero at its support edge.
+                let g = ((-0.55 * d2).exp() - edge) / (1. - edge);
+                layer.blend(
+                    &mut row[x * 4..],
+                    layer.degree * fm.clamp(0., 1.) * g * clip,
+                    None,
+                );
+            }
+        });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_contact_lens_overlay(
     rgba: &mut [u8],
     bank: Bank<'_>,
@@ -440,6 +518,7 @@ fn apply_contact_lens_overlay(
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
     selection: SlotSelection,
+    meshes: Option<&EyelightBank>,
     layer: Layer,
 ) {
     let sem_iris = LocalToneSemantic::Iris as usize;
@@ -449,30 +528,50 @@ fn apply_contact_lens_overlay(
         if f_slots == 0 {
             continue;
         }
-        let Some(reg) = face.regions else { continue };
         let iris_planes = table.collect_planes(bank, sem_iris, f_slots);
-        for eye in [reg.eye_l, reg.eye_r] {
-            if eye[2] <= 1.0 {
+        for side in 0..2 {
+            let mesh = meshes.and_then(|bank| {
+                bank.eyes()
+                    .iter()
+                    .find(|eye| eye.face as usize == face_idx && eye.side == side)
+            });
+            // Only older analyses without native points use the compatibility
+            // geometry. A missing mesh on a measured face includes a closed eye.
+            let legacy = face
+                .regions
+                .map(|r| if side == 0 { r.eye_l } else { r.eye_r });
+            let [l, t, r, b] = if let Some(eye) = mesh {
+                geometry::lens_bounds(eye, viewport)
+            } else if let Some([cx, cy, radius]) =
+                legacy.filter(|p| face.landmarks_194.is_none() && p[2] > 1.)
+            {
+                let extent = 0.48 * radius;
+                [
+                    (cx + 0.5 - extent) / viewport.src_wf,
+                    (cy + 0.5 - extent) / viewport.src_hf,
+                    (cx + 0.5 + extent) / viewport.src_wf,
+                    (cy + 0.5 + extent) / viewport.src_hf,
+                ]
+            } else {
                 continue;
-            }
-            let cx_u = (eye[0] + 0.5) / viewport.src_wf;
-            let cy_v = (eye[1] + 0.5) / viewport.src_hf;
-            let ir_u = (eye[2] * 0.48) / viewport.src_wf;
-            let ir_v = (eye[2] * 0.48) / viewport.src_hf;
-            let bounds = viewport.project_source_box_to_frame(
-                cx_u - ir_u * 1.5,
-                cy_v - ir_v * 1.5,
-                cx_u + ir_u * 1.5,
-                cy_v + ir_v * 1.5,
-            );
+            };
+            let bounds = viewport.project_source_box_to_frame(l, t, r, b);
             dispatch_overlay_rows(rgba, viewport.row_bytes(), bounds, |y, row| {
                 let row_map = viewport.mapper.row_mapper(viewport.pixel_v(y));
                 for x in bounds.0..bounds.1 {
                     let Some((u, v)) = row_map.map_u(viewport.pixel_u(x)) else {
                         continue;
                     };
-                    let r = ((u - cx_u) / ir_u.max(1e-5)).hypot((v - cy_v) / ir_v.max(1e-5));
-                    let ring = smoothstep(0.26, 0.44, r) * (1.0 - smoothstep(0.80, 0.98, r));
+                    let ring = if let Some(eye) = mesh {
+                        geometry::lens_coverage(
+                            eye,
+                            [u * viewport.pw as f32, v * viewport.ph as f32],
+                        )
+                    } else {
+                        geometry::lens_ring(
+                            ((2. * u - l - r) / (r - l)).hypot((2. * v - t - b) / (b - t)),
+                        )
+                    };
                     if ring <= MASK_CUTOFF {
                         continue;
                     }
