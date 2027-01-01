@@ -87,7 +87,7 @@ fn check_geometry(
 fn inspect(out: &Path, scene: Scene) -> Result<()> {
     let id = scene.id;
     let path = if id.starts_with("tattoo_remove_") {
-        qa::suites().join(format!("tattoo_remove_50/images/{id}.png"))
+        qa::suite_png("tattoo_remove", id)
     } else {
         qa::photo(&format!("{id}.jpg"))?
     };

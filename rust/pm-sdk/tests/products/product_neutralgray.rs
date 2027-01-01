@@ -2,16 +2,12 @@
 use crate::qa;
 
 use anyhow::{ensure, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_sdk::{ExportOptions, Recipe, Session};
 use serde_json::json;
 use std::path::Path;
 
 type Rect = [u32; 4];
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn lighting([master, facial, contour]: [f32; 3]) -> Recipe {
     let mut recipe = Recipe::default();
     recipe.params.neutral_gray_stereoscopic = master;
@@ -43,9 +39,9 @@ fn measure(base: &RgbaImage, on: &RgbaImage, face: Rect, locks: &[Rect]) -> Diff
         }
         let (x, y) = (i as u32 % base.width(), i as u32 / base.width());
         d.alpha += usize::from(a[3] != b[3]);
-        d.outside += usize::from(!inside(face, x, y));
+        d.outside += usize::from(!qa::contains(face, x, y));
         for (&rect, n) in locks.iter().zip(&mut d.protected) {
-            *n += usize::from(inside(rect, x, y));
+            *n += usize::from(qa::contains(rect, x, y));
         }
         let diff = [0, 1, 2].map(|c| i32::from(b[c]) - i32::from(a[c]));
         let peak = diff.iter().map(|v| v.unsigned_abs() as u8).max().unwrap();
@@ -183,8 +179,6 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
         base.dimensions() == (1000, 1500),
         "{name} 预览尺寸与锚点不匹配"
     );
-    let [l, t, r, b] = face;
-    let w = r - l;
     let mut cases = vec![
         ("half", "立体 50，五官和轮廓各 80", [50., 80., 80.]),
         ("full", "立体 100，五官和轮廓各 80", [100., 80., 80.]),
@@ -245,16 +239,7 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
             _ => d.visible > 0,
         };
         let board = format!("{name}-{id}.png");
-        RgbImage::from_fn(w * 3, b - t, |x, y| {
-            let p = base[(l + x % w, t + y)];
-            let q = on[(l + x % w, t + y)];
-            Rgb([0, 1, 2].map(|c| match x / w {
-                0 => p[c],
-                1 => q[c],
-                _ => p[c].abs_diff(q[c]).saturating_mul(8),
-            }))
-        })
-        .save(out.join(&board))?;
+        qa::comparison_x8(face, &base, &[&on]).save(out.join(&board))?;
         qa::record(
             out,
             &format!("{name}.{id}"),

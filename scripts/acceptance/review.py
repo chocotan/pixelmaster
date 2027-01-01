@@ -4,7 +4,7 @@ import json
 from collections import Counter, defaultdict
 
 
-def summarize_sweep(folder):
+def sweep_samples(folder):
     rows = defaultdict(list)
     overlaps = []
     samples = sorted(folder.glob("*/responses.json"))
@@ -16,12 +16,22 @@ def summarize_sweep(folder):
         for item in record["wrinkle_overlap"]:
             if item["fraction_of_b"] is not None:
                 overlaps.append((item["fraction_of_b"], source, item["a"], item["b"]))
+    return samples, rows, overlaps
+
+
+def sweep_issues(rows):
     unresolved = []
     errors = []
     for records in rows.values():
         errors.extend(r for r in records if "error" in r)
         if not any(r.get("response") == "visible" for r in records):
             unresolved.append(max(records, key=lambda r: (r.get("changed", 0), r.get("peak", 0))))
+    return unresolved, errors
+
+
+def summarize_sweep(folder):
+    samples, rows, overlaps = sweep_samples(folder)
+    unresolved, errors = sweep_issues(rows)
     counts = Counter(r.get("response", "error") for r in unresolved)
     summary = {
         "images": len(samples),

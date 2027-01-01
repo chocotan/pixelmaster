@@ -113,27 +113,6 @@ fn pixels([x0, y0, x1, y1]: Rect, w: u32) -> impl Iterator<Item = usize> {
     (y0..y1).flat_map(move |y| (x0..x1).map(move |x| (y * w + x) as usize))
 }
 
-fn board(
-    out: &Path,
-    name: &str,
-    a: &RgbaImage,
-    b: &RgbaImage,
-    [l, t, r, bottom]: Rect,
-) -> Result<()> {
-    let w = r - l;
-    RgbImage::from_fn(3 * w, bottom - t, |x, y| {
-        let src = a.get_pixel(l + x % w, t + y);
-        let dst = b.get_pixel(l + x % w, t + y);
-        Rgb([0, 1, 2].map(|c| match x / w {
-            0 => src[c],
-            1 => dst[c],
-            _ => src[c].abs_diff(dst[c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{name}_x8.png")))?;
-    Ok(())
-}
-
 // A smoothing edit can brighten a valley and darken a ridge. Measure signed
 // alignment with the full edit and contrast against a fixed source neighbourhood.
 fn detail(frame: &RgbaImage, i: usize) -> f64 {
@@ -165,7 +144,7 @@ fn check_sides(
             counts[j][k] = pixels(rect, base.width()).filter(|&i| d[i] >= 3).count();
         }
         fields.push(d);
-        board(out, key, base, &frame, [284, 506, 750, 795])?;
+        qa::save_pair_x8(out, key, base, &frame, [284, 506, 750, 795])?;
     }
     let joint = render(s, &["flw_left", "flw_right"], 100.)?;
     let linked_peak = difference(full, &joint)?.into_iter().max().unwrap_or(0);
@@ -287,7 +266,7 @@ fn positive(
     let t = area.iter().map(|r| r[1]).min().unwrap() - 48;
     let r = area.iter().map(|r| r[2]).max().unwrap() + 48;
     let b = area.iter().map(|r| r[3]).max().unwrap() + 48;
-    board(out, anchor.key, base, &full, [l, t, r, b])?;
+    qa::save_pair_x8(out, anchor.key, base, &full, [l, t, r, b])?;
     qa::record(
         out,
         &format!("wrinkles.{}.response", anchor.key),
@@ -313,8 +292,7 @@ fn positive(
 }
 
 fn scene(out: &Path, id: u8, anchor: Option<&Anchor>) -> Result<()> {
-    let root = qa::suites();
-    let file = root.join(format!("face_wrinkles_50/images/face_wrinkles_{id:02}.png"));
+    let file = qa::suite_png("face_wrinkles", &format!("face_wrinkles_{id:02}"));
     let mut s = qa::session(&file)?;
     // Exercise the requested zone before an all-on render can fill the shared face cache.
     let first = anchor.map(|a| render(&mut s, &[a.key], 100.)).transpose()?;
@@ -368,7 +346,7 @@ fn scene(out: &Path, id: u8, anchor: Option<&Anchor>) -> Result<()> {
         .map(|i| delta[i])
         .max()
         .unwrap_or(0);
-    board(out, &format!("{id:02}_all"), &base, &all, rect)?;
+    qa::save_pair_x8(out, &format!("{id:02}_all"), &base, &all, rect)?;
     qa::record(
         out,
         &format!("wrinkles.{id:02}.protected"),

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PixelMaster · 验收对照</title>
+<style>
+:root{color-scheme:light dark;--paper:#f5f7f8;--card:white;--ink:#1e2b34;--muted:#506372;--line:#d8e0e5;--link:#006a83;--bad:#b42423;--ok:#117349;--warn:#956300}
+@media(prefers-color-scheme:dark){:root{--paper:#151b22;--card:#1c242e;--ink:#f1f5f7;--muted:#a6bacb;--line:#34414e;--link:#79deec;--bad:#ff9888;--ok:#6be4af;--warn:#ffd27b}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.6 system-ui,sans-serif}
+main{max-width:1440px;margin:auto;padding:2rem 4vw 5rem}h1,h2{margin:.7em 0 .4em;line-height:1.3}h1{font-size:1.7rem}h2{font-size:1.16rem}
+small,header,p,th,.cards,.UNAVAILABLE{color:var(--muted)}a{color:var(--link);text-underline-offset:3px}header{overflow-wrap:anywhere}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:20px 0}
+.cards div,table,nav{background:var(--card);border:1px solid var(--line);border-radius:10px}
+.cards div{padding:12px 18px}b{display:block;font-size:1.5rem;color:var(--ink)}
+nav{display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:12px;position:sticky;top:0}
+input{background:var(--paper);color:inherit;padding:8px;border:1px solid var(--line);border-radius:5px;font:inherit;flex:1;min-width:180px}
+section{overflow:auto;scroll-margin-top:90px}small{display:block}table{width:100%;border-spacing:0}td,th{text-align:left;padding:10px 14px;vertical-align:top}
+td{border-top:1px solid var(--line);overflow-wrap:anywhere}tr:hover{background:var(--paper)}th,td:first-child{white-space:nowrap}
+.FAIL,.MISSING{color:var(--bad);font-weight:600}.PASS{color:var(--ok)}.REVIEW{color:var(--warn)}
+</style>
+<main>
+<h1>验收对照 · <!--status--></h1>
+<header><!--runs--></header>
+<div class="cards"><!--cards--></div>
+<p>按相同检查编号对照，保留历史失败。图片取自两轮 SDK 专项组直接保存的 PNG。图板可能含放大差图，像素变化用来定位，功能结论以原始测量为准。请用相同素材、设备和显示设置复验。</p>
+<nav><input type="search" id="filter" aria-label="筛选" placeholder="搜索功能、状态或图片名">
+<a href="#checks">检查</a><a href="#images">图片</a><a href="#models">模型</a><a href="#groups">范围</a>
+<a href="comparison.json">完整数据</a></nav>
+<section id="checks">
+<h2>检查变化与仍存的失败</h2>
+<table><thead><tr><th>检查组</th><th>结果</th><th>编号</th><th>预期</th></tr></thead><tbody><!--checks--></tbody></table>
+</section>
+<section id="images">
+<h2>图片变化</h2>
+<table><thead><tr><th>检查组</th><th>文件</th><th>查看</th><th>变化像素</th><th>差值 ≥3</th><th>峰值</th><th>半开边界</th></tr></thead><tbody><!--images--></tbody></table>
+</section>
+<section id="models">
+<h2>独立模型验收证据</h2>
+<table><thead><tr><th>模型</th><th>功能</th><th>基线</th><th>本次</th><th>权重</th><th>未关闭 P0</th></tr></thead><tbody><!--models--></tbody></table>
+</section>
+<section id="groups">
+<h2>执行范围</h2>
+<table><thead><tr><th>检查组</th><th>结果</th><th>检查数</th><th>同名 PNG</th><th>提示</th></tr></thead><tbody><!--groups--></tbody></table>
+</section>
+<p id="empty" hidden>没有符合条件的条目</p>
+</main>
+<script>
+const input=document.querySelector('#filter')
+const rows=[...document.querySelectorAll('tbody tr')].map(row=>[row,row.textContent.toLowerCase()])
+function filter(){
+ const term=input.value.trim().toLowerCase()
+ for(const [row,text] of rows) row.hidden=!text.includes(term)
+ for(const section of document.querySelectorAll('section')){
+  section.hidden=!section.querySelector('tbody tr:not([hidden])')
+  document.querySelector('nav a[href="#'+section.id+'"]').hidden=section.hidden
+ }
+ document.querySelector('#empty').hidden=!!document.querySelector('section:not([hidden])')
+}
+filter()
+input.addEventListener('input',filter)
+</script>
+</html>

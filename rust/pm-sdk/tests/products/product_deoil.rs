@@ -162,11 +162,7 @@ fn orientation(out: &Path, s: &mut Session, base: &RgbaImage, full: &RgbaImage) 
 
 fn scene(out: &Path, a: &Scene) -> Result<()> {
     let id = a.id;
-    let file = if id.starts_with("DSC") {
-        qa::photo(&format!("{id}.jpg"))?
-    } else {
-        qa::suites().join(format!("face_deoil_50/images/{id}.png"))
-    };
+    let file = qa::dsc_or_suite_png("face_deoil", id)?;
     let mut s = qa::session(&file)?;
     let base = qa::preview(&mut s, &recipe(0.), 1500)?;
     let full = qa::preview(&mut s, &recipe(100.), 1500)?;

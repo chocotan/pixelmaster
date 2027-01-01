@@ -139,10 +139,6 @@ fn recipe(strength: f32) -> Recipe {
     r
 }
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    x >= l && x < r && y >= t && y < b
-}
-
 fn compare(base: &RgbaImage, a: &RgbaImage, b: &RgbaImage) -> (f64, f64, u8) {
     let (mut aa, mut bb, mut ab, mut peak) = (0f64, 0f64, 0f64, 0);
     for ((&p, &q), &r) in base.iter().zip(a.iter()).zip(b.iter()) {
@@ -234,7 +230,7 @@ fn variants(out: &Path, session: &mut Session, base: &RgbaImage, on: &RgbaImage)
 fn inspect(out: &Path, scene: &Scene) -> Result<()> {
     let id = scene.id;
     let path = if id.starts_with("hair_part_") {
-        qa::suites().join(format!("hair_part_50/images/{id}.png"))
+        qa::suite_png("hair_part", id)
     } else {
         qa::photo(&format!("{id}.jpg"))?
     };
@@ -285,12 +281,12 @@ fn inspect(out: &Path, scene: &Scene) -> Result<()> {
         if d == 0 {
             continue;
         }
-        if !inside(crown, x, y) && d > outside {
+        if !qa::contains(crown, x, y) && d > outside {
             outside = d;
             worst = [x, y];
         }
         active += u32::from(d >= 3);
-        if part.is_some_and(|rect| inside(rect, x, y)) {
+        if part.is_some_and(|rect| qa::contains(rect, x, y)) {
             hit += u32::from(d >= 3);
             peak = peak.max(d);
             for (c, weight) in [0.299, 0.587, 0.114].into_iter().enumerate() {
@@ -298,7 +294,7 @@ fn inspect(out: &Path, scene: &Scene) -> Result<()> {
             }
         }
         for (i, rect) in protected.iter().enumerate() {
-            if inside(*rect, x, y) {
+            if qa::contains(*rect, x, y) {
                 guards[i] = guards[i].max(d);
             }
         }
@@ -361,16 +357,7 @@ fn inspect(out: &Path, scene: &Scene) -> Result<()> {
         alpha == 0 && outside <= 1 && guards.iter().all(|&d| d == 0),
         json!({"outside":outside,"worst":worst,"protected":protected,"peaks":guards,"alpha":alpha}),
     )?;
-    let width = r - l;
-    RgbImage::from_fn(3 * width, b - t, |x, y| {
-        let pos = (x % width + l, y + t);
-        Rgb([0, 1, 2].map(|c| match x / width {
-            0 => base[pos][c],
-            1 => on[pos][c],
-            _ => base[pos][c].abs_diff(on[pos][c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{id}_off_on_x8.png")))?;
+    qa::comparison_x8(crown, &base, &[&on]).save(out.join(format!("{id}_off_on_x8.png")))?;
     RgbImage::from_fn(w, h, |x, y| {
         Rgb([0, 1, 2].map(|c| base[(x, y)][c].abs_diff(on[(x, y)][c]).saturating_mul(8)))
     })

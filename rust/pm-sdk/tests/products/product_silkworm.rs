@@ -16,10 +16,6 @@ struct Scene {
     glasses: bool,
 }
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 #[derive(Default)]
 struct Response {
     magnitude: [u64; 2],
@@ -45,8 +41,8 @@ fn measure(base: &RgbaImage, on: &RgbaImage, scene: &Scene) -> Result<Response> 
         }
         m.alpha += u32::from(a[3] != b[3]);
         let (x, y) = (i as u32 % base.width(), i as u32 / base.width());
-        m.pupils += u32::from(scene.pupils.iter().any(|&r| inside(r, x, y)));
-        let Some(side) = scene.eyes.iter().position(|&r| inside(r, x, y)) else {
+        m.pupils += u32::from(scene.pupils.iter().any(|&r| qa::contains(r, x, y)));
+        let Some(side) = scene.eyes.iter().position(|&r| qa::contains(r, x, y)) else {
             m.outside += 1;
             m.outside_bounds = Some(match m.outside_bounds {
                 Some([l, t, r, d]) => [l.min(x), t.min(y), r.max(x + 1), d.max(y + 1)],

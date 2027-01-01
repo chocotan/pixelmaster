@@ -17,10 +17,6 @@ fn recipe(clean: f32, fill: bool) -> Recipe {
     r
 }
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn check_mouth(
     out: &Path,
     id: &str,
@@ -56,18 +52,18 @@ fn check_mouth(
             alpha_changed += usize::from(before[3] != after[3]);
             let delta = [0, 1, 2].map(|c| before[c].abs_diff(after[c]));
             let max = *delta.iter().max().unwrap();
-            if !contains(mouth, x, y) {
+            if !qa::contains(mouth, x, y) {
                 spill += usize::from(max > 0);
                 continue;
             }
             for (k, guard) in [upper, lower].into_iter().enumerate() {
-                if contains(guard, x, y) {
+                if qa::contains(guard, x, y) {
                     lip[k] = lip[k].max(max);
                 }
             }
             peak = peak.max(max);
             changed += usize::from(max >= 3);
-            if contains(target, x, y) {
+            if qa::contains(target, x, y) {
                 target_changed += usize::from(max >= 3);
                 for ch in 0..3 {
                     let d = f64::from(after[ch]) - f64::from(before[ch]);
@@ -158,7 +154,10 @@ fn orientation(
             let mut spill = 0;
             for (x, y, p) in c.enumerate_pixels() {
                 let q = d.get_pixel(x, y);
-                if !contains(mouth, x, y) || contains(upper, x, y) || contains(lower, x, y) {
+                if !qa::contains(mouth, x, y)
+                    || qa::contains(upper, x, y)
+                    || qa::contains(lower, x, y)
+                {
                     spill += usize::from(p != q);
                     continue;
                 }

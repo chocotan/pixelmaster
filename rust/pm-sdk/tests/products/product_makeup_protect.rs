@@ -3,7 +3,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_sdk::{ExportOptions, Recipe};
 use serde_json::json;
 use std::path::Path;
@@ -35,22 +35,8 @@ fn measure(a: &RgbaImage, b: &RgbaImage, [l, t, r, bottom]: Rect) -> [u64; 3] {
     stats
 }
 
-fn board(out: &Path, key: &str, [l, t, r, b]: Rect, frames: [&RgbaImage; 3]) -> Result<()> {
-    let width = r - l;
-    RgbImage::from_fn(width * 5, b - t, |x, y| {
-        let column = (x / width) as usize;
-        let xy = (l + x % width, t + y);
-        Rgb([0, 1, 2].map(|c| {
-            if column < 3 {
-                frames[column][xy][c]
-            } else {
-                frames[0][xy][c]
-                    .abs_diff(frames[column - 2][xy][c])
-                    .saturating_mul(8)
-            }
-        }))
-    })
-    .save(out.join(format!("{key}_x8.png")))?;
+fn board(out: &Path, key: &str, rect: Rect, frames: [&RgbaImage; 3]) -> Result<()> {
+    qa::comparison_x8(rect, frames[0], &frames[1..]).save(out.join(format!("{key}_x8.png")))?;
     Ok(())
 }
 

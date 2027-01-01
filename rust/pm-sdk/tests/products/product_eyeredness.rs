@@ -16,10 +16,6 @@ struct Portrait {
     iris: [Rect; 2],
 }
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn recipe(degree: f32) -> Recipe {
     let mut r = Recipe::default();
     r.params.retouch_eye_redness = degree;
@@ -62,11 +58,11 @@ fn check_edits(
             continue;
         }
         alpha += usize::from(a[3] != b[3] || a[3] != c[3]);
-        let Some(k) = p.eyes.iter().position(|&r| inside(r, x, y)) else {
+        let Some(k) = p.eyes.iter().position(|&r| qa::contains(r, x, y)) else {
             outside += 1;
             continue;
         };
-        if inside(p.iris[k], x, y) {
+        if qa::contains(p.iris[k], x, y) {
             iris += 1;
         }
         excess_removed[k][0] += red_excess(a) - red_excess(b);
@@ -112,7 +108,7 @@ fn check_edits(
 // A supplemental SDK fixture with visible veins. Measure red pixels chosen
 // from the neutral sclera, independently of model confidence or output.
 fn bloodshot(out: &Path) -> Result<()> {
-    let path = qa::suites().join("eye_care_50/images/eye_care_31.png");
+    let path = qa::suite_png("eye_care", "eye_care_31");
     let mut session = qa::session(&path)?;
     let base = qa::preview(&mut session, &recipe(0.), EDGE)?;
     let half = qa::preview(&mut session, &recipe(50.), EDGE)?;

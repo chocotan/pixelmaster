@@ -24,10 +24,6 @@ fn recipe(amount: f32) -> Recipe {
     r
 }
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 // Average five rows across the vein. Remove the broad lighting
 // slope using the outer three columns, then measure local peak-to-trough.
 fn relief(image: &RgbaImage, (x, y): (u32, u32)) -> f64 {
@@ -175,11 +171,7 @@ fn native(out: &Path, session: &mut Session, w: u32, h: u32) -> Result<()> {
 
 fn scene(out: &Path, scene: Scene) -> Result<()> {
     let id = scene.id;
-    let input = if id.starts_with("DSC") {
-        qa::photo(&format!("{id}.jpg"))?
-    } else {
-        qa::suites().join(format!("hand_veins_50/images/{id}.png"))
-    };
+    let input = qa::dsc_or_suite_png("hand_veins", id)?;
     let mut session = qa::session(&input)?;
     let cold = session.analysis_snapshot().is_none();
     let full = qa::preview(&mut session, &recipe(100.), EDGE)?;
@@ -246,12 +238,12 @@ fn scene(out: &Path, scene: Scene) -> Result<()> {
         let [a, b] = [m, q].map(|v| (0..3).map(|k| p[k].abs_diff(v[k])).max().unwrap());
         peak = peak.max(b);
         for (i, &r) in protected.iter().enumerate() {
-            if contains(r, x, y) {
+            if qa::contains(r, x, y) {
                 peaks[i] = peaks[i].max(a).max(b);
             }
         }
         for (i, &r) in veins.iter().enumerate() {
-            if contains(r, x, y) {
+            if qa::contains(r, x, y) {
                 active[i] += usize::from(b >= 3);
                 energy[i][0] += u64::from(a);
                 energy[i][1] += u64::from(b);
@@ -299,7 +291,9 @@ fn scene(out: &Path, scene: Scene) -> Result<()> {
         let rect = scale([555, 750, 611, 768]);
         let changes = base
             .enumerate_pixels()
-            .filter(|&(x, y, p)| contains(rect, x, y) && (p != &half[(x, y)] || p != &full[(x, y)]))
+            .filter(|&(x, y, p)| {
+                qa::contains(rect, x, y) && (p != &half[(x, y)] || p != &full[(x, y)])
+            })
             .count();
         qa::record(
             out,

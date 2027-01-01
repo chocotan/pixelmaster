@@ -593,6 +593,7 @@ fn jpeg(out: &Path, s: &mut Session, recipe: &Recipe, base: &RgbImage) -> Result
 fn scaled(out: &Path, s: &mut Session, recipe: &Recipe, base: &RgbImage) -> Result<()> {
     let resize = |s: &mut Session,
                   recipe: &Recipe,
+                  input: &Path,
                   name: &str,
                   long,
                   size,
@@ -600,7 +601,7 @@ fn scaled(out: &Path, s: &mut Session, recipe: &Recipe, base: &RgbImage) -> Resu
         check(
             out,
             name,
-            &format!("长边 {long} px 缩放、方向及四角颜色"),
+            &format!("长边 {long} px 缩放、方向、四角颜色及逐像素预览一致性"),
             || {
                 let file = export(
                     s,
@@ -612,15 +613,44 @@ fn scaled(out: &Path, s: &mut Session, recipe: &Recipe, base: &RgbImage) -> Resu
                     },
                 )?;
                 let color_error = error(corners(&file.image), corners(reference));
+                // Corner colors survive a mistaken second resize. All of these
+                // charts have matching rounded delivery and preview dimensions.
+                // Render independently so the export cannot seed the comparison.
+                let mut preview_session = qa::session(input)?;
+                let preview = image::DynamicImage::ImageRgba8(qa::preview(
+                    &mut preview_session,
+                    recipe,
+                    long,
+                )?)
+                .into_rgb8();
+                let mismatch = file
+                    .image
+                    .pixels()
+                    .zip(preview.pixels())
+                    .filter(|(a, b)| a != b)
+                    .count();
                 Ok((
-                    file.image.dimensions() == size && color_error <= 2,
-                    json!({"long_edge":long,"expected":size,"size":file.image.dimensions(),"corner_error":color_error}),
+                    file.image.dimensions() == size
+                        && color_error <= 2
+                        && preview.dimensions() == size
+                        && mismatch == 0,
+                    json!({"long_edge":long,"expected":size,"size":file.image.dimensions(),
+                        "corner_error":color_error,"preview":preview.dimensions(),"mismatch":mismatch}),
                 ))
             },
         )
     };
-    resize(s, recipe, "resize.custom", 401, (401, 267), base)?;
-    resize(s, recipe, "resize.no_upscale", 2048, SIZE, base)?;
+    let landscape = out.join("source.jpg");
+    resize(
+        s,
+        recipe,
+        &landscape,
+        "resize.custom",
+        401,
+        (401, 267),
+        base,
+    )?;
+    resize(s, recipe, &landscape, "resize.no_upscale", 2048, SIZE, base)?;
     // Orientation 1 is the reference photograph. For each of the other seven
     // values compare all output pixels against an independent coordinate transform.
     for orientation in 2..=8 {
@@ -657,16 +687,25 @@ fn scaled(out: &Path, s: &mut Session, recipe: &Recipe, base: &RgbImage) -> Resu
             },
         )?;
         if orientation == 6 {
-            resize(s, recipe, "resize.portrait", 401, (267, 401), &oriented)?;
+            resize(
+                s,
+                recipe,
+                &path,
+                "resize.portrait",
+                401,
+                (267, 401),
+                &oriented,
+            )?;
         }
     }
     let panorama = out.join("panorama.png");
     imageops::resize(base, 4096, 512, imageops::FilterType::Nearest).save(&panorama)?;
-    s.open_for_export(panorama)?;
+    s.open_for_export(&panorama)?;
     for (long, short) in [(2048, 256), (3840, 480)] {
         resize(
             s,
             &Recipe::default(),
+            &panorama,
             &format!("resize.{long}"),
             long,
             (long, short),

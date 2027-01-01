@@ -2,7 +2,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_sdk::{ExportOptions, Recipe, Session};
 use serde_json::json;
 use std::path::Path;
@@ -13,10 +13,6 @@ fn smooth(level: f32) -> Recipe {
     let mut r = Recipe::default();
     r.params.skin_smooth = level;
     r
-}
-
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
 }
 
 // Average absolute luminance curvature over cheeks and forehead, away from makeup edges.
@@ -114,8 +110,6 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], detailed: bool) -> 
         base.dimensions() == (1000, 1500),
         "{name} 预览尺寸与标注不一致"
     );
-    let [l, t, r, b] = face;
-    let w = r - l;
     let mut last = 0u64;
     let mut full = None;
     let levels = if detailed {
@@ -134,10 +128,10 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], detailed: bool) -> 
                 continue;
             }
             let (x, y) = (i as u32 % base.width(), i as u32 / base.width());
-            outside += i32::from(!inside(face, x, y));
+            outside += i32::from(!qa::contains(face, x, y));
             alpha += i32::from(a[3] != p[3]);
             for (&rect, n) in locks.iter().zip(&mut protected) {
-                *n += usize::from(inside(rect, x, y));
+                *n += usize::from(qa::contains(rect, x, y));
             }
             let d = [0, 1, 2].map(|c| i32::from(p[c]) - i32::from(a[c]));
             let dy = d[0] * 299 + d[1] * 587 + d[2] * 114;
@@ -150,16 +144,7 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], detailed: bool) -> 
             visible += i32::from(mx >= 3);
         }
         let board = format!("{name}-{level}.png");
-        RgbImage::from_fn(w * 3, b - t, |x, y| {
-            let p = base[(l + x % w, t + y)];
-            let q = on[(l + x % w, t + y)];
-            Rgb([0, 1, 2].map(|c| match x / w {
-                0 => p[c],
-                1 => q[c],
-                _ => p[c].abs_diff(q[c]).saturating_mul(8),
-            }))
-        })
-        .save(out.join(&board))?;
+        qa::comparison_x8(face, &base, &[&on]).save(out.join(&board))?;
         qa::record(
             out,
             &format!("skin_smooth.{name}.{level}"),

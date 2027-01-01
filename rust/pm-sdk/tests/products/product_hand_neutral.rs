@@ -78,10 +78,7 @@ fn direction(
 }
 
 fn input(id: &str) -> Result<PathBuf> {
-    if id.starts_with("DSC") {
-        return qa::photo(&format!("{id}.jpg"));
-    }
-    Ok(qa::suites().join(format!("hand_neutral_50/images/{id}.png")))
+    qa::dsc_or_suite_png("hand_neutral", id)
 }
 
 fn scene(out: &Path, test: Scene) -> Result<()> {

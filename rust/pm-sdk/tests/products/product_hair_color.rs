@@ -2,7 +2,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_render_contract::semantics::LocalToneSemantic;
 use pm_sdk::{BgModify, ExportOptions, ModifyPlane, Recipe};
 use serde_json::json;
@@ -52,23 +52,8 @@ fn patch(base: &RgbaImage, on: &RgbaImage, [l, t, r, b]: Rect) -> ([f64; 3], u8,
     )
 }
 
-fn board(
-    out: &Path,
-    name: &str,
-    base: &RgbaImage,
-    on: &RgbaImage,
-    [l, t, r, b]: Rect,
-) -> Result<()> {
-    let w = r - l;
-    RgbImage::from_fn(w * 3, b - t, |x, y| {
-        let pos = (l + x % w, t + y);
-        Rgb([0, 1, 2].map(|c| match x / w {
-            0 => base[pos][c],
-            1 => on[pos][c],
-            _ => base[pos][c].abs_diff(on[pos][c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{name}_off_on_x8.png")))?;
+fn board(out: &Path, name: &str, base: &RgbaImage, on: &RgbaImage, rect: Rect) -> Result<()> {
+    qa::comparison_x8(rect, base, &[on]).save(out.join(format!("{name}_off_on_x8.png")))?;
     Ok(())
 }
 
@@ -400,7 +385,7 @@ fn mirror_portrait(out: &Path) -> Result<()> {
 }
 
 fn hair_styles(out: &Path) -> Result<()> {
-    let back = qa::suites().join("body_blemish_50/images/body_blemish_02.png");
+    let back = qa::suite_png("body_blemish", "body_blemish_02");
     for (id, path, crowns, guards) in [
         (
             "pink",

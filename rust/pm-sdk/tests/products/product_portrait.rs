@@ -37,10 +37,6 @@ fn scale([x, y, r, b]: Rect, w: u32, h: u32) -> Rect {
     [x * w / 1000, y * h / 1000, r * w / 1000, b * h / 1000]
 }
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    x >= l && x < r && y >= t && y < b
-}
-
 fn patch_image(out: &Path, off: &RgbaImage, on: &RgbaImage, region: Rect) -> Result<()> {
     let [x, y, r, b] = region;
     let (w, h) = (r - x, b - y);
@@ -110,13 +106,13 @@ fn measure(
             .max(before[2].abs_diff(after[2]));
         let da = before[3].abs_diff(after[3]);
         alpha += usize::from(da > 0);
-        protected_alpha += usize::from(da > 0 && contains(protect, u, v));
+        protected_alpha += usize::from(da > 0 && qa::contains(protect, u, v));
         alpha_peak = alpha_peak.max(da);
         if d == 0 {
             continue;
         }
         changed += usize::from(d >= 3);
-        if contains(target, u, v) {
+        if qa::contains(target, u, v) {
             inside += usize::from(d >= 3);
             peak = peak.max(d);
             sum += d as u64;
@@ -126,7 +122,7 @@ fn measure(
                 .map(|k| after[k] as i64 - before[k] as i64)
                 .sum::<i64>();
         }
-        if contains(protect, u, v) {
+        if qa::contains(protect, u, v) {
             outside += usize::from(d >= 3);
             guard = guard.max(d);
         }
@@ -212,7 +208,7 @@ fn contact_split(
         let mut peak = 0;
         for ch in 0..4 {
             errors += usize::from(l[ch] != p[ch].max(n[ch]) || d[ch] != p[ch].min(n[ch]));
-            if ch < 3 && contains(region, x, y) {
+            if ch < 3 && qa::contains(region, x, y) {
                 positive += usize::from(n[ch].saturating_sub(p[ch]) >= 3);
                 negative += usize::from(p[ch].saturating_sub(n[ch]) >= 3);
                 peak = peak.max(n[ch].abs_diff(p[ch]));

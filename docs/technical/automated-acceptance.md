@@ -17,11 +17,12 @@ python3 scripts/qa.py sliders --fields face_slim face_slim_left face_slim_right
 python3 scripts/qa.py shape --only face_slim cheeks dianxiaba shouxiaba facial_preset
 python3 scripts/qa.py shape --only local_shape body_slim body_fluency long_legs
 python3 scripts/qa.py beauty --only faceblemish wrinkle_regions
+python3 scripts/qa.py beauty --only skintexture eyelid deoil glasses hair_smooth clothes
 python3 scripts/qa.py products --only portrait makeupcolors delivery
 python3 scripts/qa.py model-audit
 ```
 
-局部命令只对所选项目出结论。第一条滑杆命令通过独立窗口操作鼠标。后四条图像命令调用工作区的真实 SDK，适合对准一个问题反复修改和复验。`model-audit` 只读核对现役模型已经留下的证据。
+局部命令只对所选项目出结论。第一条滑杆命令通过独立窗口操作鼠标。后续产品组命令调用工作区的真实 SDK，适合对准一个问题反复修改和复验。`model-audit` 只读核对现役模型已经留下的证据。
 
 ## 检查组
 
@@ -60,6 +61,25 @@ python3 scripts/qa.py model-audit
 6. **模型证据。** 统一评估的模型层与 SDK 层均需通过。检查实际权重、独立 50 张样本清单及训练隔离、上游命中、有效正例、191 张实拍、静默区、硬负例、适用的直流与导出误差、成片记录和未关闭 P0。历史记录不足时列为缺证据。诊断结果不能替代现役模型记录，读取证据不会训练或部署模型。
 
 命令失败、超时、必要资源缺失、测试名或实测项遗漏、实测硬门槛未过都会返回非零。全量 `full` 还会拦截待复核的产品项或未通过的模型证据。停用项不计入生效数。窗口指标和截图在各自子目录，缓存明细见 `performance/preview-performance.json`。报告中的秒数可能包含首次编译和设备排队时间，不能用来推断其他机器的交互帧率。
+
+## 对照两次验收
+
+```bash
+python3 scripts/qa.py compare "$BASELINE_RUN" "$CANDIDATE_RUN"
+```
+
+两个参数都是含有 `report.json` 的已结束运行目录，基线在前。命令不会重跑渲染，也不会修改原报告。默认在本次运行的同级目录创建 `comparison_<时间>/report.html` 和 `comparison.json`。用 `--report-dir` 可以指定其他输出根目录。浏览原图链接时保留两份运行目录的相对位置。
+
+- 先看失败或缺失组，再看新增失败、仍然失败、已修复及未覆盖的检查。检查编号来自产品测量、窗口动作、扫描方向和可用的测试名称。模型证据按功能标识单列，保留缺项和未关闭的 P0。
+- 同组的同名 SDK 图片会做逐像素对照。范围仅包括该组直接保存的 PNG。可测量的 8 位图片记录变化像素数、任一通道差值至少 3 的像素数、峰值与半开边界。这里的数值对应保存的图片，包括放大图板。原始功能指标仍看各组测量记录。像素不同需要核对原因，可能来自已修复的效果、设备或素材差异。
+- 候选有失败、缺组、缺检查或遗漏已有图片时返回 1。输入不完整、运行中断或记录相互矛盾时返回 2。仅有图片差异或待复核条目时报告标记 `REVIEW`，返回 0。对比图片需要 Pillow。建议对照同一批素材、设备和渲染后端。
+
+## 从故障定位到回归
+
+- 如果直接导出报错，先在全新会话中导出，再用另一会话生成预览。`skintexture` 会对比限边首次导出、重复导出、复位与预览的像素。若交付短边四舍五入而预览向下取整，先核对真实尺寸，再比较相同采样网格。
+- 如果连续调节后出现旧效果，把最终配方在新会话重放，检查上游滑杆、所选人物、模板及有效蒙版。相同的数值不能证明模型看到的像素一致。
+- 如果只有旋转、镜像或贴脸遮挡时出错，用非方形照片复核轮廓和保护区。目标区和保护区使用独立标注。共用助手 `contains` 只接受左、上、右、下组成的半开框，`comparison_x8` 的放大差图只作展示。
+- [精修阶段维护说明](portrait-retouch-engine.md#14-如何新增和维护一个精修阶段)列出参数、人物归属、模型输入、回贴和缓存的实现位置。
 
 ## 环境与维护
 

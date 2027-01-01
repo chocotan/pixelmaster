@@ -3,7 +3,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_sdk::{ExportOptions, Recipe, Session};
 use serde_json::json;
 use std::path::Path;
@@ -303,7 +303,7 @@ fn variations(out: &Path, s: &mut Session, base: &RgbaImage, on: &RgbaImage) -> 
 fn inspect(out: &Path, scene: &Scene) -> Result<()> {
     let id = scene.id;
     let path = if id.starts_with("face_mole_") {
-        qa::suites().join(format!("face_mole_50/images/{id}.png"))
+        qa::suite_png("face_mole", id)
     } else {
         qa::photo(&format!("{id}.jpg"))?
     };
@@ -441,17 +441,8 @@ fn inspect(out: &Path, scene: &Scene) -> Result<()> {
             json!({"rect":rect,"peak":drift,"changed":changed}),
         )?;
     }
-    let [l, t, r, b] = *faces.last().unwrap();
-    let width = r - l;
-    RgbImage::from_fn(3 * width, b - t, |x, y| {
-        let pos = (l + x % width, t + y);
-        Rgb([0, 1, 2].map(|c| match x / width {
-            0 => base[pos][c],
-            1 => on[pos][c],
-            _ => base[pos][c].abs_diff(on[pos][c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{id}_off_on_x8.png")))?;
+    qa::comparison_x8(*faces.last().unwrap(), &base, &[&on])
+        .save(out.join(format!("{id}_off_on_x8.png")))?;
     if id == "face_mole_02" {
         variations(out, &mut s, &base, &on)?;
     } else if id == "383A0158" {

@@ -151,7 +151,7 @@ fn scene(out: &Path, sample: Scene) -> Result<()> {
     let id = sample.id;
     let dedicated = id.starts_with("body_blemish_");
     let path = if dedicated {
-        qa::suites().join(format!("body_blemish_50/images/{id}.png"))
+        qa::suite_png("body_blemish", id)
     } else {
         qa::photo(&format!("{id}.jpg"))?
     };

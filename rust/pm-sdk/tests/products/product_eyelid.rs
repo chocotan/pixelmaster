@@ -331,8 +331,7 @@ fn check(out: &Path, scene: Scene) -> Result<()> {
     let img = if let Some([x, y, w, h]) = scene.crop {
         image::open(qa::photo(&format!("{id}.jpg"))?)?.crop_imm(x, y, w, h)
     } else {
-        let root = qa::suites();
-        image::open(root.join(format!("eyelid_gen_50/images/{id}.png")))?
+        image::open(qa::suite_png("eyelid_gen", id))?
     };
     let input = out.join(format!("{id}.png"));
     img.resize(768, 768, imageops::FilterType::Lanczos3)

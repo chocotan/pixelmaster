@@ -165,7 +165,7 @@ fn guard(
 fn scene(out: &Path, id: &str) -> Result<()> {
     let path = if id.starts_with("hair_") {
         let (feature, _) = id.rsplit_once('_').unwrap();
-        qa::suites().join(format!("{feature}_50/images/{id}.png"))
+        qa::suite_png(feature, id)
     } else {
         qa::photo(&format!("{id}.jpg"))?
     };
@@ -404,6 +404,44 @@ fn scene(out: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+// Both flyaway branches must read the same color-adjusted input. A fresh
+// session for each path prevents persisted deltas from masking stale RAM.
+fn color_then_flyaways(out: &Path) -> Result<()> {
+    let input = qa::photo("DSC00476.jpg")?;
+    let open = || -> Result<Session> {
+        let mut config = pm_sdk::SdkConfig::from_environment()?;
+        config.backend = pm_sdk::Backend::Cpu;
+        config.cache_dir = None;
+        let mut sdk = Session::new(config)?;
+        sdk.open(&input)?;
+        Ok(sdk)
+    };
+    let adjusted = |background| {
+        let mut r = recipe(100., background, 100.);
+        r.params.retouch_hair_color_unify = 100.;
+        r
+    };
+    let direct = qa::preview(&mut open()?, &adjusted(100.), EDGE)?;
+    let mut sdk = open()?;
+    let person = qa::preview(&mut sdk, &adjusted(0.), EDGE)?;
+    let partial = qa::preview(&mut sdk, &adjusted(13.), EDGE)?;
+    let combined = qa::preview(&mut sdk, &adjusted(100.), EDGE)?;
+    let reset = qa::preview(&mut sdk, &adjusted(0.), EDGE)?;
+    let mismatch = direct
+        .pixels()
+        .zip(combined.pixels())
+        .filter(|(a, b)| a != b)
+        .count();
+    qa::record(
+        out,
+        "flyaway.color_order",
+        "发色统一后两路祛碎发不受拖动顺序影响",
+        direct == combined && person == reset && partial != person && partial != combined,
+        json!({"mismatch":mismatch,"reset_equal":person==reset,"partial_changed":partial!=person,
+            "background":[0,13,100,0],"image":"DSC00476"}),
+    )
+}
+
 #[test]
 #[ignore = "requires local models and wgpu"]
 fn hair_flyaway() -> Result<()> {
@@ -419,6 +457,6 @@ fn hair_flyaway() -> Result<()> {
         ] {
             scene(out, id).with_context(|| format!("祛碎发 {id}"))?;
         }
-        Ok(())
+        color_then_flyaways(out)
     })
 }

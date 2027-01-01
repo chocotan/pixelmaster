@@ -59,10 +59,6 @@ const SCENES: &[Scene] = &[
     },
 ];
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn delivery(
     out: &Path,
     session: &mut Session,
@@ -243,21 +239,21 @@ fn scene(out: &Path, s: &Scene) -> Result<()> {
         let ds = [delta(&half), delta(&full), delta(&keep), delta(&keep_half)];
         let peak = ds.iter().flatten().map(|v| v.abs()).max().unwrap();
         alpha += usize::from(frames.iter().any(|f| f[(x, y)][3] != src[3]));
-        if !inside(s.band, x, y) {
+        if !qa::contains(s.band, x, y) {
             outside += usize::from(peak > 0);
             continue;
         }
-        if s.irises.iter().any(|&a| inside(a, x, y)) {
+        if s.irises.iter().any(|&a| qa::contains(a, x, y)) {
             iris = iris.max(peak);
         }
-        if inside(s.lashes, x, y) {
+        if qa::contains(s.lashes, x, y) {
             lash_peak = lash_peak.max(peak);
             lash_pixels += 1;
             for (sum, d) in lash_sum.iter_mut().zip(ds) {
                 *sum += d.iter().map(|v| u64::from(v.unsigned_abs())).sum::<u64>();
             }
         }
-        if s.guard.iter().any(|&a| inside(a, x, y)) {
+        if s.guard.iter().any(|&a| qa::contains(a, x, y)) {
             guard_peak = guard_peak.max(peak);
             guard_pixels += 1;
             for i in 0..3 {
@@ -267,7 +263,7 @@ fn scene(out: &Path, s: &Scene) -> Result<()> {
                     .sum::<u64>();
             }
         }
-        if let Some(side) = s.bags.iter().position(|&a| inside(a, x, y)) {
+        if let Some(side) = s.bags.iter().position(|&a| qa::contains(a, x, y)) {
             active[side] += usize::from(ds[1].iter().any(|d| d.abs() >= 3));
             child += usize::from(ds[1] != ds[2]);
             for c in 0..3 {

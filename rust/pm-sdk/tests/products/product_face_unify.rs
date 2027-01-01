@@ -3,7 +3,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_sdk::{ExportOptions, Recipe, Session};
 use serde_json::json;
 use std::path::Path;
@@ -30,22 +30,8 @@ fn open_portrait(out: &Path, id: &str) -> Result<Session> {
     qa::session(&path)
 }
 
-fn board(out: &Path, key: &str, [l, t, r, b]: Rect, frames: [&RgbaImage; 3]) -> Result<()> {
-    let w = r - l;
-    RgbImage::from_fn(5 * w, b - t, |x, y| {
-        let xy = (l + x % w, t + y);
-        let col = (x / w) as usize;
-        Rgb([0, 1, 2].map(|c| {
-            if col < 3 {
-                frames[col][xy][c]
-            } else {
-                frames[col - 2][xy][c]
-                    .abs_diff(frames[0][xy][c])
-                    .saturating_mul(8)
-            }
-        }))
-    })
-    .save(out.join(format!("{key}_x8.png")))?;
+fn board(out: &Path, key: &str, rect: Rect, frames: [&RgbaImage; 3]) -> Result<()> {
+    qa::comparison_x8(rect, frames[0], &frames[1..]).save(out.join(format!("{key}_x8.png")))?;
     Ok(())
 }
 
@@ -348,9 +334,7 @@ fn selection(out: &Path) -> Result<()> {
 }
 
 fn redness(out: &Path, sample: &str, cheeks: [Rect; 2], makeup: bool) -> Result<()> {
-    let input = qa::suites()
-        .join("face_skin_unify_50/images")
-        .join(format!("{sample}.png"));
+    let input = qa::suite_png("face_skin_unify", sample);
     let mut s = qa::session(&input)?;
     let base = qa::preview(&mut s, &recipe(0.), 1280)?;
     let full = qa::preview(&mut s, &recipe(100.), 1280)?;

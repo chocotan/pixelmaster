@@ -225,11 +225,7 @@ fn orientation(out: &Path, s: &mut Session, base: &RgbaImage, full: &RgbaImage) 
 
 fn scene(out: &Path, sample: &Sample) -> Result<()> {
     let id = sample.id;
-    let file = if id.starts_with("DSC") {
-        qa::photo(&format!("{id}.jpg"))?
-    } else {
-        qa::suites().join(format!("face_blemish_50/images/{id}.png"))
-    };
+    let file = qa::dsc_or_suite_png("face_blemish", id)?;
     let mut s = qa::session(&file)?;
     let mut show = |m, a, f| qa::preview(&mut s, &recipe(m, a, f), EDGE);
     let base = show(0., 100., 100.)?;

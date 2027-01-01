@@ -10,10 +10,6 @@ use std::path::Path;
 const EDGE: u32 = 1200;
 type Rect = [u32; 4];
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn recipe([amount, high, low]: [f32; 3]) -> Recipe {
     let mut r = Recipe::default();
     r.params.face_hl_smooth = amount;
@@ -113,13 +109,13 @@ fn scene(
             }
             let peak = (0..3).map(|c| p[c].abs_diff(q[c])).max().unwrap();
             alpha += usize::from(p[3] != q[3]);
-            if !contains(face, x, y) {
+            if !qa::contains(face, x, y) {
                 outside += 1;
             } else if peak >= 3 {
                 visible += 1;
             }
             for (i, rect) in locks.iter().enumerate() {
-                if contains(*rect, x, y) {
+                if qa::contains(*rect, x, y) {
                     guard[i] = guard[i].max(peak);
                 }
             }
@@ -240,7 +236,7 @@ fn selection(out: &Path) -> Result<()> {
         let selected = qa::preview(&mut s, &r, EDGE)?;
         let (mut changed, mut spill, mut mismatch) = (0, 0, 0);
         for (x, y, p) in selected.enumerate_pixels() {
-            if contains(faces[side], x, y) {
+            if qa::contains(faces[side], x, y) {
                 changed += usize::from(*p != base[(x, y)]);
                 mismatch += usize::from(*p != all[(x, y)]);
             } else {
@@ -267,9 +263,9 @@ fn poster(out: &Path) -> Result<()> {
     let (mut subject, mut background) = (0, 0);
     for (x, y, p) in original.enumerate_pixels() {
         let q = on[(x, y)];
-        if contains([320, 358, 520, 601], x, y) {
+        if qa::contains([320, 358, 520, 601], x, y) {
             subject += usize::from((0..3).any(|c| p[c].abs_diff(q[c]) >= 3));
-        } else if contains([560, 0, 795, 180], x, y) {
+        } else if qa::contains([560, 0, 795, 180], x, y) {
             background += usize::from(*p != q);
         }
     }

@@ -3,7 +3,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_sdk::{ExportOptions, Recipe, Session};
 use serde_json::json;
 use std::path::Path;
@@ -17,22 +17,8 @@ fn recipe(strength: f32) -> Recipe {
     r
 }
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
-fn board(out: &Path, id: &str, base: &RgbaImage, on: &RgbaImage, [l, t, r, b]: Rect) -> Result<()> {
-    let width = r - l;
-    RgbImage::from_fn(3 * width, b - t, |x, y| {
-        let p = base[(l + x % width, t + y)];
-        let q = on[(l + x % width, t + y)];
-        Rgb([0, 1, 2].map(|c| match x / width {
-            0 => p[c],
-            1 => q[c],
-            _ => p[c].abs_diff(q[c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{id}.png")))?;
+fn board(out: &Path, id: &str, base: &RgbaImage, on: &RgbaImage, rect: Rect) -> Result<()> {
+    qa::comparison_x8(rect, base, &[on]).save(out.join(format!("{id}.png")))?;
     Ok(())
 }
 
@@ -100,7 +86,7 @@ fn orientation(
         let (mut neutral_peak, mut neutral_changes) = (0u8, 0usize);
         for (x, y, p) in base.enumerate_pixels() {
             let (q, a, b) = (full[(x, y)], off[(x, y)], on[(x, y)]);
-            outside += usize::from((a != b && !contains(face, x, y)) || a[3] != b[3]);
+            outside += usize::from((a != b && !qa::contains(face, x, y)) || a[3] != b[3]);
             neutral_changes += usize::from(a != *p);
             for c in 0..3 {
                 let u = f64::from(q[c]) - f64::from(p[c]);
@@ -254,7 +240,7 @@ fn scene(out: &Path, name: &str, face: Rect, cheek: Rect, protected: &[Rect]) ->
         .iter()
         .filter(|f| {
             f.landmarks_194.as_ref().is_some_and(|p| p.len() == 194)
-                && contains(
+                && qa::contains(
                     face,
                     (f.kps[2][0] * 1000. / analysis.source_width as f32) as u32,
                     (f.kps[2][1] * 1500. / analysis.source_height as f32) as u32,
@@ -279,13 +265,13 @@ fn scene(out: &Path, name: &str, face: Rect, cheek: Rect, protected: &[Rect]) ->
             continue;
         }
         alpha += usize::from(p[3] != q[3] || p[3] != h[3]);
-        outside += usize::from(!contains(face, x, y));
+        outside += usize::from(!qa::contains(face, x, y));
         let max = (0..3)
             .map(|c| p[c].abs_diff(q[c]).max(p[c].abs_diff(h[c])))
             .max()
             .unwrap();
         for (i, &rect) in protected.iter().enumerate() {
-            if contains(rect, x, y) {
+            if qa::contains(rect, x, y) {
                 guards[i] = guards[i].max(max);
             }
         }
@@ -293,7 +279,7 @@ fn scene(out: &Path, name: &str, face: Rect, cheek: Rect, protected: &[Rect]) ->
         let dy = 299 * d[0] + 587 * d[1] + 114 * d[2];
         bright += usize::from(dy >= 2000);
         dark += usize::from(dy <= -2000);
-        if contains(cheek, x, y) {
+        if qa::contains(cheek, x, y) {
             for c in 0..3 {
                 sums[0] += u64::from(p[c].abs_diff(h[c]));
                 sums[1] += u64::from(p[c].abs_diff(q[c]));
@@ -379,8 +365,9 @@ fn pair(out: &Path) -> Result<()> {
             if q == *p {
                 continue;
             }
-            hit += usize::from(contains(face, x, y) && (0..3).any(|c| p[c].abs_diff(q[c]) >= 2));
-            leak += usize::from(!contains(face, x, y) || p[3] != q[3]);
+            hit +=
+                usize::from(qa::contains(face, x, y) && (0..3).any(|c| p[c].abs_diff(q[c]) >= 2));
+            leak += usize::from(!qa::contains(face, x, y) || p[3] != q[3]);
         }
         let id = format!("pair_{idx}");
         board(out, &id, &base, &on, [180, 275, 750, 562])?;

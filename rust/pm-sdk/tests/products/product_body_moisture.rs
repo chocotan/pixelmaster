@@ -2,7 +2,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_sdk::{ExportOptions, Recipe, Session};
 use serde_json::json;
 use std::path::Path;
@@ -13,24 +13,6 @@ fn recipe(amount: f32) -> Recipe {
     let mut r = Recipe::default();
     r.params.body_moisturize = amount;
     r
-}
-
-fn inside([x0, y0, x1, y1]: Rect, x: u32, y: u32) -> bool {
-    (x0..x1).contains(&x) && (y0..y1).contains(&y)
-}
-
-fn board(out: &Path, id: &str, a: &RgbaImage, b: &RgbaImage, [x0, y0, x1, y1]: Rect) -> Result<()> {
-    let w = x1 - x0;
-    RgbImage::from_fn(3 * w, y1 - y0, |x, y| {
-        let p = (x0 + x % w, y0 + y);
-        Rgb([0, 1, 2].map(|k| match x / w {
-            0 => a[p][k],
-            1 => b[p][k],
-            _ => a[p][k].abs_diff(b[p][k]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{id}_x8.png")))?;
-    Ok(())
 }
 
 fn detail(image: &RgbaImage, patches: &[Rect]) -> f64 {
@@ -146,7 +128,7 @@ fn orientations(
         let ratio = (test / norm.max(1.)).sqrt();
         let cosine = dot / (norm * test).sqrt().max(1.);
         let guard = guards(&a, &b, locked);
-        board(out, id, &a, &b, [150, 350, 810, 1150])?;
+        qa::save_pair_x8(out, id, &a, &b, [150, 350, 810, 1150])?;
         qa::record(
             out,
             id,
@@ -174,7 +156,7 @@ fn zoom(out: &Path, s: &mut Session, input: &Path) -> Result<()> {
     };
     let base = render(0.)?;
     let on = render(100.)?;
-    board(out, "zoom", &base, &on, [0, 0, w, h])?;
+    qa::save_pair_x8(out, "zoom", &base, &on, [0, 0, w, h])?;
     let (sw, sh) = image::image_dimensions(input)?;
     for (name, turned) in [("zoom.rotate90", true), ("zoom.mirror", false)] {
         let mut r = recipe(100.);
@@ -277,7 +259,7 @@ fn portrait(out: &Path, id: &str, skin: &[Rect], locked: &[Rect], area: Rect) ->
             }
             alpha += usize::from(p[3] != q[3]);
             for (i, &rect) in skin.iter().enumerate() {
-                if !inside(rect, x, y) {
+                if !qa::contains(rect, x, y) {
                     continue;
                 }
                 let d = [0, 1, 2].map(|k| i16::from(q[k]) - i16::from(p[k]));
@@ -313,7 +295,7 @@ fn portrait(out: &Path, id: &str, skin: &[Rect], locked: &[Rect], area: Rect) ->
         previous = sum;
         if level == 100 {
             on.save(out.join(format!("{id}-100.png")))?;
-            board(out, id, &base, &on, area)?;
+            qa::save_pair_x8(out, id, &base, &on, area)?;
             let retention = detail(&on, skin) / detail(&base, skin).max(1e-6);
             qa::record(
                 out,

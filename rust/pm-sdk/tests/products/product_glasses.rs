@@ -16,10 +16,6 @@ fn recipe(value: f32) -> Recipe {
     r
 }
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn compare(a: &RgbaImage, b: &RgbaImage, c: &RgbaImage, d: &RgbaImage) -> (f64, f64, u8) {
     let (mut xx, mut xy, mut yy, mut peak) = (0., 0., 0., 0);
     for ((&p, &q), (&r, &s)) in a
@@ -96,11 +92,7 @@ fn scene(out: &Path, name: &str, crop: Option<Rect>, band: Rect, guards: &[Rect]
     let source = if name.starts_with("DSC") {
         image::open(qa::photo(&format!("{name}.jpg"))?)?
     } else {
-        image::open(
-            qa::suites()
-                .join("glasses_glare_50/images")
-                .join(format!("{name}.png")),
-        )?
+        image::open(qa::suite_png("glasses_glare", name))?
     };
     let source = if let Some([x, y, w, h]) = crop {
         source.crop_imm(x, y, w, h)
@@ -148,10 +140,10 @@ fn scene(out: &Path, name: &str, crop: Option<Rect>, band: Rect, guards: &[Rect]
             .unwrap();
         peak = peak.max(max);
         changed += usize::from(max >= 3);
-        outside += usize::from(max > 0 && !contains(band, x, y));
+        outside += usize::from(max > 0 && !qa::contains(band, x, y));
         alpha += usize::from(p[3] != q[3]);
         for (i, &rect) in guards.iter().enumerate() {
-            if contains(rect, x, y) {
+            if qa::contains(rect, x, y) {
                 guard_peak[i] = guard_peak[i].max(max);
             }
         }
@@ -165,9 +157,9 @@ fn scene(out: &Path, name: &str, crop: Option<Rect>, band: Rect, guards: &[Rect]
             }
         };
         let sample = match name {
-            "glasses_glare_01" => contains([160, 232, 605, 370], x, y) && signal(p) >= 48,
-            "glasses_glare_02" => contains([135, 310, 484, 406], x, y) && signal(p) >= 48,
-            "glasses_glare_15" => contains([225, 246, 535, 277], x, y) && signal(p) >= 235,
+            "glasses_glare_01" => qa::contains([160, 232, 605, 370], x, y) && signal(p) >= 48,
+            "glasses_glare_02" => qa::contains([135, 310, 484, 406], x, y) && signal(p) >= 48,
+            "glasses_glare_15" => qa::contains([225, 246, 535, 277], x, y) && signal(p) >= 235,
             _ => false,
         };
         if sample {

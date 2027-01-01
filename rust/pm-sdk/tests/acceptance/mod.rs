@@ -1,5 +1,6 @@
 //! Shared helpers for local black-box SDK acceptance. Each test owns a fresh directory.
 use anyhow::{ensure, Context, Result};
+use image::{Rgb, RgbImage, RgbaImage};
 use pm_sdk::{Backend, PreviewOptions, Recipe, SdkConfig, Session};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -72,12 +73,60 @@ pub fn suites() -> PathBuf {
         .unwrap_or_else(|| data_root().join("eval_suites"))
 }
 
+pub fn suite_png(feature: &str, id: &str) -> PathBuf {
+    suites().join(format!("{feature}_50/images/{id}.png"))
+}
+
+/// Only for groups whose real-photo IDs all start with DSC. Selection does
+/// not depend on file existence, so a missing fixture cannot change the test.
+pub fn dsc_or_suite_png(feature: &str, id: &str) -> Result<PathBuf> {
+    if id.starts_with("DSC") {
+        photo(&format!("{id}.jpg"))
+    } else {
+        Ok(suite_png(feature, id))
+    }
+}
+
 pub fn photo(filename: &str) -> Result<PathBuf> {
     let path =
         PathBuf::from(std::env::var_os("PM_QA_IMAGES_DIR").context("missing PM_QA_IMAGES_DIR")?)
             .join(filename);
     ensure!(path.is_file(), "missing fixture {filename}");
     Ok(path)
+}
+
+/// Pixel annotations are half-open [left, top, right, bottom] bounds.
+pub fn contains([l, t, r, b]: [u32; 4], x: u32, y: u32) -> bool {
+    (l..r).contains(&x) && (t..b).contains(&y)
+}
+
+/// Display-only RGB columns: base, edits, then each absolute difference ×8.
+/// All measurements stay on the original frames.
+pub fn comparison_x8([l, t, r, b]: [u32; 4], base: &RgbaImage, edits: &[&RgbaImage]) -> RgbImage {
+    let w = r - l;
+    let n = edits.len();
+    RgbImage::from_fn(w * (1 + 2 * n as u32), b - t, |x, y| {
+        let at = (l + x % w, t + y);
+        let col = (x / w) as usize;
+        Rgb([0, 1, 2].map(|c| match col {
+            0 => base[at][c],
+            i if i <= n => edits[i - 1][at][c],
+            i => base[at][c]
+                .abs_diff(edits[i - n - 1][at][c])
+                .saturating_mul(8),
+        }))
+    })
+}
+
+pub fn save_pair_x8(
+    out: &Path,
+    name: &str,
+    base: &RgbaImage,
+    edit: &RgbaImage,
+    rect: [u32; 4],
+) -> Result<()> {
+    comparison_x8(rect, base, &[edit]).save(out.join(format!("{name}_x8.png")))?;
+    Ok(())
 }
 
 pub fn chart(out: &Path) -> Result<PathBuf> {

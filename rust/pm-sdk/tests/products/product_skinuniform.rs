@@ -2,7 +2,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{Rgb, RgbImage, RgbaImage};
+use image::RgbaImage;
 use pm_sdk::{ExportOptions, Recipe};
 use serde_json::json;
 use std::path::Path;
@@ -17,18 +17,8 @@ fn recipe(degree: f32, face: f32) -> Recipe {
     r
 }
 
-fn sheet(out: &Path, name: &str, a: &RgbaImage, b: &RgbaImage, [l, t, r, d]: Rect) -> Result<()> {
-    let w = r - l;
-    let result = RgbImage::from_fn(w * 3, d - t, |x, y| {
-        let p = a[(l + x % w, t + y)];
-        let q = b[(l + x % w, t + y)];
-        Rgb([0, 1, 2].map(|c| match x / w {
-            0 => p[c],
-            1 => q[c],
-            _ => p[c].abs_diff(q[c]).saturating_mul(8),
-        }))
-    });
-    result.save(out.join(format!("{name}.png")))?;
+fn sheet(out: &Path, name: &str, a: &RgbaImage, b: &RgbaImage, rect: Rect) -> Result<()> {
+    qa::comparison_x8(rect, a, &[b]).save(out.join(format!("{name}.png")))?;
     Ok(())
 }
 

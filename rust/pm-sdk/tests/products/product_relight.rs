@@ -3,7 +3,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{Rgb, RgbImage, RgbaImage};
+use image::RgbaImage;
 use pm_engine::{apply_relight_preset, AdjustParams, RelightSlot};
 use pm_sdk::{ExportOptions, Recipe, Session};
 use serde_json::json;
@@ -77,26 +77,6 @@ fn mae(a: &RgbaImage, b: &RgbaImage, [l, t, r, bottom]: Rect) -> f64 {
         }
     }
     total as f64 / f64::from(3 * (r - l) * (bottom - t))
-}
-
-fn board(
-    out: &Path,
-    name: &str,
-    base: &RgbaImage,
-    img: &RgbaImage,
-    [l, t, r, b]: Rect,
-) -> Result<()> {
-    let w = r - l;
-    RgbImage::from_fn(3 * w, b - t, |x, y| {
-        let pt = (x % w + l, y + t);
-        Rgb(std::array::from_fn(|c| match x / w {
-            0 => base[pt][c],
-            1 => img[pt][c],
-            _ => base[pt][c].abs_diff(img[pt][c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{name}_x8.png")))?;
-    Ok(())
 }
 
 fn same(out: &Path, id: &str, label: &str, a: &RgbaImage, b: &RgbaImage) -> Result<()> {
@@ -227,7 +207,7 @@ fn directions(out: &Path, s: &mut Session, base: &RgbaImage) -> Result<()> {
             json!({"regions":regions,"angles":angles,"own_minus_opposite":[da,db],"own_minus_base":own,"brow_delta":delta(&frames[0],&frames[1],BROW)}),
         )?;
         for (i, img) in frames.iter().enumerate() {
-            board(out, &format!("{id}_{i}"), base, img, [295, 163, 702, 660])?;
+            qa::save_pair_x8(out, &format!("{id}_{i}"), base, img, [295, 163, 702, 660])?;
         }
     }
     Ok(())
@@ -256,7 +236,7 @@ fn protection(out: &Path, s: &mut Session, base: &RgbaImage) -> Result<()> {
             json!({"region":r,"luma_retained":keep,"skin_retained":skin}),
         )?;
     }
-    board(out, "protected", base, &dark, [308, 224, 688, 621])?;
+    qa::save_pair_x8(out, "protected", base, &dark, [308, 224, 688, 621])?;
     p = point();
     let on = render(s, p)?;
     p.relight_bg_dim = 100.;
@@ -270,7 +250,7 @@ fn protection(out: &Path, s: &mut Session, base: &RgbaImage) -> Result<()> {
         bg > 5. && face < 0.5,
         json!({"background_luma_drop":bg,"face_mae":face,"background":BG,"face":FACE}),
     )?;
-    board(out, "background", &on, &dim, [370, 278, 964, 672])?;
+    qa::save_pair_x8(out, "background", &on, &dim, [370, 278, 964, 672])?;
     Ok(())
 }
 
@@ -319,14 +299,14 @@ fn pair(out: &Path, s: &mut Session) -> Result<()> {
             own > 8. && other < 0.5,
             json!({"face":face,"target_luma_gain":own,"other_mae":other,"boxes":boxes}),
         )?;
-        board(
+        qa::save_pair_x8(
             out,
             &format!("spot_{index}"),
             &off,
             &spot,
             [105, 236, 853, 572],
         )?;
-        board(
+        qa::save_pair_x8(
             out,
             &format!("pair_{index}"),
             &base,
@@ -526,7 +506,7 @@ fn surface(out: &Path, s: &mut Session) -> Result<()> {
         shadow_loss > 0.1 && mae(&reference, &shadow, BG) < 0.05,
         json!({"luma_drop":shadow_loss,"region":person}),
     )?;
-    board(out, "shadow", &reference, &shadow, person)?;
+    qa::save_pair_x8(out, "shadow", &reference, &shadow, person)?;
     v = p;
     v.relight_ao = 100.;
     let ao = render(s, v)?;
@@ -621,7 +601,7 @@ fn lights(out: &Path, s: &mut Session) -> Result<()> {
         chest > 3. && face < chest * 0.3,
         json!({"shirt_gain":chest,"face_mae":face}),
     )?;
-    board(out, "cone", &narrow, &wide, [260, 210, 746, 1320])?;
+    qa::save_pair_x8(out, "cone", &narrow, &wide, [260, 210, 746, 1320])?;
     p.relight_lights[0].cone_angle = 28.;
     p.relight_lights[0].softness = 0.;
     let hard = render(s, p)?;
@@ -666,7 +646,7 @@ fn lights(out: &Path, s: &mut Session) -> Result<()> {
         contour > 0.5 && contour > center * 2. && bg < 0.1,
         json!({"edge_gain":contour,"center_gain":center,"bg_mae":bg,"edge":margin}),
     )?;
-    board(out, "rim", &off, &rim, [283, 100, 730, 664])?;
+    qa::save_pair_x8(out, "rim", &off, &rim, [283, 100, 730, 664])?;
     Ok(())
 }
 
@@ -759,7 +739,7 @@ fn presets(out: &Path, s: &mut Session, base: &RgbaImage) -> Result<()> {
                 "left_rgb_delta":tint(LEFT),"right_rgb_delta":tint(RIGHT),"rim_gains":rim_gains}),
         )?;
         silhouette(out, id, label, base, &image)?;
-        board(
+        qa::save_pair_x8(
             out,
             &format!("preset_{id}"),
             base,
@@ -861,7 +841,7 @@ fn paths(out: &Path, s: &mut Session, base: &RgbaImage) -> Result<()> {
     )?;
     let png = image::open(file)?.to_rgba8();
     evaluate("export", "实际导出保留双色灯位与色调", &png)?;
-    board(out, "preview_export", &image, &png, [270, 95, 725, 660])?;
+    qa::save_pair_x8(out, "preview_export", &image, &png, [270, 95, 725, 660])?;
     Ok(())
 }
 

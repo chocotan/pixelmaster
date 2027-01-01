@@ -2,7 +2,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{Rgb, RgbImage, RgbaImage};
+use image::RgbaImage;
 use pm_sdk::{ExportOptions, Recipe, Session};
 use serde_json::json;
 use std::path::Path;
@@ -15,10 +15,6 @@ struct Portrait {
     eyes: Rect,
     lips: Rect,
     protected: [Rect; 3],
-}
-
-fn contains([x0, y0, x1, y1]: Rect, x: u32, y: u32) -> bool {
-    (x0..x1).contains(&x) && (y0..y1).contains(&y)
 }
 
 #[derive(Default)]
@@ -45,9 +41,9 @@ fn measure(a: &RgbaImage, b: &RgbaImage, roi: Rect, guards: [Rect; 3]) -> Result
         let d = [0, 1, 2].map(|c| i64::from(q[c]) - i64::from(p[c]));
         let peak = d.map(i64::unsigned_abs).into_iter().max().unwrap() as u8;
         for (i, &r) in guards.iter().enumerate() {
-            s.protected[i] += u32::from(contains(r, x, y));
+            s.protected[i] += u32::from(qa::contains(r, x, y));
         }
-        if !contains(roi, x, y) {
+        if !qa::contains(roi, x, y) {
             s.outside += 1;
             s.outside_peak = s.outside_peak.max(peak);
             continue;
@@ -60,20 +56,6 @@ fn measure(a: &RgbaImage, b: &RgbaImage, roi: Rect, guards: [Rect; 3]) -> Result
         s.peak = s.peak.max(peak);
     }
     Ok(s)
-}
-
-fn board(out: &Path, id: &str, a: &RgbaImage, b: &RgbaImage, [l, t, r, d]: Rect) -> Result<()> {
-    let w = r - l;
-    RgbImage::from_fn(3 * w, d - t, |x, y| {
-        let at = (l + x % w, t + y);
-        Rgb([0, 1, 2].map(|c| match x / w {
-            0 => a[at][c],
-            1 => b[at][c],
-            _ => a[at][c].abs_diff(b[at][c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{id}_x8.png")))?;
-    Ok(())
 }
 
 fn combined() -> serde_json::Value {
@@ -139,7 +121,7 @@ fn render_scene(out: &Path, scene: Portrait) -> Result<()> {
                 };
                 let id = format!("{}.{key}.{level}", scene.id);
                 if step == 100 {
-                    board(out, &id, &base, &on, roi)?;
+                    qa::save_pair_x8(out, &id, &base, &on, roi)?;
                 }
                 // Black FT42 with A<=158/255 and opacity .8 has a peak of 31.6 codes.
                 let bounded = key != "lipStereo" || m.peak <= 33;
@@ -185,7 +167,7 @@ fn render_scene(out: &Path, scene: Portrait) -> Result<()> {
         let id = format!("{}.{key}", scene.id);
         let m = measure(&base, &on, scene.face, scene.protected)?;
         if enabled {
-            board(out, &id, &base, &on, scene.face)?;
+            qa::save_pair_x8(out, &id, &base, &on, scene.face)?;
         }
         let ok = if enabled {
             m.changed > 0 && m.outside == 0 && m.protected == [0; 3] && m.alpha == 0
@@ -230,7 +212,7 @@ fn native(out: &Path, s: &mut Session, scene: &Portrait) -> Result<()> {
     let scale = |r: Rect| r.map(|v| (v as f32 * base.height() as f32 / EDGE as f32).round() as u32);
     let face = scale(scene.face);
     let m = measure(&base, &on, face, scene.protected.map(scale))?;
-    board(out, "native", &base, &on, face)?;
+    qa::save_pair_x8(out, "native", &base, &on, face)?;
     qa::record(
         out,
         "native",
@@ -281,7 +263,7 @@ fn selection(out: &Path) -> Result<()> {
             [rects[1 - owner], [174, 370, 215, 407], [365, 394, 433, 438]],
         )?;
         let key = format!("pair.{id}");
-        board(out, &key, &base, &on, [130, 185, 503, 390])?;
+        qa::save_pair_x8(out, &key, &base, &on, [130, 185, 503, 390])?;
         qa::record(
             out,
             &key,

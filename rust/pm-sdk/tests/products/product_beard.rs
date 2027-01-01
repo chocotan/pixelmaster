@@ -137,10 +137,6 @@ fn recipe(master: f32, stubble: f32, shadow: f32, protect: f32) -> Recipe {
     r
 }
 
-fn inside([x0, y0, x1, y1]: Rect, x: u32, y: u32) -> bool {
-    (x0..x1).contains(&x) && (y0..y1).contains(&y)
-}
-
 // Both controls can brighten the same hairs. Compare spatial detail as
 // well as brightness so interchanging their model endpoints cannot pass.
 fn gradient_energy(frame: &RgbaImage, [l, t, r, b]: Rect) -> f64 {
@@ -237,7 +233,7 @@ fn check(out: &Path, case: &Portrait) -> Result<()> {
         path
     } else {
         let suite = id.rsplit_once('_').unwrap().0;
-        qa::suites().join(format!("{suite}_50/images/{id}.png"))
+        qa::suite_png(suite, id)
     };
     let edge = 1280;
     let mut s = qa::session(&file)?;
@@ -307,7 +303,7 @@ fn check(out: &Path, case: &Portrait) -> Result<()> {
         });
         let changes = d.map(|p| p.into_iter().map(|v| v.abs() as u8).max().unwrap());
         let m = *changes.iter().max().unwrap();
-        if !inside(face, x, y) {
+        if !qa::contains(face, x, y) {
             if m > spill {
                 spill = m;
                 outside_peak_xy = Some([x, y]);
@@ -315,11 +311,11 @@ fn check(out: &Path, case: &Portrait) -> Result<()> {
             outside_changed += usize::from(m > 0);
         }
         for (i, &guard) in guards.iter().enumerate() {
-            if inside(guard, x, y) {
+            if qa::contains(guard, x, y) {
                 peak[i] = peak[i].max(m);
             }
         }
-        if inside(target, x, y) {
+        if qa::contains(target, x, y) {
             for i in 0..5 {
                 changed[i] += usize::from(changes[i] > 0);
                 maxima[i] = maxima[i].max(changes[i]);

@@ -446,15 +446,7 @@ fn native(out: &Path) -> Result<()> {
         json!({"source":[w,h],"xywh":[x,y,pw,ph],"changed_ge3":hits,"stand_peak":stand_peak,
              "base_equal":base==neutral,"rotation_peak":drift,"export_equal":same}),
     )?;
-    RgbImage::from_fn(3 * pw, ph, |u, v| {
-        let xy = (u % pw, v);
-        Rgb([0, 1, 2].map(|c| match u / pw {
-            0 => base[xy][c],
-            1 => edited[xy][c],
-            _ => base[xy][c].abs_diff(edited[xy][c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join("native_0_100_x8.png"))?;
+    qa::comparison_x8([0, 0, pw, ph], &base, &[&edited]).save(out.join("native_0_100_x8.png"))?;
     Ok(())
 }
 

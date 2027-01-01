@@ -3,7 +3,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
 use pm_sdk::{ExportOptions, Recipe, Session};
 use serde_json::json;
@@ -38,20 +38,8 @@ fn board(out: &Path, name: &str, frames: [&RgbaImage; 3]) -> Result<()> {
         frames.iter().all(|im| im.dimensions() == (w, h)),
         "画幅发生变化"
     );
-    RgbImage::from_fn(w * 5, h, |x, y| {
-        let at = (x % w, y);
-        let col = (x / w) as usize;
-        Rgb([0, 1, 2].map(|c| {
-            if col < 3 {
-                frames[col][at][c]
-            } else {
-                frames[col - 2][at][c]
-                    .abs_diff(frames[0][at][c])
-                    .saturating_mul(8)
-            }
-        }))
-    })
-    .save(out.join(format!("{name}_x8.png")))?;
+    qa::comparison_x8([0, 0, w, h], frames[0], &frames[1..])
+        .save(out.join(format!("{name}_x8.png")))?;
     Ok(())
 }
 

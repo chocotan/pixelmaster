@@ -83,7 +83,7 @@ fn orientation(
 }
 
 fn dedicated(id: &str) -> std::path::PathBuf {
-    qa::suites().join(format!("clavicle_enhance_50/images/{id}.png"))
+    qa::suite_png("clavicle_enhance", id)
 }
 
 fn selection(out: &Path) -> Result<()> {

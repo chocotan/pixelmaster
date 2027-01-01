@@ -93,10 +93,6 @@ fn recipe(value: f32) -> Recipe {
     r
 }
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn similarity(
     a: &RgbaImage,
     b: &RgbaImage,
@@ -292,15 +288,15 @@ fn inspect(out: &Path, scene: &Scene) -> Result<()> {
                 unowned_peak = unowned_peak.max(any);
             }
         }
-        if !contains(head, x, y) {
+        if !qa::contains(head, x, y) {
             spill = spill.max(any);
         }
         for (n, &guard) in guards.iter().enumerate() {
-            if contains(guard, x, y) {
+            if qa::contains(guard, x, y) {
                 guard_peaks[n] = guard_peaks[n].max(any);
             }
         }
-        if contains(strands, x, y) {
+        if qa::contains(strands, x, y) {
             hits += usize::from(d.abs() >= 3);
         }
         bright += usize::from(d >= 3);

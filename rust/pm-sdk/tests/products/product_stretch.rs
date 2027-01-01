@@ -91,7 +91,7 @@ fn check_geometry(
 // of inference and the body parser's semantic boundaries.
 fn scene(out: &Path, id: &str, target: Option<Rect>, guards: &[Rect]) -> Result<()> {
     let input = if id.starts_with("stretch_marks_") {
-        qa::suites().join(format!("stretch_marks_50/images/{id}.png"))
+        qa::suite_png("stretch_marks", id)
     } else {
         qa::photo(&format!("{id}.jpg"))?
     };

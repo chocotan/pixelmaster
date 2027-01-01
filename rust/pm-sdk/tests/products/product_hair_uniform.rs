@@ -109,10 +109,6 @@ fn scaled(r: Rect) -> Rect {
     r.map(|v| v * EDGE / 640)
 }
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn color(frame: &RgbaImage, rect: Rect) -> [f64; 3] {
     let [l, t, r, b] = scaled(rect);
     let mut sum = [0.; 3];
@@ -282,7 +278,7 @@ fn scene(out: &Path, a: &Scene) -> Result<()> {
     let id = a.id;
     let source = if id.starts_with("hair_col_") {
         let (feature, _) = id.rsplit_once('_').unwrap();
-        qa::suites().join(format!("{feature}_50/images/{id}.png"))
+        qa::suite_png(feature, id)
     } else {
         qa::photo(&format!("{id}.jpg"))?
     };
@@ -354,7 +350,7 @@ fn scene(out: &Path, a: &Scene) -> Result<()> {
             if d == 0 {
                 continue;
             }
-            if inside(hair, x, y) {
+            if qa::contains(hair, x, y) {
                 active[k] += usize::from(d >= 3);
                 peak[k] = peak[k].max(d);
             } else if d > outside {
@@ -362,7 +358,7 @@ fn scene(out: &Path, a: &Scene) -> Result<()> {
                 worst = [x, y];
             }
             for (idx, &rect) in guards.iter().enumerate() {
-                if inside(rect, x, y) {
+                if qa::contains(rect, x, y) {
                     guard[idx] = guard[idx].max(d);
                 }
             }
@@ -513,7 +509,7 @@ fn native(out: &Path) -> Result<()> {
     {
         let d = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
         active += usize::from(d >= 3);
-        if inside([x0, y0, x1, y1], l + i as u32 % w, t + i as u32 / w) {
+        if qa::contains([x0, y0, x1, y1], l + i as u32 % w, t + i as u32 / w) {
             lectern = lectern.max(d);
         }
     }

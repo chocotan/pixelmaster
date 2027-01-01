@@ -265,7 +265,7 @@ fn orientation(
 #[ignore = "requires local models and wgpu"]
 fn clothes() -> Result<()> {
     qa::run("clothes", |out| {
-        let path = qa::suites().join("clothes_wrinkle_50/images/clothes_wrinkle_22.png");
+        let path = qa::suite_png("clothes_wrinkle", "clothes_wrinkle_22");
         let mut s = qa::session(&path)?;
         let cold = s.analysis_snapshot().is_none();
         let all = [100.; 3];

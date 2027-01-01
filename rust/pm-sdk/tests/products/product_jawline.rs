@@ -20,10 +20,6 @@ struct Scene {
     area: Rect,
 }
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn recipe(degree: f32) -> Recipe {
     let mut r = Recipe::default();
     r.params.retouch_jawline = degree;
@@ -95,13 +91,7 @@ fn orientation(
 
 fn check(out: &Path, scene: Scene) -> Result<()> {
     let id = scene.id;
-    let path = if id.starts_with("DSC") {
-        qa::photo(&format!("{id}.jpg"))?
-    } else {
-        qa::suites()
-            .join("jawline_50/images")
-            .join(format!("{id}.png"))
-    };
+    let path = qa::dsc_or_suite_png("jawline", id)?;
     let photo = image::open(path)?
         .resize(EDGE, EDGE, imageops::FilterType::Lanczos3)
         .to_rgb8();
@@ -201,7 +191,7 @@ fn check(out: &Path, scene: Scene) -> Result<()> {
             }
         }
         for (i, &rect) in scene.guard.iter().enumerate() {
-            if contains(rect, x, y) {
+            if qa::contains(rect, x, y) {
                 guards[i] = guards[i].max(max);
             }
         }
@@ -209,10 +199,10 @@ fn check(out: &Path, scene: Scene) -> Result<()> {
         // Audit its single-level truncation separately from forbidden pixels.
         if y >= b && neck && (l..r).contains(&x) {
             lower_neck = lower_neck.max(max);
-        } else if !contains(scene.area, x, y) {
+        } else if !qa::contains(scene.area, x, y) {
             outside += usize::from(max > 0);
         }
-        if !contains(scene.jaw, x, y) {
+        if !qa::contains(scene.jaw, x, y) {
             continue;
         }
         peak = peak.max(max);

@@ -322,7 +322,14 @@ def gpu_slot(name, row):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["compare"]:
+        from acceptance.compare import main as compare_runs
+
+        return compare_runs(sys.argv[2:])
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Compare completed reports with qa.py compare BASELINE_DIR CANDIDATE_DIR.",
+    )
     ap.add_argument("profile", choices=PROFILES, nargs="?", default="fast")
     ap.add_argument(
         "--fields", nargs="+", help="diagnostic subset of registered sliders, sliders profile only"

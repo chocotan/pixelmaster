@@ -39,10 +39,6 @@ const SCENES: &[Scene] = &[
     },
 ];
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn recipe(strength: f32) -> Recipe {
     let mut r = Recipe::default();
     r.params.eye_red = strength;
@@ -265,10 +261,10 @@ fn scene(out: &Path, s: &Scene, gpu_only: bool) -> Result<()> {
             ]
         });
         let peak = d.iter().flatten().map(|v| v.abs()).max().unwrap();
-        if s.iris.iter().any(|&r| inside(r, x, y)) {
+        if s.iris.iter().any(|&r| qa::contains(r, x, y)) {
             iris = iris.max(peak);
         }
-        let Some(k) = s.eyes.iter().position(|&r| inside(r, x, y)) else {
+        let Some(k) = s.eyes.iter().position(|&r| qa::contains(r, x, y)) else {
             outside += 1;
             continue;
         };

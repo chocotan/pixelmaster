@@ -135,7 +135,7 @@ fn replay(out: &Path, s: &mut Session, base: &RgbaImage, full: &RgbaImage) -> Re
 fn paired_selection(out: &Path) -> Result<()> {
     let mut pair = RgbImage::new(1024, 640);
     for (i, id) in ["hair_gray_01", "hair_gray_09"].into_iter().enumerate() {
-        let photo = image::open(qa::suites().join(format!("hair_gray_50/images/{id}.png")))?;
+        let photo = image::open(qa::suite_png("hair_gray", id))?;
         let reduced = photo
             .resize_exact(512, 640, imageops::FilterType::Triangle)
             .to_rgb8();
@@ -178,7 +178,7 @@ fn paired_selection(out: &Path) -> Result<()> {
 
 fn inspect(out: &Path, id: &str, target: Option<Rect>) -> Result<()> {
     let path = if id.starts_with("hair_gray_") {
-        qa::suites().join(format!("hair_gray_50/images/{id}.png"))
+        qa::suite_png("hair_gray", id)
     } else if let Some(stem) = id.strip_prefix("ffhq_") {
         qa::data_root().join(format!(
             "shared/ffhq/google-drive/images1024x1024/{}000/{stem}.png",
@@ -284,15 +284,8 @@ fn inspect(out: &Path, id: &str, target: Option<Rect>) -> Result<()> {
         json!({"order":["alpha","organs","background","outside_hair"],"peaks":peaks}),
     )?;
     mask.save(out.join(format!("{id}_mask.png")))?;
-    RgbImage::from_fn(3 * w, h, |x, y| {
-        let pos = (x % w, y);
-        Rgb([0, 1, 2].map(|c| match x / w {
-            0 => base[pos][c],
-            1 => full[pos][c],
-            _ => base[pos][c].abs_diff(full[pos][c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{id}_off_on_x8.png")))?;
+    qa::comparison_x8([0, 0, w, h], &base, &[&full])
+        .save(out.join(format!("{id}_off_on_x8.png")))?;
     if id == "hair_gray_01" {
         let boundary = qa::preview(&mut s, &recipe(0.1), EDGE)?;
         qa::record(

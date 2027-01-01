@@ -2,7 +2,7 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{Rgb, RgbImage, RgbaImage};
+use image::RgbaImage;
 use pm_sdk::{ExportOptions, MakeupFaceOverride, MakeupPresetsV2, Recipe, Session};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -41,10 +41,6 @@ fn recipe(params: Value) -> Result<Recipe> {
 
 fn render(session: &mut Session, fields: Value) -> Result<RgbaImage> {
     qa::preview(session, &recipe(fields)?, EDGE)
-}
-
-fn inside([l, t, r, b]: BoxPx, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
 }
 
 #[derive(Default)]
@@ -95,38 +91,18 @@ fn measure(
         s.changed += 1;
         s.peak = s.peak.max(peak);
         s.alpha += u32::from(p[3] != q[3]);
-        s.outside += u32::from(!allowed.iter().any(|&r| inside(r, x, y)));
+        s.outside += u32::from(!allowed.iter().any(|&r| qa::contains(r, x, y)));
         for (index, &r) in guards.iter().enumerate() {
-            s.protected[index] += u32::from(inside(r, x, y));
+            s.protected[index] += u32::from(qa::contains(r, x, y));
         }
         for (index, &r) in targets.iter().enumerate() {
-            if inside(r, x, y) {
+            if qa::contains(r, x, y) {
                 s.hits[index] += u32::from(peak >= 3);
                 s.energy[index] += d.into_iter().map(u64::from).sum::<u64>();
             }
         }
     }
     Ok(s)
-}
-
-fn board(
-    out: &Path,
-    name: &str,
-    base: &RgbaImage,
-    on: &RgbaImage,
-    [l, t, r, b]: BoxPx,
-) -> Result<()> {
-    let w = r - l;
-    RgbImage::from_fn(w * 3, b - t, |x, y| {
-        let pt = (l + x % w, t + y);
-        Rgb([0, 1, 2].map(|c| match x / w {
-            0 => base[pt][c],
-            1 => on[pt][c],
-            _ => base[pt][c].abs_diff(on[pt][c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{name}_x8.png")))?;
-    Ok(())
 }
 
 fn catalogue(out: &Path, s: &mut Session, base: &RgbaImage) -> Result<()> {
@@ -195,7 +171,7 @@ fn catalogue(out: &Path, s: &mut Session, base: &RgbaImage) -> Result<()> {
                     ok &= cap_equal;
                 }
                 let name = format!("{kind}_{key:02}_{finish}");
-                board(out, &name, base, &on, crop)?;
+                qa::save_pair_x8(out, &name, base, &on, crop)?;
                 qa::record(
                     out,
                     &name,
@@ -305,7 +281,7 @@ fn blend_modes(out: &Path, s: &mut Session, base: &RgbaImage) -> Result<()> {
                 .to_image()
                 .into_raw(),
         );
-        board(out, &name, base, &on, FACE)?;
+        qa::save_pair_x8(out, &name, base, &on, FACE)?;
         qa::record(
             out,
             &name,
@@ -324,7 +300,7 @@ fn faces(out: &Path) -> Result<()> {
     let lens = render(&mut s, json!({"contact":{"id":6,"degree":100}}))?;
     let eyes = [[426, 457, 476, 488], [503, 437, 532, 467]];
     let wink = measure(&base, &lens, eyes, &eyes[1..], &eyes[..1])?;
-    board(out, "wink", &base, &lens, [405, 415, 556, 510])?;
+    qa::save_pair_x8(out, "wink", &base, &lens, [405, 415, 556, 510])?;
     qa::record(
         out,
         "wink",
@@ -354,7 +330,7 @@ fn faces(out: &Path) -> Result<()> {
         makeup_presets: selected.params.makeup_presets.unwrap(),
     });
     let same = qa::preview(&mut s, &per_face, EDGE)? == target;
-    board(out, "pair", &base, &target, [202, 302, 720, 543])?;
+    qa::save_pair_x8(out, "pair", &base, &target, [202, 302, 720, 543])?;
     qa::record(
         out,
         "pair",
@@ -408,7 +384,7 @@ fn native(out: &Path, s: &mut Session, reference: &RgbaImage, theme: &Recipe) ->
         .map(|(p, q)| p.abs_diff(*q))
         .max()
         .unwrap_or(255);
-    board(out, "native", &off, &on, [l, t, r, b])?;
+    qa::save_pair_x8(out, "native", &off, &on, [l, t, r, b])?;
     qa::record(
         out,
         "native",

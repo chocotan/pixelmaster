@@ -9,10 +9,6 @@ use std::path::Path;
 
 type Rect = [u32; 4];
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 struct Scene {
     name: &'static str,
     // Native source x, y, width, height. The remaining rectangles are half-open preview bounds.
@@ -36,9 +32,7 @@ fn check(out: &Path, scene: Scene) -> Result<()> {
         image::open(qa::photo(&format!("{name}.jpg"))?)?.crop_imm(x, y, w, h)
     } else {
         // A thin metal rim crossing the dark-circle band. Supplementary occlusion check only.
-        let path = qa::suites()
-            .join("glasses_glare_50/images")
-            .join(format!("{name}.png"));
+        let path = qa::suite_png("glasses_glare", name);
         image::open(path)?
     };
     let input = out.join(format!("{name}.png"));
@@ -76,20 +70,20 @@ fn check(out: &Path, scene: Scene) -> Result<()> {
                 continue;
             }
             alpha += usize::from(p[3] != q[3]);
-            outside += usize::from(!contains(scene.band, x, y));
+            outside += usize::from(!qa::contains(scene.band, x, y));
             let d = [0, 1, 2].map(|i| i64::from(q[i]) - i64::from(p[i]));
             let peak = d.map(i64::unsigned_abs).into_iter().max().unwrap() as u8;
             for (i, &bounds) in scene.protected.iter().enumerate() {
-                if contains(bounds, x, y) {
+                if qa::contains(bounds, x, y) {
                     guard[i] = guard[i].max(peak);
                 }
             }
-            if let Some(i) = scene.eyes.iter().position(|&r| contains(r, x, y)) {
+            if let Some(i) = scene.eyes.iter().position(|&r| qa::contains(r, x, y)) {
                 luma[level][i] += 299 * d[0] + 587 * d[1] + 114 * d[2];
                 visible[i] += usize::from(level == 1 && peak >= 3);
             }
             for (i, &r) in scene.thin_rim.iter().enumerate() {
-                if contains(r, x, y) {
+                if qa::contains(r, x, y) {
                     frame[i] = frame[i].max(peak);
                 }
             }
@@ -158,7 +152,7 @@ fn check(out: &Path, scene: Scene) -> Result<()> {
             let a = wrinkles[(x, y)];
             let b = full[(x, y)];
             let c = pair[(x, y)];
-            outside += usize::from(!contains(scene.band, x, y) && c != a);
+            outside += usize::from(!qa::contains(scene.band, x, y) && c != a);
             if (0..3).any(|i| p[i].abs_diff(a[i]) >= 3) && (0..3).any(|i| p[i].abs_diff(b[i]) >= 3)
             {
                 overlap += 1;

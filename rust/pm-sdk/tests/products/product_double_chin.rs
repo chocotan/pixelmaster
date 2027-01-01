@@ -197,11 +197,7 @@ fn controls(out: &Path, s: &mut Session, base: &RgbaImage, both: &RgbaImage) -> 
 
 fn scene(out: &Path, sample: &Scene) -> Result<()> {
     let id = sample.id;
-    let path = if id.starts_with("DSC") {
-        qa::photo(&format!("{id}.jpg"))?
-    } else {
-        qa::suites().join(format!("double_chin_50/images/{id}.png"))
-    };
+    let path = qa::dsc_or_suite_png("double_chin", id)?;
     let mut s = qa::session(&path)?;
     let base = qa::preview(&mut s, &recipe(0., 100., 100.), EDGE)?;
     let fold = qa::preview(&mut s, &recipe(100., 100., 0.), EDGE)?;

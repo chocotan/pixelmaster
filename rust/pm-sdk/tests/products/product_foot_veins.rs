@@ -25,17 +25,9 @@ fn recipe(amount: f32) -> Recipe {
     r
 }
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn scene(out: &Path, scene: Scene) -> Result<()> {
     let id = scene.id;
-    let input = if id.starts_with("DSC") {
-        qa::photo(&format!("{id}.jpg"))?
-    } else {
-        qa::suites().join(format!("foot_veins_50/images/{id}.png"))
-    };
+    let input = qa::dsc_or_suite_png("foot_veins", id)?;
     let mut session = qa::session(&input)?;
     // No explicit analyze call. Exercise the first edit and replay of its cached material.
     let base = qa::preview(&mut session, &recipe(0.), 1200)?;
@@ -85,12 +77,12 @@ fn scene(out: &Path, scene: Scene) -> Result<()> {
         let [d50, d100] = [m, q].map(|a| (0..3).map(|c| p[c].abs_diff(a[c])).max().unwrap());
         peak = peak.max(d100);
         for (i, &r) in guards.iter().enumerate() {
-            if inside(r, x, y) {
+            if qa::contains(r, x, y) {
                 guard_peaks[i] = guard_peaks[i].max(d50).max(d100);
             }
         }
         for (i, &r) in targets.iter().enumerate() {
-            if inside(r, x, y) {
+            if qa::contains(r, x, y) {
                 active[i] += usize::from(d100 >= 3);
                 energy[i][0] += u64::from(d50);
                 energy[i][1] += u64::from(d100);
@@ -159,7 +151,7 @@ fn scene(out: &Path, scene: Scene) -> Result<()> {
         peak_shoe[1] = peak_shoe[1].max(projected);
         touching[1] += usize::from(projected >= 26);
         spill += usize::from(calf.saturating_add(foot) < 128 || shoe >= 26);
-        if id == "foot_veins_01" && inside(scale([228, 44, 737, 348]), x, y) {
+        if id == "foot_veins_01" && qa::contains(scale([228, 44, 737, 348]), x, y) {
             old_guard_hits.push([x, y, d100.into(), calf.into(), foot.into(), shoe.into()]);
         }
     }

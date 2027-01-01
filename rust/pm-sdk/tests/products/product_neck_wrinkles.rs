@@ -295,11 +295,7 @@ fn contrast(im: &RgbaImage, real: bool) -> f64 {
 
 fn scene(out: &Path, case: &Scene) -> Result<()> {
     let id = case.id;
-    let path = if id.starts_with("DSC") {
-        qa::photo(&format!("{id}.jpg"))?
-    } else {
-        qa::suites().join(format!("neck_wrinkles_50/images/{id}.png"))
-    };
+    let path = qa::dsc_or_suite_png("neck_wrinkles", id)?;
     let mut s = qa::session(&path)?;
     let base = qa::preview(&mut s, &recipe(0.), EDGE)?;
     let full = qa::preview(&mut s, &recipe(100.), EDGE)?;

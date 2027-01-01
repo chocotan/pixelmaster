@@ -17,10 +17,6 @@ struct Scene {
     lip: Rect,
 }
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 // CIE Lab L* and b* from the original sRGB samples, with D65 reference white.
 fn light_yellow(pixel: &Rgba<u8>) -> [f64; 2] {
     let [r, g, b] = [0, 1, 2].map(|i| {
@@ -65,15 +61,15 @@ fn measure(base: &RgbaImage, on: &RgbaImage, scene: &Scene) -> Result<Response> 
         m.alpha += usize::from(a[3] != b[3]);
         let peak = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap();
         let (x, y) = (i as u32 % base.width(), i as u32 / base.width());
-        if !contains(scene.mouth, x, y) {
+        if !qa::contains(scene.mouth, x, y) {
             m.outside += 1;
             m.outside_peak = m.outside_peak.max(peak);
             continue;
         }
-        if contains(scene.lip, x, y) {
+        if qa::contains(scene.lip, x, y) {
             m.lip_peak = m.lip_peak.max(peak);
         }
-        if contains(scene.enamel, x, y) {
+        if qa::contains(scene.enamel, x, y) {
             m.changed += usize::from(peak >= 3);
             let (p, q) = (light_yellow(a), light_yellow(b));
             m.dl += q[0] - p[0];

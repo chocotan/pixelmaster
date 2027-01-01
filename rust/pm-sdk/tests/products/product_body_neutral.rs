@@ -18,10 +18,6 @@ fn recipe(amount: f32) -> Recipe {
     r
 }
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 // Sample the bare skin inside each arm and leg, away from garment edges.
 // A constant exposure shift would leave this standard deviation unchanged.
 fn luma_spread(im: &RgbaImage, [l, t, r, b]: Rect) -> f64 {
@@ -239,7 +235,7 @@ fn portrait(out: &Path, id: &str, targets: &[Rect], guards: &[Rect], native: boo
         }
         peak = peak.max(max);
         for (i, &r) in guards.iter().enumerate() {
-            if inside(r, x, y) {
+            if qa::contains(r, x, y) {
                 peaks[i] = peaks[i].max(mid).max(max);
             }
         }
@@ -249,7 +245,7 @@ fn portrait(out: &Path, id: &str, targets: &[Rect], guards: &[Rect], native: boo
             .map(|(c, k)| k * (i32::from(q[c]) - i32::from(p[c])))
             .sum::<i32>();
         for (i, &r) in targets.iter().enumerate() {
-            if inside(r, x, y) {
+            if qa::contains(r, x, y) {
                 stats[i][0] += u32::from(max >= 3);
                 stats[i][1] += u32::from(dy >= 1000);
                 stats[i][2] += u32::from(dy <= -1000);
@@ -330,7 +326,7 @@ fn portrait(out: &Path, id: &str, targets: &[Rect], guards: &[Rect], native: boo
             for (x, y, p) in base.enumerate_pixels() {
                 if *p != single[(x, y)] {
                     for (j, &r) in targets[..2].iter().enumerate() {
-                        delta[j] += usize::from(inside(r, x, y));
+                        delta[j] += usize::from(qa::contains(r, x, y));
                     }
                 }
             }
@@ -387,11 +383,7 @@ fn portrait(out: &Path, id: &str, targets: &[Rect], guards: &[Rect], native: boo
 // and the five camera outliers here. Coordinates are fractions of the source
 // in thousandths. The camera crops can be clothed or show only a small hand.
 fn outlier(out: &Path, id: &str, guards: &[Rect], target: Option<Rect>) -> Result<()> {
-    let input = if id.starts_with("DSC") {
-        qa::photo(&format!("{id}.jpg"))?
-    } else {
-        qa::suites().join(format!("body_neutral_gray_50/images/{id}.png"))
-    };
+    let input = qa::dsc_or_suite_png("body_neutral_gray", id)?;
     let mut s = qa::session(&input)?;
     let full = qa::preview(&mut s, &recipe(100.), EDGE)?;
     let base = qa::preview(&mut s, &recipe(0.), EDGE)?;
@@ -414,14 +406,14 @@ fn outlier(out: &Path, id: &str, guards: &[Rect], target: Option<Rect>) -> Resul
         }
         let d = delta.into_iter().max().unwrap();
         for (k, &rect) in guards.iter().enumerate() {
-            if inside(rect, x, y) {
+            if qa::contains(rect, x, y) {
                 peaks[k] = peaks[k].max(d);
             }
         }
         peak = peak.max(d);
         alpha += usize::from(p[3] != q[3]);
         active += usize::from(d >= 3);
-        inside_target += usize::from(d >= 3 && target.is_some_and(|rect| inside(rect, x, y)));
+        inside_target += usize::from(d >= 3 && target.is_some_and(|rect| qa::contains(rect, x, y)));
     }
     let proof = format!("{id}_0_100_x8.png");
     board.save(out.join(&proof))?;

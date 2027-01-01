@@ -2,41 +2,17 @@
 use crate::qa;
 
 use anyhow::{ensure, Context, Result};
-use image::{imageops, Rgb, RgbImage, RgbaImage};
+use image::{imageops, RgbaImage};
 use pm_sdk::{ExportOptions, Recipe};
 use serde_json::json;
 use std::path::Path;
 
 type Rect = [u32; 4];
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn recipe(amount: f32) -> Recipe {
     let mut r = Recipe::default();
     r.params.face_moisturize = amount;
     r
-}
-
-fn board(
-    out: &Path,
-    name: &str,
-    base: &RgbaImage,
-    on: &RgbaImage,
-    [l, t, r, b]: Rect,
-) -> Result<()> {
-    let w = r - l;
-    RgbImage::from_fn(3 * w, b - t, |x, y| {
-        let xy = (l + x % w, t + y);
-        Rgb([0, 1, 2].map(|c| match x / w {
-            0 => base[xy][c],
-            1 => on[xy][c],
-            _ => base[xy][c].abs_diff(on[xy][c]).saturating_mul(8),
-        }))
-    })
-    .save(out.join(format!("{name}_x8.png")))?;
-    Ok(())
 }
 
 // Standard deviation of the 3x3 luma Laplacian on a hand-marked cheek patch.
@@ -102,17 +78,17 @@ fn portrait(out: &Path, id: &str, area: Rect, skin: &[Rect], guards: &[Rect]) ->
             let m = *d.iter().min().unwrap();
             let n = *d.iter().max().unwrap();
             let abs = n.max(-m) as u8;
-            if !contains(area, x, y) {
+            if !qa::contains(area, x, y) {
                 outside += usize::from(abs >= 3);
                 outside_peak = outside_peak.max(abs);
             }
             for (k, &rect) in guards.iter().enumerate() {
-                if contains(rect, x, y) {
+                if qa::contains(rect, x, y) {
                     protected[k] = protected[k].max(abs);
                 }
             }
             for (k, &rect) in skin.iter().enumerate() {
-                if contains(rect, x, y) {
+                if qa::contains(rect, x, y) {
                     energy[k] += d
                         .into_iter()
                         .map(|v| u64::from(v.unsigned_abs()))
@@ -135,7 +111,7 @@ fn portrait(out: &Path, id: &str, area: Rect, skin: &[Rect], guards: &[Rect]) ->
         };
         let key = format!("{id}.{amount}");
         if amount > 0 {
-            board(out, &key, &base, &on, area)?;
+            qa::save_pair_x8(out, &key, &base, &on, area)?;
         }
         qa::record(
             out,
@@ -171,14 +147,14 @@ fn portrait(out: &Path, id: &str, area: Rect, skin: &[Rect], guards: &[Rect]) ->
                     continue;
                 }
                 let peak = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap();
-                active += usize::from(contains(skin[0], x, y) && peak >= 3);
+                active += usize::from(qa::contains(skin[0], x, y) && peak >= 3);
                 spill += usize::from(
-                    !contains(area, x, y)
+                    !qa::contains(area, x, y)
                         || p[3] != q[3]
-                        || guards.iter().any(|&rect| contains(rect, x, y)),
+                        || guards.iter().any(|&rect| qa::contains(rect, x, y)),
                 );
             }
-            board(out, "hlf", &hlf, &both, area)?;
+            qa::save_pair_x8(out, "hlf", &hlf, &both, area)?;
             qa::record(
                 out,
                 "hlf.plus",
@@ -199,7 +175,7 @@ fn portrait(out: &Path, id: &str, area: Rect, skin: &[Rect], guards: &[Rect]) ->
                     if *p == base[(x, y)] {
                         continue;
                     }
-                    let intended = (x > 450) == right && contains(area, x, y);
+                    let intended = (x > 450) == right && qa::contains(area, x, y);
                     hit += usize::from(intended);
                     leak += usize::from(!intended);
                 }
@@ -227,7 +203,7 @@ fn portrait(out: &Path, id: &str, area: Rect, skin: &[Rect], guards: &[Rect]) ->
         };
         let base = render(&recipe(0.))?;
         let on = render(&recipe(100.))?;
-        board(out, "zoom", &base, &on, [0, 0, w, h])?;
+        qa::save_pair_x8(out, "zoom", &base, &on, [0, 0, w, h])?;
         let path = out.join("DSC00498-export.png");
         s.export(
             &recipe(100.),
@@ -289,11 +265,11 @@ fn poster(out: &Path) -> Result<()> {
             continue;
         }
         let visible = (0..3).any(|k| p[k].abs_diff(q[k]) >= 3);
-        face += usize::from(visible && contains([314, 350, 530, 605], x, y));
-        background += usize::from(contains([530, 0, 800, 230], x, y));
+        face += usize::from(visible && qa::contains([314, 350, 530, 605], x, y));
+        background += usize::from(qa::contains([530, 0, 800, 230], x, y));
     }
     let detections = s.analysis_snapshot().map_or(0, |a| a.context.faces.len());
-    board(out, "poster", &base, &on, [300, 0, 800, 630])?;
+    qa::save_pair_x8(out, "poster", &base, &on, [300, 0, 800, 630])?;
     qa::record(
         out,
         "poster",

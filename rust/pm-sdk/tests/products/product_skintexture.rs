@@ -13,10 +13,6 @@ use std::path::Path;
 
 type Rect = [u32; 4];
 
-fn contains([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 #[derive(Default)]
 struct Delta {
     pixels: usize,
@@ -54,9 +50,9 @@ fn measure(base: &RgbaImage, on: &RgbaImage, face: Rect, locks: &[Rect]) -> Resu
         d.peak = d.peak.max(peak);
         d.brighter += usize::from(dy > 0);
         d.darker += usize::from(dy < 0);
-        d.outside += usize::from(!contains(face, x, y));
+        d.outside += usize::from(!qa::contains(face, x, y));
         for (k, &rect) in locks.iter().enumerate() {
-            d.protected[k] += usize::from(contains(rect, x, y));
+            d.protected[k] += usize::from(qa::contains(rect, x, y));
         }
     }
     Ok(d)
@@ -160,17 +156,7 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
         let direction = (!key.starts_with("gloss") || d.darker == 0)
             && (!key.starts_with("matte") || preset.is_some() || d.brighter == 0);
         let file = format!("{name}-{key}.png");
-        let w = r - l;
-        let sheet = RgbImage::from_fn(w * 3, b - t, |x, y| {
-            let off = base[(l + x % w, t + y)];
-            let on = on[(l + x % w, t + y)];
-            Rgb([0, 1, 2].map(|c| match x / w {
-                0 => off[c],
-                1 => on[c],
-                _ => off[c].abs_diff(on[c]).saturating_mul(8),
-            }))
-        });
-        sheet.save(out.join(&file))?;
+        qa::comparison_x8(face, &base, &[&on]).save(out.join(&file))?;
         qa::record(
             out,
             &format!("{name}.{key}"),
@@ -253,10 +239,77 @@ fn scene(out: &Path, name: &str, face: Rect, locks: &[Rect], sweep: bool) -> Res
     Ok(())
 }
 
+// Export before the first preview. A preview would install the analysis
+// material and hide a missing cold-start dependency.
+fn cold_satin_export(out: &Path) -> Result<(bool, serde_json::Value)> {
+    let source = qa::photo("DSC07526.jpg")?;
+    let mut sdk = qa::session(&source)?;
+    let analysis_on_open = sdk.analysis_snapshot().is_some();
+    let mut recipe = Recipe::default();
+    recipe.params.active_face = -1.;
+    recipe
+        .params
+        .apply_skin_texture_preset(SkinTexturePreset::Satin);
+    let export = |sdk: &mut pm_sdk::Session, recipe: &Recipe, name: &str| -> Result<RgbaImage> {
+        let path = out.join(format!("DSC07526-{name}.png"));
+        sdk.export_with_max_edge(
+            recipe,
+            ExportOptions {
+                path: path.clone(),
+                format: "png".into(),
+                include_metadata: false,
+                ..Default::default()
+            },
+            Some(800),
+        )?;
+        Ok(image::open(path)?.into_rgba8())
+    };
+    let cold = export(&mut sdk, &recipe, "satin-cold")?;
+    let warm = export(&mut sdk, &recipe, "satin-warm")?;
+    let neutral = export(&mut sdk, &Recipe::default(), "satin-neutral")?;
+    drop(sdk);
+    // A separate session must compute its own preview, not reuse the export frame.
+    let mut preview_session = qa::session(&source)?;
+    let base = qa::preview(&mut preview_session, &Recipe::default(), 800)?;
+    let preview = qa::preview(&mut preview_session, &recipe, 800)?;
+    let face = [205, 186, 339, 353];
+    let d = measure(&base, &cold, face, &[])?;
+    ensure!(
+        base.dimensions() == (533, 800),
+        "unexpected preview size for DSC07526"
+    );
+    let board = "DSC07526-satin-cold-x8.png";
+    qa::comparison_x8(face, &base, &[&cold]).save(out.join(board))?;
+    let preview_equal = cold == preview;
+    let repeat_equal = cold == warm;
+    let neutral_equal = neutral == base;
+    Ok((
+        preview_equal
+            && repeat_equal
+            && neutral_equal
+            && d.visible > 0
+            && d.outside == 0
+            && d.alpha == 0,
+        json!({"face":face,"changed":d.pixels,"changed_ge3":d.visible,
+            "peak":d.peak,"outside":d.outside,"alpha":d.alpha,"board":board,
+            "difference_gain":8,"preview_equal":preview_equal,"repeat_equal":repeat_equal,
+            "neutral_equal":neutral_equal,"analysis_on_open":analysis_on_open}),
+    ))
+}
+
 #[test]
 #[ignore = "requires local models and wgpu"]
 fn skintexture() -> Result<()> {
     qa::run("skintexture", |out| {
+        let (ok, metrics) = cold_satin_export(out)
+            .unwrap_or_else(|error| (false, json!({"reason":format!("{error:#}")})));
+        qa::record(
+            out,
+            "DSC07526.cold_satin_export",
+            "首次限边导出缎面肤质和同尺寸预览一致",
+            ok,
+            metrics,
+        )?;
         // Fixed preview coordinates independent of the masks under test.
         // Eyes, brow, mouth, microphone, hair.
         scene(

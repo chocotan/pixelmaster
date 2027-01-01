@@ -17,10 +17,6 @@ struct Scene {
     protected: &'static str,
 }
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn recipe(degree: f32) -> Recipe {
     let mut r = Recipe::default();
     r.params.retouch_lip_wrinkles = degree;
@@ -68,7 +64,7 @@ fn check(
     for (x, y, p) in off.enumerate_pixels() {
         let q = on[(x, y)];
         alpha += usize::from(p[3] != q[3]);
-        if !inside(scene.mouth, x, y) {
+        if !qa::contains(scene.mouth, x, y) {
             outside += usize::from(*p != q);
             continue;
         }
@@ -81,12 +77,12 @@ fn check(
             p[c].abs_diff(q[c])
         });
         let d = *delta.iter().max().unwrap();
-        if inside(scene.lower_lip, x, y) {
+        if qa::contains(scene.lower_lip, x, y) {
             active += usize::from(d >= 3);
             peak = peak.max(d);
         }
         for (i, rect) in scene.guards.iter().enumerate() {
-            if inside(*rect, x, y) {
+            if qa::contains(*rect, x, y) {
                 guard_peak[i] = guard_peak[i].max(d);
             }
         }

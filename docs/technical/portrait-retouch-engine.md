@@ -27,7 +27,9 @@ PixelMaster Studio 在 `rust/pm-sdk/src/retouch/`、`rust/pm-ai/src/` 与 `rust/
 
 ### 1.1 拓扑域隔离、六大解剖执行组与 57 阶段完整拓扑契约
 
-`rust/pm-sdk/src/retouch/registry.rs` 以单一静态规格表 `STAGE_SPEC_LIST`（编译期断言 `COUNT = 57`）作为全局唯一真相源，将持久化的 `StageId` 枚举判别值（`0..57`）与实际解剖执行拓扑 `EXEC_ORDER_IDS` 彻底解耦。每个 `StageSpec` 显式声明 **6 位语义像素域掩码 `DomainMask`**（`FACE_SKIN = 1<<0`、`BODY_SKIN = 1<<1`、`EYE = 1<<2`、`TEETH = 1<<3`、`HAIR = 1<<4`、`CLOTHES = 1<<5`）：共享任一像素域位的活跃阶段严格沿 `EXEC_ORDER` 级联上游实时输出（共享同一 `face_wrinkles.onnx` 前向传播的 8 个面部去皱分区相互豁免串联重推）；像素域互不相交的活跃阶段由 `consolidate_disjoint_domain_batches` 自动折叠进同一调度波次并发或批处理，并在上游参数变更时保持跨域缓存隔离。
+[阶段定义](../../rust/pm-sdk/src/retouch/registry.rs)保留 57 个稳定的 `StageId`。编号用于索引和兼容旧数据，表中的 `#` 表示执行位置。[登记表](../../rust/pm-sdk/src/retouch/registry/catalog.rs) 按编号保存 `STAGE_SPECS`，[依赖关系](../../rust/pm-sdk/src/retouch/registry/dependencies.rs) 按 `EXEC_ORDER_IDS` 给出执行顺序。编译时检查编号连续、表项对齐，每个阶段在序列中恰好出现一次。
+
+`DomainMask` 覆盖面部皮肤、身体皮肤、眼睛、牙齿、头发和服装。额外的 `FACE_TONE_REFERENCE` 表示身体肤色统一会读取脸部参考色。相交的阶段默认按顺序读取上游结果。八个去皱区域、祛红血丝与眼白、碎发与发丝分别有共享输入约定。[调度器](../../rust/pm-sdk/src/execution/plan.rs) 只为当前启用且与视口相关的阶段建立依赖图。不同执行波次描述依赖关系，具体的并发和批量大小取决于算子和设备。
 
 ```mermaid
 flowchart LR
@@ -65,8 +67,8 @@ flowchart LR
 - **第一级准备态边界（`GeometryAndSemantics`）**：仅绑定源图几何与 `PhotoAnalysis` 版本，缓存各人物槽位 ROI 坐标、语义支持域与基于 142/194 关键点的二维闭合 Umeyama 相似变换矩阵。变换目标由 `scripts/fetch-release-models.py`（`COMPANION_PINS`）锁定字节长度与 SHA-256 的 **11 份配准模板**（10 份位于 `models/retouch/`，1 份轮廓流模板位于 `models/custom/`）驱动：
   - **9 份 194 点二进制模板（`194 × 8 = 1552 B`）**：`face_neutral_gray.template.bin`（`768²`）、`face_wrinkles.template.bin`（`1536²`）、`eye_dark_circles.template.bin`（`1536²`）、`eyelid_gen.template.bin`（`1024²`）、`eye_bag.template.bin`（`1024²`）、`lip_wrinkles.template.bin`（`1152×1536`）、`jawline_enhance.template.bin`（`1536²`）、`double_chin.template.bin`（`1536²`）及 `models/custom/face_fluency_flow.template.bin`（`512²`）；
   - **2 份 142 点专有模板**：`face_deoil.template.bin`（`142 × 8 = 1136 B`，`1024×1280` 宽×高规范网格）与 `face_textured_smooth.template.json`（`9000 B`，`288×384` 有效区居中左右各补 16 列零边嵌入 `[1,4,384,320]` 张量）。
-  - **7 区局部形变隔离与 18 路原生高清取样**：每个阶段声明 7 位 `WarpZoneMask`（`GLOBAL_FRAME`、`EYE`、`NOSE`、`MOUTH`、`LOWER_JAW_CHEEK`、`BODY`、`HAIR`），纯眼部液化微调绝不触发面部磨皮、躯干或发丝模型重推；同时微瑕、眼血丝、碎发、去油、眼周、唇纹、牙齿与手足青筋等 **18 个阶段**启用 `supports_native_hd_roi`，在降采样预览画布上直接抓取原生 L1 高清裁片送入网络，杜绝 `1–3 px` 微细瑕疵在预览缩略中丢失。
-- **第二级像素态边界（`OrderedUpstreamPixels`）**：以同域活跃上游强度签名 `upstream` 寻址，缓存满强度（`degree = 100`）保护后端点残差，**将当前阶段自身强度排除在端点缓存键之外**。拖动滑杆仅更新 `CompositeParams` uniform，由 `retouch_composite.wgsl` 在微秒内完成重混合；针对 `> 20 MP` 超大图全分辨导出，`stages.rs` 的 `stage_input_ordered` 按扫描行流式回放同域上游增量，避免分配多份全图浮点缓冲；而在已精修预览帧上拖动液化滑杆时，`render.rs` 通过 `interactive_warp_base` 以相对变形网格 $W_{\text{live}} \circ W_{\text{base}}^{-1}$ 在 `<= 20 ms` 内完成实时几何变形。
+  - **形变范围与原尺寸取样**。每个阶段记录画幅、眼、鼻、嘴、下颌脸颊、身体和头发七种几何影响。缓存复用同时考虑目标区域和保护区的形变。18 个阶段登记了 `supports_native_hd_roi`。预览比源图小时，对于小于模型输入的裁片，可从原尺寸基准帧取样，保留细小瑕疵和发丝。
+- **第二级像素依赖（`OrderedUpstreamPixels`）**。可复用的模型输出与本阶段合成强度分开存放。连续编辑时，[输入准备](../../rust/pm-sdk/src/retouch/render/stage_executor/input.rs)按顺序合成所需的上游像素。大图按 [`stage_input_ordered`](../../rust/pm-sdk/src/retouch/stages/tiled.rs) 逐行处理。共享或持久化缓存还要校验实际模型、伴随模板和活跃上游生产者，避免模型更新后使用旧结果。交互近似只供拖动时显示。
 
 ### 1.2 “功能滑杆 ≠ 权重文件 ≠ ORT 会话 ≠ 推理节点”的四层解耦
 
@@ -100,6 +102,26 @@ flowchart LR
 - **4 人槽位批推理、缓存复用与器官零串扰**：在最多 4 个主体人物槽位（`PM_PERSON_SLOTS = 4`）同时在线的合影中，当某角色在当前阶段乘子 `role_scale <= 1e-4`（如儿童在 `SkinSmooth`/`Wrinkles` 阶段或未被 `RoleTargetFilter` 选中的人物）时，准备器直接跳过该槽位 ROI 提取以节省算力；对其余活跃槽位，通用 `512²`/`768²` 阶段通过 `prepare_masked_batch` 合并为单次 `B <= 4` GPU 批推理并缓存**未缩放满强度残差**，而在 `gpu_compose/execute.rs` 的 `plan_gpu512_stage`（以及 `SkinDbStage`、`Qyd`、`QygV21`、`Jawline` 等原生阶段 `apply`）中按槽位即时乘算 `eff_degree = degree * role_scale`（同步缩放 `sxb_master`、`flw_left/right`、`sypt_left/right` 子滑杆）。同时，每个槽位构建皮肤支持域时都会遍历全部 `0..slot_count()` 人物的 `Eyes / Brows / Lips / Teeth / Hair / Clothes` 语义掩码执行**跨槽位一票否决**，结合 FNV-1a 64 位策略摘要 `role_policy_key`，确保切换角色过滤标签或手动改判人物角色时**零 ORT 重推、零跨人边缘溢色**。
 
 ---
+
+### 1.4 如何新增和维护一个精修阶段
+
+先确认新的调节项由谁处理。只改变已有模型的混合比例时，沿用该阶段的输出和合成参数。需要独立推理或独立失效的功能才分配新的阶段编号。纯几何、局部调色和 GPU 叠加效果仍走各自的执行路径。
+
+| 需要回答的问题 | 修改位置 | 核对要点 |
+|---|---|---|
+| 哪些滑杆会激活这个效果 | [参数与强度](../../rust/pm-sdk/src/retouch/params.rs) 和 [分析需求](../../rust/pm-sdk/src/session/analysis/requirements.rs) | 检查零档、负档、左右分侧、单人覆盖、首次编辑和直接导出。被动子参数不能单独启动主效果。 |
+| 模型读取哪些像素 | [登记表](../../rust/pm-sdk/src/retouch/registry/catalog.rs) 和 [依赖关系](../../rust/pm-sdk/src/retouch/registry/dependencies.rs) | 在编号末尾追加新 ID，单独确定执行位置。声明像素域、区域尺寸、重叠归一化、原图方向、高清裁片和保护范围。共享输入的阶段要核对停止位置。 |
+| 需要哪些模型、模板和设备 | [请求策略](../../rust/pm-sdk/src/retouch/request.rs)、[执行器](../../rust/pm-sdk/src/retouch/render/stage_executor/process.rs) 和 [模型标识](../../rust/pm-sdk/src/cache_hub.rs) | 让预热与实际推理按同一模型合同选路。普通裁片检测为空时可跳过加载，自行定位的专用算子仍需执行。主图、附加权重和模板都要参与缓存身份计算。 |
+| 模型能看到和修改哪些位置 | [区域采样](../../rust/pm-sdk/src/retouch/features/rois/semantic_sample.rs)、[蒙版策略](../../rust/pm-sdk/src/retouch/features/mask_cache/modes.rs) 和 [遮挡保护](../../rust/pm-sdk/src/retouch/features/occlusion.rs) | 分别选择模型输入及最终回贴的保护方式。明确读取当前人物还是合并所有人物，区分标签不存在、空蒙版和不可用的分析。 |
+| 成片如何合成 | [原生投影](../../rust/pm-sdk/src/retouch/render/native.rs)、[强度与条带](../../rust/pm-sdk/src/retouch/stages/projection.rs) 和 [GPU 混合](../../rust/pm-sdk/src/retouch/gpu_compose/blend_policy.rs) | 先应用强度，再投影到目标画布。只有每个活跃阶段都能直接投影时，才能跳过通用合成。混合配方、原尺寸局部与导出都要验证。 |
+
+**坐标与保护区**。物理方向由 [`Orientation`](../../rust/pm-render-contract/src/orientation.rs) 表示。宽高参数始终使用画布尺寸。整数像素镜像用 `w - 1 - x`，半开矩形的边界用 `w - x`，位移向量只换轴和变号。输入 RGB、语义通道和保护蒙版一起转正，推理输出按相反方向回贴。模型专用仿射、插值和舍入留在算子中。
+
+例如，手指贴脸时，瘦脸要保持下颌曲线连续，允许邻近手指随轮廓移动。去油光、肤色处理等像素编辑则要避免修改手指和镜框。验收时前者检查折角、反向折线和背景直线，后者检查目标区响应与保护区残差。两者使用各自的判定标准。
+
+**缓存与复验**。同一配方至少比较冷启动、连续微调后和切图返回后的结果。去皱区域可以共享主干推理，但各自的原始裁片和保护范围必须和当前输入对应。模型或模板变化时，预览、局部、跨工作线程和磁盘缓存都要按依赖失效。被取消的处理不能作为完整结果复用。
+
+通过[统一自动验收](automated-acceptance.md)选择对应产品组。保留独立标注、原始像素测量、效果图和差图。UI 可拖动、数值发生变化、画面符合要求、模型通过专项验收分别记录。
 
 ## 2. 像素级微瑕祛除与高低频肤质/水润光影引擎
 

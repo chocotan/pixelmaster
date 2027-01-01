@@ -21,10 +21,6 @@ fn recipe(amount: f32) -> Recipe {
     r
 }
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 fn orientation(
     out: &Path,
     s: &mut Session,
@@ -86,7 +82,7 @@ fn orientation(
         for (x, y, src) in base.enumerate_pixels() {
             let q = edited[(x, y)];
             if q != neutral[(x, y)]
-                && (!inside(p.face, x, y) || p.guards.iter().any(|&r| inside(r, x, y)))
+                && (!qa::contains(p.face, x, y) || p.guards.iter().any(|&r| qa::contains(r, x, y)))
             {
                 spill += 1;
             }
@@ -125,7 +121,7 @@ fn scene(out: &Path, p: Portrait) -> Result<()> {
     let name = p.name;
     let dedicated = name == "plump_01";
     let input = if dedicated {
-        qa::suites().join("plump_50/images/plump_01.png")
+        qa::suite_png("plump", "plump_01")
     } else {
         qa::photo(&format!("{name}.jpg"))?
     };
@@ -172,9 +168,9 @@ fn scene(out: &Path, p: Portrait) -> Result<()> {
             continue;
         }
         alpha += usize::from(src[3] != q[3] || src[3] != m[3]);
-        outside += usize::from(!inside(p.face, x, y));
+        outside += usize::from(!qa::contains(p.face, x, y));
         for (&r, n) in p.guards.iter().zip(&mut guards) {
-            *n += usize::from(inside(r, x, y));
+            *n += usize::from(qa::contains(r, x, y));
         }
         let d = [0, 1, 2].map(|c| f64::from(q[c]) - f64::from(src[c]));
         let dy = 0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2];
@@ -182,11 +178,11 @@ fn scene(out: &Path, p: Portrait) -> Result<()> {
         bright += usize::from(dy >= 3.);
         if dedicated && dy >= 3. {
             for (&r, n) in regions.iter().zip(&mut lifted) {
-                *n += usize::from(inside(r, x, y));
+                *n += usize::from(qa::contains(r, x, y));
             }
         }
         let diff = (0..3).map(|c| q[c].abs_diff(src[c])).max().unwrap();
-        if dedicated && inside(chin, x, y) {
+        if dedicated && qa::contains(chin, x, y) {
             chin_peak = chin_peak.max(diff);
         }
         peak = peak.max(diff);

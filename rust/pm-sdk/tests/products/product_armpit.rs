@@ -24,10 +24,6 @@ fn recipe(value: f32) -> Recipe {
     r
 }
 
-fn inside([l, t, r, b]: Rect, x: u32, y: u32) -> bool {
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
-
 // Use the original image alone to identify the darkest fifth of each
 // annotated fold. Brightening its shadow should be progressive at 50 and 100.
 fn shadow_lift(
@@ -117,11 +113,7 @@ fn orientation(
 
 fn inspect(out: &Path, scene: Scene) -> Result<()> {
     let id = scene.id;
-    let path = if id.starts_with("DSC") {
-        qa::photo(&format!("{id}.jpg"))?
-    } else {
-        qa::suites().join(format!("armpit_clavicle_50/images/{id}.png"))
-    };
+    let path = qa::dsc_or_suite_png("armpit_clavicle", id)?;
     let mut s = qa::session(&path)?;
     let cold = s.analysis_snapshot().is_none();
     let full = qa::preview(&mut s, &recipe(100.), EDGE)?;
@@ -185,12 +177,12 @@ fn inspect(out: &Path, scene: Scene) -> Result<()> {
         let [a, b] = [m, q].map(|v| (0..3).map(|k| v[k].abs_diff(p[k])).max().unwrap());
         peak = peak.max(b);
         for (i, &r) in guards.iter().enumerate() {
-            if inside(r, x, y) {
+            if qa::contains(r, x, y) {
                 peaks[i] = peaks[i].max(a).max(b);
             }
         }
         for (i, &r) in folds.iter().enumerate() {
-            if inside(r, x, y) {
+            if qa::contains(r, x, y) {
                 active[i] += usize::from(b >= 3);
                 energy[i][0] += u64::from(a);
                 energy[i][1] += u64::from(b);
