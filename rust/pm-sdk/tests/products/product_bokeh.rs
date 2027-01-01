@@ -3,7 +3,8 @@
 use crate::qa;
 use anyhow::{ensure, Result};
 use image::{Rgb, RgbImage, RgbaImage};
-use pm_sdk::{ExportOptions, PreviewOptions, Recipe, Session};
+use pm_render_contract::RenderExtent;
+use pm_sdk::{ExportOptions, Recipe, RenderFidelity, Session, ViewportJob};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -249,29 +250,20 @@ fn check_scene(out: &Path, scene: &Scene) -> Result<()> {
         (f64::from(analysis.source_width) * scale).round() as u32,
         (f64::from(analysis.source_height) * scale).round() as u32,
     );
-    // Use the actual delivery bounds. For some aspect ratios a preview fit
-    // floors one edge, while delivery requires the nearest whole pixel.
+    // A bounded preview floors the short edge (639 on DSC01046), while
+    // delivery rounds to 640. Render that exact canvas independently so the
+    // comparison includes native-resolution bokeh without another resize.
+    let native = RenderExtent::source(analysis.source_width, analysis.source_height)?;
+    let output = RenderExtent::preview(target.0, target.1)?;
     let delivery_preview = |s: &mut Session| -> Result<RgbaImage> {
-        let p = s.render_preview(
-            &recipe,
-            PreviewOptions {
-                max_width: target.0,
-                max_height: target.1,
-                neutral_compare: false,
-            },
-        )?;
+        let job = ViewportJob::for_full_canvas(native, output, RenderFidelity::ExactSettled);
+        let frame = s.render_viewport(&recipe, job, None)?;
         ensure!(
-            target.0.abs_diff(p.width) <= 1 && target.1.abs_diff(p.height) <= 1,
-            "unexpected fit"
+            (frame.width, frame.height) == target,
+            "unexpected viewport size"
         );
-        let image = RgbaImage::from_raw(p.width, p.height, p.rgba)
-            .ok_or_else(|| anyhow::anyhow!("invalid delivery preview"))?;
-        Ok(image::imageops::resize(
-            &image,
-            target.0,
-            target.1,
-            image::imageops::FilterType::Lanczos3,
-        ))
+        RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
+            .ok_or_else(|| anyhow::anyhow!("invalid delivery viewport"))
     };
     let first = delivery_preview(&mut s)?;
     let ready = rx.recv_timeout(Duration::from_secs(30)).is_ok();
