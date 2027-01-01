@@ -1,7 +1,6 @@
 //! Analysis-keyed LRU caches for intermediate face dense warp fields and body inverse grids.
 
-use super::execute;
-use super::{DenseWarpField, MAX_FIELD_EDGE};
+use super::{execute, face_field_dims, source_pixel_center, DenseWarpField};
 use crate::analyzer::PhotoAnalysis;
 use crate::warp::body_shaping_program::{BodySupportReport, PreparedBodyProgram};
 use crate::warp::LiquifyParams;
@@ -12,61 +11,32 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const CACHE_CAPACITY: usize = 4;
 
-#[derive(Clone, PartialEq, Eq)]
-struct FaceDenseCacheKey {
+/// Face-only and body-only controls have separate signatures but always
+/// share the analysis, source frame, target resolution and person contract.
+#[derive(PartialEq, Eq)]
+struct GridKey<Controls> {
     analysis_id: [u64; 2],
-    sw: u32,
-    sh: u32,
+    source: [u32; 2],
     max_edge: u32,
     active_face: Option<usize>,
-    face_sig_bits: Vec<u32>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct BodyGridCacheKey {
-    analysis_id: [u64; 2],
-    sw: u32,
-    sh: u32,
-    max_edge: u32,
-    active_face: Option<usize>,
-    body_sig_bits: [u32; 24],
+    controls: Controls,
 }
 
 pub(super) struct CachedBodyGrid {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) is_identity: bool,
-    /// Pre-evaluated `body.inverse_pixel_center([px, py])` for every `(x, y)` cell when non-identity.
-    pub(super) sources: Vec<[f32; 2]>,
+    pub(super) backmap: Option<BodyBackmap>,
     pub(super) report: BodySupportReport,
 }
 
-fn lru_get<K: PartialEq, V: Clone>(cache: &Mutex<SmallLru<K, V>>, key: &K) -> Option<V> {
-    cache
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(key)
-        .cloned()
+/// Source-pixel centers of the output lattice and their inverse lookups.
+/// Keep the axes used by the solver for subsequent face/body composition.
+pub(super) struct BodyBackmap {
+    pub(super) x_centers: Vec<f32>,
+    pub(super) y_centers: Vec<f32>,
+    pub(super) sources: Vec<[f32; 2]>,
 }
 
-fn lru_insert_or_existing<K: PartialEq, V: Clone>(
-    cache: &Mutex<SmallLru<K, V>>,
-    key: K,
-    value: V,
-) -> V {
-    let (result, evicted, unused) = {
-        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(existing) = guard.get(&key).cloned() {
-            (existing, None, Some(value))
-        } else {
-            let evicted = guard.insert(key, value.clone());
-            (value, evicted, None)
-        }
-    };
-    drop(evicted);
-    drop(unused);
-    result
-}
+type GridCache<Controls, Value> = OnceLock<Mutex<SmallLru<GridKey<Controls>, Arc<Value>>>>;
+type FaceEntry = (DenseWarpField, [f32; 4]);
 
 pub(super) fn build_face_only_dense_cached(
     analysis: &PhotoAnalysis,
@@ -74,35 +44,30 @@ pub(super) fn build_face_only_dense_cached(
     liquify: &LiquifyParams,
     active_face: Option<usize>,
     max_edge: u32,
-) -> Arc<(DenseWarpField, [f32; 4])> {
+) -> Arc<FaceEntry> {
     if !(liquify.contour_active() || liquify.organ_active()) {
         return Arc::new((
             DenseWarpField::identity(analysis.source_width, analysis.source_height),
             [1.0, 1.0, 0.0, 0.0],
         ));
     }
-    let key = FaceDenseCacheKey {
+    let key = GridKey {
         analysis_id,
-        sw: analysis.source_width,
-        sh: analysis.source_height,
+        source: [analysis.source_width, analysis.source_height],
         max_edge,
         active_face,
-        face_sig_bits: liquify.face_sig_bits(),
+        controls: liquify.face_sig_bits(),
     };
-    static FACE_CACHE: OnceLock<
-        Mutex<SmallLru<FaceDenseCacheKey, Arc<(DenseWarpField, [f32; 4])>>>,
-    > = OnceLock::new();
+    static FACE_CACHE: GridCache<Vec<u32>, FaceEntry> = OnceLock::new();
     let cache = FACE_CACHE.get_or_init(|| Mutex::new(SmallLru::new(CACHE_CAPACITY)));
-    if let Some(hit) = lru_get(cache, &key) {
-        return hit;
-    }
-    let built = Arc::new(execute::build_face_only_dense_with_bounds(
-        analysis,
-        liquify,
-        active_face,
-        max_edge,
-    ));
-    lru_insert_or_existing(cache, key, built)
+    SmallLru::get_or_insert_with(cache, key, || {
+        Arc::new(execute::build_face_only_dense_with_bounds(
+            analysis,
+            liquify,
+            active_face,
+            max_edge,
+        ))
+    })
 }
 
 pub(super) fn build_body_grid_cached(
@@ -112,99 +77,82 @@ pub(super) fn build_body_grid_cached(
     active_face: Option<usize>,
     max_edge: u32,
 ) -> Result<Arc<CachedBodyGrid>> {
-    let key = BodyGridCacheKey {
+    let key = GridKey {
         analysis_id,
-        sw: analysis.source_width,
-        sh: analysis.source_height,
+        source: [analysis.source_width, analysis.source_height],
         max_edge,
         active_face,
-        body_sig_bits: liquify.body_sig_bits(),
+        controls: liquify.body_sig_bits(),
     };
-    static BODY_CACHE: OnceLock<Mutex<SmallLru<BodyGridCacheKey, Arc<CachedBodyGrid>>>> =
-        OnceLock::new();
+    static BODY_CACHE: GridCache<[u32; 24], CachedBodyGrid> = OnceLock::new();
     let cache = BODY_CACHE.get_or_init(|| Mutex::new(SmallLru::new(CACHE_CAPACITY)));
-    if let Some(hit) = lru_get(cache, &key) {
-        return Ok(hit);
-    }
-    let body = PreparedBodyProgram::prepare(analysis, liquify, active_face)?;
-    let built = if body.is_identity() {
-        Arc::new(CachedBodyGrid {
-            width: 1,
-            height: 1,
-            is_identity: true,
-            sources: Vec::new(),
+    let source = key.source;
+    SmallLru::try_get_or_insert_with(cache, key, || {
+        let body = PreparedBodyProgram::prepare(analysis, liquify, active_face)?;
+        let backmap = if body.is_identity() {
+            None
+        } else {
+            Some(BodyBackmap::build(&body, source, max_edge)?)
+        };
+        Ok(Arc::new(CachedBodyGrid {
+            backmap,
             report: body.report,
-        })
-    } else {
-        let (sw, sh) = (analysis.source_width, analysis.source_height);
-        let cap = max_edge.clamp(64, MAX_FIELD_EDGE);
-        let scale = (cap as f32 / sw.max(sh) as f32).min(1.0);
-        let (width, height) = (
-            ((sw as f32 * scale).round() as u32).max(2),
-            ((sh as f32 * scale).round() as u32).max(2),
-        );
-        let mut sources = vec![[0.0f32; 2]; width as usize * height as usize];
-        let rows_per_chunk = 16usize;
+        }))
+    })
+}
+
+impl BodyBackmap {
+    fn build(body: &PreparedBodyProgram<'_>, [sw, sh]: [u32; 2], max_edge: u32) -> Result<Self> {
+        let (width, height) = face_field_dims(sw, sh, max_edge);
+        let x_centers: Vec<_> = (0..width)
+            .map(|x| source_pixel_center(x as usize, sw, width))
+            .collect();
+        let y_centers: Vec<_> = (0..height)
+            .map(|y| source_pixel_center(y as usize, sh, height))
+            .collect();
+        let (w, h) = (x_centers.len(), y_centers.len());
+        let mut sources = vec![[0.0; 2]; w * h];
+        let local = body.has_local_boundary();
         sources
-            .par_chunks_mut(rows_per_chunk * width as usize)
-            .enumerate()
-            .try_for_each(|(chunk_index, chunk)| -> Result<()> {
-                for (local_y, row) in chunk.chunks_mut(width as usize).enumerate() {
-                    let y = chunk_index * rows_per_chunk + local_y;
-                    let py = (y as f32 + 0.5) * sh as f32 / height as f32 - 0.5;
-                    for (x, dst) in row.iter_mut().enumerate() {
-                        let px = (x as f32 + 0.5) * sw as f32 / width as f32 - 0.5;
-                        let source = body.inverse_pixel_center([px, py])?;
-                        ensure!(
-                            source[0].is_finite() && source[1].is_finite(),
-                            "non-finite composed dense backmap"
-                        );
-                        *dst = source;
-                    }
+            .par_chunks_exact_mut(w)
+            .zip(&y_centers)
+            .with_min_len(16)
+            .try_for_each(|(row, &py)| -> Result<()> {
+                for (dst, &px) in row.iter_mut().zip(&x_centers) {
+                    let source = body.inverse_pixel_center([px, py])?;
+                    ensure!(
+                        source[0].is_finite() && source[1].is_finite(),
+                        "non-finite composed dense backmap"
+                    );
+                    // Only local boundaries need displacement-space constraints.
+                    // Other programs keep the exact absolute coordinates.
+                    *dst = if local {
+                        [source[0] - px, source[1] - py]
+                    } else {
+                        source
+                    };
                 }
                 Ok(())
             })?;
-        if body.has_local_boundary() {
-            let mut displacement = Vec::with_capacity(sources.len() * 2);
-            for (i, point) in sources.iter().enumerate() {
-                let x = (i as u32 % width) as f32;
-                let y = (i as u32 / width) as f32;
-                displacement.push(point[0] - ((x + 0.5) * sw as f32 / width as f32 - 0.5));
-                displacement.push(point[1] - ((y + 0.5) * sh as f32 / height as f32 - 0.5));
-            }
+        if local {
+            // Reuse the same XY allocation throughout the solve. Publish only
+            // absolute source coordinates after both constraints have run.
             let (step_x, step_y) = (sw as f32 / width as f32, sh as f32 / height as f32);
-            constrain_compression(
-                &mut displacement,
-                width as usize,
-                height as usize,
-                step_x,
-                step_y,
-            );
-            super::body_field::enforce_fold_free(
-                &mut displacement,
-                width as usize,
-                height as usize,
-                step_x,
-                step_y,
-            );
-            for (i, point) in sources.iter_mut().enumerate() {
-                let x = (i as u32 % width) as f32;
-                let y = (i as u32 / width) as f32;
-                *point = [
-                    (x + 0.5) * sw as f32 / width as f32 - 0.5 + displacement[2 * i],
-                    (y + 0.5) * sh as f32 / height as f32 - 0.5 + displacement[2 * i + 1],
-                ];
+            let xy = sources.as_flattened_mut();
+            constrain_compression(xy, w, h, step_x, step_y);
+            super::body_field::enforce_fold_free(xy, w, h, step_x, step_y);
+            for (row, &py) in sources.chunks_exact_mut(w).zip(&y_centers) {
+                for (point, &px) in row.iter_mut().zip(&x_centers) {
+                    *point = [px + point[0], py + point[1]];
+                }
             }
         }
-        Arc::new(CachedBodyGrid {
-            width,
-            height,
-            is_identity: false,
+        Ok(Self {
+            x_centers,
+            y_centers,
             sources,
-            report: body.report,
         })
-    };
-    Ok(lru_insert_or_existing(cache, key, built))
+    }
 }
 
 /// Propagate room for the next output sample in each scan direction. This

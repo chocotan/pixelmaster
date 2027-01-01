@@ -10,7 +10,7 @@ use super::jacobian::{
 use super::organ::eval_mode_b_tables;
 use super::small_face::SmallFaceField;
 use super::symmetry::TpsSymmetryField;
-use super::{face_field_dims, trace_prepare, DenseWarpField, SemanticWarpGuard};
+use super::{face_field_dims, source_pixel_center, trace_prepare, DenseWarpField, SemanticWarpGuard};
 use crate::analyzer::PhotoAnalysis;
 use crate::warp::face::mouth::MouthField;
 use crate::warp::face::nose::NoseField;
@@ -400,11 +400,11 @@ pub(super) fn build_face_only_dense_with_bounds(
             let chunk_rows = chunk.len() / (fw * 2);
             for local_y in 0..chunk_rows {
                 let y = y_start + local_y;
-                let gy = (y as f32 + 0.5) * sh_f / fh as f32 - 0.5;
+                let gy = source_pixel_center(y, sh, field_h);
                 let edge_y = gy.min(sh_f - 1.0 - gy);
                 let row_off = local_y * fw * 2;
                 for x in gx0..=gx1 {
-                    let gx = (x as f32 + 0.5) * sw_f / fw as f32 - 0.5;
+                    let gx = source_pixel_center(x, sw, field_w);
                     let pinned = pin_mask.is_some_and(|pin| pin[y * fw + x] != 0);
                     if pinned && !has_width {
                         continue; // untouched cells retain the initial zero displacement

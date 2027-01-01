@@ -37,7 +37,7 @@ use super::body_shaping_program::BodySupportReport;
 use crate::analyzer::PhotoAnalysis;
 use crate::warp::LiquifyParams;
 use anyhow::{ensure, Result};
-use cache::{build_body_grid_cached, build_face_only_dense_cached};
+use cache::{build_body_grid_cached, build_face_only_dense_cached, BodyBackmap};
 #[cfg(test)]
 use execute::build_face_only_dense;
 pub(super) use body_field::{build_stage_lattice, BodyFieldContext, BodyStage};
@@ -193,82 +193,55 @@ pub fn build_dense_warp_with_role_policy(
         return build_dense_warp_with_report(analysis, liquify, active_face, max_edge);
     }
 
-    // Compose per-face scaled dense fields independently, then layer body grid if active.
+    // Reuse each person's field while a body slider moves. For a face-only
+    // adjustment the caller already caches the final output, so keep it owned.
     let (sw, sh) = (analysis.source_width, analysis.source_height);
     let max_edge = if liquify.body_active() { MAX_FIELD_EDGE } else { max_edge };
-    let (fw, fh) = face_field_dims(sw, sh, max_edge);
-    let mut combined_xy = vec![0.0f32; fw as usize * fh as usize * 2];
-    let mut any_face_disp = false;
-    for (fi, scale) in &face_scales {
-        let scaled = liquify.scale_face_controls(*scale);
-        let (field, _) = execute::build_face_only_dense_with_bounds(analysis, &scaled, Some(*fi), max_edge);
+    let analysis_id = warp_analysis_identity(analysis);
+    let body_grid = build_body_grid_cached(analysis, analysis_id, liquify, active_face, max_edge)?;
+    let mut combined: Option<DenseWarpField> = None;
+    for (fi, scale) in face_scales {
+        let scaled = liquify.scale_face_controls(scale);
+        let cached;
+        let owned;
+        let field = if body_grid.backmap.is_some() {
+            cached = build_face_only_dense_cached(analysis, analysis_id, &scaled, Some(fi), max_edge);
+            &cached.0
+        } else {
+            owned = execute::build_face_only_dense_with_bounds(analysis, &scaled, Some(fi), max_edge);
+            &owned.0
+        };
         if field.is_identity() {
             continue;
         }
-        any_face_disp = true;
-        if field.width == fw && field.height == fh {
-            for (dst, &src) in combined_xy.iter_mut().zip(&field.xy) {
-                *dst += src;
-            }
-        } else {
-            for y in 0..fh {
-                let sy = (y as f32 + 0.5) * sh as f32 / fh as f32 - 0.5;
-                for x in 0..fw {
-                    let sx = (x as f32 + 0.5) * sw as f32 / fw as f32 - 0.5;
-                    let (dx, dy) = field.sample_at_source(sx, sy);
-                    let idx = (y as usize * fw as usize + x as usize) * 2;
-                    combined_xy[idx] += dx;
-                    combined_xy[idx + 1] += dy;
-                }
-            }
-        }
-    }
-    let face_field = if any_face_disp {
-        DenseWarpField {
-            width: fw,
-            height: fh,
+        // All non-identity face layers come from the same lattice. Accumulating
+        // in selection order retains both the f32 sum and positive-zero seed.
+        let sum = combined.get_or_insert_with(|| DenseWarpField {
+            width: field.width,
+            height: field.height,
             source_width: sw,
             source_height: sh,
-            xy: combined_xy,
-        }
-    } else {
-        DenseWarpField::identity(sw, sh)
-    };
-    let analysis_id = warp_analysis_identity(analysis);
-    let body_grid = build_body_grid_cached(analysis, analysis_id, liquify, active_face, max_edge)?;
-    if body_grid.is_identity {
-        return Ok(DenseWarpBuild {
-            field: face_field,
-            body_support: body_grid.report.clone(),
+            xy: vec![0.0; field.xy.len()],
         });
-    }
-    let (width, height) = (body_grid.width, body_grid.height);
-    let mut xy = vec![0.0f32; width as usize * height as usize * 2];
-    let body_sources = body_grid.sources.as_slice();
-    let face_is_id = face_field.is_identity();
-    for y in 0..height as usize {
-        let py = (y as f32 + 0.5) * sh as f32 / height as f32 - 0.5;
-        for x in 0..width as usize {
-            let px = (x as f32 + 0.5) * sw as f32 / width as f32 - 0.5;
-            let source = body_sources[y * width as usize + x];
-            let (fx, fy) = if face_is_id {
-                (0.0, 0.0)
-            } else {
-                face_field.sample_at_source(source[0], source[1])
-            };
-            let idx = (y * width as usize + x) * 2;
-            xy[idx] = source[0] - px + fx;
-            xy[idx + 1] = source[1] - py + fy;
+        ensure!(
+            (sum.width, sum.height) == (field.width, field.height),
+            "inconsistent face warp lattice"
+        );
+        for (dst, &src) in sum.xy.iter_mut().zip(&field.xy) {
+            *dst += src;
         }
     }
+    let face_field = combined.unwrap_or_else(|| DenseWarpField::identity(sw, sh));
+    let field = if let Some(body) = &body_grid.backmap {
+        // Per-role fields may overlap or cancel. Use the existing identity
+        // tolerance after summing and sample the entire non-identity result.
+        let bounds = (!face_field.is_identity()).then_some([0.0, 0.0, sw as f32, sh as f32]);
+        body.compose(&face_field, bounds)?
+    } else {
+        face_field
+    };
     Ok(DenseWarpBuild {
-        field: DenseWarpField {
-            width,
-            height,
-            source_width: sw,
-            source_height: sh,
-            xy,
-        },
+        field,
         body_support: body_grid.report.clone(),
     })
 }
@@ -294,7 +267,7 @@ pub fn build_dense_warp_with_report(
     let analysis_id = warp_analysis_identity(analysis);
     let body_grid = build_body_grid_cached(analysis, analysis_id, liquify, active_face, max_edge)?;
     trace_prepare(&mut trace, "dense.body_prepare");
-    if body_grid.is_identity {
+    let Some(body) = &body_grid.backmap else {
         // Pure-face / identity-body drag: build directly into the owned return value without
         // cloning an extra cached `Vec<f32>` (`pm-sdk/src/masks/warp.rs` caches `DenseWarpBuild`).
         let (field, _) =
@@ -304,60 +277,68 @@ pub fn build_dense_warp_with_report(
             field,
             body_support: body_grid.report.clone(),
         });
-    }
+    };
     let face_entry =
         build_face_only_dense_cached(analysis, analysis_id, liquify, active_face, max_edge);
-    let (face, face_bounds) = (&face_entry.0, face_entry.1);
+    let (face, bounds) = (&face_entry.0, face_entry.1);
     trace_prepare(&mut trace, "dense.face_total");
-    let (sw, sh) = (analysis.source_width, analysis.source_height);
-    let (width, height) = (body_grid.width, body_grid.height);
-    let mut xy = vec![0.0f32; width as usize * height as usize * 2];
-    let rows_per_chunk = 16usize;
-    let face_is_id = (face.width <= 1 && face.height <= 1) || face_bounds[0] > face_bounds[2];
-    let sw_max = sw.saturating_sub(1) as f32;
-    let sh_max = sh.saturating_sub(1) as f32;
-    let body_sources = body_grid.sources.as_slice();
-    use rayon::prelude::*;
-    xy.par_chunks_mut(rows_per_chunk * width as usize * 2)
-        .enumerate()
-        .try_for_each(|(chunk_index, chunk)| -> Result<()> {
-            for (local_y, row) in chunk.chunks_mut(width as usize * 2).enumerate() {
-                let y = chunk_index * rows_per_chunk + local_y;
-                let py = (y as f32 + 0.5) * sh as f32 / height as f32 - 0.5;
-                let src_row = &body_sources[y * width as usize..(y + 1) * width as usize];
-                for (x, (delta, &source)) in row.chunks_exact_mut(2).zip(src_row).enumerate() {
-                    let px = (x as f32 + 0.5) * sw as f32 / width as f32 - 0.5;
-                    // Match `sample_at_source` edge clamping before comparing against non-zero support bounds.
-                    let clamped_x = source[0].clamp(0.0, sw_max);
-                    let clamped_y = source[1].clamp(0.0, sh_max);
-                    let (fx, fy) = if face_is_id
-                        || clamped_x < face_bounds[0]
-                        || clamped_x > face_bounds[2]
-                        || clamped_y < face_bounds[1]
-                        || clamped_y > face_bounds[3]
-                    {
-                        (0.0, 0.0)
-                    } else {
-                        face.sample_at_source(source[0], source[1])
+    let support = ((face.width > 1 || face.height > 1) && bounds[0] <= bounds[2]).then_some(bounds);
+    let field = body.compose(face, support)?;
+    trace_prepare(&mut trace, "dense.body_compose");
+    Ok(DenseWarpBuild {
+        field,
+        body_support: body_grid.report.clone(),
+    })
+}
+
+impl BodyBackmap {
+    /// Sample the face displacement at the body program's *inverse* coordinate.
+    /// The face support test clamps to the source edge, never the body lookup itself.
+    fn compose(&self, face: &DenseWarpField, support: Option<[f32; 4]>) -> Result<DenseWarpField> {
+        use rayon::prelude::*;
+        let (sw, sh) = (face.source_width, face.source_height);
+        let (w, h) = (self.x_centers.len(), self.y_centers.len());
+        let mut xy = vec![0.0f32; w * h * 2];
+        let sw_max = sw.saturating_sub(1) as f32;
+        let sh_max = sh.saturating_sub(1) as f32;
+        xy.par_chunks_exact_mut(w * 2)
+            .zip(self.sources.par_chunks_exact(w))
+            .zip(&self.y_centers)
+            .with_min_len(16)
+            .try_for_each(|((row, sources), &py)| -> Result<()> {
+                for ((delta, &[sx, sy]), &px) in row.chunks_exact_mut(2).zip(sources).zip(&self.x_centers) {
+                    let (fx, fy) = match support {
+                        Some([x0, y0, x1, y1]) if (x0..=x1).contains(&sx.clamp(0.0, sw_max))
+                            && (y0..=y1).contains(&sy.clamp(0.0, sh_max)) => face.sample_at_source(sx, sy),
+                        _ => (0.0, 0.0),
                     };
-                    let value = [source[0] - px + fx, source[1] - py + fy];
+                    let value = [sx - px + fx, sy - py + fy];
                     ensure!(
                         value.iter().all(|v| v.is_finite()),
                         "non-finite composed dense backmap"
                     );
                     delta.copy_from_slice(&value);
                 }
-            }
-            Ok(())
-        })?;
-    trace_prepare(&mut trace, "dense.body_compose");
-    Ok(DenseWarpBuild {
-        field: DenseWarpField { width, height, source_width: sw, source_height: sh, xy },
-        body_support: body_grid.report.clone(),
-    })
+                Ok(())
+            })?;
+        Ok(DenseWarpField {
+            width: w as u32,
+            height: h as u32,
+            source_width: sw,
+            source_height: sh,
+            xy,
+        })
+    }
 }
 
-/// Face field lattice preserving the source aspect ratio, capped by `max_edge`.
+/// Map lattice indices to source pixel centers. Keep the multiply before
+/// division to match the face solver and avoid subpixel drift at odd sizes.
+#[inline]
+fn source_pixel_center(index: usize, source_len: u32, field_len: u32) -> f32 {
+    (index as f32 + 0.5) * source_len as f32 / field_len as f32 - 0.5
+}
+
+/// Common face and body lattice preserving the source aspect ratio, capped by `max_edge`.
 fn face_field_dims(sw: u32, sh: u32, max_edge: u32) -> (u32, u32) {
     let cap = max_edge.clamp(64, MAX_FIELD_EDGE);
     let max_src = sw.max(sh);
