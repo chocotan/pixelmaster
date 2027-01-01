@@ -137,7 +137,7 @@ jobs:
         if: matrix.platform == 'linux'
         env:
           CARGO_PROFILE_TEST_DEBUG: 0
-        run: python scripts/qa.py fast
+        run: python scripts/qa.py fast --report-dir "$RUNNER_TEMP/desktop-acceptance"
 
       - name: Synchronize macOS runner clock before codesign
         if: matrix.platform == 'macos'
@@ -176,7 +176,7 @@ jobs:
           python -m pip install --quiet pillow numpy
           app=(dist/PixelMaster-*.AppImage)
           test "${#app[@]}" = 1
-          python scripts/qa.py release --app "${app[0]}"
+          python scripts/qa.py release --app "${app[0]}" --report-dir "$RUNNER_TEMP/desktop-acceptance"
 
       - name: Preserve Linux checks and generated chart evidence
         if: always() && matrix.platform == 'linux'
@@ -184,13 +184,13 @@ jobs:
         with:
           name: linux-acceptance
           path: |
-            ml/qa/desktop_acceptance/runs/*/report.*
-            ml/qa/desktop_acceptance/runs/*/*.log
-            ml/qa/desktop_acceptance/runs/*/coverage.json
-            ml/qa/desktop_acceptance/runs/*/controls.json
-            ml/qa/desktop_acceptance/runs/*/inventory.json
-            ml/qa/desktop_acceptance/runs/*/window/metrics.json
-            ml/qa/desktop_acceptance/runs/*/window/*.jpg
+            ${{ runner.temp }}/desktop-acceptance/*/report.*
+            ${{ runner.temp }}/desktop-acceptance/*/*.log
+            ${{ runner.temp }}/desktop-acceptance/*/coverage.json
+            ${{ runner.temp }}/desktop-acceptance/*/controls.json
+            ${{ runner.temp }}/desktop-acceptance/*/inventory.json
+            ${{ runner.temp }}/desktop-acceptance/*/window/metrics.json
+            ${{ runner.temp }}/desktop-acceptance/*/window/*.jpg
           if-no-files-found: warn
 
       - name: Upload platform bundle to GitHub Release (Unix)

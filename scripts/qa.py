@@ -331,6 +331,12 @@ def main():
         "--only", nargs="+", choices=PRODUCTS, help="select groups within products, charts, shape or beauty"
     )
     ap.add_argument("--app", type=Path, help="existing desktop executable or AppImage")
+    ap.add_argument(
+        "--report-dir",
+        type=Path,
+        default=ROOT / "ml/qa/desktop_acceptance/runs",
+        help="base directory for a new, isolated run; CI uses the runner's temporary directory",
+    )
     ap.add_argument("--images", type=Path, default=os.getenv("PM_QA_IMAGES_DIR", "example-arw/test/jpg"))
     ap.add_argument("--feature", help="one unified model ID for models")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per group")
@@ -376,7 +382,7 @@ def main():
     args.suites = Path(os.getenv("PM_QA_EVAL_SUITES_DIR", ROOT / "ml/data/eval_suites")).resolve()
     args.raw = Path(os.getenv("PM_QA_RAW_DIR", ROOT / "example-arw")).resolve()
     run = datetime.now(UTC).strftime("qa_%Y%m%dT%H%M%S_%fZ")
-    out = ROOT / "ml/qa/desktop_acceptance/runs" / run
+    out = args.report_dir.resolve() / run
     out.mkdir(parents=True, mode=0o700)
     print("Report", out / "report.md", flush=True)
     write_json(out / "inventory.json", index)
