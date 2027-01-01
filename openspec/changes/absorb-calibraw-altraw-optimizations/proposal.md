@@ -2,7 +2,7 @@
 
 ## Why
 
-基于对 [CalibRaw](file:///home/choco/Downloads2/pixelmaster/docs/research/2026-12-31-calibraw-analysis.md) 与 [AltRaw / AlcedoStudio](file:///home/choco/Downloads2/pixelmaster/docs/research/2026-12-31-alcedostudio-analysis.md) 的源码审计以及 RTX 5090 本机冷/热开图实测（`DSC08947.ARW` 32.95 MP / `383A0158.CR3` 45.12 MP），PixelMaster 现役引擎虽然拥有 35+ 商用 1:1 美颜模型和 `1.75 ms` 直通 GPU L3 管线，但在以下几个关键环节存在显著短板：
+基于对 CalibRaw 与 AltRaw / AlcedoStudio 的源码审计以及 RTX 5090 本机冷/热开图实测（`DSC08947.ARW` 32.95 MP / `383A0158.CR3` 45.12 MP），PixelMaster 现役引擎虽然拥有 35+ 商用 1:1 美颜模型和 `1.75 ms` 直通 GPU L3 管线，但在以下几个关键环节存在显著短板：
 
 1. **冷启动 WGSL 编译与上传/缓存读放大**：首帧渲染 `CorePipeline` 同步编译耗时 `1,394.54 ms` 且 5 处辅助管线漏传 `cache: None`；`SourcePyramid::new` 对 RAW `f16` 重复洗白分配 360 MB 并做主机端 mip 下采样导致 `upload` 达 `318–371 ms`；`PMRAW01` 命中读取做第二遍全量 SHA-256 扫盘耗 `431–684 ms`；CPU LibRaw AHD 去马赛克达 `786–802 ms`。
 2. **格式覆盖与光学/局部影调短板**：`LibRaw 0.22.3` 不支持 iPhone 16/17 ProRAW JPEG-XL DNG；富士 `DR200/DR400` 欠曝补偿未读取导致直出暗 1–2 档；富士 X-Trans 不支持 AI RAW 降噪；`lens_id` 已读取但未接入 Nikon 查表与 Lensfun 防错配校验；`tone_fields.wgsl` 无 `same_side_weight` 导致逆光拉影调易出白边；高 ISO LaMa 填充易出 FFC 周期伪影与假电子噪点。
@@ -10,7 +10,7 @@
 
 ## What Changes
 
-本变更将经详细源码评估（[36 项评估台账](file:///home/choco/Downloads2/pixelmaster/docs/research/2026-12-31-calibraw-altraw-36-optimizations-evaluation.md)）后拍板的 **30 项高 ROI 优化**拆分为三波实施（已按用户要求并结合架构边界明确排除 `#16`、`#32`、`#12`、`#15`、`#21` 静态换页、`#30` CLIP、`#38` 平板/签名更新器、机械盘 `serialized_reads`、`xtrans_interpolate.slang`、220 GMAC/MP 的 3ch RawNIND UtNet2 以及全链路强切 Rec.2020）：
+本变更将经详细源码评估（36 项评估台账）后拍板的 **30 项高 ROI 优化**拆分为三波实施（已按用户要求并结合架构边界明确排除 `#16`、`#32`、`#12`、`#15`、`#21` 静态换页、`#30` CLIP、`#38` 平板/签名更新器、机械盘 `serialized_reads`、`xtrans_interpolate.slang`、220 GMAC/MP 的 3ch RawNIND UtNet2 以及全链路强切 Rec.2020）：
 
 - **Wave 1（15 项：开图提速、选片刚需、光学/AI 快赢与工程契约）**：
   - `#4` 补齐 5 处 `wgpu::PipelineCache` 泄露并后台非阻塞预热 UI `CorePipeline`；

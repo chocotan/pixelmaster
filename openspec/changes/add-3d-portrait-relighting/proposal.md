@@ -4,7 +4,7 @@
 
 商业人像精修工作流需要以 `< 2 ms` 60fps 的实时交互帧率调节虚拟三维布光方向、距离、色温与聚光张角，同时在 50MP RAW 导出中 100% 保留毛孔级高频皮肤纹理并严格保持五官身份与妆容色彩不漂移。
 
-当前 PixelMaster 已具备 `DepthEstimator`（`depth_anything_v2_small.onnx`）、`SCRFD + LM194`（含 3D `pose_euler`）、`FaceParser`（22 类）、`BodyParser`（Goliath-29）以及完整的 Scene-Linear `Rgba16Float/Rgba32Float` GPU 渲染管线（`S0..S7`），但尚缺少物理线性光域的 3D 重打光 Pass、四灯槽参数模型、影棚布光预设、画布 2.5D 手柄与跨图人脸相对灯位同步能力。基于 [3D Portrait Relighting 前沿调研与架构蓝图](file:///home/choco/Downloads2/pixelmaster-ui-studio/docs/research/2026-12-31-3d-portrait-relighting-survey-and-architecture.md)，本变更先行落地零新增权重的 **Stage 0 3D 人像重打光全栈能力**。
+当前 PixelMaster 已具备 `DepthEstimator`（`depth_anything_v2_small.onnx`）、`SCRFD + LM194`（含 3D `pose_euler`）、`FaceParser`（22 类）、`BodyParser`（Goliath-29）以及完整的 Scene-Linear `Rgba16Float/Rgba32Float` GPU 渲染管线（`S0..S7`），但尚缺少物理线性光域的 3D 重打光 Pass、四灯槽参数模型、影棚布光预设、画布 2.5D 手柄与跨图人脸相对灯位同步能力。基于 3D Portrait Relighting 前沿调研与架构蓝图，本变更先行落地零新增权重的 **Stage 0 3D 人像重打光全栈能力**。
 
 ## What Changes
 

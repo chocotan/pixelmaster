@@ -1,7 +1,7 @@
 # Tasks: absorb-calibraw-altraw-optimizations
 
 ## 1. OpenSpec 提案、设计拆解与内部追踪台账
-- [x] 1.1 更新评估报告 [2026-12-31-calibraw-altraw-36-optimizations-evaluation.md](file:///home/choco/Downloads2/pixelmaster/docs/research/2026-12-31-calibraw-altraw-36-optimizations-evaluation.md) 中的 `#2`（拆分为 `2A Rawler` 与 `2B DR200/400+GainMap+坏点`）与 `#3`（富士 X-Trans 采用 `Greycard` 1ch `6×6` 直出路线）最终决策。
+- [x] 1.1 更新评估报告 2026-12-31-calibraw-altraw-36-optimizations-evaluation.md 中的 `#2`（拆分为 `2A Rawler` 与 `2B DR200/400+GainMap+坏点`）与 `#3`（富士 X-Trans 采用 `Greycard` 1ch `6×6` 直出路线）最终决策。
 - [x] 1.2 创建 OpenSpec 变更 `absorb-calibraw-altraw-optimizations`（`proposal.md` / `design.md` / `specs/raw-color-ai-workbench-evolution/spec.md` / `tasks.md`）并通过 `openspec validate --strict` 初检。
 - [x] 1.3 创建内部实施追踪台账 `docs/internal/2026-12-31-calibraw-altraw-absorption-tracker.md` 记录 RTX 5090 开图基线、三波 30 项任务拆分与验收证据入口。
 
