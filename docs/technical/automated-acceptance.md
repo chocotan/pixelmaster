@@ -67,7 +67,7 @@ Python 3.11+、Git 和 Rust 工作区是基本要求。真实窗口另需 Linux�
 
 大图需要足够的 GPU 存储缓冲区。按本机 Vulkan 枚举设置 `PM_GPU_INDEX` 和 `PM_DISPLAY_GPU_INDEX`。显示和计算设备分离时经 RGBA 回传。本机多任务可以设置相同的 `PM_QA_GPU_LOCK` 文件路径，串行运行相互竞争的渲染组。组超时默认 1800 秒，可用 `--timeout` 调整。跨目标构建可设 `PM_QA_TARGET`。历史双击问题可用 `PM_QA_LEGACY=1` 配合独立 `window --app` 复现，完整验收禁用旧布局诊断。
 
-Linux CI 使用快速组、合成图卡窗口与 SDK 图卡。两个 GitHub Actions 工作流都通过 `--report-dir "$RUNNER_TEMP/desktop-acceptance"` 将检查输出写入运行器临时目录，只收集列明的公开图卡和报告文件。安装包单独从打包目录收集。Linux 完整包还需在上传前通过包内检查。公开 CI 不携带私有样本、模型评估集和个人缓存，Windows 与 macOS 分别执行其构建流程。
+Linux CI 使用快速组、合成图卡窗口与 SDK 图卡。两个 GitHub Actions 工作流都通过 `--report-dir "$RUNNER_TEMP/desktop-acceptance"` 将检查输出写入运行器临时目录，只收集列明的公开图卡和报告文件。CI 的 `fast-acceptance` 保留 7 天，包含 SDK 合成图卡索引链接的 PNG。安装包单独从打包目录收集。Linux 完整包还需在上传前通过包内检查。公开 CI 不携带私有样本、模型评估集和个人缓存，Windows 与 macOS 分别执行其构建流程。
 
 - [分组和历史回归](../../scripts/acceptance/suites.py)、[专项登记](../../scripts/acceptance/products.py)、[运行入口](../../scripts/qa.py) 与 [结果索引](../../scripts/acceptance/evidence.py) 共同定义验收流程。
 - [实际窗口](../../scripts/acceptance/window.py) 与 [逐滑杆驱动](../../scripts/acceptance/sliders.py) 使用只读 `PM_QA_LAYOUT=1` 观察真实交互，不直接写参数。

@@ -41,6 +41,7 @@ jobs:
           sparse-checkout: |
             .github/actions/setup-desktop
             rust
+            assets/luts
             config
             ml/config/body_parsing
             scripts
@@ -72,6 +73,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fast-acceptance
+          retention-days: 7
+          # List only the synthetic chart groups. Never archive a whole QA directory.
           path: |
             ${{ runner.temp }}/desktop-acceptance/*/report.*
             ${{ runner.temp }}/desktop-acceptance/*/*.log
@@ -80,6 +83,18 @@ jobs:
             ${{ runner.temp }}/desktop-acceptance/*/inventory.json
             ${{ runner.temp }}/desktop-acceptance/*/*/checks.jsonl
             ${{ runner.temp }}/desktop-acceptance/*/*/index.md
+            ${{ runner.temp }}/desktop-acceptance/*/resampling/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/tone/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/color/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/curves/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/film/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/lens/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/composition/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/masks/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/local_tone/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/liquify/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/repair/*.png
+            ${{ runner.temp }}/desktop-acceptance/*/delivery/*.png
             ${{ runner.temp }}/desktop-acceptance/*/window/metrics.json
             ${{ runner.temp }}/desktop-acceptance/*/window/*.jpg
           if-no-files-found: warn
