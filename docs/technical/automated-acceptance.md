@@ -63,7 +63,7 @@ python3 scripts/qa.py model-audit
 
 ## 环境与维护
 
-Python 3.11+、Git 和 Rust 工作区是基本要求。真实窗口另需 Linux、Xvfb、xauth、xdotool、支持 XCB 的 Pillow、NumPy、Vulkan。通过 `--images` 或 `PM_QA_IMAGES_DIR` 指定实拍目录，默认 `example-arw/test/jpg`。RAW 目录和专项验收集分别用 `PM_QA_RAW_DIR` 和 `PM_QA_EVAL_SUITES_DIR` 指定。版本化的标注只适用于对应的原图。更换样本必须复核标注和摘要。
+Python 3.11+、Git 和 Rust 工作区是基本要求。真实窗口另需 Linux、Xvfb、xauth、xdotool、支持 XCB 的 Pillow、NumPy、Vulkan。X11 运行时需安装 [Ubuntu / Debian 系统依赖](../../README.md#系统依赖)中的动态库，包括 `libxkbcommon-x11-0`。通过 `--images` 或 `PM_QA_IMAGES_DIR` 指定实拍目录，默认 `example-arw/test/jpg`。RAW 目录和专项验收集分别用 `PM_QA_RAW_DIR` 和 `PM_QA_EVAL_SUITES_DIR` 指定。版本化的标注只适用于对应的原图。更换样本必须复核标注和摘要。
 
 大图需要足够的 GPU 存储缓冲区。按本机 Vulkan 枚举设置 `PM_GPU_INDEX` 和 `PM_DISPLAY_GPU_INDEX`。显示和计算设备分离时经 RGBA 回传。本机多任务可以设置相同的 `PM_QA_GPU_LOCK` 文件路径，串行运行相互竞争的渲染组。组超时默认 1800 秒，可用 `--timeout` 调整。跨目标构建可设 `PM_QA_TARGET`。历史双击问题可用 `PM_QA_LEGACY=1` 配合独立 `window --app` 复现，完整验收禁用旧布局诊断。
 

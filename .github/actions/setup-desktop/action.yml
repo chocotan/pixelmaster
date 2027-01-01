@@ -11,7 +11,7 @@ runs:
       with:
         targets: ${{ inputs.target }}
 
-    - name: Install Ubuntu development packages
+    - name: Install Ubuntu build and X11 runtime packages
       if: runner.os == 'Linux'
       shell: bash
       run: |
@@ -19,7 +19,8 @@ runs:
         sudo apt-get install -y --no-install-recommends \
           build-essential cmake nasm pkg-config clang libclang-dev \
           libjpeg-dev liblcms2-dev zlib1g-dev \
-          libssl-dev libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev
+          libssl-dev libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
+          libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6
 
     - name: Build and install upstream LibRaw 0.22.3
       if: runner.os == 'Linux'

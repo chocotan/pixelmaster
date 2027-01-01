@@ -243,7 +243,8 @@ cargo run --release --locked
 - **Ubuntu / Debian**：
   ```bash
   sudo apt install python3 build-essential cmake nasm pkg-config clang libclang-dev \
-    libraw-dev libssl-dev libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev
+    libraw-dev libssl-dev libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev \
+    libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6
   ```
 - **macOS**：
   ```bash
